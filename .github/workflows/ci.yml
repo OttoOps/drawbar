@@ -1,0 +1,99 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      os: ${{ steps.diff.outputs.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Does the change touch build or test inputs
+        id: diff
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: |
+          linux='["ubuntu-latest","ubuntu-24.04-arm"]'
+          if [ -z "$BASE" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "os=$linux" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          files=$(git diff --name-only --no-renames "$BASE" HEAD)
+          code=false
+          while IFS= read -r path; do
+            case "$path" in
+              .github/workflows/ci.yml) code=true ;;
+              docs/*|.github/*|LICENSE|.coderabbit.yaml|.gitignore) ;;
+              */*) code=true ;;
+              *.md) ;;
+              *) code=true ;;
+            esac
+          done <<< "$files"
+          printf '%s\n' "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "os=$linux" >> "$GITHUB_OUTPUT"
+
+  platform:
+    name: check (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.os) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install mold
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y mold
+          mold --version
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Verify mold linked the binary
+        if: runner.os == 'Linux'
+        run: |
+          readelf -p .comment target/debug/drawbar
+          readelf -p .comment target/debug/drawbar | grep -q 'mold '
+
+  check:
+    needs: [changes, platform]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every platform passed, or the change needs none
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          RESULT: ${{ needs.platform.result }}
+        run: |
+          test "$CHANGES" = success
+          case "$CODE/$RESULT" in
+            true/success|false/skipped) ;;
+            *) exit 1 ;;
+          esac
