@@ -75,6 +75,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo build --locked
       - name: Verify mold linked the binary
         if: runner.os == 'Linux'
         run: |
