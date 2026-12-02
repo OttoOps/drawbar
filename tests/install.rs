@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
 const BLOCK: &str = "[init]\n\tdefaultRefFormat = files\n";
+const UNIT_DIR: &str = ".config/systemd/user";
+const ENABLE: &str = "--user enable --now drawbar-maintenance.timer drawbar-gc-daemons.timer";
+const DISABLE: &str = "--user disable --now drawbar-maintenance.timer drawbar-gc-daemons.timer";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Entry {
@@ -28,7 +31,36 @@ impl Sandbox {
         let root = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("home")).unwrap();
+        let systemctl = root.join("systemctl");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\n[ ! -e '{root}/fail-'\"$2\" ]\n",
+            log = root.join("systemctl.log").display(),
+            root = root.display(),
+        );
+        fs::write(&systemctl, script).unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
         Self { root }
+    }
+
+    fn systemctl_calls(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
+    }
+
+    fn fail_systemctl(&self, verb: &str, fail: bool) {
+        let flag = self.root.join(format!("fail-{verb}"));
+        if fail {
+            fs::write(flag, "").unwrap();
+        } else {
+            fs::remove_file(flag).unwrap();
+        }
+    }
+
+    fn unit_files(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(self.home(UNIT_DIR)) else { return Vec::new() };
+        let mut names: Vec<String> = entries.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
     }
 
     fn with_local_dirs() -> Self {
@@ -49,6 +81,7 @@ impl Sandbox {
             .env("HOME", self.home(""))
             .env("XDG_CONFIG_HOME", self.home(".config"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("DRAWBAR_SYSTEMCTL", self.root.join("systemctl"))
             .stdin(Stdio::null());
         cmd
     }
@@ -422,6 +455,128 @@ fn bad_arguments_exit_two_and_help_exits_zero() {
         assert_eq!(sandbox.drawbar(args).status.code(), Some(2), "{args:?}");
     }
     assert!(sandbox.ok(&["install", "--help"]).contains("--adopt-legacy"));
+    assert!(sandbox.ok(&["install", "--help"]).contains("--timers"));
     assert!(sandbox.ok(&["uninstall", "-h"]).starts_with("Usage: drawbar uninstall"));
     assert!(sandbox.home(".local").symlink_metadata().is_err());
+}
+
+#[test]
+fn every_service_unit_raises_the_fd_limit_and_puts_the_shim_first_on_path() {
+    let names: Vec<&str> = drawbar::install::UNITS.iter().map(|(name, _)| *name).collect();
+    for timer in drawbar::install::TIMERS {
+        assert!(names.contains(&timer), "{timer}");
+        assert!(names.contains(&timer.replace(".timer", ".service").as_str()), "{timer}");
+    }
+    for (name, unit) in drawbar::install::UNITS {
+        assert!(unit.starts_with(drawbar::install::UNIT_HEADER), "{name}");
+        let lines: Vec<&str> = unit.lines().collect();
+        if name.ends_with(".service") {
+            assert!(lines.contains(&"LimitNOFILE=1048576"), "{name}");
+            let path = lines.iter().find_map(|l| l.strip_prefix("Environment=PATH=")).expect(name);
+            assert_eq!(path.split(':').next(), Some("%h/.local/bin"), "{name}");
+            let exec = lines.iter().find_map(|l| l.strip_prefix("ExecStart=")).expect(name);
+            assert!(exec.starts_with("%h/.local/bin/drawbar "), "{name}");
+        } else {
+            assert!(lines.contains(&"WantedBy=timers.target"), "{name}");
+            assert!(lines.contains(&"Persistent=true"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn timers_round_trip_leaves_no_unit_files_behind() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.ok(&["install", "--timers"]);
+    assert!(out.contains("enabled drawbar-maintenance.timer and drawbar-gc-daemons.timer"), "{out}");
+    sandbox.assert_installed();
+    for (name, contents) in drawbar::install::UNITS {
+        assert_eq!(fs::read_to_string(sandbox.home(UNIT_DIR).join(name)).unwrap(), contents, "{name}");
+    }
+    assert_eq!(sandbox.systemctl_calls(), ["--user show-environment", "--user daemon-reload", ENABLE]);
+
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert_eq!(sandbox.systemctl_calls()[3..], [DISABLE, "--user daemon-reload"]);
+    sandbox.assert_no_dangling_links();
+}
+
+#[test]
+fn timers_round_trip_restores_the_home_directory_byte_for_byte() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+    fs::write(sandbox.home(UNIT_DIR).join("acme-widgets.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
+    fs::write(sandbox.home(".gitconfig"), "[user]\n\tname = Acme\n").unwrap();
+    let before = sandbox.snapshot();
+
+    sandbox.ok(&["install", "--timers"]);
+    sandbox.ok(&["install", "--timers"]);
+    assert_eq!(sandbox.unit_files().len(), 5);
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn install_without_timers_never_runs_systemctl() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install"]);
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+}
+
+#[test]
+fn install_timers_refuses_a_unit_drawbar_did_not_write() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+    fs::write(sandbox.home(UNIT_DIR).join("drawbar-gc-daemons.timer"), "[Timer]\nOnCalendar=weekly\n").unwrap();
+    let before = sandbox.snapshot();
+
+    let err = sandbox.refused(&["install", "--timers"]);
+    assert!(err.contains("drawbar-gc-daemons.timer is not drawbar's"), "{err}");
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+    assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
+
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn install_timers_refuses_without_a_user_manager() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.fail_systemctl("show-environment", true);
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install", "--timers"]);
+    assert!(err.contains("systemd user manager is not reachable"), "{err}");
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn uninstall_keeps_the_units_until_systemctl_disables_the_timers() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install", "--timers"]);
+    sandbox.fail_systemctl("disable", true);
+
+    let err = sandbox.refused(&["uninstall"]);
+    assert!(err.contains("kept the units"), "{err}");
+    assert_eq!(sandbox.unit_files().len(), 4);
+    sandbox.assert_installed();
+
+    sandbox.fail_systemctl("disable", false);
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert!(sandbox.home(".local/bin/git").symlink_metadata().is_err());
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+}
+
+#[test]
+fn install_timers_reports_a_failed_enable() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.fail_systemctl("enable", true);
+    let err = sandbox.refused(&["install", "--timers"]);
+    assert!(err.contains(ENABLE), "{err}");
+    assert!(err.contains("drawbar uninstall removes them"), "{err}");
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
 }
