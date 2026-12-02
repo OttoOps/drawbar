@@ -1,16 +1,17 @@
 use std::env;
+use std::ffi::OsStr;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut args = env::args();
+    let mut args = env::args_os();
     let argv0 = args.next();
 
     if drawbar::is_git_shim_invocation(argv0.as_deref()) {
-        eprintln!("drawbar: git shim mode is not implemented yet (see Phase 1 tracking issues)");
-        return ExitCode::from(2);
+        return drawbar::shim::run(args);
     }
 
-    match args.next().as_deref() {
+    let command = args.next();
+    match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
             ExitCode::SUCCESS
