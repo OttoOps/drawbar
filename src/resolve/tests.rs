@@ -297,6 +297,30 @@ fn rejects_wrapper_that_reenters_drawbar() {
 }
 
 #[test]
+fn probe_gives_up_on_a_hung_candidate() {
+    let fx = Fixture::new();
+    let hung = fx.at("hung/git");
+    write_exec(&hung, "#!/bin/sh\nexec sleep 30\n");
+    let mut r = fx.resolver();
+    r.real_git = Some(hung.clone());
+    let started = Instant::now();
+    assert_eq!(r.resolve().unwrap().path, fx.system());
+    assert!(started.elapsed() < PROBE_TIMEOUT + Duration::from_secs(2));
+}
+
+#[test]
+fn probe_caps_a_candidate_that_floods_stdout() {
+    let fx = Fixture::new();
+    let flood = fx.at("flood/git");
+    write_exec(&flood, "#!/bin/sh\nwhile :; do echo 'git version 2.56.0'; done\n");
+    let mut r = fx.resolver();
+    r.real_git = Some(flood.clone());
+    r.system_git = fx.at("missing/git");
+    let reason = rejection_of(&r.resolve().unwrap_err(), &flood);
+    assert!(matches!(&reason, Rejection::ProbeFailed(why) if why.contains("more than")), "{reason}");
+}
+
+#[test]
 fn warm_cache_does_not_probe() {
     let fx = Fixture::new();
     let git = fx.opt_git("2.56.0");
