@@ -1,5 +1,7 @@
 //! `drawbar` - system-wide Git shim and maintenance toolkit for concurrent coding agents.
 
+pub mod resolve;
+
 /// Returns the crate version string.
 #[must_use]
 pub fn version() -> &'static str {
