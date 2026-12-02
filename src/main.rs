@@ -12,6 +12,7 @@ fn main() -> ExitCode {
 
     let command = args.next();
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
+        Some("build-git") => drawbar::build_git::run(args),
         Some("gc-daemons") => gc_daemons(args),
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
@@ -22,6 +23,7 @@ fn main() -> ExitCode {
                 "drawbar {} - system-wide Git shim and maintenance toolkit for concurrent coding agents\n\n\
                  Usage: drawbar <command>\n\n\
                  Commands:\n  \
+                   build-git  Build Git from the official source tarball into ~/.local/opt\n  \
                    gc-daemons Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
                    version    Print version information\n  \
                    help       Print this help message",
