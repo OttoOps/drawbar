@@ -13,3 +13,4 @@ Accepted ADRs are immutable - supersede, never edit.
 | [0006](0006-find-fsmonitor-daemons-through-proc.md) | Find fsmonitor daemons and their repositories through /proc | Accepted | 2026-12-02 |
 | [0007](0007-build-git-from-a-verified-tarball.md) | Build Git from a verified tarball, staged and guarded | Accepted | 2026-12-02 |
 | [0008](0008-install-by-copy-with-reversible-edits.md) | Install by copy, with every replaced file kept and every config edit reversible | Accepted | 2026-12-02 |
+| [0009](0009-scheduled-maintenance-through-the-shim.md) | Scheduled maintenance runs each repository through the shim | Accepted | 2026-12-02 |

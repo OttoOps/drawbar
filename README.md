@@ -104,6 +104,9 @@ the value only while it is still `files` and keeps your other settings. It leave
 drawbar. Run `hash -r` in open shells afterwards, or bash keeps trying the
 cached `~/.local/bin/git` path.
 
+`drawbar install --timers` also installs the systemd user units described in
+[Scheduled maintenance](#scheduled-maintenance), and uninstall removes them.
+
 Both commands exit `0` on success, `1` when they refuse or a step fails, and
 `2` for a bad argument. See
 [ADR 0008](docs/adr/0008-install-by-copy-with-reversible-edits.md).
@@ -280,6 +283,56 @@ A repository that turns `core.fsmonitor` on in its own git config gets its
 daemon back the next time git runs there, so list it in `include` if you want
 it kept. [ADR 0006](docs/adr/0006-find-fsmonitor-daemons-through-proc.md) says
 how `drawbar` finds each daemon's repository.
+
+## Scheduled maintenance
+
+`drawbar maintenance` runs `git maintenance run --auto` in every repository in
+git's `maintenance.repo` registry, the list `git maintenance register` adds
+to. Each run goes through the shim, so it takes the repository's lease and
+waits its turn behind agents fetching in the same clone:
+
+```console
+$ git -C ~/src/widgets maintenance register
+$ drawbar maintenance
+drawbar: maintained /home/acme/src/widgets
+drawbar: skipped /home/acme/src/old-clone: not a directory
+```
+
+Paths after the command replace the registry, as in
+`drawbar maintenance ~/src/widgets`. A registered path that is not a directory
+is skipped. A repository whose run fails, including one that could not get
+the lease within the wait, is reported, and the rest still run. The command
+exits `0` when nothing failed, `1` when a run failed or the registry could not
+be read, and `2` for a bad argument.
+
+Plain `git maintenance start` never takes the lease, because git's own
+scheduler runs `git for-each-repo`, which starts git from its exec path and
+skips the shim.
+
+`drawbar install --timers` writes four systemd user units to
+`$XDG_CONFIG_HOME/systemd/user`, or to `~/.config/systemd/user` when
+`XDG_CONFIG_HOME` is unset, and enables both timers:
+
+| Service | Runs | Timer | Schedule |
+|---|---|---|---|
+| `drawbar-maintenance.service` | `drawbar maintenance` | `drawbar-maintenance.timer` | Hourly, up to 10 minutes late |
+| `drawbar-gc-daemons.service` | `drawbar gc-daemons` | `drawbar-gc-daemons.timer` | Daily, up to 30 minutes late |
+
+Both services set `LimitNOFILE=1048576` and put `%h/.local/bin` first on
+`PATH`. Both timers are persistent, so a run missed while the machine was off
+happens at the next boot. The templates are in [`deploy/`](deploy/) and are
+built into the binary, so running `install --timers` again after an upgrade
+rewrites them to match. Change them with `systemctl --user edit <unit>`
+drop-ins, which install leaves alone.
+
+Install refuses, and changes nothing, when a file at one of those names was
+not written by drawbar or the systemd user manager is not reachable.
+`drawbar uninstall` disables the timers before it removes the unit files.
+When `systemctl` fails, it keeps the files, along with the links and the
+binary their services run, reports the error, and removes them all on the next
+uninstall. `DRAWBAR_SYSTEMCTL` names a `systemctl` other
+than the one on `PATH`. See
+[ADR 0009](docs/adr/0009-scheduled-maintenance-through-the-shim.md).
 
 ## Shim exit status
 
