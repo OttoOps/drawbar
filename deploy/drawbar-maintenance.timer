@@ -1,0 +1,12 @@
+# drawbar unit: drawbar install --timers writes this file and drawbar uninstall removes it.
+[Unit]
+Description=drawbar: hourly git maintenance across registered repositories
+Documentation=https://github.com/OttoOps/drawbar#scheduled-maintenance
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

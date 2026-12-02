@@ -1,0 +1,10 @@
+# drawbar unit: drawbar install --timers writes this file and drawbar uninstall removes it.
+[Unit]
+Description=drawbar: stop orphaned or unneeded git fsmonitor--daemon processes
+Documentation=https://github.com/OttoOps/drawbar#scheduled-maintenance
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+LimitNOFILE=1048576
+ExecStart=%h/.local/bin/drawbar gc-daemons

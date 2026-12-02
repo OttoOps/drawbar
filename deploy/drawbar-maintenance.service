@@ -1,0 +1,12 @@
+# drawbar unit: drawbar install --timers writes this file and drawbar uninstall removes it.
+[Unit]
+Description=drawbar: git maintenance run --auto in each registered repository, under its lease
+Documentation=https://github.com/OttoOps/drawbar#scheduled-maintenance
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+LimitNOFILE=1048576
+Nice=10
+IOSchedulingClass=idle
+ExecStart=%h/.local/bin/drawbar maintenance

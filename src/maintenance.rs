@@ -1,0 +1,201 @@
+//! `drawbar maintenance`: run `git maintenance run --auto` in each registered repository, through
+//! the shim so each run holds that repository's lease.
+//!
+//! The repositories are the paths given on the command line, else every `maintenance.repo` value
+//! that git reads outside any repository, the registry `git maintenance register` writes to. Each
+//! run starts this executable with argv\[0\] `git`, which is shim mode, so it takes the per-repo
+//! lease exactly as an agent's `git maintenance` does. `git for-each-repo` would start git from its
+//! exec path and skip the shim.
+
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+use crate::resolve::Resolver;
+
+/// Exit status when a repository's maintenance failed or the registry could not be read.
+pub const FAILED: u8 = 1;
+/// Exit status for a bad argument.
+pub const USAGE_ERROR: u8 = 2;
+/// The git config key `git maintenance register` adds repositories to.
+pub const REGISTRY_KEY: &str = "maintenance.repo";
+/// Inherited variables that would point git at another repository than `-C` names.
+pub const LOCATION_VARS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+/// What each repository runs, after `git -C <repo>`.
+pub const MAINTENANCE_ARGS: [&str; 3] = ["maintenance", "run", "--auto"];
+
+/// The subcommand's help text.
+pub const USAGE: &str = "\
+Usage: drawbar maintenance [<repo>...]
+
+Runs git maintenance run --auto in each repository, through the drawbar shim,
+so each run holds that repository's lease. With no paths, the repositories are
+the maintenance.repo values in git's global and system config, the list git
+maintenance register adds to.
+
+Options:
+  -h, --help  Print this help message
+
+Exit status: 0 when every repository's maintenance succeeded or was skipped;
+1 when one failed or the registry could not be read; 2 for a bad argument.";
+
+/// Parsed `maintenance` arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Repositories named on the command line.
+    pub repos: Vec<PathBuf>,
+    /// `--help`.
+    pub help: bool,
+}
+
+impl Options {
+    /// Parses the arguments after `maintenance`.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the bad argument.
+    pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut out = Self::default();
+        let mut paths_only = false;
+        for arg in args {
+            match arg.to_str() {
+                Some("--") if !paths_only => paths_only = true,
+                Some("-h" | "--help") if !paths_only => out.help = true,
+                Some(flag) if !paths_only && flag.starts_with('-') => {
+                    return Err(format!("unknown argument '{flag}'"));
+                }
+                _ => out.repos.push(PathBuf::from(arg)),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Runs `drawbar maintenance` with the arguments after the subcommand.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let options = match Options::parse(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("drawbar: {message} (run `drawbar maintenance --help`)");
+            return ExitCode::from(USAGE_ERROR);
+        }
+    };
+    if options.help {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let repos = if options.repos.is_empty() { registered() } else { Ok(options.repos) };
+    let repos = match repos.and_then(|repos| repos.iter().map(absolute).collect::<Result<Vec<_>, _>>()) {
+        Ok(repos) => dedup(repos),
+        Err(message) => {
+            eprintln!("drawbar: {message}");
+            return ExitCode::from(FAILED);
+        }
+    };
+    if repos.is_empty() {
+        println!("drawbar: no repositories are registered for maintenance");
+        return ExitCode::SUCCESS;
+    }
+    let shim = match std::env::current_exe() {
+        Ok(shim) => shim,
+        Err(err) => {
+            eprintln!("drawbar: cannot find the running drawbar: {err}");
+            return ExitCode::from(FAILED);
+        }
+    };
+    let failures = repos.iter().filter(|repo| !maintain(&shim, repo)).count();
+    if failures == 0 { ExitCode::SUCCESS } else { ExitCode::from(FAILED) }
+}
+
+/// The repositories in git's `maintenance.repo` registry, read by the real git outside any
+/// repository, with `~` expanded.
+///
+/// # Errors
+///
+/// When the real git cannot be resolved or run, or fails for a reason other than an empty registry.
+pub fn registered() -> Result<Vec<PathBuf>, String> {
+    let git = Resolver::from_env().resolve().map_err(|err| format!("cannot read {REGISTRY_KEY}: {err}"))?.path;
+    let mut cmd = Command::new(&git);
+    for var in LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    let output = cmd
+        .args(["config", "--null", "--get-all", "--type=path", REGISTRY_KEY])
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run {}: {err}", git.display()))?;
+    match output.status.code() {
+        Some(0) => Ok(parse_registry(output.stdout)),
+        Some(1) => Ok(Vec::new()),
+        _ => Err(format!(
+            "cannot read {REGISTRY_KEY}: {}",
+            String::from_utf8_lossy(&output.stderr).trim_end().trim_start_matches("fatal: ")
+        )),
+    }
+}
+
+/// Splits `git config --null --get-all` output into paths, dropping empty values.
+#[must_use]
+pub fn parse_registry(stdout: Vec<u8>) -> Vec<PathBuf> {
+    stdout
+        .split(|&b| b == 0)
+        .filter(|line| !line.is_empty())
+        .map(|line| PathBuf::from(OsString::from_vec(line.to_vec())))
+        .collect()
+}
+
+fn absolute(path: &PathBuf) -> Result<PathBuf, String> {
+    std::path::absolute(path).map_err(|err| format!("cannot resolve {}: {err}", path.display()))
+}
+
+fn dedup(repos: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::with_capacity(repos.len());
+    for repo in repos {
+        if !out.contains(&repo) {
+            out.push(repo);
+        }
+    }
+    out
+}
+
+/// The command that runs maintenance in `repo` through the shim at `shim`.
+#[must_use]
+pub fn command(shim: &Path, repo: &Path) -> Command {
+    let mut cmd = Command::new(shim);
+    cmd.arg0("git").arg("-C").arg(repo).args(MAINTENANCE_ARGS).stdin(Stdio::null());
+    for var in LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+fn maintain(shim: &Path, repo: &Path) -> bool {
+    if !repo.is_dir() {
+        println!("drawbar: skipped {}: not a directory", repo.display());
+        return true;
+    }
+    match command(shim, repo).status() {
+        Ok(status) if status.success() => {
+            println!("drawbar: maintained {}", repo.display());
+            true
+        }
+        Ok(status) => {
+            eprintln!("drawbar: maintenance failed in {}: git {status}", repo.display());
+            false
+        }
+        Err(err) => {
+            eprintln!("drawbar: cannot run the shim for {}: {err}", repo.display());
+            false
+        }
+    }
+}

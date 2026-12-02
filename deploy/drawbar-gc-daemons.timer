@@ -1,0 +1,12 @@
+# drawbar unit: drawbar install --timers writes this file and drawbar uninstall removes it.
+[Unit]
+Description=drawbar: daily cleanup of git fsmonitor--daemon processes
+Documentation=https://github.com/OttoOps/drawbar#scheduled-maintenance
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
