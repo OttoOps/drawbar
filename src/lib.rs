@@ -12,8 +12,10 @@ pub mod gc_daemons;
 pub mod install;
 pub mod lease;
 pub mod maintenance;
+pub mod output;
 pub mod resolve;
 pub mod shim;
+pub mod status;
 
 /// Returns the crate version string.
 #[must_use]

@@ -141,6 +141,19 @@ pub struct Rejected {
     pub reason: Rejection,
 }
 
+/// What the resolve cache holds for a resolver's inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheState {
+    /// No cache file, because neither `XDG_CACHE_HOME` nor `HOME` is an absolute path.
+    Disabled,
+    /// No file at the cache path yet.
+    Missing,
+    /// A valid entry the next call uses without probing.
+    Fresh(RealGit),
+    /// A file the next call ignores and rewrites: unreadable, malformed, or out of date.
+    Stale,
+}
+
 /// Resolution failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
@@ -272,6 +285,19 @@ impl Resolver {
             let _ = self.write_cache(file, &probed, opt_stamp);
         }
         Ok(probed.found)
+    }
+
+    /// Reports what the cache file holds for these inputs, without probing or writing anything.
+    #[must_use]
+    pub fn cache_state(&self) -> CacheState {
+        let Some(file) = self.cache_file.as_deref() else {
+            return CacheState::Disabled;
+        };
+        if matches!(file.symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::NotFound) {
+            return CacheState::Missing;
+        }
+        let opt_stamp = self.opt_root.as_deref().and_then(dir_stamp);
+        self.read_cache(file, opt_stamp).map_or(CacheState::Stale, CacheState::Fresh)
     }
 
     /// Candidate paths in resolution order.
@@ -431,6 +457,15 @@ fn vet(path: &Path, me: Option<&SelfId>) -> Result<(GitVersion, FileId), (Reject
         Ok(version) => Ok((version, id)),
         Err(reason) => reject(reason),
     }
+}
+
+/// Whether the file at `path`, after symlinks, is a drawbar binary this user can run: a regular file
+/// that `access(2)` allows executing and that carries [`SELF_MARKER`].
+#[must_use]
+pub fn is_drawbar_binary(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
+        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+        && carries_marker(path).unwrap_or(false)
 }
 
 fn carries_marker(path: &Path) -> io::Result<bool> {

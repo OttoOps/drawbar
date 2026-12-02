@@ -1,0 +1,372 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
+
+struct Sandbox {
+    root: PathBuf,
+    real_git: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = format!("drawbar-st-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(root.join("work")).unwrap();
+        let sandbox = Self { real_git: root.join("real/git"), root };
+        sandbox.fake_git("2.56.1");
+        sandbox
+    }
+
+    fn at(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn home(&self, rel: &str) -> PathBuf {
+        self.root.join("home").join(rel)
+    }
+
+    fn fake_git(&self, version: &str) {
+        fs::create_dir_all(self.real_git.parent().unwrap()).unwrap();
+        let tmp = self.at("real/.git.tmp");
+        fs::write(&tmp, format!("#!/bin/sh\necho 'git version {version}'\n")).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&tmp, &self.real_git).unwrap();
+    }
+
+    fn config(&self, body: &str) -> PathBuf {
+        let path = self.home(".config/drawbar/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn repo(&self, rel: &str, entries: u32) -> PathBuf {
+        let root = self.at(rel);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let mut index = b"DIRC".to_vec();
+        index.extend_from_slice(&2u32.to_be_bytes());
+        index.extend_from_slice(&entries.to_be_bytes());
+        index.extend_from_slice(&[0; 20]);
+        fs::write(root.join(".git/index"), index).unwrap();
+        root
+    }
+
+    fn install_layout(&self) {
+        let binary = self.home(".local/opt/drawbar/drawbar");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::create_dir_all(self.home(".local/bin")).unwrap();
+        fs::copy(DRAWBAR, &binary).unwrap();
+        for name in ["git", "drawbar"] {
+            symlink(&binary, self.home(".local/bin").join(name)).unwrap();
+        }
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.home(""))
+            .env("XDG_CONFIG_HOME", self.home(".config"))
+            .env("XDG_CACHE_HOME", self.at("cache"))
+            .env("DRAWBAR_REAL_GIT", &self.real_git)
+            .current_dir(cwd)
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn status_in(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.command(DRAWBAR, cwd).arg("status").args(args).output().unwrap()
+    }
+
+    fn text_in(&self, cwd: &Path) -> String {
+        let out = self.status_in(cwd, &[]);
+        assert!(out.status.success(), "status failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn json_in(&self, cwd: &Path) -> Value {
+        let out = self.status_in(cwd, &["--json"]);
+        assert!(out.status.success(), "status --json failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).expect("status --json prints one JSON object")
+    }
+
+    fn json(&self) -> Value {
+        self.json_in(&self.at("work"))
+    }
+
+    fn text(&self) -> String {
+        self.text_in(&self.at("work"))
+    }
+
+    fn cache_file(&self) -> PathBuf {
+        self.at("cache/drawbar/real-git.cache")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn s(path: &Path) -> String {
+    path.to_str().unwrap().to_owned()
+}
+
+fn link<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["install"]["links"].as_array().unwrap().iter().find(|l| l["name"] == name).unwrap()
+}
+
+#[test]
+fn reports_all_five_items_for_an_empty_home_and_writes_nothing() {
+    let sb = Sandbox::new();
+    let report = sb.json();
+
+    for name in ["git", "drawbar"] {
+        let entry = link(&report, name);
+        assert_eq!(entry["path"], s(&sb.home(&format!(".local/bin/{name}"))));
+        assert_eq!(entry["state"], "missing");
+        assert_eq!(entry["drawbar"], false);
+        assert_eq!(entry["target"], Value::Null);
+    }
+    assert_eq!(report["install"]["binary"]["path"], s(&sb.home(".local/opt/drawbar/drawbar")));
+    assert_eq!(report["install"]["binary"]["present"], false);
+
+    assert_eq!(report["real_git"]["path"], s(&sb.real_git));
+    assert_eq!(report["real_git"]["version"], "2.56.1");
+
+    assert_eq!(report["cache"]["path"], s(&sb.cache_file()));
+    assert_eq!(report["cache"]["state"], "missing");
+
+    assert_eq!(report["config"]["path"], s(&sb.home(".config/drawbar/config.toml")));
+    assert_eq!(report["config"]["state"], "absent");
+    assert_eq!(report["config"]["ignored_reason"], Value::Null);
+    assert_eq!(report["config"]["settings"]["fsmonitor"]["mode"], "auto");
+    assert_eq!(report["config"]["settings"]["fsmonitor"]["min_tracked_files"], 3000);
+    assert_eq!(report["config"]["settings"]["lease"]["timeout_secs"], 120);
+    assert_eq!(report["config"]["settings"]["lease"]["suppress_auto_gc"], true);
+
+    assert_eq!(report["env"]["DRAWBAR_REAL_GIT"], s(&sb.real_git));
+
+    assert_eq!(report["fsmonitor"]["repo"], Value::Null);
+    assert_eq!(report["fsmonitor"]["qualifies"], false);
+    assert_eq!(report["fsmonitor"]["verdict"], "no-repo");
+
+    let text = sb.text();
+    for expected in [
+        format!("{}: missing", sb.home(".local/bin/git").display()),
+        format!("{}: git 2.56.1", sb.real_git.display()),
+        format!("{}: missing: the next git call writes it", sb.cache_file().display()),
+        format!("{}: absent, using the defaults", sb.home(".config/drawbar/config.toml").display()),
+        "fsmonitor.mode = \"auto\"".to_owned(),
+        "no core.fsmonitor: not inside a git repository".to_owned(),
+    ] {
+        assert!(text.contains(&expected), "missing {expected:?} in:\n{text}");
+    }
+
+    assert!(!sb.cache_file().exists(), "status wrote the resolve cache");
+    assert!(!sb.home(".config").exists(), "status wrote a config file");
+}
+
+#[test]
+fn reports_installed_and_foreign_entries() {
+    let sb = Sandbox::new();
+    sb.install_layout();
+    let report = sb.json();
+    let binary = sb.home(".local/opt/drawbar/drawbar");
+    let binary_text = s(&binary);
+    for name in ["git", "drawbar"] {
+        let entry = link(&report, name);
+        assert_eq!(entry["state"], "installed");
+        assert_eq!(entry["drawbar"], true);
+        assert_eq!(entry["target"], binary_text);
+    }
+    assert_eq!(report["install"]["binary"]["present"], true);
+    assert!(sb.text().contains(&format!("{}: drawbar, links to {binary_text}", sb.home(".local/bin/git").display())));
+
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o641)).unwrap();
+    let report = sb.json();
+    assert_eq!(link(&report, "git")["state"], "installed");
+    assert_eq!(link(&report, "git")["drawbar"], false);
+    assert_eq!(report["install"]["binary"]["present"], false);
+    assert!(sb.text().contains("not drawbar: the installed copy is missing or not executable"));
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let git = sb.home(".local/bin/git");
+    fs::remove_file(&git).unwrap();
+    fs::write(&git, "#!/bin/sh\nexec /usr/bin/git \"$@\"\n").unwrap();
+    let drawbar = sb.home(".local/bin/drawbar");
+    fs::remove_file(&drawbar).unwrap();
+    fs::copy(DRAWBAR, &drawbar).unwrap();
+    let report = sb.json();
+    assert_eq!(link(&report, "git")["state"], "other");
+    assert_eq!(link(&report, "git")["drawbar"], false);
+    assert_eq!(link(&report, "drawbar")["state"], "other");
+    assert_eq!(link(&report, "drawbar")["drawbar"], true);
+    let text = sb.text();
+    assert!(text.contains(&format!("{}: not drawbar", git.display())), "{text}");
+    assert!(text.contains(&format!("{}: a drawbar binary drawbar install did not place", drawbar.display())), "{text}");
+}
+
+#[test]
+fn reports_the_resolve_cache_as_the_shim_left_it() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.at("bin")).unwrap();
+    symlink(DRAWBAR, sb.at("bin/git")).unwrap();
+    let shim = sb.command(sb.at("bin/git"), &sb.at("work")).arg("--version").output().unwrap();
+    assert!(shim.status.success(), "{}", String::from_utf8_lossy(&shim.stderr));
+    assert!(sb.cache_file().exists());
+
+    let report = sb.json();
+    assert_eq!(report["cache"]["state"], "fresh");
+    assert_eq!(report["cache"]["real_git"]["path"], s(&sb.real_git));
+    assert_eq!(report["cache"]["real_git"]["version"], "2.56.1");
+
+    sb.fake_git("2.56.2");
+    let before = fs::read(sb.cache_file()).unwrap();
+    let report = sb.json();
+    assert_eq!(report["cache"]["state"], "stale");
+    assert_eq!(report["real_git"]["version"], "2.56.2");
+    assert_eq!(fs::read(sb.cache_file()).unwrap(), before, "status rewrote the resolve cache");
+    assert!(sb.text().contains("stale: the next git call probes again and rewrites it"));
+}
+
+#[test]
+fn reports_the_real_git_from_a_fresh_cache_as_the_shim_uses_it() {
+    let sb = Sandbox::new();
+    let version = sb.at("real/version");
+    fs::write(&version, "2.56.1").unwrap();
+    let script = format!("#!/bin/sh\necho \"git version $(cat '{}')\"\n", version.display());
+    fs::write(&sb.real_git, script).unwrap();
+    fs::create_dir_all(sb.at("bin")).unwrap();
+    symlink(DRAWBAR, sb.at("bin/git")).unwrap();
+    let shim = sb.command(sb.at("bin/git"), &sb.at("work")).arg("--version").output().unwrap();
+    assert!(shim.status.success(), "{}", String::from_utf8_lossy(&shim.stderr));
+
+    fs::write(&version, "2.54.0").unwrap();
+    let report = sb.json();
+    assert_eq!(report["cache"]["state"], "fresh");
+    assert_eq!(report["real_git"]["version"], "2.56.1");
+}
+
+#[test]
+fn reports_loaded_config_settings() {
+    let sb = Sandbox::new();
+    let path = sb.config(
+        "[fsmonitor]\nmode = \"always\"\nmin_tracked_files = 10\ninclude = [\"~/src/acme\"]\n\
+         exclude = [\"/srv/widgets\"]\n\n[lease]\ntimeout_secs = 30\nsuppress_auto_gc = false\n",
+    );
+    let report = sb.json();
+    assert_eq!(report["config"]["path"], s(&path));
+    assert_eq!(report["config"]["state"], "loaded");
+    let settings = &report["config"]["settings"];
+    assert_eq!(settings["fsmonitor"]["mode"], "always");
+    assert_eq!(settings["fsmonitor"]["min_tracked_files"], 10);
+    assert_eq!(settings["fsmonitor"]["include"], serde_json::json!([s(&sb.home("src/acme"))]));
+    assert_eq!(settings["fsmonitor"]["exclude"], serde_json::json!(["/srv/widgets"]));
+    assert_eq!(settings["lease"]["timeout_secs"], 30);
+    assert_eq!(settings["lease"]["suppress_auto_gc"], false);
+
+    let text = sb.text();
+    assert!(text.contains(&format!("{}: loaded", path.display())), "{text}");
+    assert!(text.contains("fsmonitor.exclude = [\"/srv/widgets\"]"), "{text}");
+    assert!(text.contains("lease.timeout_secs = 30"), "{text}");
+}
+
+#[test]
+fn reports_an_ignored_config_with_its_reason() {
+    let sb = Sandbox::new();
+    sb.config("[fsmonitor]\nmode = \"sometimes\"\n");
+    let report = sb.json();
+    assert_eq!(report["config"]["state"], "ignored");
+    let reason = report["config"]["ignored_reason"].as_str().unwrap();
+    assert!(reason.contains("fsmonitor.mode"), "{reason}");
+    assert_eq!(report["config"]["settings"]["fsmonitor"]["mode"], "auto");
+
+    sb.config("[lease\n");
+    let report = sb.json();
+    assert_eq!(report["config"]["state"], "ignored");
+    assert!(report["config"]["ignored_reason"].as_str().unwrap().contains("invalid TOML"));
+    assert!(sb.text().contains("ignored, using the defaults: invalid TOML"));
+}
+
+#[test]
+fn judges_the_current_repository_for_fsmonitor() {
+    let sb = Sandbox::new();
+    let big = sb.repo("src/big", 5000);
+    let small = sb.repo("src/small", 10);
+
+    let report = sb.json_in(&big.join("."));
+    assert_eq!(report["fsmonitor"]["repo"], s(&big));
+    assert_eq!(report["fsmonitor"]["tracked_files"], 5000);
+    assert_eq!(report["fsmonitor"]["qualifies"], true);
+    assert_eq!(report["fsmonitor"]["verdict"], "qualifies");
+    let text = sb.text_in(&big);
+    assert!(text.contains(&format!("{}, 5000 tracked files", big.display())), "{text}");
+    assert!(text.contains("gets core.fsmonitor: its tracked files reach fsmonitor.min_tracked_files"), "{text}");
+
+    fs::create_dir_all(small.join("deep/dir")).unwrap();
+    let report = sb.json_in(&small.join("deep/dir"));
+    assert_eq!(report["fsmonitor"]["repo"], s(&small));
+    assert_eq!(report["fsmonitor"]["qualifies"], false);
+    assert_eq!(report["fsmonitor"]["verdict"], "below-threshold");
+    assert_eq!(report["fsmonitor"]["reason"], "10 tracked files, below fsmonitor.min_tracked_files (3000)");
+
+    sb.config(&format!("[fsmonitor]\ninclude = [\"{}\"]\nexclude = [\"{}\"]\n", small.display(), big.display()));
+    assert_eq!(sb.json_in(&big)["fsmonitor"]["verdict"], "excluded");
+    let report = sb.json_in(&small);
+    assert_eq!(report["fsmonitor"]["verdict"], "qualifies");
+    assert_eq!(report["fsmonitor"]["reason"], "an fsmonitor.include entry covers it");
+
+    sb.config("[fsmonitor]\nmode = \"never\"\n");
+    assert_eq!(sb.json_in(&big)["fsmonitor"]["verdict"], "never");
+
+    sb.config("");
+    sb.fake_git("2.54.0");
+    let report = sb.json_in(&big);
+    assert_eq!(report["fsmonitor"]["verdict"], "old-git");
+    assert_eq!(report["fsmonitor"]["reason"], "the real git is older than 2.55.0");
+}
+
+#[test]
+fn reports_a_real_git_that_does_not_resolve() {
+    let sb = Sandbox::new();
+    let big = sb.repo("src/big", 5000);
+    let out = sb.command(DRAWBAR, &big).env("DRAWBAR_REAL_GIT", DRAWBAR).args(["status", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let error = report["real_git"]["error"].as_str().unwrap();
+    assert!(error.contains("DRAWBAR_REAL_GIT"), "{error}");
+    assert_eq!(report["fsmonitor"]["repo"], s(&big));
+    assert_eq!(report["fsmonitor"]["qualifies"], false);
+    assert_eq!(report["fsmonitor"]["verdict"], "unknown");
+}
+
+#[test]
+fn prints_help_and_refuses_bad_arguments() {
+    let sb = Sandbox::new();
+    let help = sb.status_in(&sb.at("work"), &["--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).starts_with("Usage: drawbar status [--json]"));
+
+    let bad = sb.status_in(&sb.at("work"), &["--verbose"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown argument '--verbose'"));
+
+    let top = sb.command(DRAWBAR, &sb.at("work")).arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&top.stdout).contains("\n  status "));
+}

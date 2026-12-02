@@ -331,3 +331,22 @@ fn normalize_is_lexical() {
     assert_eq!(normalize(Path::new("/../a")), PathBuf::from("/a"));
     assert_eq!(normalize(Path::new("../a")), PathBuf::from("../a"));
 }
+
+#[test]
+fn decision_names_the_rule_that_settles_it() {
+    let tmp = TempDir::new();
+    let big = tmp.repo("big", 5000);
+    let small = tmp.repo("small", 10);
+    let auto = settings(FsmonitorMode::Auto, 3000);
+    let why = |s: &Fsmonitor, git, argv: &[&str], cwd: &Path| super::decide(s, git, &args(argv), Some(cwd), NO_ENV);
+    let old = GitVersion::new(2, 54, 9);
+    assert_eq!(why(&settings(FsmonitorMode::Never, 0), old, &[], &big), Decision::Never);
+    assert_eq!(why(&auto, old, &[], &big), Decision::OldGit);
+    assert_eq!(why(&auto, NEW, &["--bare", "status"], &big), Decision::Bare);
+    assert_eq!(why(&auto, NEW, &["-c", "core.fsmonitor=false", "status"], &big), Decision::CallerSets);
+    assert_eq!(why(&auto, NEW, &[], &tmp.at("")), Decision::NoRepo);
+    assert_eq!(why(&auto, NEW, &[], &small), Decision::Judged(Judgment::BelowThreshold { count: 10 }));
+    assert_eq!(why(&auto, NEW, &[], &big), Decision::Judged(Judgment::Qualifies));
+    let env_sets = |name: &str| (name == "GIT_CONFIG_PARAMETERS").then(|| OsString::from("'core.fsmonitor'='true'"));
+    assert_eq!(super::decide(&auto, NEW, &[], Some(&big), env_sets), Decision::CallerSets);
+}
