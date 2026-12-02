@@ -46,6 +46,22 @@ clone:
 - **Files ref backend guard:** sets `init.defaultRefFormat=files` so linked
   worktrees avoid cross-worktree `reftable` stack-lock errors.
 
+## Shim exit status
+
+In shim mode `drawbar` replaces itself with the real `git` through `exec`, so
+the caller sees git's own exit code, or git's death by signal, exactly as it
+would without the shim, and signals sent to the shim reach git directly.
+`drawbar` exits with a status of its own only when git never starts:
+
+| Status | Meaning |
+|---|---|
+| `78` | The real `git` could not be resolved, because `DRAWBAR_DEPTH` reached 16, `DRAWBAR_REAL_GIT` or `AGENT_GIT_REAL` names the shim or a copy of it, or no candidate is a usable git. |
+| `126` | The resolved git exists but could not be executed. |
+| `127` | The resolved git disappeared before it could be executed. |
+
+Each of these prints one `drawbar:` line on stderr that names the cause and
+the fix. See [ADR 0002](docs/adr/0002-exec-based-shim-passthrough.md).
+
 ## Roadmap
 
 - **Phase 1 (`track: phase-1`):** Compiled `git` shim with cached real-git
