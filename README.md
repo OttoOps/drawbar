@@ -71,8 +71,7 @@ A missing file means the defaults. When the file is unreadable, is not a
 regular file such as a FIFO or a directory, is not valid TOML, or holds an unknown key or a
 bad value, the loader ignores the whole file, returns the defaults, and prints
 one `drawbar: ignoring ...` line on stderr that names the file and the problem.
-The shim reads the file on every call; the `[lease]` keys take effect with the
-per-repo lease. See [ADR 0003](docs/adr/0003-toml-config-that-fails-open.md).
+The shim reads the file on every call. See [ADR 0003](docs/adr/0003-toml-config-that-fails-open.md).
 
 ### Which repositories get `fsmonitor`
 
@@ -105,15 +104,47 @@ The flags override a repository's own `core.fsmonitor` and
 `core.untrackedCache`, so list a repository that uses an fsmonitor hook such as
 Watchman in `exclude`.
 
+## Per-repo lease
+
+`fetch`, `pull`, `gc`, `maintenance`, `repack`, `pack-refs`, `prune`,
+`remote prune`, `remote update` and `worktree prune` take an exclusive `flock`
+on `<common-dir>/drawbar-lease.lock` before git runs and hold it until git
+exits, so linked worktrees of one clone take turns updating shared refs and
+packs. The shim finds the common dir with `git rev-parse --git-common-dir`,
+passing along the caller's `-C`, `-c`, `--git-dir`, `--work-tree`, `--bare`
+and `--config-env`, and resolves a relative answer against the directory the
+caller's `-C` flags lead to. A leased git also runs with `gc.autoDetach` and
+`maintenance.autoDetach` off, so the housekeeping it starts finishes before
+the lease is released. Every other command runs with no lock and no extra
+process.
+
+A command waits for the lease for `DRAWBAR_LEASE_WAIT` seconds, else
+`AGENT_GIT_LEASE_WAIT`, else `lease.timeout_secs` from the config, else 120.
+When the wait runs out, `drawbar` exits `75` and prints one line naming the
+lock file and the `fuser -v` command that shows who holds it.
+
+When git cannot name a common dir, for example outside a repository, the
+command runs unleased and git reports its own error. When the lock file
+exists but this user cannot read it, `drawbar` exits `75` without running
+git. The lock file is close-on-exec, so git and anything git starts never hold
+it, and the kernel releases it whenever the shim exits.
+
+While a leased git runs, the shim waits on it and forwards `SIGTERM`,
+`SIGINT`, `SIGHUP` and `SIGQUIT` to it. Once git exits, the shim exits with
+git's status, or dies of the same signal git died of. See
+[ADR 0005](docs/adr/0005-spawn-and-wait-lease-with-signal-forwarding.md).
+
 ## Shim exit status
 
-In shim mode `drawbar` replaces itself with the real `git` through `exec`, so
-the caller sees git's own exit code, or git's death by signal, exactly as it
-would without the shim, and signals sent to the shim reach git directly.
-`drawbar` exits with a status of its own only when git never starts:
+For unleased commands `drawbar` replaces itself with the real `git` through
+`exec`, so the caller sees git's own exit code, or git's death by signal,
+exactly as it would without the shim, and signals sent to the shim reach git
+directly. Leased commands report git's status the same way, as described
+above. `drawbar` exits with a status of its own only when git never starts:
 
 | Status | Meaning |
 |---|---|
+| `75` | A leased command did not get the lease, because another git command held it for the whole wait or the lock file could not be opened. |
 | `78` | The real `git` could not be resolved, because `DRAWBAR_DEPTH` reached 16, `DRAWBAR_REAL_GIT` or `AGENT_GIT_REAL` names the shim or a copy of it, or no candidate is a usable git. |
 | `126` | The resolved git exists but could not be executed. |
 | `127` | The resolved git disappeared before it could be executed. |
@@ -130,8 +161,9 @@ Explicit `git gc` and `git maintenance` run without it, and that holds when
 global flags come first, as in `git -C widgets gc`. A `-c gc.auto=<n>` the
 caller passes still wins, because git keeps the last value it reads.
 
-Set `DRAWBAR_GC_AUTO_GUARD=0` to turn the guard off. Any other value, or
-none, leaves it on.
+Set `DRAWBAR_GC_AUTO_GUARD=0` to turn the guard off, or any other non-empty
+value to turn it on. When the variable is unset or empty,
+`lease.suppress_auto_gc` in the config decides, and it defaults to `true`.
 
 ## Roadmap
 
