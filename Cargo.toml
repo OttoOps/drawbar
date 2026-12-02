@@ -13,6 +13,7 @@ name = "drawbar"
 path = "src/main.rs"
 
 [dependencies]
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [lints.rust]
 unsafe_code = "deny"
