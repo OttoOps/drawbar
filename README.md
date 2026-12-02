@@ -436,8 +436,12 @@ ok    gitconfig.ref-format: init.defaultRefFormat is files
 ok    gitconfig.fsmonitor: the global and system git config do not turn core.fsmonitor on
 ok    repos.relative-worktrees: none of 3 configured repositories enables it
 ok    repos.lease-lock: the lease is free in 3 of 3 configured repositories
+warn  systemd.path: acme-orchestrator.service gets PATH from the user manager without /home/acme/.local/bin, so git run by name in it skips the shim
+      fix: run `systemctl --user edit acme-orchestrator.service`, add `Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"` under [Service], then run `systemctl --user restart acme-orchestrator.service`
+ok    daemons.fsmonitor: 4 git fsmonitor--daemon processes use 38.2 MiB RSS and 61004 inotify watches: 4 watching a repository that qualifies
+ok    daemons.inotify: 63117 of 524288 inotify watches (fs.inotify.max_user_watches) in use, 61004 of them by fsmonitor daemons
 
-unhealthy: 2 failed, 0 warned
+unhealthy: 2 failed, 1 warned
 ```
 
 | Check | Level | Problem it reports |
@@ -452,6 +456,9 @@ unhealthy: 2 failed, 0 warned
 | `gitconfig.fsmonitor` | warn | The global or system git config, or a file it includes, turns `core.fsmonitor` on for every repository. |
 | `repos.relative-worktrees` | warn | A configured repository sets `extensions.relativeWorktrees` to any value, and a git older than 2.48 is installed as the `git` in a `PATH` directory, as `/usr/bin/git`, or as the real git. |
 | `repos.lease-lock` | fail, or warn | This user cannot open a repository's `drawbar-lease.lock`, so every leased git there exits `75`. A process that has held the lease for at least the lease wait is a warning. |
+| `systemd.path` | warn | A systemd user service that runs git has no `~/.local/bin` on the `PATH` it runs with, or has `/usr/bin` ahead of it, or runs a git other than the shim by its path, so its git skips the shim. Linux only. |
+| `daemons.fsmonitor` | warn | A `git fsmonitor--daemon` is orphaned, excluded, or below the tracked-file threshold, so `drawbar gc-daemons` would stop it. The message counts the daemons, their total RSS and their inotify watches. Linux only. |
+| `daemons.inotify` | warn | The user's inotify watches reach 90% of `fs.inotify.max_user_watches`. Linux only. |
 
 The configured repositories are the `maintenance.repo` registry that
 `drawbar maintenance` runs on, each `fsmonitor.include` entry that is itself a
@@ -469,6 +476,33 @@ without timing it. On other platforms it reports a held lease without timing
 it. Doctor compares the hold with the lease wait the shim uses:
 `DRAWBAR_LEASE_WAIT`, else
 `AGENT_GIT_LEASE_WAIT`, else `lease.timeout_secs`.
+
+The `systemd.path` check inspects drawbar's own service units, when installed,
+and each active systemd user service whose command line or environment points
+at git: an `ExecStartPre`, `ExecStart` or `ExecStartPost` word named `git` or
+`git-<something>`, or a `GIT_*` variable in its `Environment=` or its
+`EnvironmentFile`s. It leaves the other services out, since most never run git
+and the user manager's default `PATH` would flag every one of them. A service's
+effective `PATH` is the last one its `EnvironmentFile`s set, else its own
+`Environment=PATH=`, else the user manager's from
+`systemctl --user show-environment`, else systemd's default. The fix names the
+place that sets it. A service whose `Exec` line runs a git other than the shim
+by its absolute path, such as `ExecStart=/usr/bin/git fetch`, warns too,
+whatever its `PATH`. A
+wildcard `EnvironmentFile=` is read as a literal file name. Doctor reads all of this with `systemctl --user`, or the
+program `DRAWBAR_SYSTEMCTL` names, and skips the check when `systemctl` is
+missing or no user manager answers.
+
+The `daemons` checks find each `git fsmonitor--daemon` the way
+`drawbar gc-daemons` does and give it the same verdict, without stopping
+anything. A daemon is watching when its repository still qualifies, orphaned
+when its repository is gone, and unneeded when it is excluded or below the
+tracked-file threshold. RSS is each daemon's `VmRSS`. The inotify count is the
+sum of the `inotify wd:` lines in the fdinfo of every inotify descriptor the
+user's processes hold, the same per-user total the kernel holds against
+`fs.inotify.max_user_watches`. The count is an estimate: an inotify instance
+that two descriptors share counts twice. Doctor reads `/proc`, or the tree
+`DRAWBAR_PROC` names, and skips both checks when it cannot.
 
 Doctor reads the git config the way git does outside a repository, with the
 real git, and leaves out per-process settings such as `GIT_CONFIG_PARAMETERS`.
