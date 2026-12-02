@@ -12,6 +12,7 @@ fn main() -> ExitCode {
 
     let command = args.next();
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
+        Some("gc-daemons") => gc_daemons(args),
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
             ExitCode::SUCCESS
@@ -21,6 +22,7 @@ fn main() -> ExitCode {
                 "drawbar {} - system-wide Git shim and maintenance toolkit for concurrent coding agents\n\n\
                  Usage: drawbar <command>\n\n\
                  Commands:\n  \
+                   gc-daemons Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
                    version    Print version information\n  \
                    help       Print this help message",
                 drawbar::version()
@@ -32,4 +34,15 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn gc_daemons(args: env::ArgsOs) -> ExitCode {
+    drawbar::gc_daemons::run(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gc_daemons(_args: env::ArgsOs) -> ExitCode {
+    eprintln!("drawbar: gc-daemons reads Linux /proc and is not supported on this platform");
+    ExitCode::FAILURE
 }
