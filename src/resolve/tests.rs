@@ -655,3 +655,41 @@ fn from_lookup_falls_back_to_home_cache_and_ignores_empty_or_relative() {
     assert_eq!(r.cache_file, None);
     assert_eq!(r.candidates(), [PathBuf::from(SYSTEM_GIT)]);
 }
+
+#[test]
+fn cache_state_reports_without_probing_or_writing() {
+    let fx = Fixture::new();
+    let r = fx.resolver();
+    let file = r.cache_file.clone().unwrap();
+    assert_eq!(Resolver { cache_file: None, ..r.clone() }.cache_state(), CacheState::Disabled);
+    assert_eq!(r.cache_state(), CacheState::Missing);
+    assert!(!file.exists());
+
+    let found = r.resolve().unwrap();
+    let probed = probes(&fx.system());
+    assert_eq!(r.cache_state(), CacheState::Fresh(found));
+    assert_eq!(probes(&fx.system()), probed);
+
+    fake_git(&fx.system(), "2.43.1");
+    assert_eq!(r.cache_state(), CacheState::Stale);
+    fs::write(&file, "junk").unwrap();
+    assert_eq!(r.cache_state(), CacheState::Stale);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "junk");
+}
+
+#[test]
+fn recognizes_drawbar_binaries_by_marker() {
+    let fx = Fixture::new();
+    let copy = fx.at("bin/copy");
+    let mut bytes = b"#!/bin/sh\n".to_vec();
+    bytes.extend_from_slice(&SELF_MARKER);
+    fs::write(&copy, bytes).unwrap();
+    assert!(!is_drawbar_binary(&copy));
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&copy, fx.at("bin/link")).unwrap();
+    assert!(is_drawbar_binary(&copy));
+    assert!(is_drawbar_binary(&fx.at("bin/link")));
+    assert!(!is_drawbar_binary(&fx.system()));
+    assert!(!is_drawbar_binary(&fx.at("bin")));
+    assert!(!is_drawbar_binary(&fx.at("bin/missing")));
+}

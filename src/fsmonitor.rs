@@ -73,15 +73,52 @@ pub fn qualifies(
     cwd: Option<&Path>,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> bool {
-    if settings.mode == FsmonitorMode::Never || git < MIN_GIT {
-        return false;
+    decide(settings, git, args, cwd, var) == Decision::Judged(Judgment::Qualifies)
+}
+
+/// Why an invocation does or does not get [`FLAGS`]: the first rule that settles it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Mode `never`.
+    Never,
+    /// The real git is older than [`MIN_GIT`].
+    OldGit,
+    /// The caller passed `--bare`.
+    Bare,
+    /// The caller sets `core.fsmonitor` through `-c`, `--config-env` or the environment.
+    CallerSets,
+    /// No repository found from the working directory.
+    NoRepo,
+    /// A repository was found and judged.
+    Judged(Judgment),
+}
+
+/// Applies rules 1 to 5 in order: see the module docs.
+#[must_use]
+pub fn decide(
+    settings: &Fsmonitor,
+    git: GitVersion,
+    args: &[OsString],
+    cwd: Option<&Path>,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Decision {
+    if settings.mode == FsmonitorMode::Never {
+        return Decision::Never;
+    }
+    if git < MIN_GIT {
+        return Decision::OldGit;
     }
     let globals = Globals::parse(args);
-    if globals.bare || globals.sets_fsmonitor || env_sets_fsmonitor(&var) {
-        return false;
+    if globals.bare {
+        return Decision::Bare;
     }
-    cwd.and_then(|cwd| Repo::find(&globals, cwd, &var))
-        .is_some_and(|repo| judge(settings, &repo) == Judgment::Qualifies)
+    if globals.sets_fsmonitor || env_sets_fsmonitor(&var) {
+        return Decision::CallerSets;
+    }
+    match cwd.and_then(|cwd| Repo::find(&globals, cwd, &var)) {
+        Some(repo) => Decision::Judged(judge(settings, &repo)),
+        None => Decision::NoRepo,
+    }
 }
 
 /// How rules 1 to 5 judge a repository once it is found, leaving out the checks on the git version

@@ -1,0 +1,490 @@
+//! `drawbar status`: what is installed, which real git the shim runs, what the resolve cache holds,
+//! which settings are in force, and whether the current repository gets `core.fsmonitor`.
+//!
+//! Status only reads. It takes the real git from a fresh resolve cache, as the shim does, and
+//! otherwise probes the candidates with `--version` without writing the cache or any other file. A config file the shim would ignore
+//! is reported with its reason instead of the shim's stderr warning.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde_json::{Value, json};
+
+use crate::config::{self, Config, FsmonitorMode, Location};
+use crate::fsmonitor::{self, Decision, Globals, Judgment, MIN_GIT, Repo};
+use crate::install::{self, Layout, Slot};
+use crate::lease::{LEGACY_WAIT_ENV, WAIT_ENV};
+use crate::output;
+use crate::resolve::{self, CacheState, LEGACY_REAL_GIT_ENV, REAL_GIT_ENV, RealGit, Resolver};
+use crate::shim::GC_AUTO_GUARD_ENV;
+
+/// Exit status for a bad argument.
+pub const USAGE_ERROR: u8 = 2;
+/// Environment variables that change what the shim does, reported when set.
+pub const ENV_OVERRIDES: [&str; 5] = [REAL_GIT_ENV, LEGACY_REAL_GIT_ENV, WAIT_ENV, LEGACY_WAIT_ENV, GC_AUTO_GUARD_ENV];
+
+/// The subcommand's help text.
+pub const USAGE: &str = "\
+Usage: drawbar status [--json]
+
+Reports the ~/.local/bin/git and ~/.local/bin/drawbar entries and whether each
+is drawbar, the real git the shim runs and its version, the real-git resolve
+cache, the config file and the settings in force, and whether the repository
+in the current directory gets core.fsmonitor. Status changes nothing.
+
+Options:
+  --json      Print one JSON object instead of text
+  -h, --help  Print this help message
+
+Exit status: 0 when the report was printed; 2 for a bad argument.";
+
+/// Runs `drawbar status` with the arguments after the subcommand.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let options = match output::Options::parse(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("drawbar: {message} (run `drawbar status --help`)");
+            return ExitCode::from(USAGE_ERROR);
+        }
+    };
+    if options.help {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let cwd = std::env::current_dir().ok();
+    let status = Status::gather(|name| std::env::var_os(name).filter(|v| !v.is_empty()), cwd.as_deref());
+    if options.json {
+        output::print_json(&status.to_json());
+    } else {
+        print!("{}", status.render());
+    }
+    ExitCode::SUCCESS
+}
+
+/// Everything `drawbar status` reports.
+#[derive(Debug, Clone)]
+pub struct Status {
+    /// This drawbar's version.
+    pub version: &'static str,
+    /// The install layout, or why it could not be worked out.
+    pub install: Result<Install, String>,
+    /// The resolved real git, or why none resolves.
+    pub real_git: Result<RealGit, String>,
+    /// The resolve cache file, when caching is possible.
+    pub cache_file: Option<PathBuf>,
+    /// What the resolve cache holds.
+    pub cache: CacheState,
+    /// The config file and the settings in force.
+    pub config: ConfigReport,
+    /// Each variable in [`ENV_OVERRIDES`] that is set, with its value.
+    pub env: Vec<(&'static str, OsString)>,
+    /// The repository in the working directory and its fsmonitor verdict.
+    pub repo: RepoReport,
+}
+
+/// The installed copy and the `~/.local/bin` entries.
+#[derive(Debug, Clone)]
+pub struct Install {
+    /// `~/.local/bin/git` and `~/.local/bin/drawbar`.
+    pub links: Vec<Link>,
+    /// `~/.local/opt/drawbar/drawbar`.
+    pub binary: PathBuf,
+    /// Whether the installed copy is a drawbar binary.
+    pub binary_present: bool,
+}
+
+/// One `~/.local/bin` entry.
+#[derive(Debug, Clone)]
+pub struct Link {
+    /// `git` or `drawbar`.
+    pub name: &'static str,
+    /// The entry's path.
+    pub path: PathBuf,
+    /// What sits there, or the error reading it.
+    pub slot: Result<Slot, String>,
+    /// The symlink's target, when the entry is a symlink.
+    pub target: Option<PathBuf>,
+    /// Whether running the entry runs drawbar.
+    pub drawbar: bool,
+}
+
+/// Where the config came from and what it set.
+#[derive(Debug, Clone)]
+pub struct ConfigReport {
+    /// The config file path, or `None` when neither `XDG_CONFIG_HOME` nor `HOME` is absolute.
+    pub path: Option<PathBuf>,
+    /// Whether the file was read.
+    pub state: ConfigState,
+    /// The settings in force: the file's, or the defaults.
+    pub settings: Config,
+}
+
+/// What became of the config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigState {
+    /// No path to look at.
+    Unset,
+    /// No file at the path, so the defaults apply.
+    Absent,
+    /// The file was read.
+    Loaded,
+    /// The file was ignored for this reason, so the defaults apply.
+    Ignored(String),
+}
+
+/// The repository found from the working directory and whether it gets fsmonitor.
+#[derive(Debug, Clone)]
+pub struct RepoReport {
+    /// The repository's working tree, when one was found.
+    pub work_tree: Option<PathBuf>,
+    /// The index entry count, when the index header reads.
+    pub tracked_files: Option<u32>,
+    /// The fsmonitor verdict, or `None` when no real git resolved to judge its version.
+    pub decision: Option<Decision>,
+    /// Why the repository qualified, when it did.
+    pub qualified_by: Option<&'static str>,
+}
+
+impl Status {
+    /// Gathers the report from an environment lookup that treats empty values as unset, and the
+    /// working directory.
+    pub fn gather(var: impl Fn(&str) -> Option<OsString>, cwd: Option<&Path>) -> Self {
+        let resolver = Resolver::from_lookup(&var);
+        let cache = resolver.cache_state();
+        let real_git = match &cache {
+            CacheState::Fresh(hit) => resolve::check_depth(resolver.depth).map(|()| hit.clone()),
+            _ => Resolver { cache_file: None, ..resolver.clone() }.resolve(),
+        }
+        .map_err(|err| crate::shim::diagnostic(&err));
+        let config = ConfigReport::gather(&Location::from_lookup(&var));
+        let repo = RepoReport::gather(&config.settings, real_git.as_ref().ok(), cwd, &var);
+        Self {
+            version: crate::version(),
+            install: Layout::from_lookup(&var).map(|layout| Install::gather(&layout)),
+            real_git,
+            cache_file: resolver.cache_file,
+            cache,
+            env: ENV_OVERRIDES.iter().filter_map(|&name| Some((name, var(name)?))).collect(),
+            config,
+            repo,
+        }
+    }
+
+    /// The report as one JSON object.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "version": self.version,
+            "install": match &self.install {
+                Ok(install) => install.to_json(),
+                Err(err) => json!({ "error": err }),
+            },
+            "real_git": match &self.real_git {
+                Ok(git) => json!({ "path": output::path(&git.path), "version": git.version.to_string() }),
+                Err(err) => json!({ "error": err }),
+            },
+            "cache": self.cache_json(),
+            "config": self.config.to_json(),
+            "env": self.env.iter().map(|(name, value)| (name.to_string(), json!(value.to_string_lossy()))).collect::<serde_json::Map<_, _>>(),
+            "fsmonitor": self.repo.to_json(&self.config.settings),
+        })
+    }
+
+    fn cache_json(&self) -> Value {
+        let mut out = json!({
+            "path": self.cache_file.as_deref().map(output::path),
+            "state": cache_state_name(&self.cache),
+        });
+        if let CacheState::Fresh(git) = &self.cache {
+            out["real_git"] = json!({ "path": output::path(&git.path), "version": git.version.to_string() });
+        }
+        out
+    }
+
+    /// The report as text, one section per item.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut out = format!("drawbar {}\n", self.version);
+        out.push_str("\ninstall\n");
+        match &self.install {
+            Ok(install) => install.render(&mut out),
+            Err(err) => line(&mut out, err),
+        }
+        out.push_str("\nreal git\n");
+        match &self.real_git {
+            Ok(git) => line(&mut out, &format!("{}: git {}", git.path.display(), git.version)),
+            Err(err) => line(&mut out, err),
+        }
+        out.push_str("\nresolve cache\n");
+        let cache = match &self.cache {
+            CacheState::Disabled => "disabled: neither XDG_CACHE_HOME nor HOME is an absolute path".to_owned(),
+            CacheState::Missing => "missing: the next git call writes it".to_owned(),
+            CacheState::Stale => "stale: the next git call probes again and rewrites it".to_owned(),
+            CacheState::Fresh(git) => format!("fresh: {} (git {})", git.path.display(), git.version),
+        };
+        match &self.cache_file {
+            Some(file) => line(&mut out, &format!("{}: {cache}", file.display())),
+            None => line(&mut out, &cache),
+        }
+        out.push_str("\nconfig\n");
+        self.config.render(&mut out);
+        if !self.env.is_empty() {
+            out.push_str("\nenvironment\n");
+            for (name, value) in &self.env {
+                line(&mut out, &format!("{name}={}", value.to_string_lossy()));
+            }
+        }
+        out.push_str("\nfsmonitor\n");
+        self.repo.render(&self.config.settings, &mut out);
+        out
+    }
+}
+
+impl Install {
+    fn gather(layout: &Layout) -> Self {
+        let links = install::LINKS
+            .iter()
+            .map(|&name| {
+                let path = layout.bin.join(name);
+                let slot = install::classify(layout, name).map_err(|err| err.to_string());
+                let target = std::fs::read_link(&path).ok();
+                let drawbar = resolve::is_drawbar_binary(&path);
+                Link { name, path, slot, target, drawbar }
+            })
+            .collect();
+        Self { links, binary_present: resolve::is_drawbar_binary(&layout.binary), binary: layout.binary.clone() }
+    }
+
+    fn to_json(&self) -> Value {
+        let links: Vec<Value> = self
+            .links
+            .iter()
+            .map(|link| {
+                let mut out = json!({
+                    "name": link.name,
+                    "path": output::path(&link.path),
+                    "state": link.slot.as_ref().map_or("unreadable", |slot| slot_name(*slot)),
+                    "target": link.target.as_deref().map(output::path),
+                    "drawbar": link.drawbar,
+                });
+                if let Err(err) = &link.slot {
+                    out["error"] = json!(err);
+                }
+                out
+            })
+            .collect();
+        json!({
+            "links": links,
+            "binary": { "path": output::path(&self.binary), "present": self.binary_present },
+        })
+    }
+
+    fn render(&self, out: &mut String) {
+        for link in &self.links {
+            let target = || link.target.as_ref().map_or_else(String::new, |t| format!(", links to {}", t.display()));
+            let what = match &link.slot {
+                Err(err) => format!("cannot read it: {err}"),
+                Ok(Slot::Missing) => "missing".to_owned(),
+                Ok(Slot::Ours) if link.drawbar => format!("drawbar{}", target()),
+                Ok(Slot::Ours) => format!("not drawbar: the installed copy is missing or not executable{}", target()),
+                Ok(Slot::Legacy) => format!("the agent-git wrapper, not drawbar{}", target()),
+                Ok(Slot::Directory) => "a directory, not drawbar".to_owned(),
+                Ok(Slot::Foreign) if link.drawbar => {
+                    format!("a drawbar binary drawbar install did not place{}", target())
+                }
+                Ok(Slot::Foreign) => format!("not drawbar{}", target()),
+            };
+            line(out, &format!("{}: {what}", link.path.display()));
+        }
+        let binary = if self.binary_present { "present" } else { "missing" };
+        line(out, &format!("{}: {binary}", self.binary.display()));
+    }
+}
+
+impl ConfigReport {
+    fn gather(location: &Location) -> Self {
+        let Some(path) = location.file.clone() else {
+            return Self { path: None, state: ConfigState::Unset, settings: Config::default() };
+        };
+        let (state, settings) = match path.try_exists() {
+            Ok(false) => (ConfigState::Absent, Config::default()),
+            _ => match config::load_file(&path, location.home.as_deref()) {
+                Ok(settings) => (ConfigState::Loaded, settings),
+                Err(err) => (ConfigState::Ignored(err.to_string()), Config::default()),
+            },
+        };
+        Self { path: Some(path), state, settings }
+    }
+
+    fn to_json(&self) -> Value {
+        let (state, reason) = match &self.state {
+            ConfigState::Unset => ("unset", None),
+            ConfigState::Absent => ("absent", None),
+            ConfigState::Loaded => ("loaded", None),
+            ConfigState::Ignored(reason) => ("ignored", Some(reason)),
+        };
+        let fsm = &self.settings.fsmonitor;
+        let paths = |list: &[PathBuf]| list.iter().map(|p| output::path(p)).collect::<Vec<_>>();
+        json!({
+            "path": self.path.as_deref().map(output::path),
+            "state": state,
+            "ignored_reason": reason,
+            "settings": {
+                "fsmonitor": {
+                    "mode": mode_name(fsm.mode),
+                    "min_tracked_files": fsm.min_tracked_files,
+                    "include": paths(&fsm.include),
+                    "exclude": paths(&fsm.exclude),
+                },
+                "lease": {
+                    "timeout_secs": self.settings.lease.timeout_secs,
+                    "suppress_auto_gc": self.settings.lease.suppress_auto_gc,
+                },
+            },
+        })
+    }
+
+    fn render(&self, out: &mut String) {
+        let state = match &self.state {
+            ConfigState::Unset => "no config path: neither XDG_CONFIG_HOME nor HOME is an absolute path".to_owned(),
+            ConfigState::Absent => "absent, using the defaults".to_owned(),
+            ConfigState::Loaded => "loaded".to_owned(),
+            ConfigState::Ignored(reason) => format!("ignored, using the defaults: {reason}"),
+        };
+        match &self.path {
+            Some(path) => line(out, &format!("{}: {state}", path.display())),
+            None => line(out, &state),
+        }
+        let fsm = &self.settings.fsmonitor;
+        let paths = |list: &[PathBuf]| {
+            let shown: Vec<String> = list.iter().map(|p| format!("{:?}", p.display().to_string())).collect();
+            format!("[{}]", shown.join(", "))
+        };
+        line(out, &format!("fsmonitor.mode = \"{}\"", mode_name(fsm.mode)));
+        line(out, &format!("fsmonitor.min_tracked_files = {}", fsm.min_tracked_files));
+        line(out, &format!("fsmonitor.include = {}", paths(&fsm.include)));
+        line(out, &format!("fsmonitor.exclude = {}", paths(&fsm.exclude)));
+        line(out, &format!("lease.timeout_secs = {}", self.settings.lease.timeout_secs));
+        line(out, &format!("lease.suppress_auto_gc = {}", self.settings.lease.suppress_auto_gc));
+    }
+}
+
+impl RepoReport {
+    fn gather(
+        settings: &Config,
+        git: Option<&RealGit>,
+        cwd: Option<&Path>,
+        var: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
+        let repo = cwd.and_then(|cwd| Repo::find(&Globals::default(), cwd, &var));
+        let tracked_files = repo.as_ref().and_then(|repo| fsmonitor::entry_count(&repo.index));
+        let fsm = &settings.fsmonitor;
+        let decision = git.map(|git| fsmonitor::decide(fsm, git.version, &[], cwd, &var));
+        let qualified_by = match (decision, &repo) {
+            (Some(Decision::Judged(Judgment::Qualifies)), Some(repo)) => Some(if fsm.mode == FsmonitorMode::Always {
+                "fsmonitor.mode is \"always\""
+            } else if repo.covered_by(&fsm.include) {
+                "an fsmonitor.include entry covers it"
+            } else {
+                "its tracked files reach fsmonitor.min_tracked_files"
+            }),
+            _ => None,
+        };
+        Self { work_tree: repo.map(|repo| repo.work_tree), tracked_files, decision, qualified_by }
+    }
+
+    fn qualifies(&self) -> bool {
+        self.decision == Some(Decision::Judged(Judgment::Qualifies))
+    }
+
+    fn reason(&self, settings: &Config) -> String {
+        let min = settings.fsmonitor.min_tracked_files;
+        match self.decision {
+            None => "unknown: no real git resolved, and fsmonitor needs git 2.55 or newer".to_owned(),
+            Some(Decision::Never) => "fsmonitor.mode is \"never\"".to_owned(),
+            Some(Decision::OldGit) => format!("the real git is older than {MIN_GIT}"),
+            Some(Decision::Bare) => "--bare was given".to_owned(),
+            Some(Decision::CallerSets) => {
+                "core.fsmonitor is set in GIT_CONFIG_PARAMETERS or GIT_CONFIG_KEY_<n>".to_owned()
+            }
+            Some(Decision::NoRepo) => "not inside a git repository".to_owned(),
+            Some(Decision::Judged(Judgment::Never)) => "fsmonitor.mode is \"never\"".to_owned(),
+            Some(Decision::Judged(Judgment::Excluded)) => "an fsmonitor.exclude entry covers it".to_owned(),
+            Some(Decision::Judged(Judgment::NoIndex)) => "its index is missing or unreadable".to_owned(),
+            Some(Decision::Judged(Judgment::BelowThreshold { count })) => {
+                format!("{count} tracked files, below fsmonitor.min_tracked_files ({min})")
+            }
+            Some(Decision::Judged(Judgment::Qualifies)) => self.qualified_by.unwrap_or("it qualifies").to_owned(),
+        }
+    }
+
+    fn to_json(&self, settings: &Config) -> Value {
+        json!({
+            "repo": self.work_tree.as_deref().map(output::path),
+            "tracked_files": self.tracked_files,
+            "qualifies": self.qualifies(),
+            "verdict": self.decision.map_or("unknown", decision_name),
+            "reason": self.reason(settings),
+        })
+    }
+
+    fn render(&self, settings: &Config, out: &mut String) {
+        let verdict = if self.qualifies() { "gets core.fsmonitor" } else { "no core.fsmonitor" };
+        let reason = self.reason(settings);
+        match &self.work_tree {
+            Some(tree) => {
+                let count = self.tracked_files.map_or_else(String::new, |n| format!(", {n} tracked files"));
+                line(out, &format!("{}{count}", tree.display()));
+                line(out, &format!("{verdict}: {reason}"));
+            }
+            None => line(out, &format!("{verdict}: {reason}")),
+        }
+    }
+}
+
+fn line(out: &mut String, text: &str) {
+    let _ = writeln!(out, "  {}", text.replace('\n', "\n  "));
+}
+
+fn slot_name(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Missing => "missing",
+        Slot::Ours => "installed",
+        Slot::Legacy => "legacy",
+        Slot::Directory => "directory",
+        Slot::Foreign => "other",
+    }
+}
+
+fn cache_state_name(state: &CacheState) -> &'static str {
+    match state {
+        CacheState::Disabled => "disabled",
+        CacheState::Missing => "missing",
+        CacheState::Fresh(_) => "fresh",
+        CacheState::Stale => "stale",
+    }
+}
+
+fn mode_name(mode: FsmonitorMode) -> &'static str {
+    match mode {
+        FsmonitorMode::Auto => "auto",
+        FsmonitorMode::Always => "always",
+        FsmonitorMode::Never => "never",
+    }
+}
+
+fn decision_name(decision: Decision) -> &'static str {
+    match decision {
+        Decision::Never | Decision::Judged(Judgment::Never) => "never",
+        Decision::OldGit => "old-git",
+        Decision::Bare => "bare",
+        Decision::CallerSets => "caller-sets",
+        Decision::NoRepo => "no-repo",
+        Decision::Judged(Judgment::Excluded) => "excluded",
+        Decision::Judged(Judgment::NoIndex) => "no-index",
+        Decision::Judged(Judgment::BelowThreshold { .. }) => "below-threshold",
+        Decision::Judged(Judgment::Qualifies) => "qualifies",
+    }
+}
