@@ -261,7 +261,7 @@ fn unreadable_files_warn_and_yield_defaults() {
     let (config, lines) = load_warning(&location);
     assert_eq!(config, Config::default());
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].contains("cannot read it"), "{}", lines[0]);
+    assert!(lines[0].contains("cannot read it: not a regular file"), "{}", lines[0]);
 }
 
 #[test]
