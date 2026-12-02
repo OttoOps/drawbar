@@ -4,6 +4,8 @@
 //! an agent's command starts finds no work to do while sibling worktrees are busy. Explicit `gc` and `maintenance` run without it,
 //! and [`GC_AUTO_GUARD_ENV`] set to `0` turns it off.
 //!
+//! Before the exec, [`fsmonitor::inject`] may prepend `core.fsmonitor` flags for a large repository.
+//!
 //! The shim `exec`s the real git, so git keeps the shim's PID, stdio, signal dispositions and
 //! parent. Signals sent to the shim reach git with no forwarding, and the caller sees git's own
 //! exit status, including death by signal, exactly as if it had run git directly.
@@ -20,6 +22,7 @@ use std::process::{Command, ExitCode};
 
 use crate::args;
 use crate::resolve::{self, DEPTH_ENV, REAL_GIT_ENV, ResolveError};
+use crate::{config, fsmonitor};
 
 /// Environment variable that turns the auto-GC guard off when set to `0`.
 pub const GC_AUTO_GUARD_ENV: &str = "DRAWBAR_GC_AUTO_GUARD";
@@ -43,8 +46,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(RESOLVE_FAILED);
         }
     };
+    let settings = config::load().fsmonitor;
+    let args = fsmonitor::inject(&settings, real.version, args.into_iter().collect());
     let guard = gc_auto_guard(env::var_os(GC_AUTO_GUARD_ENV).as_deref());
-    exec(&mut command(&real.path, git_args(args.into_iter().collect(), guard), depth))
+    exec(&mut command(&real.path, git_args(args, guard), depth))
 }
 
 /// Whether the auto-GC guard is on for this value of [`GC_AUTO_GUARD_ENV`]: anything but `0` is on.
@@ -66,7 +71,7 @@ fn git_args(args: Vec<OsString>, guard: bool) -> Vec<OsString> {
     guarded
 }
 
-/// The real git invocation: the caller's arguments unchanged, with the child depth in the environment.
+/// The real git invocation: the given arguments unchanged, with the child depth in the environment.
 pub fn command(real_git: &Path, args: impl IntoIterator<Item = OsString>, depth: u32) -> Command {
     let mut cmd = Command::new(real_git);
     cmd.args(args).env(DEPTH_ENV, resolve::child_depth(depth).to_string());

@@ -5,6 +5,7 @@ use std::path::Path;
 
 pub mod args;
 pub mod config;
+pub mod fsmonitor;
 pub mod resolve;
 pub mod shim;
 
