@@ -48,6 +48,24 @@ clone:
 
 ## Installing
 
+On Linux or macOS, `deploy/install.sh` installs the latest GitHub release:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/OttoOps/drawbar/main/deploy/install.sh
+bash install.sh             # latest release; add --timers on Linux for the maintenance timers
+bash install.sh --uninstall # runs drawbar uninstall
+```
+
+The script downloads `drawbar-<version>-<target>.tar.gz` and `SHA256SUMS`, stops
+before it changes anything when the archive's checksum does not match, and
+checks the build attestation with `gh attestation verify` when `gh` is signed
+in. It then runs `drawbar install` from the unpacked archive and passes it
+`--force`, `--adopt-legacy` and `--timers`. Linux gets the static musl build.
+`--version vX.Y.Z` picks a release, `--target` picks a build, and
+`--archive <file> --sums <SHA256SUMS>` installs an archive already on disk.
+`DRAWBAR_RELEASES_URL` replaces the GitHub release URL, as an `https` URL or a
+plain `http` one on `127.0.0.1` or `localhost`.
+
 `drawbar install` copies the running binary to `~/.local/opt/drawbar/drawbar`
 and links `~/.local/bin/drawbar` and `~/.local/bin/git` to that copy, so every
 shell or service with `~/.local/bin` ahead of `/usr/bin` on its `PATH` runs git
