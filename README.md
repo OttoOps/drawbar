@@ -90,6 +90,18 @@ would without the shim, and signals sent to the shim reach git directly.
 Each of these prints one `drawbar:` line on stderr that names the cause and
 the fix. See [ADR 0002](docs/adr/0002-exec-based-shim-passthrough.md).
 
+## Auto-GC guard
+
+In shim mode `drawbar` puts `-c gc.auto=0` ahead of the caller's arguments,
+so the `git gc --auto` that commands such as `fetch`, `merge` and `commit`
+start on their own finds no work to do while sibling worktrees are busy.
+Explicit `git gc` and `git maintenance` run without it, and that holds when
+global flags come first, as in `git -C widgets gc`. A `-c gc.auto=<n>` the
+caller passes still wins, because git keeps the last value it reads.
+
+Set `DRAWBAR_GC_AUTO_GUARD=0` to turn the guard off. Any other value, or
+none, leaves it on.
+
 ## Roadmap
 
 - **Phase 1 (`track: phase-1`):** Compiled `git` shim with cached real-git
