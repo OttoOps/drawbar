@@ -1,0 +1,427 @@
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
+const BLOCK: &str = "[init]\n\tdefaultRefFormat = files\n";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    Dir,
+    File(Vec<u8>, u32),
+    Link(PathBuf),
+}
+
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = format!("drawbar-in-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("home")).unwrap();
+        Self { root }
+    }
+
+    fn with_local_dirs() -> Self {
+        let sandbox = Self::new();
+        fs::create_dir_all(sandbox.home(".local/bin")).unwrap();
+        fs::create_dir_all(sandbox.home(".local/opt")).unwrap();
+        sandbox
+    }
+
+    fn home(&self, rel: &str) -> PathBuf {
+        self.root.join("home").join(rel)
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.home(""))
+            .env("XDG_CONFIG_HOME", self.home(".config"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn drawbar(&self, args: &[&str]) -> Output {
+        self.command(DRAWBAR).args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.drawbar(args);
+        assert!(out.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn refused(&self, args: &[&str]) -> String {
+        let out = self.drawbar(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    fn git_config(&self, file: &str, args: &[&str]) -> Output {
+        Command::new("/usr/bin/git")
+            .env_clear()
+            .arg("config")
+            .arg("--file")
+            .arg(self.home(file))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn snapshot(&self) -> BTreeMap<PathBuf, Entry> {
+        let mut out = BTreeMap::new();
+        walk(&self.home(""), Path::new(""), &mut out);
+        out
+    }
+
+    fn write_script(&self, rel: &str, body: &str) {
+        let path = self.home(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+
+    fn assert_installed(&self) {
+        let binary = self.home(".local/opt/drawbar/drawbar");
+        assert_eq!(fs::metadata(&binary).unwrap().permissions().mode() & 0o777, 0o755);
+        for name in ["git", "drawbar"] {
+            assert_eq!(fs::read_link(self.home(&format!(".local/bin/{name}"))).unwrap(), binary, "{name}");
+        }
+        let out = self.command(self.home(".local/bin/git")).arg("--version").output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("git version"), "{out:?}");
+        let out = self.command(self.home(".local/bin/drawbar")).arg("--version").output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("drawbar "), "{out:?}");
+    }
+
+    fn assert_no_dangling_links(&self) {
+        for (path, entry) in self.snapshot() {
+            if let Entry::Link(_) = entry {
+                assert!(self.home("").join(&path).metadata().is_ok(), "dangling {}", path.display());
+            }
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn walk(dir: &Path, rel: &Path, out: &mut BTreeMap<PathBuf, Entry>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let rel = rel.join(entry.file_name());
+        let meta = path.symlink_metadata().unwrap();
+        if meta.file_type().is_symlink() {
+            out.insert(rel, Entry::Link(fs::read_link(&path).unwrap()));
+        } else if meta.is_dir() {
+            walk(&path, &rel, out);
+            out.insert(rel, Entry::Dir);
+        } else {
+            out.insert(rel, Entry::File(fs::read(&path).unwrap(), meta.permissions().mode() & 0o7777));
+        }
+    }
+}
+
+#[test]
+fn round_trip_restores_the_home_directory_byte_for_byte() {
+    let sandbox = Sandbox::with_local_dirs();
+    let original = "# acme settings\n[user]\n\tname = Acme Widgets";
+    fs::write(sandbox.home(".gitconfig"), original).unwrap();
+    fs::set_permissions(sandbox.home(".gitconfig"), fs::Permissions::from_mode(0o600)).unwrap();
+    sandbox.write_script(".local/bin/widgets", "#!/bin/sh\n");
+    let before = sandbox.snapshot();
+
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("set init.defaultRefFormat=files"), "{out}");
+    sandbox.assert_installed();
+    assert_eq!(fs::read_to_string(sandbox.home(".gitconfig")).unwrap(), format!("{original}\n{BLOCK}"));
+    assert_eq!(fs::metadata(sandbox.home(".gitconfig")).unwrap().permissions().mode() & 0o777, 0o600);
+    let got = sandbox.git_config(".gitconfig", &["--get", "init.defaultRefFormat"]);
+    assert_eq!(String::from_utf8_lossy(&got.stdout), "files\n");
+    assert!(!fs::read_to_string(sandbox.home(".gitconfig")).unwrap().contains("useRelativePaths"));
+
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn round_trip_in_an_empty_home_leaves_only_empty_directories() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["install"]);
+    sandbox.assert_installed();
+    assert_eq!(fs::read_to_string(sandbox.home(".gitconfig")).unwrap(), BLOCK);
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("which install created"), "{out}");
+    let left: Vec<_> = sandbox.snapshot().into_iter().collect();
+    assert_eq!(
+        left,
+        [
+            (PathBuf::from(".local"), Entry::Dir),
+            (PathBuf::from(".local/bin"), Entry::Dir),
+            (PathBuf::from(".local/opt"), Entry::Dir),
+        ]
+    );
+}
+
+#[test]
+fn install_twice_then_uninstall_still_round_trips() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::write(sandbox.home(".gitconfig"), "[user]\n\tname = Acme\n").unwrap();
+    let before = sandbox.snapshot();
+
+    sandbox.ok(&["install"]);
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("already links to"), "{out}");
+    assert!(out.contains("already drawbar's"), "{out}");
+    assert_eq!(fs::read_to_string(sandbox.home(".gitconfig")).unwrap().matches("defaultRefFormat").count(), 1);
+    sandbox.assert_installed();
+
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn installed_copy_can_reinstall_and_uninstall_itself() {
+    let sandbox = Sandbox::with_local_dirs();
+    let before = sandbox.snapshot();
+    sandbox.ok(&["install"]);
+    let installed = sandbox.home(".local/bin/drawbar");
+    let out = sandbox.command(&installed).arg("install").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    sandbox.assert_installed();
+    let out = sandbox.command(&installed).arg("uninstall").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn refuses_a_foreign_git_without_force() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.write_script(".local/bin/git", "#!/bin/sh\nexec /usr/bin/git \"$@\"\n");
+    let before = sandbox.snapshot();
+
+    for args in [&["install"][..], &["install", "--adopt-legacy"]] {
+        let err = sandbox.refused(args);
+        assert!(err.contains("pass --force"), "{err}");
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(sandbox.snapshot(), before, "{args:?}");
+    }
+
+    let out = sandbox.ok(&["install", "--force"]);
+    assert!(out.contains("moved the old one"), "{out}");
+    sandbox.assert_installed();
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("put back"), "{out}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn refuses_a_foreign_drawbar_link_without_force() {
+    let sandbox = Sandbox::with_local_dirs();
+    symlink("/opt/acme/drawbar", sandbox.home(".local/bin/drawbar")).unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install", "--adopt-legacy"]);
+    assert!(err.contains("drawbar is not drawbar's; pass --force"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+
+    sandbox.ok(&["install", "--force"]);
+    sandbox.assert_installed();
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("its target is gone"), "{out}");
+    assert!(sandbox.home(".local/bin/drawbar").symlink_metadata().is_err());
+    sandbox.assert_no_dangling_links();
+}
+
+#[test]
+fn refuses_a_directory_even_with_force() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::create_dir(sandbox.home(".local/bin/git")).unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install", "--force"]);
+    assert!(err.contains("is a directory"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn adopt_legacy_replaces_the_agent_git_link_and_uninstall_restores_it() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.write_script(".local/opt/agent-git/git", "#!/bin/sh\nexec /usr/bin/git \"$@\"\n");
+    symlink(sandbox.home(".local/opt/agent-git/git"), sandbox.home(".local/bin/git")).unwrap();
+    let before = sandbox.snapshot();
+
+    let err = sandbox.refused(&["install"]);
+    assert!(err.contains("pass --adopt-legacy"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+
+    sandbox.ok(&["install", "--adopt-legacy"]);
+    sandbox.assert_installed();
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn adopt_legacy_accepts_a_relative_link() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.write_script(".local/opt/agent-git/git", "#!/bin/sh\n");
+    symlink("../opt/agent-git/git", sandbox.home(".local/bin/git")).unwrap();
+    let before = sandbox.snapshot();
+    sandbox.ok(&["install", "--adopt-legacy"]);
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn adopt_legacy_resolves_a_relative_link_from_the_real_bin_directory() {
+    let sandbox = Sandbox::new();
+    sandbox.write_script(".local/opt/agent-git/git", "#!/bin/sh\n");
+    sandbox.write_script("dotfiles/opt/agent-git/git", "#!/bin/sh\n");
+    fs::create_dir_all(sandbox.home("dotfiles/bin")).unwrap();
+    symlink("../dotfiles/bin", sandbox.home(".local/bin")).unwrap();
+    symlink("../opt/agent-git/git", sandbox.home("dotfiles/bin/git")).unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install", "--adopt-legacy"]);
+    assert!(err.contains("pass --force"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn uninstall_drops_a_replaced_link_whose_target_is_gone() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.write_script(".local/opt/agent-git/git", "#!/bin/sh\n");
+    symlink(sandbox.home(".local/opt/agent-git/git"), sandbox.home(".local/bin/git")).unwrap();
+
+    sandbox.ok(&["install", "--adopt-legacy"]);
+    fs::remove_dir_all(sandbox.home(".local/opt/agent-git")).unwrap();
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("dropped the replaced"), "{out}");
+    assert!(sandbox.home(".local/bin/git").symlink_metadata().is_err());
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+    sandbox.assert_no_dangling_links();
+}
+
+#[test]
+fn uninstall_leaves_a_git_that_replaced_drawbars_link() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install"]);
+    fs::remove_file(sandbox.home(".local/bin/git")).unwrap();
+    sandbox.write_script(".local/bin/git", "#!/bin/sh\n");
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("left"), "{out}");
+    assert_eq!(fs::read_to_string(sandbox.home(".local/bin/git")).unwrap(), "#!/bin/sh\n");
+    assert!(sandbox.home(".local/bin/drawbar").symlink_metadata().is_err());
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+}
+
+#[test]
+fn a_value_the_user_set_is_left_alone() {
+    for value in ["files", "reftable"] {
+        let sandbox = Sandbox::with_local_dirs();
+        fs::write(sandbox.home(".gitconfig"), format!("[init]\n\tdefaultRefFormat = {value}\n")).unwrap();
+        let before = sandbox.snapshot();
+        let out = sandbox.ok(&["install"]);
+        assert!(!out.contains("set init.defaultRefFormat"), "{out}");
+        assert!(sandbox.home(".local/opt/drawbar/gitconfig.marker").symlink_metadata().is_err());
+        sandbox.ok(&["uninstall"]);
+        assert_eq!(sandbox.snapshot(), before, "{value}");
+    }
+}
+
+#[test]
+fn a_value_set_through_an_include_is_left_alone() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::write(sandbox.home(".gitconfig.d"), "[init]\n\tdefaultRefFormat = files\n").unwrap();
+    fs::write(sandbox.home(".gitconfig"), "[include]\n\tpath = ~/.gitconfig.d\n").unwrap();
+    let before = sandbox.snapshot();
+    sandbox.ok(&["install"]);
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn uninstall_unsets_an_edited_block_with_git() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::write(sandbox.home(".gitconfig"), "[user]\n\tname = Acme\n").unwrap();
+    sandbox.ok(&["install"]);
+    assert!(sandbox.git_config(".gitconfig", &["init.defaultBranch", "main"]).status.success());
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("with git config"), "{out}");
+    assert!(!sandbox.git_config(".gitconfig", &["--get", "init.defaultRefFormat"]).status.success());
+    let kept = sandbox.git_config(".gitconfig", &["--get", "init.defaultBranch"]);
+    assert_eq!(String::from_utf8_lossy(&kept.stdout), "main\n");
+}
+
+#[test]
+fn uninstall_keeps_its_marker_when_files_appears_twice() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::write(sandbox.home(".gitconfig"), "[user]\n\tname = Acme\n").unwrap();
+    sandbox.ok(&["install"]);
+    assert!(sandbox.git_config(".gitconfig", &["--add", "init.defaultRefFormat", "files"]).status.success());
+    assert!(sandbox.git_config(".gitconfig", &["init.defaultBranch", "main"]).status.success());
+
+    let err = sandbox.refused(&["uninstall"]);
+    assert!(err.contains("likely more than once"), "{err}");
+    assert!(sandbox.home(".local/opt/drawbar/gitconfig.marker").is_file());
+}
+
+#[test]
+fn writes_the_xdg_config_when_only_it_exists() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::create_dir_all(sandbox.home(".config/git")).unwrap();
+    fs::write(sandbox.home(".config/git/config"), "[user]\n\tname = Acme\n").unwrap();
+    let before = sandbox.snapshot();
+    sandbox.ok(&["install"]);
+    assert!(sandbox.home(".gitconfig").symlink_metadata().is_err());
+    assert!(fs::read_to_string(sandbox.home(".config/git/config")).unwrap().ends_with(BLOCK));
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn edits_the_target_of_a_symlinked_gitconfig() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::write(sandbox.home("dotfiles-gitconfig"), "[user]\n\tname = Acme\n").unwrap();
+    symlink("dotfiles-gitconfig", sandbox.home(".gitconfig")).unwrap();
+    let before = sandbox.snapshot();
+    sandbox.ok(&["install"]);
+    assert!(sandbox.home(".gitconfig").symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(fs::read_to_string(sandbox.home("dotfiles-gitconfig")).unwrap().ends_with(BLOCK));
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn uninstall_with_nothing_installed_succeeds() {
+    let sandbox = Sandbox::with_local_dirs();
+    let before = sandbox.snapshot();
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn bad_arguments_exit_two_and_help_exits_zero() {
+    let sandbox = Sandbox::new();
+    for args in [&["install", "--frobnicate"][..], &["uninstall", "--force"]] {
+        assert_eq!(sandbox.drawbar(args).status.code(), Some(2), "{args:?}");
+    }
+    assert!(sandbox.ok(&["install", "--help"]).contains("--adopt-legacy"));
+    assert!(sandbox.ok(&["uninstall", "-h"]).starts_with("Usage: drawbar uninstall"));
+    assert!(sandbox.home(".local").symlink_metadata().is_err());
+}
