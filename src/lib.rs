@@ -1,6 +1,10 @@
 //! `drawbar` - system-wide Git shim and maintenance toolkit for concurrent coding agents.
 
+use std::ffi::OsStr;
+use std::path::Path;
+
 pub mod resolve;
+pub mod shim;
 
 /// Returns the crate version string.
 #[must_use]
@@ -10,12 +14,12 @@ pub fn version() -> &'static str {
 
 /// Determines whether argv[0] indicates invocation in Git shim mode.
 #[must_use]
-pub fn is_git_shim_invocation(argv0: Option<&str>) -> bool {
+pub fn is_git_shim_invocation(argv0: Option<&OsStr>) -> bool {
     let Some(raw) = argv0 else {
         return false;
     };
-    let name = std::path::Path::new(raw).file_name().and_then(|n| n.to_str()).unwrap_or(raw);
-    name == "git" || name.eq_ignore_ascii_case("git.exe")
+    let name = Path::new(raw).file_name().unwrap_or(raw);
+    name == "git" || name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("git.exe"))
 }
 
 #[cfg(test)]
@@ -29,11 +33,15 @@ mod tests {
 
     #[test]
     fn detects_git_shim_invocation() {
-        assert!(is_git_shim_invocation(Some("git")));
-        assert!(is_git_shim_invocation(Some("/usr/local/bin/git")));
-        assert!(is_git_shim_invocation(Some("git.exe")));
-        assert!(!is_git_shim_invocation(Some("drawbar")));
-        assert!(!is_git_shim_invocation(Some("/usr/local/bin/drawbar")));
+        use std::os::unix::ffi::OsStrExt;
+        let shim = |s: &str| is_git_shim_invocation(Some(OsStr::new(s)));
+        assert!(shim("git"));
+        assert!(shim("/usr/local/bin/git"));
+        assert!(shim("git.exe"));
+        assert!(is_git_shim_invocation(Some(OsStr::from_bytes(b"/home/caf\xff/bin/git"))));
+        assert!(!shim("drawbar"));
+        assert!(!shim("/usr/local/bin/drawbar"));
+        assert!(!is_git_shim_invocation(Some(OsStr::from_bytes(b"gi\xfft"))));
         assert!(!is_git_shim_invocation(None));
     }
 }
