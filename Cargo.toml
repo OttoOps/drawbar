@@ -22,3 +22,9 @@ toml = { version = "1.2.3", default-features = false, features = ["std", "parse"
 
 [lints.rust]
 unsafe_code = "deny"
+
+[profile.dist]
+inherits = "release"
+strip = true
+lto = "thin"
+codegen-units = 4
