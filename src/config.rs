@@ -4,12 +4,13 @@
 //! Loading never stops git from running. A missing file yields [`Config::default`] with no output,
 //! and a file that cannot be read, is not valid TOML, or holds an invalid value yields the defaults
 //! after one `drawbar:` warning line on stderr. Loading costs one file read, spawns nothing, and
-//! never writes any file.
+//! never writes any file. A FIFO, device or directory at the path is refused without blocking.
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
@@ -183,7 +184,7 @@ pub fn load_at(location: &Location, warn: impl FnOnce(&str)) -> Config {
 ///
 /// Any [`ConfigError`]: the file is unreadable, too large, not UTF-8, not TOML, or holds a bad value.
 pub fn load_file(path: &Path, home: Option<&Path>) -> Result<Config, ConfigError> {
-    let file = match File::open(path) {
+    let file = match open_regular(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(err) => return Err(ConfigError::Read(err)),
@@ -195,6 +196,22 @@ pub fn load_file(path: &Path, home: Option<&Path>) -> Result<Config, ConfigError
     }
     let text = String::from_utf8(bytes).map_err(|_| ConfigError::NotUtf8)?;
     parse(&text, home)
+}
+
+/// Opens `path` for reading without blocking, and only when it is a regular file.
+///
+/// A FIFO opened this way returns at once instead of waiting for a writer, then fails the check.
+///
+/// # Errors
+///
+/// The open error, or [`io::ErrorKind::InvalidInput`] when `path` is not a regular file.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"))
+    }
 }
 
 /// Parses config text, expanding `~/` in path lists against `home`.
