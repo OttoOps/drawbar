@@ -8,3 +8,4 @@ Accepted ADRs are immutable - supersede, never edit.
 | [0001](0001-compiled-git-shim-and-per-repo-lease.md) | Compiled Git shim with per-repo flock lease and scoped fsmonitor | Accepted | 2026-12-01 |
 | [0002](0002-exec-based-shim-passthrough.md) | Exec-based shim passthrough and a fixed resolution exit status | Accepted | 2026-12-01 |
 | [0003](0003-toml-config-that-fails-open.md) | TOML config file that fails open to the defaults | Accepted | 2026-12-01 |
+| [0004](0004-fsmonitor-qualification-from-the-index-header.md) | Qualify repositories for fsmonitor from the index header | Accepted | 2026-12-01 |
