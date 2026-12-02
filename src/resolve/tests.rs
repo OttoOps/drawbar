@@ -224,44 +224,90 @@ fn falls_through_unusable_candidates() {
     assert_eq!(rejection_of(&err, &fx.system()), Rejection::Missing);
 }
 
-#[test]
-fn rejects_self_by_path_symlink_and_hardlink() {
-    let fx = Fixture::new();
+fn override_loop(err: &ResolveError) -> (&'static str, &Path, &Rejection) {
+    let ResolveError::OverrideLoops { var, path, reason } = err else { panic!("unexpected error {err}") };
+    (var, path, reason)
+}
+
+fn self_links(fx: &Fixture) -> [PathBuf; 3] {
     let link = fx.at("links/git");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(fx.shim(), &link).unwrap();
     let hard = fx.at("links/hard-git");
     fs::hard_link(fx.shim(), &hard).unwrap();
-    let mut r = fx.resolver();
-    r.cache_file = None;
-
-    for candidate in [fx.shim(), link, hard] {
-        r.real_git = Some(candidate.clone());
-        let found = r.resolve().unwrap();
-        assert_eq!(found.path, fx.system(), "{} was not rejected", candidate.display());
-        let mut lone = r.clone();
-        lone.system_git = fx.at("missing/git");
-        assert_eq!(rejection_of(&lone.resolve().unwrap_err(), &candidate), Rejection::IsSelf);
-    }
+    [fx.shim(), link, hard]
 }
 
-#[test]
-fn rejects_copy_carrying_self_marker_without_running_it() {
-    let fx = Fixture::new();
-    let copy = fx.at("copy/git");
+fn marked_copy(fx: &Fixture, path: &Path) {
     let mut body = b"#!/bin/sh\necho ran >> '".to_vec();
     body.extend_from_slice(fx.at("copy/ran").as_os_str().as_bytes());
     body.extend_from_slice(b"'\necho 'git version 2.56.0'\nexit 0\n# ");
     body.extend(std::iter::repeat_n(b'x', SCAN_CHUNK - 7));
     body.extend_from_slice(&SELF_MARKER);
     body.push(b'\n');
-    write_exec(&copy, "");
-    fs::write(&copy, body).unwrap();
+    write_exec(path, "");
+    fs::write(path, body).unwrap();
+}
+
+#[test]
+fn skips_self_by_path_symlink_and_hardlink() {
+    let fx = Fixture::new();
+    let mut r = fx.resolver();
+    r.cache_file = None;
+
+    for candidate in self_links(&fx) {
+        r.system_git = candidate.clone();
+        assert_eq!(rejection_of(&r.resolve().unwrap_err(), &candidate), Rejection::IsSelf);
+    }
+    let in_opt = fx.at("opt/git-2.56.0/bin/git");
+    fs::create_dir_all(in_opt.parent().unwrap()).unwrap();
+    symlink(fx.shim(), &in_opt).unwrap();
+    r.system_git = fx.system();
+    assert_eq!(r.resolve().unwrap().path, fx.system());
+}
+
+#[test]
+fn override_naming_self_fails_fast() {
+    let fx = Fixture::new();
+    let mut r = fx.resolver();
+
+    for candidate in self_links(&fx) {
+        r.real_git = Some(candidate.clone());
+        let err = r.resolve().unwrap_err();
+        assert_eq!(override_loop(&err), (REAL_GIT_ENV, candidate.as_path(), &Rejection::IsSelf));
+        r.real_git = None;
+        r.legacy_real_git = Some(candidate.clone());
+        let err = r.resolve().unwrap_err();
+        assert_eq!(override_loop(&err), (LEGACY_REAL_GIT_ENV, candidate.as_path(), &Rejection::IsSelf));
+        r.legacy_real_git = None;
+    }
+    assert_eq!(probes(&fx.system()), 0);
+    assert!(!fx.at("cache/drawbar/real-git.cache").exists());
+}
+
+#[test]
+fn skips_copy_carrying_self_marker_without_running_it() {
+    let fx = Fixture::new();
+    let copy = fx.at("opt/git-2.56.0/bin/git");
+    marked_copy(&fx, &copy);
+    let mut r = fx.resolver();
+
+    assert_eq!(r.resolve().unwrap().path, fx.system());
+    r.system_git = fx.at("missing/git");
+    assert_eq!(rejection_of(&r.resolve().unwrap_err(), &copy), Rejection::ShimCopy);
+    assert!(!fx.at("copy/ran").exists());
+}
+
+#[test]
+fn override_naming_a_marked_copy_fails_fast_without_running_it() {
+    let fx = Fixture::new();
+    let copy = fx.at("copy/git");
+    marked_copy(&fx, &copy);
     let mut r = fx.resolver();
     r.real_git = Some(copy.clone());
-    r.system_git = fx.at("missing/git");
 
-    assert_eq!(rejection_of(&r.resolve().unwrap_err(), &copy), Rejection::ShimCopy);
+    let err = r.resolve().unwrap_err();
+    assert_eq!(override_loop(&err), (REAL_GIT_ENV, copy.as_path(), &Rejection::ShimCopy));
     assert!(!fx.at("copy/ran").exists());
 }
 
@@ -272,11 +318,13 @@ fn rejects_copy_of_this_binary() {
     fs::create_dir_all(copy.parent().unwrap()).unwrap();
     fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
     let mut r = fx.resolver();
-    r.legacy_real_git = Some(copy.clone());
     r.cache_file = None;
+    r.legacy_real_git = Some(copy.clone());
 
-    assert_eq!(r.resolve().unwrap().path, fx.system());
-    r.system_git = fx.at("missing/git");
+    let err = r.resolve().unwrap_err();
+    assert_eq!(override_loop(&err), (LEGACY_REAL_GIT_ENV, copy.as_path(), &Rejection::ShimCopy));
+    r.legacy_real_git = None;
+    r.system_git = copy.clone();
     assert_eq!(rejection_of(&r.resolve().unwrap_err(), &copy), Rejection::ShimCopy);
 }
 
@@ -473,7 +521,7 @@ fn corrupt_cache_falls_back_to_probe_and_is_rewritten() {
     let corruptions = [
         String::new(),
         "garbage\n".to_owned(),
-        good.replace("drawbar-real-git-cache 1", "drawbar-real-git-cache 0"),
+        good.replace(CACHE_HEADER, "drawbar-real-git-cache 1"),
         good.lines().take(4).collect::<Vec<_>>().join("\n"),
         good.replace("path ", "path zz"),
         good.replace("version 2 43 0", "version 2 x 0"),

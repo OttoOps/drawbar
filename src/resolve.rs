@@ -5,6 +5,8 @@
 //! A candidate is rejected when it is the running executable, when its bytes carry
 //! [`SELF_MARKER`] (a copy of any drawbar build), or when `--version` run under
 //! `DRAWBAR_DEPTH=MAX_DEPTH` does not answer like git (a wrapper that execs drawbar).
+//! Rejected candidates are skipped, except that an explicit override naming drawbar itself
+//! or a copy of it fails resolution with [`ResolveError::OverrideLoops`].
 //!
 //! A warm cache costs one small file read and a `stat` of the opt root, the cached target, and each
 //! higher-priority candidate that was skipped, and never spawns git.
@@ -38,7 +40,7 @@ pub const PREFERRED_SERIES: (u32, u32) = (2, 56);
 #[used]
 pub static SELF_MARKER: [u8; 40] = *b"\0drawbar:self-marker:7c1e94b2d05a3f68\0\0\0";
 
-const CACHE_HEADER: &str = "drawbar-real-git-cache 1";
+const CACHE_HEADER: &str = "drawbar-real-git-cache 2";
 const SCAN_CHUNK: usize = 64 * 1024;
 const BUSY_RETRIES: u32 = 5;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -147,6 +149,15 @@ pub enum ResolveError {
         /// The depth this process was started with.
         depth: u32,
     },
+    /// An explicit override names drawbar itself or a copy of it, so following it would loop.
+    OverrideLoops {
+        /// The environment variable that set the override.
+        var: &'static str,
+        /// The override path.
+        path: PathBuf,
+        /// [`Rejection::IsSelf`] or [`Rejection::ShimCopy`].
+        reason: Rejection,
+    },
     /// Every candidate was rejected.
     NotFound {
         /// Each candidate tried, in order.
@@ -160,6 +171,7 @@ impl fmt::Display for ResolveError {
             Self::DepthExceeded { depth } => {
                 write!(f, "{DEPTH_ENV}={depth} reached the limit of {MAX_DEPTH}; git resolves back to drawbar")
             }
+            Self::OverrideLoops { var, path, reason } => write!(f, "{var}={} {reason}", path.display()),
             Self::NotFound { rejected } => {
                 f.write_str("no usable real git found")?;
                 for r in rejected {
@@ -284,6 +296,11 @@ impl Resolver {
                     return Ok(Probed { found: RealGit { path, version }, target, skipped, cacheable });
                 }
                 Err((reason, id)) => {
+                    if matches!(reason, Rejection::IsSelf | Rejection::ShimCopy) {
+                        if let Some(var) = self.override_var(&path) {
+                            return Err(ResolveError::OverrideLoops { var, path, reason });
+                        }
+                    }
                     cacheable &= !matches!(reason, Rejection::ProbeFailed(_));
                     if reason != Rejection::NotAbsolute {
                         skipped.push((path.clone(), id));
@@ -293,6 +310,16 @@ impl Resolver {
             }
         }
         Err(ResolveError::NotFound { rejected })
+    }
+
+    fn override_var(&self, path: &Path) -> Option<&'static str> {
+        if self.real_git.as_deref() == Some(path) {
+            Some(REAL_GIT_ENV)
+        } else if self.legacy_real_git.as_deref() == Some(path) {
+            Some(LEGACY_REAL_GIT_ENV)
+        } else {
+            None
+        }
     }
 
     fn read_cache(&self, file: &Path, opt_stamp: Option<Stamp>) -> Option<RealGit> {
