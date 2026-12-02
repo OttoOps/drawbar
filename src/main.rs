@@ -12,6 +12,7 @@ fn main() -> ExitCode {
 
     let command = args.next();
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
+        Some("bench") => drawbar::bench::run(args),
         Some("build-git") => drawbar::build_git::run(args),
         Some("doctor") => drawbar::doctor::run(args),
         Some("gc-daemons") => gc_daemons(args),
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
                 "drawbar {} - system-wide Git shim and maintenance toolkit for concurrent coding agents\n\n\
                  Usage: drawbar <command>\n\n\
                  Commands:\n  \
+                   bench       Time git run through the shim against the real git, and report the overhead\n  \
                    build-git   Build Git from the official source tarball into ~/.local/opt\n  \
                    doctor      Check the install, PATH, git config and repositories, with a fix for each problem\n  \
                    gc-daemons  Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
