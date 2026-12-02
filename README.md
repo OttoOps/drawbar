@@ -29,7 +29,7 @@ clone:
 - **Compiled dual-mode binary (`drawbar` / `git`):** invoked via a
   `~/.local/bin/git` symlink, it acts as a sub-millisecond shim; invoked as
   `drawbar`, it runs management commands (`install`, `uninstall`, `build-git`,
-  `status`, `doctor`, `bench`, `gc-daemons`).
+  `gc-daemons`, `maintenance`, `status`, and the planned `doctor` and `bench`).
 - **Per-repo lease (`flock`):** serializes shared-state commands (`fetch`,
   `pull`, `gc`, `maintenance`, `repack`, `pack-refs`, `prune`,
   `remote prune`, `remote update`, `worktree prune`) on
@@ -351,6 +351,64 @@ binary their services run, reports the error, and removes them all on the next
 uninstall. `DRAWBAR_SYSTEMCTL` names a `systemctl` other
 than the one on `PATH`. See
 [ADR 0009](docs/adr/0009-scheduled-maintenance-through-the-shim.md).
+
+## Checking an install
+
+`drawbar status` reports how drawbar is set up on this machine, and changes
+nothing while it does:
+
+```console
+$ drawbar status
+drawbar 0.1.0
+
+install
+  /home/acme/.local/bin/git: drawbar, links to /home/acme/.local/opt/drawbar/drawbar
+  /home/acme/.local/bin/drawbar: drawbar, links to /home/acme/.local/opt/drawbar/drawbar
+  /home/acme/.local/opt/drawbar/drawbar: present
+
+real git
+  /home/acme/.local/opt/git-2.56.1/bin/git: git 2.56.1
+
+resolve cache
+  /home/acme/.cache/drawbar/real-git.cache: fresh: /home/acme/.local/opt/git-2.56.1/bin/git (git 2.56.1)
+
+config
+  /home/acme/.config/drawbar/config.toml: absent, using the defaults
+  fsmonitor.mode = "auto"
+  fsmonitor.min_tracked_files = 3000
+  fsmonitor.include = []
+  fsmonitor.exclude = []
+  lease.timeout_secs = 120
+  lease.suppress_auto_gc = true
+
+fsmonitor
+  /home/acme/src/widgets, 48210 tracked files
+  gets core.fsmonitor: its tracked files reach fsmonitor.min_tracked_files
+```
+
+Each section of the report answers one question:
+
+- `install` says whether `~/.local/bin/git` and `~/.local/bin/drawbar` run
+  drawbar, and whether the installed copy is in place.
+- `real git` names the git the shim runs and its version, found the way the
+  shim finds it, or says why no git resolves.
+- `resolve cache` says whether the next git call can use the cached real-git
+  path (`fresh`) or has to probe the candidates again (`missing` or `stale`).
+- `config` names the file it read and lists the settings in force. When the
+  shim would ignore the file, the report gives the reason and lists the
+  defaults in its place.
+- `environment` lists the variables that change the shim, such as
+  `DRAWBAR_REAL_GIT` and `DRAWBAR_LEASE_WAIT`, and appears only when one is
+  set.
+- `fsmonitor` names the repository in the current directory and its
+  tracked-file count, and says whether the shim adds `core.fsmonitor` there
+  and why.
+
+`drawbar status --json` prints the same report as one JSON object, for scripts
+and monitoring. Status takes the real git from a fresh resolve cache, the way
+the shim does, and otherwise runs each candidate git with `--version`. It never
+writes the resolve cache or any other file. It exits `0` once the report is
+printed and `2` for a bad argument.
 
 ## Shim exit status
 
