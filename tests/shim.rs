@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
 const RESOLVE_FAILED: i32 = 78;
+const GC_AUTO_GUARD: &str = "DRAWBAR_GC_AUTO_GUARD";
 const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGPIPE: i32 = 13;
@@ -57,7 +58,15 @@ impl Sandbox {
             .env("HOME", self.at("home"))
             .env("XDG_CACHE_HOME", self.at("cache"))
             .env("DRAWBAR_REAL_GIT", real_git)
+            .env(GC_AUTO_GUARD, "0")
+            .current_dir(&self.0)
             .stdin(Stdio::null());
+        cmd
+    }
+
+    fn guarded_git(&self, real_git: &Path) -> Command {
+        let mut cmd = self.git(real_git);
+        cmd.env_remove(GC_AUTO_GUARD);
         cmd
     }
 }
@@ -115,7 +124,7 @@ fn passes_args_stdin_stdout_and_stderr_through() {
     let real = sb.fake_git("printf '%s\\n' \"$@\"\necho to-stderr >&2\ncat\necho \"depth=$DRAWBAR_DEPTH\"");
     let raw = OsString::from_vec(b"caf\xff".to_vec());
     let mut child = sb
-        .git(&real)
+        .guarded_git(&real)
         .args([OsString::from("log"), OsString::from("--format=%H %s"), OsString::new(), raw])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -126,8 +135,40 @@ fn passes_args_stdin_stdout_and_stderr_through() {
     let out = child.wait_with_output().unwrap();
 
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"log\n--format=%H %s\n\ncaf\xff\nfrom-stdin\n\x00\xfe\ndepth=1\n");
+    assert_eq!(out.stdout, b"-c\ngc.auto=0\nlog\n--format=%H %s\n\ncaf\xff\nfrom-stdin\n\x00\xfe\ndepth=1\n");
     assert_eq!(out.stderr, b"to-stderr\n");
+}
+
+#[test]
+fn gc_auto_guard_reaches_git_on_every_command_but_gc_and_maintenance() {
+    let sb = Sandbox::new();
+    let real = sb.fake_git("printf '%s ' \"$@\"");
+    let run = |mut cmd: Command, args: &[&str]| text(&cmd.args(args).output().unwrap().stdout).to_owned();
+
+    for args in [&["status"][..], &["fetch", "--prune"], &["-C", "gc", "pull"], &["remote", "prune", "origin"]] {
+        assert_eq!(run(sb.guarded_git(&real), args), format!("-c gc.auto=0 {} ", args.join(" ")), "{args:?}");
+    }
+    for args in
+        [&["gc"][..], &["gc", "--auto"], &["maintenance", "run", "--auto"], &["-C", "widgets", "-c", "gc.auto=1", "gc"]]
+    {
+        assert_eq!(run(sb.guarded_git(&real), args), format!("{} ", args.join(" ")), "{args:?}");
+    }
+    for args in [&["status"][..], &["fetch"]] {
+        assert_eq!(run(sb.git(&real), args), format!("{} ", args.join(" ")), "{args:?}");
+    }
+}
+
+#[test]
+fn real_git_sees_the_guard_and_the_callers_own_gc_auto_wins() {
+    let sb = Sandbox::new();
+    let get = |args: &[&str]| {
+        let mut cmd = sb.guarded_git(Path::new(""));
+        let out = cmd.env_remove("DRAWBAR_REAL_GIT").env("GIT_CONFIG_NOSYSTEM", "1").args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        text(&out.stdout).to_owned()
+    };
+    assert_eq!(get(&["config", "gc.auto"]), "0\n");
+    assert_eq!(get(&["-c", "gc.auto=7", "config", "gc.auto"]), "7\n");
 }
 
 #[test]
@@ -268,6 +309,7 @@ fn overhead_on_git_version() {
     for cmd in [&mut direct, &mut shim] {
         cmd.arg("--version").stdout(Stdio::null());
     }
+    shim.env_remove(GC_AUTO_GUARD);
     if std::env::var_os("DRAWBAR_BENCH_GIT").is_none() {
         shim.env_remove("DRAWBAR_REAL_GIT");
     }
