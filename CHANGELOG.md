@@ -6,3 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.1.0](https://github.com/OttoOps/drawbar/releases/tag/v0.1.0) - 2026-12-02
+
+### Added
+
+- add drawbar doctor install checks
+- add drawbar status command
+- add release installer script
+- install and remove timers with --timers
+- add drawbar maintenance and unit templates
+- add drawbar install and uninstall
+- add drawbar build-git subcommand
+- add drawbar gc-daemons subcommand
+- serialize shared-state commands with flock
+- scope fsmonitor injection to large repos
+- inject -c gc.auto=0 in shim mode
+- parse git global flags and lease class
+- load drawbar config file
+- run git shim mode with exec passthrough
+- fail fast on override naming drawbar
+- resolve real git with loop guards and cache
+
+### Fixed
+
+- refuse a non-regular config file
+- bound real-git probe time and output
+
+### Other
+
+- document drawbar doctor
+- record release pipeline ADR 0010
+- open release PRs with release-plz
+- build and publish tagged releases
+- add release helper scripts
+- add dist profile for release builds
+- document drawbar status
+- document the release installer
+- document timers and ADR 0009
+- document install and ADR 0008
+- document build-git and ADR 0007
+- document gc-daemons and ADR 0006
+- share the fsmonitor repo judgment
+- record the lease and signal-forwarding ADR
+- record fsmonitor qualification rules
+- document the auto-gc guard
+- record TOML config and fail-open ADR
+- record exec shim passthrough and exit codes
+- build drawbar binary before mold check
+- bootstrap drawbar repository and CI
