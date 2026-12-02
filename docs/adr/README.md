@@ -11,3 +11,4 @@ Accepted ADRs are immutable - supersede, never edit.
 | [0004](0004-fsmonitor-qualification-from-the-index-header.md) | Qualify repositories for fsmonitor from the index header | Accepted | 2026-12-01 |
 | [0005](0005-spawn-and-wait-lease-with-signal-forwarding.md) | Spawn-and-wait lease path that forwards and re-raises signals | Accepted | 2026-12-01 |
 | [0006](0006-find-fsmonitor-daemons-through-proc.md) | Find fsmonitor daemons and their repositories through /proc | Accepted | 2026-12-02 |
+| [0007](0007-build-git-from-a-verified-tarball.md) | Build Git from a verified tarball, staged and guarded | Accepted | 2026-12-02 |
