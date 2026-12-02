@@ -16,9 +16,10 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// Environment variable carrying the shim recursion depth.
 pub const DEPTH_ENV: &str = "DRAWBAR_DEPTH";
@@ -40,6 +41,8 @@ pub static SELF_MARKER: [u8; 40] = *b"\0drawbar:self-marker:7c1e94b2d05a3f68\0\0
 const CACHE_HEADER: &str = "drawbar-real-git-cache 1";
 const SCAN_CHUNK: usize = 64 * 1024;
 const BUSY_RETRIES: u32 = 5;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_OUTPUT_LIMIT: u64 = 4096;
 
 /// A parsed `(major, minor, patch)` git version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -441,28 +444,67 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 fn probe(path: &Path) -> Result<GitVersion, Rejection> {
+    let failed = |why: String| Rejection::ProbeFailed(why);
+    let mut child = spawn_probe(path).map_err(|e| failed(e.to_string()))?;
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let mut stdout = child.stdout.take().ok_or_else(|| failed("no stdout pipe".to_owned()))?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let read = (&mut stdout).take(PROBE_OUTPUT_LIMIT + 1).read_to_end(&mut buf);
+        let _ = tx.send(read.map(|_| buf));
+    });
+    let outcome = match rx.recv_timeout(PROBE_TIMEOUT) {
+        Ok(Ok(buf)) if buf.len() as u64 > PROBE_OUTPUT_LIMIT => {
+            Err(failed(format!("wrote more than {PROBE_OUTPUT_LIMIT} bytes")))
+        }
+        Ok(Ok(buf)) => wait_until(&mut child, deadline).map(|status| (status, buf)),
+        Ok(Err(e)) => Err(failed(e.to_string())),
+        Err(_) => Err(failed(format!("no answer within {PROBE_TIMEOUT:?}"))),
+    };
+    let (status, buf) = outcome.inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    if !status.success() {
+        return Err(failed(format!("exited with {status}")));
+    }
+    let stdout = String::from_utf8_lossy(&buf);
+    GitVersion::from_version_output(&stdout).ok_or_else(|| {
+        let shown: String = stdout.trim().chars().take(80).collect();
+        failed(format!("unexpected output {shown:?}"))
+    })
+}
+
+fn spawn_probe(path: &Path) -> io::Result<Child> {
     let mut attempt = 0;
-    let output = loop {
+    loop {
         let result = Command::new(path)
             .arg("--version")
             .env(DEPTH_ENV, MAX_DEPTH.to_string())
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output();
+            .spawn();
         match result {
             Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt < BUSY_RETRIES => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(10));
             }
-            other => break other.map_err(|e| Rejection::ProbeFailed(e.to_string()))?,
+            other => return other,
         }
-    };
-    if !output.status.success() {
-        return Err(Rejection::ProbeFailed(format!("exited with {}", output.status)));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    GitVersion::from_version_output(&stdout)
-        .ok_or_else(|| Rejection::ProbeFailed(format!("unexpected output {:?}", stdout.trim())))
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, Rejection> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+            Ok(None) => return Err(Rejection::ProbeFailed(format!("did not exit within {PROBE_TIMEOUT:?}"))),
+            Err(e) => return Err(Rejection::ProbeFailed(e.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
