@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
+pub mod config;
 pub mod resolve;
 pub mod shim;
 
