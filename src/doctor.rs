@@ -3,7 +3,8 @@
 //!
 //! Every check returns [`Check`]s with a [`Level`], a message, and for a problem one actionable fix
 //! line. The report is healthy when no check warns or fails, and the exit status says so. Doctor
-//! changes nothing: it reads files, probes gits with `--version`, and runs `git config` reads.
+//! changes nothing: it reads files and `/proc`, probes gits with `--version`, and runs `git config`
+//! and `systemctl --user` reads.
 //!
 //! The checks come in groups, each a function from the shared [`Context`] to its checks:
 //!
@@ -12,6 +13,10 @@
 //! - [`gitconfig::checks`]: `init.defaultRefFormat` and `core.fsmonitor` in the shared config.
 //! - [`repos::checks`]: `extensions.relativeWorktrees` and the lease lock files in the configured
 //!   repositories, the ones [`repos::configured`] lists.
+//! - `systemd::checks` (Linux): the systemd user services that run git have `~/.local/bin` ahead of
+//!   `/usr/bin` on their effective `PATH`.
+//! - `daemons::checks` (Linux): the `git fsmonitor--daemon` processes, their RSS and verdicts, and
+//!   inotify watches against `fs.inotify.max_user_watches`.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -28,8 +33,12 @@ use crate::output;
 use crate::resolve::{self, RealGit, Rejection, ResolveError, SYSTEM_GIT};
 use crate::status::{ConfigState, Status};
 
+#[cfg(target_os = "linux")]
+pub mod daemons;
 pub mod gitconfig;
 pub mod repos;
+#[cfg(target_os = "linux")]
+pub mod systemd;
 
 /// Exit status when a check warned or failed.
 pub const UNHEALTHY: u8 = 1;
@@ -56,8 +65,15 @@ per check, with a one-line fix under each problem:
              repositories and the current one: no extensions.relativeWorktrees
              while a git older than 2.48 is installed, and no drawbar-lease.lock
              that is unreadable or held longer than the lease wait
+  systemd    the active systemd user services that run git, by their command
+             line or a GIT_* variable, and drawbar's own units: ~/.local/bin
+             comes before /usr/bin on the PATH each one runs with (Linux)
+  daemons    the git fsmonitor--daemon processes: count, total RSS, and how
+             many are orphaned or unneeded; inotify watches in use against
+             fs.inotify.max_user_watches (Linux)
 
-Doctor changes nothing.
+Doctor changes nothing. DRAWBAR_SYSTEMCTL names the systemctl program, and
+DRAWBAR_PROC the /proc tree to read.
 
 Options:
   --json      Print one JSON object instead of text
@@ -224,8 +240,8 @@ impl Report {
     /// working directory.
     pub fn gather(var: &dyn Fn(&str) -> Option<OsString>, cwd: Option<&Path>) -> Self {
         let ctx = Context { var, cwd, status: Status::gather(var, cwd) };
-        let groups: [fn(&Context<'_>) -> Vec<Check>; 4] =
-            [install_checks, path_checks, gitconfig::checks, repos::checks];
+        let groups: [fn(&Context<'_>) -> Vec<Check>; 6] =
+            [install_checks, path_checks, gitconfig::checks, repos::checks, systemd_checks, daemon_checks];
         Self { version: crate::version(), checks: groups.iter().flat_map(|group| group(&ctx)).collect() }
     }
 
@@ -392,15 +408,14 @@ pub fn path_checks(ctx: &Context<'_>) -> Vec<Check> {
     };
     let dirs = ctx.path_dirs();
     let bin = layout.bin.display();
-    let position = |want: &Path| dirs.iter().position(|dir| same_dir(dir, want));
-    let order = match (position(&layout.bin), position(Path::new("/usr/bin"))) {
-        (None, _) => Check::fail("path.order", format!("{bin} is not on PATH"), PATH_FIX),
-        (Some(local), Some(system)) if system < local => Check::fail(
+    let order = match path_order(&dirs, &layout.bin) {
+        Order::Missing => Check::fail("path.order", format!("{bin} is not on PATH"), PATH_FIX),
+        Order::After => Check::fail(
             "path.order",
             format!("/usr/bin comes before {bin} on PATH, so git runs {SYSTEM_GIT} and skips the shim"),
             PATH_FIX,
         ),
-        (Some(_), _) => Check::ok("path.order", format!("{bin} comes before /usr/bin on PATH")),
+        Order::Ok => Check::ok("path.order", format!("{bin} comes before /usr/bin on PATH")),
     };
     let first = dirs.iter().map(|dir| dir.join("git")).find(|git| is_executable_file(git));
     let install_fix = ctx.status.install.as_ref().ok().and_then(|install| {
@@ -419,6 +434,49 @@ pub fn path_checks(ctx: &Context<'_>) -> Vec<Check> {
         }
     };
     vec![order, git]
+}
+
+/// Where `bin` stands on a `PATH` against `/usr/bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// `bin` is on it, and `/usr/bin` is not ahead of it.
+    Ok,
+    /// `bin` is not on it.
+    Missing,
+    /// `/usr/bin` comes before `bin`.
+    After,
+}
+
+/// Where `bin` stands among `dirs` against `/usr/bin`.
+#[must_use]
+pub fn path_order(dirs: &[PathBuf], bin: &Path) -> Order {
+    let position = |want: &Path| dirs.iter().position(|dir| same_dir(dir, want));
+    match (position(bin), position(Path::new("/usr/bin"))) {
+        (None, _) => Order::Missing,
+        (Some(local), Some(system)) if system < local => Order::After,
+        (Some(_), _) => Order::Ok,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_checks(ctx: &Context<'_>) -> Vec<Check> {
+    systemd::checks(ctx)
+}
+
+#[cfg(target_os = "linux")]
+fn daemon_checks(ctx: &Context<'_>) -> Vec<Check> {
+    daemons::checks(ctx)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn systemd_checks(_ctx: &Context<'_>) -> Vec<Check> {
+    vec![Check::skip("systemd.path", "systemd user services are checked on Linux only")]
+}
+
+#[cfg(not(target_os = "linux"))]
+fn daemon_checks(_ctx: &Context<'_>) -> Vec<Check> {
+    let why = "fsmonitor daemons are found through Linux /proc, so they are checked on Linux only";
+    vec![Check::skip("daemons.fsmonitor", why), Check::skip("daemons.inotify", why)]
 }
 
 /// Whether two directories are the same, comparing lexically and then by their canonical paths.
