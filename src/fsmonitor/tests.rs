@@ -183,6 +183,21 @@ fn include_opts_in_and_exclude_wins() {
 }
 
 #[test]
+fn judge_names_the_rule_that_decided() {
+    let dir = TempDir::new();
+    let small = dir.repo("src/small", 10);
+    let find = |path: &Path| Repo::find(&Globals::default(), path, NO_ENV).unwrap();
+    let small = find(&small);
+    assert_eq!(judge(&Fsmonitor::default(), &small), Judgment::BelowThreshold { count: 10 });
+    assert_eq!(judge(&settings(FsmonitorMode::Never, 0), &small), Judgment::Never);
+    assert_eq!(judge(&settings(FsmonitorMode::Always, u64::MAX), &small), Judgment::Qualifies);
+    let excluded = Fsmonitor { exclude: vec![dir.at("src")], include: vec![dir.at("src")], ..Fsmonitor::default() };
+    assert_eq!(judge(&excluded, &small), Judgment::Excluded);
+    fs::create_dir_all(dir.at("fresh/.git")).unwrap();
+    assert_eq!(judge(&settings(FsmonitorMode::Always, 0), &find(&dir.at("fresh"))), Judgment::NoIndex);
+}
+
+#[test]
 fn entries_covering_the_main_tree_cover_its_worktrees() {
     let dir = TempDir::new();
     dir.repo("main", 1);

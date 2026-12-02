@@ -80,18 +80,49 @@ pub fn qualifies(
     if globals.bare || globals.sets_fsmonitor || env_sets_fsmonitor(&var) {
         return false;
     }
-    let Some(repo) = cwd.and_then(|cwd| Repo::find(&globals, cwd, &var)) else {
-        return false;
-    };
+    cwd.and_then(|cwd| Repo::find(&globals, cwd, &var))
+        .is_some_and(|repo| judge(settings, &repo) == Judgment::Qualifies)
+}
+
+/// How rules 1 to 5 judge a repository once it is found, leaving out the checks on the git version
+/// and the caller's arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judgment {
+    /// Mode `never`.
+    Never,
+    /// An `exclude` entry covers the repository.
+    Excluded,
+    /// The index is missing, unreadable or has a bad header.
+    NoIndex,
+    /// Mode `auto`, no `include` entry, and fewer than `min_tracked_files` index entries.
+    BelowThreshold {
+        /// The index entry count.
+        count: u32,
+    },
+    /// The repository gets the flags.
+    Qualifies,
+}
+
+/// Judges `repo` under `settings`: see the module docs.
+#[must_use]
+pub fn judge(settings: &Fsmonitor, repo: &Repo) -> Judgment {
+    if settings.mode == FsmonitorMode::Never {
+        return Judgment::Never;
+    }
     if repo.covered_by(&settings.exclude) {
-        return false;
+        return Judgment::Excluded;
     }
     let Some(count) = entry_count(&repo.index) else {
-        return false;
+        return Judgment::NoIndex;
     };
-    settings.mode == FsmonitorMode::Always
+    if settings.mode == FsmonitorMode::Always
         || repo.covered_by(&settings.include)
         || u64::from(count) >= settings.min_tracked_files
+    {
+        Judgment::Qualifies
+    } else {
+        Judgment::BelowThreshold { count }
+    }
 }
 
 /// The git options before the subcommand that bear on where the repository is.
@@ -240,7 +271,7 @@ fn follow_gitfile(path: PathBuf) -> Option<PathBuf> {
     (!target.is_empty()).then(|| normalize(&parent.join(target)))
 }
 
-fn read_small(path: &Path) -> Option<String> {
+pub(crate) fn read_small(path: &Path) -> Option<String> {
     let mut text = String::new();
     open_regular(path).ok()?.take(MAX_LINK_FILE_BYTES).read_to_string(&mut text).ok()?;
     Some(text)
