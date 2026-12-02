@@ -29,7 +29,7 @@ clone:
 - **Compiled dual-mode binary (`drawbar` / `git`):** invoked via a
   `~/.local/bin/git` symlink, it acts as a sub-millisecond shim; invoked as
   `drawbar`, it runs management commands (`install`, `uninstall`, `build-git`,
-  `gc-daemons`, `maintenance`, `status`, and the planned `doctor` and `bench`).
+  `gc-daemons`, `maintenance`, `status`, `doctor`, and the planned `bench`).
 - **Per-repo lease (`flock`):** serializes shared-state commands (`fetch`,
   `pull`, `gc`, `maintenance`, `repack`, `pack-refs`, `prune`,
   `remote prune`, `remote update`, `worktree prune`) on
@@ -210,7 +210,10 @@ When git cannot name a common dir, for example outside a repository, the
 command runs unleased and git reports its own error. When the lock file
 exists but this user cannot read it, `drawbar` exits `75` without running
 git. The lock file is close-on-exec, so git and anything git starts never hold
-it, and the kernel releases it whenever the shim exits.
+it, and the kernel releases it whenever the shim exits. When the shim takes the
+lease it sets the lock file's modification time to now, which is how
+`drawbar doctor` tells how long the lease has been held. A user who cannot
+write the file leaves the time as it was.
 
 While a leased git runs, the shim waits on it and forwards `SIGTERM`,
 `SIGINT`, `SIGHUP` and `SIGQUIT` to it. Once git exits, the shim exits with
@@ -409,6 +412,72 @@ and monitoring. Status takes the real git from a fresh resolve cache, the way
 the shim does, and otherwise runs each candidate git with `--version`. It never
 writes the resolve cache or any other file. It exits `0` once the report is
 printed and `2` for a bad argument.
+
+## Health checks
+
+`drawbar doctor` checks that the shim is installed and runs ahead of the
+system git, and that nothing in the git config or your repositories breaks it.
+It prints one line per check, and under each problem one line that fixes it:
+
+```console
+$ drawbar doctor
+drawbar doctor 0.1.0
+
+ok    install.binary: /home/acme/.local/opt/drawbar/drawbar is a drawbar binary
+ok    install.git: /home/acme/.local/bin/git runs drawbar
+ok    install.drawbar: /home/acme/.local/bin/drawbar runs drawbar
+ok    install.real-git: the shim runs /home/acme/.local/opt/git-2.56.1/bin/git (git 2.56.1)
+ok    install.config: /home/acme/.config/drawbar/config.toml is absent, so the defaults apply
+fail  path.order: /usr/bin comes before /home/acme/.local/bin on PATH, so git runs /usr/bin/git and skips the shim
+      fix: put ~/.local/bin first on PATH: add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and start a new shell
+fail  path.git: git on PATH is /usr/bin/git, not the drawbar shim
+      fix: put /home/acme/.local/bin ahead of /usr/bin on PATH
+ok    gitconfig.ref-format: init.defaultRefFormat is files
+ok    gitconfig.fsmonitor: the global and system git config do not turn core.fsmonitor on
+ok    repos.relative-worktrees: none of 3 configured repositories enables it
+ok    repos.lease-lock: the lease is free in 3 of 3 configured repositories
+
+unhealthy: 2 failed, 0 warned
+```
+
+| Check | Level | Problem it reports |
+|---|---|---|
+| `install.binary`, `install.git`, `install.drawbar` | fail, or warn | The installed copy or a `~/.local/bin` entry is missing, is not drawbar, or is a drawbar binary that install did not place, which is a warning. |
+| `install.real-git` | fail | No real git resolves, so every git call exits `78`. When the candidates fail because git cannot read its config, doctor shows git's error, which names the file. |
+| `install.config` | fail | The shim ignores the config file and uses the defaults. |
+| `path.order` | fail | `~/.local/bin` is missing from `PATH`, or comes after `/usr/bin`. |
+| `path.git` | fail | The first `git` on `PATH` is not the drawbar shim. |
+| `gitconfig.ref-format` | fail, or warn | `init.defaultRefFormat` is not `files`, or `GIT_DEFAULT_REF_FORMAT` names another format. An unset `init.defaultRefFormat` is a warning. |
+| `gitconfig.read` | fail | Git cannot read its global or system config, and names the file in its error. |
+| `gitconfig.fsmonitor` | warn | The global or system git config, or a file it includes, turns `core.fsmonitor` on for every repository. |
+| `repos.relative-worktrees` | warn | A configured repository sets `extensions.relativeWorktrees` to any value, and a git older than 2.48 is installed as the `git` in a `PATH` directory, as `/usr/bin/git`, or as the real git. |
+| `repos.lease-lock` | fail, or warn | This user cannot open a repository's `drawbar-lease.lock`, so every leased git there exits `75`. A process that has held the lease for at least the lease wait is a warning. |
+
+The configured repositories are the `maintenance.repo` registry that
+`drawbar maintenance` runs on, each `fsmonitor.include` entry that is itself a
+repository, and the repository in the current directory. Doctor finds each
+one's common git directory without running git, so it still reads a
+repository that an old git cannot open. Linked worktrees of one clone share a
+common git directory, so they count once.
+
+To tell whether a lease is held, doctor tries a shared lock without waiting
+and releases it at once. On Linux it finds the holder in `/proc/locks`, and
+times the hold from the modification time the shim sets when it takes the
+lease. When that time is older than the holder's process, read from
+`/proc/<pid>/stat`, the holder could not set it, and doctor reports the hold
+without timing it. On other platforms it reports a held lease without timing
+it. Doctor compares the hold with the lease wait the shim uses:
+`DRAWBAR_LEASE_WAIT`, else
+`AGENT_GIT_LEASE_WAIT`, else `lease.timeout_secs`.
+
+Doctor reads the git config the way git does outside a repository, with the
+real git, and leaves out per-process settings such as `GIT_CONFIG_PARAMETERS`.
+It changes nothing. `drawbar doctor --json` prints the report as one JSON
+object, with `healthy`, a count per level, and each check's `id`, `level`,
+`message` and `fix`. The level is `ok`, `skip`, `warn` or `fail`. A check is skipped when
+something it needs is missing, such as a real git to read the config with, and
+another check reports that. Doctor exits `0` when no check warned or failed,
+`1` when one did, and `2` for a bad argument.
 
 ## Shim exit status
 
