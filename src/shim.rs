@@ -1,31 +1,45 @@
-//! Git shim mode: resolve the real git and replace this process with it.
+//! Git shim mode: resolve the real git and run it, holding the per-repo lease around commands that
+//! rewrite state shared by worktrees.
 //!
 //! Every command runs with `-c gc.auto=0` ahead of the caller's arguments, so a `git gc --auto` that
-//! an agent's command starts finds no work to do while sibling worktrees are busy. Explicit `gc` and `maintenance` run without it,
-//! and [`GC_AUTO_GUARD_ENV`] set to `0` turns it off.
+//! an agent's command starts finds no work to do while sibling worktrees are busy. Explicit `gc` and
+//! `maintenance` run without it. [`GC_AUTO_GUARD_ENV`] turns it off with `0` and on with any other
+//! value; when it is unset, the config's `lease.suppress_auto_gc` decides.
 //!
-//! Before the exec, [`fsmonitor::inject`] may prepend `core.fsmonitor` flags for a large repository.
+//! Commands that need no lease `exec` the real git, so git keeps the shim's PID, stdio, signal
+//! dispositions and parent, and the caller sees git's own exit status, death by signal included.
 //!
-//! The shim `exec`s the real git, so git keeps the shim's PID, stdio, signal dispositions and
-//! parent. Signals sent to the shim reach git with no forwarding, and the caller sees git's own
-//! exit status, including death by signal, exactly as if it had run git directly.
+//! Before git runs, [`fsmonitor::inject`] may prepend `core.fsmonitor` flags for a large repository.
 //!
-//! Commands that must hold a lock while git runs need a spawn-and-wait path instead. That path
-//! builds the same [`command`] and waits on it rather than calling [`exec`].
+//! Leased commands ([`args::Lease::Leased`]) take the lease, then spawn git and wait on it. The shim
+//! forwards `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` to git, releases the lease once git exits,
+//! and then exits with git's status, or dies of the signal that killed git.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, ExitStatus};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
-use crate::args;
+use rustix::io::Errno;
+use rustix::process::{
+    Pid, Resource, Rlimit, Signal, WaitId, WaitIdOptions, getrlimit, kill_process, setrlimit, waitid,
+};
+use signal_hook::iterator::Signals;
+
+use crate::args::{self, Invocation};
+use crate::lease::{self, AcquireError};
 use crate::resolve::{self, DEPTH_ENV, REAL_GIT_ENV, ResolveError};
 use crate::{config, fsmonitor};
 
-/// Environment variable that turns the auto-GC guard off when set to `0`.
+/// Environment variable that turns the auto-GC guard off with `0` and on with any other value.
 pub const GC_AUTO_GUARD_ENV: &str = "DRAWBAR_GC_AUTO_GUARD";
+/// Signals the shim passes on to a git it waits on.
+pub const FORWARDED: [Signal; 4] = [Signal::TERM, Signal::INT, Signal::HUP, Signal::QUIT];
 
 /// Exit status when the real git cannot be resolved: a loop, the depth limit, or no git found.
 ///
@@ -36,7 +50,7 @@ pub const EXEC_FAILED: u8 = 126;
 /// Exit status when the resolved git disappeared before it could be executed, as a shell reports it.
 pub const EXEC_NOT_FOUND: u8 = 127;
 
-/// Runs shim mode with the arguments after argv\[0\]. Returns only when git could not be started.
+/// Runs shim mode with the arguments after argv\[0\]. Returns once git is done, or could not run.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let depth = resolve::depth_from_env();
     let real = match resolve::check_depth(depth).and_then(|()| resolve::resolve()) {
@@ -46,29 +60,57 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(RESOLVE_FAILED);
         }
     };
-    let settings = config::load().fsmonitor;
-    let args = fsmonitor::inject(&settings, real.version, args.into_iter().collect());
-    let guard = gc_auto_guard(env::var_os(GC_AUTO_GUARD_ENV).as_deref());
-    exec(&mut command(&real.path, git_args(args, guard), depth))
+    let settings = config::load();
+    let args: Vec<OsString> = args.into_iter().collect();
+    let invocation = args::parse(&args);
+    let guard = wants_guard(&invocation)
+        && gc_auto_guard(env::var_os(GC_AUTO_GUARD_ENV).as_deref(), || settings.lease.suppress_auto_gc);
+    let lock = match invocation.lease {
+        args::Lease::Leased => lease::lock_path(&real.path, &invocation.context, depth),
+        args::Lease::Unleased => None,
+    };
+    let args = fsmonitor::inject(&settings.fsmonitor, real.version, args);
+    let mut cmd = command(&real.path, git_args(args, guard, lock.is_some()), depth);
+    let Some(lock) = lock else { return exec(&mut cmd) };
+    let wait = lease::wait(|name| env::var_os(name), || settings.lease.timeout_secs, |line| eprintln!("{line}"));
+    match lease::acquire(&lock, wait) {
+        Ok(held) => supervise(&mut cmd, held),
+        Err(AcquireError::TimedOut) => {
+            eprintln!("{}", lease::timeout_diagnostic(&lock, wait));
+            ExitCode::from(lease::TIMED_OUT)
+        }
+        Err(AcquireError::Io(err)) => {
+            eprintln!("{}", lease::io_diagnostic(&lock, &err));
+            ExitCode::from(lease::TIMED_OUT)
+        }
+    }
 }
 
-/// Whether the auto-GC guard is on for this value of [`GC_AUTO_GUARD_ENV`]: anything but `0` is on.
-fn gc_auto_guard(value: Option<&OsStr>) -> bool {
-    value != Some(OsStr::new("0"))
+/// Whether the auto-GC guard applies to this command at all: every command but an explicit `gc` or
+/// `maintenance`.
+fn wants_guard(invocation: &Invocation<'_>) -> bool {
+    !invocation.name().is_some_and(|name| name == "gc" || name == "maintenance")
+}
+
+/// Whether the auto-GC guard is on: [`GC_AUTO_GUARD_ENV`] set to `0` turns it off and any other
+/// non-empty value turns it on. Unset or empty, `config` decides.
+fn gc_auto_guard(value: Option<&OsStr>, config: impl FnOnce() -> bool) -> bool {
+    match value.filter(|v| !v.is_empty()) {
+        Some(v) => v != "0",
+        None => config(),
+    }
 }
 
 /// The arguments the real git runs with: `-c gc.auto=0` ahead of the caller's own while `guard` is
-/// on, unless the subcommand is an explicit `gc` or `maintenance`. A later `-c gc.auto=<n>` from the
-/// caller still wins, because git keeps the last value.
-fn git_args(args: Vec<OsString>, guard: bool) -> Vec<OsString> {
-    let explicit = args::parse(&args).name().is_some_and(|name| name == "gc" || name == "maintenance");
-    if !guard || explicit {
-        return args;
-    }
-    let mut guarded = Vec::with_capacity(args.len() + 2);
-    guarded.extend([OsString::from("-c"), OsString::from("gc.auto=0")]);
-    guarded.extend(args);
-    guarded
+/// on, and, for a command that runs under the lease, `gc.autoDetach` and `maintenance.autoDetach`
+/// off so automatic housekeeping finishes before the lease is released. A later `-c` from the caller
+/// still wins, because git keeps the last value.
+fn git_args(args: Vec<OsString>, guard: bool, leased: bool) -> Vec<OsString> {
+    let leased_config = ["gc.autoDetach=false", "maintenance.autoDetach=false"];
+    let config = leased_config.iter().filter(|_| leased).chain(["gc.auto=0"].iter().filter(|_| guard));
+    let mut out: Vec<OsString> = config.flat_map(|c| [OsString::from("-c"), OsString::from(c)]).collect();
+    out.extend(args);
+    out
 }
 
 /// The real git invocation: the given arguments unchanged, with the child depth in the environment.
@@ -81,8 +123,73 @@ pub fn command(real_git: &Path, args: impl IntoIterator<Item = OsString>, depth:
 /// Replaces this process with `cmd`. Returns only when the exec fails.
 pub fn exec(cmd: &mut Command) -> ExitCode {
     let err = cmd.exec();
+    start_failed(cmd, &err)
+}
+
+fn start_failed(cmd: &Command, err: &io::Error) -> ExitCode {
     eprintln!("drawbar: cannot run {}: {err}", Path::new(cmd.get_program()).display());
     ExitCode::from(if err.kind() == io::ErrorKind::NotFound { EXEC_NOT_FOUND } else { EXEC_FAILED })
+}
+
+/// Runs `cmd` as a child while `lease` stays held, forwarding [`FORWARDED`] signals to it. Releases
+/// the lease once the child exits, then returns its exit code or dies of the signal that killed it.
+pub fn supervise(cmd: &mut Command, lease: File) -> ExitCode {
+    let mut signals = match Signals::new(FORWARDED.map(Signal::as_raw)) {
+        Ok(signals) => signals,
+        Err(err) => {
+            eprintln!("drawbar: cannot forward signals to git: {err}");
+            return ExitCode::from(EXEC_FAILED);
+        }
+    };
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return start_failed(cmd, &err),
+    };
+    let pid = Pid::from_child(&child);
+    let handle = signals.handle();
+    let exited = Arc::new(Mutex::new(false));
+    let forwarder = {
+        let exited = Arc::clone(&exited);
+        move || {
+            for signo in signals.forever() {
+                let exited = exited.lock().unwrap_or_else(PoisonError::into_inner);
+                if *exited {
+                    return;
+                }
+                if let Some(signal) = Signal::from_named_raw(signo) {
+                    let _ = kill_process(pid, signal);
+                }
+            }
+        }
+    };
+    thread::spawn(forwarder);
+    while let Err(Errno::INTR) = waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT) {}
+    *exited.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    handle.close();
+    let status = child.wait();
+    drop(lease);
+    match status {
+        Ok(status) => exit_like(status),
+        Err(err) => {
+            eprintln!("drawbar: cannot wait for git: {err}");
+            ExitCode::from(EXEC_FAILED)
+        }
+    }
+}
+
+/// Exits the way `status` says the child did: its exit code, or death by the same signal with no
+/// core dump. A signal this process cannot die of falls back to `128 + signo`.
+fn exit_like(status: ExitStatus) -> ExitCode {
+    if let Some(code) = status.code() {
+        return ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX));
+    }
+    let signo = status.signal().unwrap_or(0);
+    let maximum = getrlimit(Resource::Core).maximum;
+    let _ = setrlimit(Resource::Core, Rlimit { current: Some(0), maximum });
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    let _ = signal_hook::low_level::emulate_default_handler(signo);
+    ExitCode::from(u8::try_from(128 + signo).unwrap_or(u8::MAX))
 }
 
 /// One stderr line saying what failed and how to fix it.
@@ -135,8 +242,20 @@ mod tests {
     }
 
     fn guarded(args: &[&str], guard: bool) -> Vec<String> {
-        let args = args.iter().map(OsString::from).collect();
-        git_args(args, guard).into_iter().map(|a| a.into_string().unwrap()).collect()
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let guard = guard && wants_guard(&args::parse(&args));
+        git_args(args, guard, false).into_iter().map(|a| a.into_string().unwrap()).collect()
+    }
+
+    #[test]
+    fn leased_commands_keep_housekeeping_in_the_foreground() {
+        let args = |args: &[&str], guard| {
+            let args = args.iter().map(OsString::from).collect();
+            git_args(args, guard, true).into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>()
+        };
+        let detach = ["-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"];
+        assert_eq!(args(&["gc", "--auto"], false), [&detach[..], &["gc", "--auto"]].concat());
+        assert_eq!(args(&["fetch"], true), [&detach[..], &["-c", "gc.auto=0", "fetch"]].concat());
     }
 
     #[test]
@@ -151,11 +270,16 @@ mod tests {
     }
 
     #[test]
-    fn only_zero_turns_the_guard_off() {
-        assert!(!gc_auto_guard(Some(OsStr::new("0"))));
-        for value in [None, Some(""), Some("1"), Some("false"), Some(" 0")] {
-            assert!(gc_auto_guard(value.map(OsStr::new)), "{value:?}");
+    fn environment_beats_config_and_only_zero_turns_the_guard_off() {
+        assert!(!gc_auto_guard(Some(OsStr::new("0")), || true));
+        for value in ["1", "false", " 0"] {
+            assert!(gc_auto_guard(Some(OsStr::new(value)), || false), "{value:?}");
         }
+        for value in [None, Some("")] {
+            assert!(gc_auto_guard(value.map(OsStr::new), || true), "{value:?}");
+            assert!(!gc_auto_guard(value.map(OsStr::new), || false), "{value:?}");
+        }
+        assert!(!gc_auto_guard(Some(OsStr::new("0")), || unreachable!()));
     }
 
     #[test]

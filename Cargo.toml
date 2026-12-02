@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2.191"
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [lints.rust]
