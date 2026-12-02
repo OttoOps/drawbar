@@ -1,5 +1,9 @@
 //! Git shim mode: resolve the real git and replace this process with it.
 //!
+//! Every command runs with `-c gc.auto=0` ahead of the caller's arguments, so a `git gc --auto` that
+//! an agent's command starts finds no work to do while sibling worktrees are busy. Explicit `gc` and `maintenance` run without it,
+//! and [`GC_AUTO_GUARD_ENV`] set to `0` turns it off.
+//!
 //! The shim `exec`s the real git, so git keeps the shim's PID, stdio, signal dispositions and
 //! parent. Signals sent to the shim reach git with no forwarding, and the caller sees git's own
 //! exit status, including death by signal, exactly as if it had run git directly.
@@ -7,13 +11,18 @@
 //! Commands that must hold a lock while git runs need a spawn-and-wait path instead. That path
 //! builds the same [`command`] and waits on it rather than calling [`exec`].
 
-use std::ffi::OsString;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+use crate::args;
 use crate::resolve::{self, DEPTH_ENV, REAL_GIT_ENV, ResolveError};
+
+/// Environment variable that turns the auto-GC guard off when set to `0`.
+pub const GC_AUTO_GUARD_ENV: &str = "DRAWBAR_GC_AUTO_GUARD";
 
 /// Exit status when the real git cannot be resolved: a loop, the depth limit, or no git found.
 ///
@@ -34,7 +43,27 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(RESOLVE_FAILED);
         }
     };
-    exec(&mut command(&real.path, args, depth))
+    let guard = gc_auto_guard(env::var_os(GC_AUTO_GUARD_ENV).as_deref());
+    exec(&mut command(&real.path, git_args(args.into_iter().collect(), guard), depth))
+}
+
+/// Whether the auto-GC guard is on for this value of [`GC_AUTO_GUARD_ENV`]: anything but `0` is on.
+fn gc_auto_guard(value: Option<&OsStr>) -> bool {
+    value != Some(OsStr::new("0"))
+}
+
+/// The arguments the real git runs with: `-c gc.auto=0` ahead of the caller's own while `guard` is
+/// on, unless the subcommand is an explicit `gc` or `maintenance`. A later `-c gc.auto=<n>` from the
+/// caller still wins, because git keeps the last value.
+fn git_args(args: Vec<OsString>, guard: bool) -> Vec<OsString> {
+    let explicit = args::parse(&args).name().is_some_and(|name| name == "gc" || name == "maintenance");
+    if !guard || explicit {
+        return args;
+    }
+    let mut guarded = Vec::with_capacity(args.len() + 2);
+    guarded.extend([OsString::from("-c"), OsString::from("gc.auto=0")]);
+    guarded.extend(args);
+    guarded
 }
 
 /// The real git invocation: the caller's arguments unchanged, with the child depth in the environment.
@@ -98,6 +127,30 @@ mod tests {
         assert!(diagnostic(&errors[0]).contains("DRAWBAR_DEPTH=16"));
         assert!(diagnostic(&errors[1]).contains("AGENT_GIT_REAL=/opt/acme/git\\nx is a copy of the drawbar shim"));
         assert!(diagnostic(&errors[2]).contains("relative/git: not an absolute path; /usr/bin/git: does not exist"));
+    }
+
+    fn guarded(args: &[&str], guard: bool) -> Vec<String> {
+        let args = args.iter().map(OsString::from).collect();
+        git_args(args, guard).into_iter().map(|a| a.into_string().unwrap()).collect()
+    }
+
+    #[test]
+    fn guard_puts_gc_auto_off_ahead_of_every_command_but_gc_and_maintenance() {
+        assert_eq!(guarded(&["status"], true), ["-c", "gc.auto=0", "status"]);
+        assert_eq!(guarded(&["-C", "gc", "fetch"], true), ["-c", "gc.auto=0", "-C", "gc", "fetch"]);
+        assert_eq!(guarded(&["--version"], true), ["-c", "gc.auto=0", "--version"]);
+        assert_eq!(guarded(&[], true), ["-c", "gc.auto=0"]);
+        assert_eq!(guarded(&["gc", "--auto"], true), ["gc", "--auto"]);
+        assert_eq!(guarded(&["-C", "widgets", "maintenance", "run"], true), ["-C", "widgets", "maintenance", "run"]);
+        assert_eq!(guarded(&["status"], false), ["status"]);
+    }
+
+    #[test]
+    fn only_zero_turns_the_guard_off() {
+        assert!(!gc_auto_guard(Some(OsStr::new("0"))));
+        for value in [None, Some(""), Some("1"), Some("false"), Some(" 0")] {
+            assert!(gc_auto_guard(value.map(OsStr::new)), "{value:?}");
+        }
     }
 
     #[test]
