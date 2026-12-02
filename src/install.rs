@@ -1,0 +1,673 @@
+//! `drawbar install` and `drawbar uninstall`: put the running binary on `PATH` as both `drawbar`
+//! and `git`, and take it off again.
+//!
+//! Install copies the running executable to `~/.local/opt/drawbar/drawbar` through a temporary file
+//! and a rename, then points the `~/.local/bin/drawbar` and `~/.local/bin/git` symlinks at the copy.
+//! Every check runs before anything changes, so a refusal leaves the home directory as it was. An
+//! entry in `~/.local/bin` that drawbar did not make is replaced only with `--force`, or with
+//! `--adopt-legacy` when it is the agent-git prototype's symlink. The replaced entry is hard-linked
+//! into `~/.local/opt/drawbar/displaced/` first, and uninstall moves it back.
+//!
+//! When git's global config file leaves `init.defaultRefFormat` unset, install appends
+//! [`REF_FORMAT_BLOCK`] to it under git's own `.lock` protocol and writes [`MARKER`] in the
+//! install directory. Uninstall strips those exact bytes again, so the file returns byte for byte.
+
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+use crate::resolve::Resolver;
+
+/// Exit status when install or uninstall was refused or failed.
+pub const FAILED: u8 = 1;
+/// Exit status for a bad argument.
+pub const USAGE_ERROR: u8 = 2;
+/// The names install links in `~/.local/bin`, in the order uninstall removes them.
+pub const LINKS: [&str; 2] = ["git", "drawbar"];
+/// The agent-git prototype's wrapper, relative to the home directory.
+pub const LEGACY_GIT: &str = ".local/opt/agent-git/git";
+/// The bytes install appends to git's global config file.
+pub const REF_FORMAT_BLOCK: &[u8] = b"[init]\n\tdefaultRefFormat = files\n";
+/// The file in the install directory recording that drawbar appended [`REF_FORMAT_BLOCK`].
+pub const MARKER: &str = "gitconfig.marker";
+const MARKER_HEADER: &[u8] = b"drawbar-gitconfig 1";
+
+/// `drawbar install`'s help text.
+pub const INSTALL_USAGE: &str = "\
+Usage: drawbar install [--force] [--adopt-legacy]
+
+Copies this drawbar binary to ~/.local/opt/drawbar/drawbar, links
+~/.local/bin/drawbar and ~/.local/bin/git to it, and sets
+init.defaultRefFormat=files in git's global config when nothing sets it.
+
+Options:
+  --force         Replace a ~/.local/bin/git or ~/.local/bin/drawbar that
+                  drawbar did not make; uninstall puts it back
+  --adopt-legacy  Replace a ~/.local/bin/git symlink to the agent-git wrapper
+                  at ~/.local/opt/agent-git/git; uninstall puts it back
+  -h, --help      Print this help message
+
+Exit status: 0 when drawbar is installed; 1 when install was refused or
+failed; 2 for a bad argument.";
+
+/// `drawbar uninstall`'s help text.
+pub const UNINSTALL_USAGE: &str = "\
+Usage: drawbar uninstall
+
+Removes the links and the binary copy that drawbar install made, puts back
+anything install replaced, and removes the init.defaultRefFormat setting
+install added.
+
+Options:
+  -h, --help  Print this help message
+
+Exit status: 0 when everything drawbar installed is gone or was left on
+purpose; 1 when a step failed; 2 for a bad argument.";
+
+/// Parsed `install` arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    /// `--force`.
+    pub force: bool,
+    /// `--adopt-legacy`.
+    pub adopt_legacy: bool,
+    /// `--help`.
+    pub help: bool,
+}
+
+impl Options {
+    /// Parses the arguments after `install`.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the bad argument.
+    pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut out = Self::default();
+        for arg in args {
+            match arg.to_str() {
+                Some("--force") => out.force = true,
+                Some("--adopt-legacy") => out.adopt_legacy = true,
+                Some("-h" | "--help") => out.help = true,
+                _ => return Err(format!("unknown argument '{}'", arg.to_string_lossy())),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Parses the arguments after `uninstall`: `true` for `--help`.
+///
+/// # Errors
+///
+/// A message naming the bad argument.
+pub fn parse_uninstall(args: impl IntoIterator<Item = OsString>) -> Result<bool, String> {
+    let mut help = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("-h" | "--help") => help = true,
+            _ => return Err(format!("unknown argument '{}'", arg.to_string_lossy())),
+        }
+    }
+    Ok(help)
+}
+
+/// Every path install and uninstall touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// `~/.local/bin`.
+    pub bin: PathBuf,
+    /// `~/.local/opt/drawbar`.
+    pub opt: PathBuf,
+    /// `~/.local/opt/drawbar/drawbar`, the installed copy.
+    pub binary: PathBuf,
+    /// `~/.local/opt/drawbar/displaced`, where replaced `~/.local/bin` entries wait.
+    pub displaced: PathBuf,
+    /// `~/.local/opt/drawbar/gitconfig.marker`.
+    pub marker: PathBuf,
+    /// `~/.local/opt/agent-git/git`.
+    pub legacy_git: PathBuf,
+    /// The file `git config --global` writes to.
+    pub global_config: PathBuf,
+}
+
+impl Layout {
+    /// Builds the layout from an environment lookup that treats empty values as unset.
+    ///
+    /// # Errors
+    ///
+    /// When `HOME` is not an absolute path.
+    pub fn from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+        let home = env("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("HOME is not an absolute path")?;
+        let opt = home.join(".local/opt/drawbar");
+        Ok(Self {
+            bin: home.join(".local/bin"),
+            binary: opt.join("drawbar"),
+            displaced: opt.join("displaced"),
+            marker: opt.join(MARKER),
+            legacy_git: home.join(LEGACY_GIT),
+            global_config: global_config(&env, &home)?,
+            opt,
+        })
+    }
+}
+
+/// The file `git config --global` writes to: `GIT_CONFIG_GLOBAL`, else `~/.gitconfig` unless only
+/// `$XDG_CONFIG_HOME/git/config` exists.
+///
+/// # Errors
+///
+/// When `GIT_CONFIG_GLOBAL` is relative and the working directory is unknown.
+pub fn global_config(env: impl Fn(&str) -> Option<OsString>, home: &Path) -> Result<PathBuf, String> {
+    if let Some(path) = env("GIT_CONFIG_GLOBAL") {
+        return std::path::absolute(&path).map_err(|err| format!("cannot resolve GIT_CONFIG_GLOBAL: {err}"));
+    }
+    let user = home.join(".gitconfig");
+    let xdg_home = env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    let xdg = xdg_home.unwrap_or_else(|| home.join(".config")).join("git/config");
+    Ok(if user.exists() || !xdg.exists() { user } else { xdg })
+}
+
+/// What sits at a `~/.local/bin` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Nothing.
+    Missing,
+    /// A symlink to the installed copy.
+    Ours,
+    /// A symlink to the agent-git wrapper.
+    Legacy,
+    /// A directory, which drawbar never replaces.
+    Directory,
+    /// Anything else.
+    Foreign,
+}
+
+/// Classifies the `~/.local/bin` entry `name`.
+///
+/// # Errors
+///
+/// The error from reading the entry.
+pub fn classify(layout: &Layout, name: &str) -> io::Result<Slot> {
+    let link = layout.bin.join(name);
+    let meta = match link.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Slot::Missing),
+        Err(err) => return Err(err),
+    };
+    if meta.is_dir() {
+        return Ok(Slot::Directory);
+    }
+    if !meta.file_type().is_symlink() {
+        return Ok(Slot::Foreign);
+    }
+    let same_file = |a: &Path, b: &Path| fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b));
+    if fs::read_link(&link)? == layout.binary || same_file(&link, &layout.binary) {
+        Ok(Slot::Ours)
+    } else if name == "git" && same_file(&link, &layout.legacy_git) {
+        Ok(Slot::Legacy)
+    } else {
+        Ok(Slot::Foreign)
+    }
+}
+
+/// What install appended to the global config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+    /// The config file.
+    pub config: PathBuf,
+    /// Whether install created the file.
+    pub created: bool,
+    /// Whether install added a newline to end the file's last line before the block.
+    pub newline: bool,
+}
+
+impl Marker {
+    /// The bytes install appended.
+    #[must_use]
+    pub fn appended(&self) -> Vec<u8> {
+        let mut out = if self.newline { b"\n".to_vec() } else { Vec::new() };
+        out.extend_from_slice(REF_FORMAT_BLOCK);
+        out
+    }
+
+    /// The marker file's contents.
+    #[must_use]
+    pub fn render(&self) -> Vec<u8> {
+        let created = if self.created { "created" } else { "existed" };
+        let newline = if self.newline { "newline" } else { "no-newline" };
+        let mut out = MARKER_HEADER.to_vec();
+        out.extend_from_slice(format!("\n{created} {newline}\n").as_bytes());
+        out.extend_from_slice(self.config.as_os_str().as_bytes());
+        out
+    }
+
+    /// Parses a marker file's contents.
+    #[must_use]
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        let mut parts = raw.splitn(3, |&b| b == b'\n');
+        if parts.next()? != MARKER_HEADER {
+            return None;
+        }
+        let (created, newline) = match parts.next()? {
+            b"created newline" => (true, true),
+            b"created no-newline" => (true, false),
+            b"existed newline" => (false, true),
+            b"existed no-newline" => (false, false),
+            _ => return None,
+        };
+        let config = PathBuf::from(OsString::from_vec(parts.next()?.to_vec()));
+        config.is_absolute().then_some(Self { config, created, newline })
+    }
+}
+
+/// The config file's contents with install's block removed, when they still end with it.
+#[must_use]
+pub fn strip_block<'a>(contents: &'a [u8], marker: &Marker) -> Option<&'a [u8]> {
+    contents.strip_suffix(marker.appended().as_slice())
+}
+
+/// Runs `drawbar install` with the arguments after the subcommand.
+pub fn run_install(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let options = match Options::parse(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("drawbar: {message} (run `drawbar install --help`)");
+            return ExitCode::from(USAGE_ERROR);
+        }
+    };
+    if options.help {
+        println!("{INSTALL_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let result = Layout::from_lookup(env).and_then(|layout| install(&layout, &options));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("drawbar: {message}");
+            ExitCode::from(FAILED)
+        }
+    }
+}
+
+/// Runs `drawbar uninstall` with the arguments after the subcommand.
+pub fn run_uninstall(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    match parse_uninstall(args) {
+        Ok(true) => {
+            println!("{UNINSTALL_USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(false) => {}
+        Err(message) => {
+            eprintln!("drawbar: {message} (run `drawbar uninstall --help`)");
+            return ExitCode::from(USAGE_ERROR);
+        }
+    }
+    let layout = match Layout::from_lookup(env) {
+        Ok(layout) => layout,
+        Err(message) => {
+            eprintln!("drawbar: {message}");
+            return ExitCode::from(FAILED);
+        }
+    };
+    let failures: Vec<String> = uninstall(&layout).into_iter().filter_map(Result::err).collect();
+    for message in &failures {
+        eprintln!("drawbar: {message}");
+    }
+    if failures.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FAILED) }
+}
+
+fn env(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
+enum ConfigStep {
+    Append,
+    Leave(String),
+}
+
+/// Installs the running executable into `layout`, refusing before any change when a check fails.
+///
+/// # Errors
+///
+/// A message naming the refusal or the step that failed.
+pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|err| format!("cannot find the running drawbar: {err}"))?;
+    let mut slots = Vec::new();
+    for name in LINKS {
+        let slot =
+            classify(layout, name).map_err(|err| format!("cannot read {}: {err}", layout.bin.join(name).display()))?;
+        check_slot(layout, name, slot, options)?;
+        slots.push((name, slot));
+    }
+    let config = plan_config(layout)?;
+
+    for dir in [&layout.opt, &layout.bin] {
+        fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    }
+    copy_binary(&exe, layout).map_err(|err| format!("cannot copy drawbar to {}: {err}", layout.binary.display()))?;
+    println!("drawbar: installed {}", layout.binary.display());
+
+    for (name, slot) in slots {
+        let link = layout.bin.join(name);
+        match slot {
+            Slot::Ours => println!("drawbar: {} already links to {}", link.display(), layout.binary.display()),
+            Slot::Missing => {
+                place_link(layout, name).map_err(|err| format!("cannot link {}: {err}", link.display()))?;
+                println!("drawbar: linked {}", link.display());
+            }
+            Slot::Legacy | Slot::Foreign | Slot::Directory => {
+                let aside = layout.displaced.join(name);
+                fs::create_dir_all(&layout.displaced)
+                    .and_then(|()| fs::hard_link(&link, &aside))
+                    .map_err(|err| format!("cannot move {} aside to {}: {err}", link.display(), aside.display()))?;
+                place_link(layout, name).map_err(|err| format!("cannot link {}: {err}", link.display()))?;
+                println!("drawbar: linked {} and moved the old one to {}", link.display(), aside.display());
+            }
+        }
+    }
+
+    match config {
+        ConfigStep::Leave(why) => println!("drawbar: {why}"),
+        ConfigStep::Append => println!("drawbar: {}", append_block(layout)?),
+    }
+    Ok(())
+}
+
+fn check_slot(layout: &Layout, name: &str, slot: Slot, options: &Options) -> Result<(), String> {
+    let link = layout.bin.join(name);
+    let allowed = match slot {
+        Slot::Missing | Slot::Ours => return Ok(()),
+        Slot::Directory => return Err(format!("{} is a directory; drawbar will not replace it", link.display())),
+        Slot::Legacy => options.force || options.adopt_legacy,
+        Slot::Foreign => options.force,
+    };
+    if !allowed {
+        let flag = if slot == Slot::Legacy { "--adopt-legacy" } else { "--force" };
+        return Err(format!(
+            "{} is not drawbar's; pass {flag} to replace it (uninstall puts it back), nothing was changed",
+            link.display()
+        ));
+    }
+    let aside = layout.displaced.join(name);
+    if aside.symlink_metadata().is_ok() {
+        return Err(format!("{} already holds a replaced {name}; move it away first", aside.display()));
+    }
+    Ok(())
+}
+
+fn plan_config(layout: &Layout) -> Result<ConfigStep, String> {
+    let config = &layout.global_config;
+    if layout.marker.symlink_metadata().is_ok() {
+        return Ok(ConfigStep::Leave(format!("init.defaultRefFormat is already drawbar's in {}", config.display())));
+    }
+    let git = real_git()?;
+    Ok(match ref_format(&git, config)? {
+        None => ConfigStep::Append,
+        Some(value) if value == "files" => {
+            ConfigStep::Leave(format!("{} already sets init.defaultRefFormat=files", config.display()))
+        }
+        Some(value) => ConfigStep::Leave(format!(
+            "left init.defaultRefFormat={value} in {}; linked worktrees need files to avoid reftable lock errors",
+            config.display()
+        )),
+    })
+}
+
+fn real_git() -> Result<PathBuf, String> {
+    Resolver::from_env().resolve().map(|git| git.path).map_err(|err| format!("cannot read git config: {err}"))
+}
+
+fn ref_format(git: &Path, config: &Path) -> Result<Option<String>, String> {
+    let output = git_config(git, config).args(["--includes", "--get", "init.defaultRefFormat"]).output();
+    let output = output.map_err(|err| format!("cannot run {}: {err}", git.display()))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "cannot read {}: {}",
+            config.display(),
+            String::from_utf8_lossy(&output.stderr).trim_end().trim_start_matches("fatal: ")
+        )),
+    }
+}
+
+fn git_config(git: &Path, config: &Path) -> Command {
+    let mut cmd = Command::new(git);
+    cmd.env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .arg("config")
+        .arg("--file")
+        .arg(config)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn copy_binary(exe: &Path, layout: &Layout) -> io::Result<()> {
+    let tmp = layout.opt.join(format!(".drawbar.tmp-{}", std::process::id()));
+    let result = (|| {
+        fs::copy(exe, &tmp)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        fs::File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, &layout.binary)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn place_link(layout: &Layout, name: &str) -> io::Result<()> {
+    let tmp = layout.bin.join(format!(".{name}.drawbar-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    symlink(&layout.binary, &tmp)?;
+    fs::rename(&tmp, layout.bin.join(name)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+fn append_block(layout: &Layout) -> Result<String, String> {
+    let config = &layout.global_config;
+    let fail = |err: io::Error| format!("cannot add init.defaultRefFormat to {}: {err}", config.display());
+    let lock = ConfigLock::acquire(config).map_err(fail)?;
+    if let ConfigStep::Leave(why) = plan_config(layout)? {
+        return Ok(why);
+    }
+    let existing = lock.read().map_err(fail)?;
+    let created = existing.is_none();
+    let mut contents = existing.unwrap_or_default();
+    let marker =
+        Marker { config: config.clone(), created, newline: !contents.is_empty() && !contents.ends_with(b"\n") };
+    write_atomic(&layout.marker, &marker.render())
+        .map_err(|err| format!("cannot write {}: {err}", layout.marker.display()))?;
+    contents.extend_from_slice(&marker.appended());
+    lock.commit(&contents).map_err(|err| {
+        let _ = fs::remove_file(&layout.marker);
+        fail(err)
+    })?;
+    Ok(format!("set init.defaultRefFormat=files in {}", config.display()))
+}
+
+/// Git's lock on a config file: `<file>.lock`, created exclusively and renamed over the file to
+/// commit, with a symlinked file locked and written at its target. Dropping it uncommitted removes
+/// the lock.
+struct ConfigLock {
+    target: PathBuf,
+    lock: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl ConfigLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        let target = match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)?,
+            _ => path.to_owned(),
+        };
+        let mut lock = target.clone().into_os_string();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        let file = OpenOptions::new().write(true).create_new(true).open(&lock).map_err(|err| {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(err.kind(), format!("{} exists; another git is writing the file", lock.display()))
+            } else {
+                err
+            }
+        })?;
+        Ok(Self { target, lock, file: Some(file) })
+    }
+
+    fn read(&self) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(&self.target) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn commit(mut self, contents: &[u8]) -> io::Result<()> {
+        let file = self.file.as_mut().expect("an uncommitted lock holds its file");
+        if let Ok(meta) = fs::metadata(&self.target) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&self.lock, &self.target)?;
+        self.file = None;
+        Ok(())
+    }
+
+    fn remove(self) -> io::Result<()> {
+        fs::remove_file(&self.target)
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            let _ = fs::remove_file(&self.lock);
+        }
+    }
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut tmp = path.to_owned().into_os_string();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let result = fs::write(&tmp, contents).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Removes what [`install`] put in `layout`, putting back what it replaced. Every step runs even
+/// when an earlier one fails, and each step's error is in the result.
+pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
+    let mut results: Vec<Result<(), String>> = LINKS.iter().map(|name| remove_link(layout, name)).collect();
+    results.push(remove_ref_format(layout));
+    results.push(remove_install_dir(layout));
+    results
+}
+
+fn remove_link(layout: &Layout, name: &str) -> Result<(), String> {
+    let link = layout.bin.join(name);
+    match classify(layout, name).map_err(|err| format!("cannot read {}: {err}", link.display()))? {
+        Slot::Ours => {
+            fs::remove_file(&link).map_err(|err| format!("cannot remove {}: {err}", link.display()))?;
+            println!("drawbar: removed {}", link.display());
+        }
+        Slot::Missing => {}
+        Slot::Legacy | Slot::Foreign | Slot::Directory => {
+            println!("drawbar: left {} alone: it does not link to {}", link.display(), layout.binary.display());
+            return Ok(());
+        }
+    }
+    let aside = layout.displaced.join(name);
+    if aside.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    fs::rename(&aside, &link).map_err(|err| format!("cannot restore {}: {err}", link.display()))?;
+    if link.metadata().is_err() {
+        fs::remove_file(&link).map_err(|err| format!("cannot remove {}: {err}", link.display()))?;
+        println!("drawbar: dropped the replaced {} because its target is gone", link.display());
+        return Ok(());
+    }
+    println!("drawbar: put back the {} that install replaced", link.display());
+    Ok(())
+}
+
+fn remove_ref_format(layout: &Layout) -> Result<(), String> {
+    let raw = match fs::read(&layout.marker) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("cannot read {}: {err}", layout.marker.display())),
+    };
+    let marker = Marker::parse(&raw).ok_or_else(|| format!("{} is not a drawbar marker", layout.marker.display()))?;
+    let config = &marker.config;
+    let fail = |err: io::Error| format!("cannot remove init.defaultRefFormat from {}: {err}", config.display());
+    let lock = ConfigLock::acquire(config).map_err(fail)?;
+    if let Some(contents) = lock.read().map_err(fail)? {
+        match strip_block(&contents, &marker) {
+            Some(rest) if rest.is_empty() && marker.created && !config.is_symlink() => {
+                lock.remove().map_err(fail)?;
+                println!("drawbar: removed {}, which install created", config.display());
+            }
+            Some(rest) => {
+                lock.commit(rest).map_err(fail)?;
+                println!("drawbar: removed init.defaultRefFormat from {}", config.display());
+            }
+            None => {
+                drop(lock);
+                unset_edited(config)?;
+            }
+        }
+    }
+    fs::remove_file(&layout.marker).map_err(|err| format!("cannot remove {}: {err}", layout.marker.display()))
+}
+
+fn unset_edited(config: &Path) -> Result<(), String> {
+    let git = real_git()?;
+    let status = git_config(&git, config).args(["--unset", "init.defaultRefFormat", "^files$"]).status();
+    match status.map(|status| status.code()) {
+        Ok(Some(0)) => println!("drawbar: unset init.defaultRefFormat in {} with git config", config.display()),
+        Ok(Some(5)) => {
+            let files = git_config(&git, config).args(["--get-all", "init.defaultRefFormat", "^files$"]).output();
+            if files.map_or(true, |files| files.status.code() != Some(1)) {
+                return Err(format!(
+                    "init.defaultRefFormat=files is still set in {}, likely more than once; remove the extra \
+                     entries and run uninstall again",
+                    config.display()
+                ));
+            }
+            println!("drawbar: left init.defaultRefFormat in {}: it is no longer files", config.display());
+        }
+        Ok(code) => return Err(format!("git config --unset init.defaultRefFormat failed (exit {code:?})")),
+        Err(err) => return Err(format!("cannot run {}: {err}", git.display())),
+    }
+    Ok(())
+}
+
+fn remove_install_dir(layout: &Layout) -> Result<(), String> {
+    match fs::remove_file(&layout.binary) {
+        Ok(()) => println!("drawbar: removed {}", layout.binary.display()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("cannot remove {}: {err}", layout.binary.display())),
+    }
+    for dir in [&layout.displaced, &layout.opt] {
+        match fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                println!("drawbar: kept {}: it still holds files drawbar did not remove", dir.display());
+            }
+            Err(err) => return Err(format!("cannot remove {}: {err}", dir.display())),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

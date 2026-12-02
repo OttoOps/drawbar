@@ -14,6 +14,8 @@ fn main() -> ExitCode {
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
         Some("build-git") => drawbar::build_git::run(args),
         Some("gc-daemons") => gc_daemons(args),
+        Some("install") => drawbar::install::run_install(args),
+        Some("uninstall") => drawbar::install::run_uninstall(args),
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
             ExitCode::SUCCESS
@@ -25,6 +27,8 @@ fn main() -> ExitCode {
                  Commands:\n  \
                    build-git  Build Git from the official source tarball into ~/.local/opt\n  \
                    gc-daemons Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
+                   install    Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar\n  \
+                   uninstall  Remove what install added and put back what it replaced\n  \
                    version    Print version information\n  \
                    help       Print this help message",
                 drawbar::version()

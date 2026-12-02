@@ -9,6 +9,7 @@ pub mod config;
 pub mod fsmonitor;
 #[cfg(target_os = "linux")]
 pub mod gc_daemons;
+pub mod install;
 pub mod lease;
 pub mod resolve;
 pub mod shim;
