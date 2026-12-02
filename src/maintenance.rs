@@ -124,7 +124,16 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 /// When the real git cannot be resolved or run, or fails for a reason other than an empty registry.
 pub fn registered() -> Result<Vec<PathBuf>, String> {
     let git = Resolver::from_env().resolve().map_err(|err| format!("cannot read {REGISTRY_KEY}: {err}"))?.path;
-    let mut cmd = Command::new(&git);
+    registered_with(&git)
+}
+
+/// The repositories in git's `maintenance.repo` registry, read by `git` outside any repository.
+///
+/// # Errors
+///
+/// When `git` cannot be run, or fails for a reason other than an empty registry.
+pub fn registered_with(git: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut cmd = Command::new(git);
     for var in LOCATION_VARS {
         cmd.env_remove(var);
     }

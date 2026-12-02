@@ -13,6 +13,7 @@ fn main() -> ExitCode {
     let command = args.next();
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
         Some("build-git") => drawbar::build_git::run(args),
+        Some("doctor") => drawbar::doctor::run(args),
         Some("gc-daemons") => gc_daemons(args),
         Some("install") => drawbar::install::run_install(args),
         Some("uninstall") => drawbar::install::run_uninstall(args),
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
                  Usage: drawbar <command>\n\n\
                  Commands:\n  \
                    build-git   Build Git from the official source tarball into ~/.local/opt\n  \
+                   doctor      Check the install, PATH, git config and repositories, with a fix for each problem\n  \
                    gc-daemons  Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
                    install     Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar\n  \
                    maintenance Run git maintenance in each registered repository under its lease\n  \

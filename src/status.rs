@@ -17,7 +17,7 @@ use crate::fsmonitor::{self, Decision, Globals, Judgment, MIN_GIT, Repo};
 use crate::install::{self, Layout, Slot};
 use crate::lease::{LEGACY_WAIT_ENV, WAIT_ENV};
 use crate::output;
-use crate::resolve::{self, CacheState, LEGACY_REAL_GIT_ENV, REAL_GIT_ENV, RealGit, Resolver};
+use crate::resolve::{self, CacheState, LEGACY_REAL_GIT_ENV, REAL_GIT_ENV, RealGit, ResolveError, Resolver};
 use crate::shim::GC_AUTO_GUARD_ENV;
 
 /// Exit status for a bad argument.
@@ -71,7 +71,7 @@ pub struct Status {
     /// The install layout, or why it could not be worked out.
     pub install: Result<Install, String>,
     /// The resolved real git, or why none resolves.
-    pub real_git: Result<RealGit, String>,
+    pub real_git: Result<RealGit, ResolveError>,
     /// The resolve cache file, when caching is possible.
     pub cache_file: Option<PathBuf>,
     /// What the resolve cache holds.
@@ -156,8 +156,7 @@ impl Status {
         let real_git = match &cache {
             CacheState::Fresh(hit) => resolve::check_depth(resolver.depth).map(|()| hit.clone()),
             _ => Resolver { cache_file: None, ..resolver.clone() }.resolve(),
-        }
-        .map_err(|err| crate::shim::diagnostic(&err));
+        };
         let config = ConfigReport::gather(&Location::from_lookup(&var));
         let repo = RepoReport::gather(&config.settings, real_git.as_ref().ok(), cwd, &var);
         Self {
@@ -183,7 +182,7 @@ impl Status {
             },
             "real_git": match &self.real_git {
                 Ok(git) => json!({ "path": output::path(&git.path), "version": git.version.to_string() }),
-                Err(err) => json!({ "error": err }),
+                Err(err) => json!({ "error": crate::shim::diagnostic(err) }),
             },
             "cache": self.cache_json(),
             "config": self.config.to_json(),
@@ -215,7 +214,7 @@ impl Status {
         out.push_str("\nreal git\n");
         match &self.real_git {
             Ok(git) => line(&mut out, &format!("{}: git {}", git.path.display(), git.version)),
-            Err(err) => line(&mut out, err),
+            Err(err) => line(&mut out, &crate::shim::diagnostic(err)),
         }
         out.push_str("\nresolve cache\n");
         let cache = match &self.cache {

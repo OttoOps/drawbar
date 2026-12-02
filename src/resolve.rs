@@ -505,11 +505,17 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn probe(path: &Path) -> Result<GitVersion, Rejection> {
+/// Runs `path --version` with the probe's timeout and output limit and parses the version.
+///
+/// # Errors
+///
+/// [`Rejection::ProbeFailed`] when it does not answer like git.
+pub fn probe(path: &Path) -> Result<GitVersion, Rejection> {
     let failed = |why: String| Rejection::ProbeFailed(why);
     let mut child = spawn_probe(path).map_err(|e| failed(e.to_string()))?;
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut stdout = child.stdout.take().ok_or_else(|| failed("no stdout pipe".to_owned()))?;
+    let stderr = child.stderr.take().map(drain);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -529,13 +535,42 @@ fn probe(path: &Path) -> Result<GitVersion, Rejection> {
         let _ = child.wait();
     })?;
     if !status.success() {
-        return Err(failed(format!("exited with {status}")));
+        let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
+        let stderr = stderr.and_then(|rx| rx.recv_timeout(wait).ok()).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr);
+        let said = stderr.lines().map(str::trim).find(|line| !line.is_empty());
+        return Err(failed(
+            said.map_or_else(|| format!("exited with {status}"), |line| format!("exited with {status}: {line}")),
+        ));
     }
     let stdout = String::from_utf8_lossy(&buf);
     GitVersion::from_version_output(&stdout).ok_or_else(|| {
         let shown: String = stdout.trim().chars().take(80).collect();
         failed(format!("unexpected output {shown:?}"))
     })
+}
+
+/// Reads `pipe` to its end on a thread, so the child never blocks on a full pipe, and sends the
+/// first [`PROBE_OUTPUT_LIMIT`] bytes.
+fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = usize::try_from(PROBE_OUTPUT_LIMIT).unwrap_or(usize::MAX).saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(kept);
+    });
+    rx
 }
 
 fn spawn_probe(path: &Path) -> io::Result<Child> {
@@ -546,7 +581,7 @@ fn spawn_probe(path: &Path) -> io::Result<Child> {
             .env(DEPTH_ENV, MAX_DEPTH.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn();
         match result {
             Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt < BUSY_RETRIES => {

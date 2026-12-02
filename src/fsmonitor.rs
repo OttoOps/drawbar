@@ -298,7 +298,7 @@ fn discover(start: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((dir.to_path_buf(), follow_gitfile(dir.join(".git"))?))
 }
 
-fn follow_gitfile(path: PathBuf) -> Option<PathBuf> {
+pub(crate) fn follow_gitfile(path: PathBuf) -> Option<PathBuf> {
     if std::fs::metadata(&path).map_or(true, |meta| meta.is_dir()) {
         return Some(path);
     }

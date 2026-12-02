@@ -344,7 +344,7 @@ fn is_daemon(cmdline: &[u8]) -> bool {
     is_git && args::parse(&rest).subcommand.is_some_and(|(at, name)| name == "fsmonitor--daemon" && action(at))
 }
 
-fn start_time(stat: &[u8]) -> Option<u64> {
+pub(crate) fn start_time(stat: &[u8]) -> Option<u64> {
     let after_comm = &stat[stat.iter().rposition(|&b| b == b')')? + 1..];
     after_comm.split(u8::is_ascii_whitespace).filter(|f| !f.is_empty()).nth(19).and_then(parse_ascii)
 }
