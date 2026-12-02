@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 pub mod args;
+pub mod build_git;
 pub mod config;
 pub mod fsmonitor;
 #[cfg(target_os = "linux")]
