@@ -693,3 +693,20 @@ fn recognizes_drawbar_binaries_by_marker() {
     assert!(!is_drawbar_binary(&fx.at("bin")));
     assert!(!is_drawbar_binary(&fx.at("bin/missing")));
 }
+
+#[test]
+fn probe_drains_stderr_so_a_noisy_git_still_answers() {
+    let dir = TempDir::new();
+    let git = dir.path().join("git");
+    write_exec(&git, "#!/bin/sh\nhead -c 300000 /dev/zero >&2\necho 'git version 2.56.1'\n");
+    assert_eq!(probe(&git), Ok(GitVersion::new(2, 56, 1)));
+}
+
+#[test]
+fn probe_failure_carries_the_first_stderr_line() {
+    let dir = TempDir::new();
+    let git = dir.path().join("git");
+    write_exec(&git, "#!/bin/sh\necho 'fatal: bad config line 1 in file /srv/acme/.gitconfig' >&2\nexit 128\n");
+    let Err(Rejection::ProbeFailed(why)) = probe(&git) else { panic!("probe passed") };
+    assert!(why.ends_with(": fatal: bad config line 1 in file /srv/acme/.gitconfig"), "{why}");
+}

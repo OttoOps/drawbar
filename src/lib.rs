@@ -6,6 +6,7 @@ use std::path::Path;
 pub mod args;
 pub mod build_git;
 pub mod config;
+pub mod doctor;
 pub mod fsmonitor;
 #[cfg(target_os = "linux")]
 pub mod gc_daemons;

@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use rustix::fs::{FlockOperation, Mode, flock};
+use rustix::fs::{FlockOperation, Mode, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, flock, futimens};
 use rustix::io::Errno;
 use rustix::process::umask;
 
@@ -121,7 +121,7 @@ pub fn acquire(path: &Path, wait: Duration) -> Result<File, AcquireError> {
     }
     .map_err(AcquireError::Io)?;
     match lock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => return Ok(file),
+        Ok(()) => return Ok(stamp(file)),
         Err(Errno::WOULDBLOCK) if !wait.is_zero() => {}
         Err(Errno::WOULDBLOCK) => return Err(AcquireError::TimedOut),
         Err(err) => return Err(AcquireError::Io(err.into())),
@@ -132,10 +132,19 @@ pub fn acquire(path: &Path, wait: Duration) -> Result<File, AcquireError> {
         let _ = tx.send(locked);
     });
     match rx.recv_timeout(wait) {
-        Ok(Ok(file)) => Ok(file),
+        Ok(Ok(file)) => Ok(stamp(file)),
         Ok(Err(err)) => Err(AcquireError::Io(err.into())),
         Err(_) => Err(AcquireError::TimedOut),
     }
+}
+
+/// Sets the lock file's modification time to now, so `drawbar doctor` can tell how long the lease
+/// has been held. A user who cannot write the file leaves it as it was.
+fn stamp(file: File) -> File {
+    let now = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
+    let omit = Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT };
+    let _ = futimens(&file, &Timestamps { last_access: omit, last_modification: now });
+    file
 }
 
 /// Creates the lock file as `0644` whatever the caller's umask, so every user of the repository can
