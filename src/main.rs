@@ -16,6 +16,7 @@ fn main() -> ExitCode {
         Some("gc-daemons") => gc_daemons(args),
         Some("install") => drawbar::install::run_install(args),
         Some("uninstall") => drawbar::install::run_uninstall(args),
+        Some("maintenance") => drawbar::maintenance::run(args),
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
             ExitCode::SUCCESS
@@ -25,12 +26,13 @@ fn main() -> ExitCode {
                 "drawbar {} - system-wide Git shim and maintenance toolkit for concurrent coding agents\n\n\
                  Usage: drawbar <command>\n\n\
                  Commands:\n  \
-                   build-git  Build Git from the official source tarball into ~/.local/opt\n  \
-                   gc-daemons Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
-                   install    Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar\n  \
-                   uninstall  Remove what install added and put back what it replaced\n  \
-                   version    Print version information\n  \
-                   help       Print this help message",
+                   build-git   Build Git from the official source tarball into ~/.local/opt\n  \
+                   gc-daemons  Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
+                   install     Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar\n  \
+                   maintenance Run git maintenance in each registered repository under its lease\n  \
+                   uninstall   Remove what install added and put back what it replaced\n  \
+                   version     Print version information\n  \
+                   help        Print this help message",
                 drawbar::version()
             );
             ExitCode::SUCCESS

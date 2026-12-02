@@ -11,6 +11,7 @@ pub mod fsmonitor;
 pub mod gc_daemons;
 pub mod install;
 pub mod lease;
+pub mod maintenance;
 pub mod resolve;
 pub mod shim;
 
