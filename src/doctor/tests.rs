@@ -106,3 +106,83 @@ fn compares_directories_lexically_and_canonically() {
     assert!(same_dir(Path::new("/usr/./bin"), Path::new("/usr/bin")));
     assert!(!same_dir(Path::new("/usr/local/bin"), Path::new("/usr/bin")));
 }
+
+#[cfg(target_os = "linux")]
+mod systemd_parsing {
+    use std::path::PathBuf;
+
+    use super::super::systemd::{
+        Source, Unit, env_file_var, parse_manager_path, parse_show, parse_unit_list, split_words,
+    };
+
+    #[test]
+    fn splits_quoted_environment_words() {
+        assert_eq!(
+            split_words(r#"A=1 "PATH=/opt/acme tools/bin:/usr/bin" B=\x"#),
+            ["A=1", "PATH=/opt/acme tools/bin:/usr/bin", r"B=\x"]
+        );
+        assert_eq!(split_words(r#""Q=say \"hi\"""#), [r#"Q=say "hi""#]);
+        assert!(split_words("").is_empty());
+    }
+
+    #[test]
+    fn parses_show_blocks_and_exec_lines() {
+        let text = "ExecStartPre={ path=/bin/true ; argv[]=/bin/true ; ignore_errors=no }\n\
+                    ExecStart={ path=/usr/bin/acme ; argv[]=/usr/bin/acme --serve ; ignore_errors=no ; pid=0 }\n\
+                    Environment=A=1 PATH=/usr/bin\n\
+                    EnvironmentFiles=/srv/acme/one.env (ignore_errors=yes)\n\
+                    EnvironmentFiles=/srv/acme/two.env (ignore_errors=no)\n\
+                    Id=acme.service\nLoadState=loaded\n\nEnvironment=\nId=gone.service\nLoadState=not-found\n";
+        let units = parse_show(text);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].id, "acme.service");
+        assert_eq!(units[0].argv, ["/bin/true", "/usr/bin/acme --serve"]);
+        assert_eq!(units[0].programs, ["/bin/true", "/usr/bin/acme"]);
+        assert_eq!(units[0].environment, ["A=1", "PATH=/usr/bin"]);
+        assert_eq!(units[0].env_files, [PathBuf::from("/srv/acme/one.env"), PathBuf::from("/srv/acme/two.env")]);
+        assert_eq!(units[1].load_state, "not-found");
+        assert!(units[1].environment.is_empty());
+    }
+
+    #[test]
+    fn lists_service_names() {
+        let text = "acme.service loaded active running Acme\n  widgets.service loaded active exited W\n";
+        assert_eq!(parse_unit_list(text), ["acme.service", "widgets.service"]);
+    }
+
+    #[test]
+    fn tells_which_units_run_git() {
+        let unit = |argv: &str, env: &str| Unit {
+            argv: vec![argv.to_owned()],
+            environment: split_words(env),
+            ..Unit::default()
+        };
+        assert!(unit("/usr/bin/git fetch", "").runs_git());
+        assert!(unit("/bin/sh -c \"cd /srv && git pull\"", "").runs_git());
+        assert!(unit("/usr/local/bin/git-sync", "").runs_git());
+        assert!(unit("/usr/bin/acme", "GIT_SSH_COMMAND=ssh").runs_git());
+        assert!(!unit("/usr/bin/github-runner --digit", "GITHUB_TOKEN=x").runs_git());
+        assert!(!unit("/usr/bin/legit", "").runs_git());
+    }
+
+    #[test]
+    fn picks_the_effective_path() {
+        let own = Unit { environment: vec!["PATH=/a".to_owned(), "PATH=/b".to_owned()], ..Unit::default() };
+        assert_eq!(own.effective_path(Some("/m")), ("/b".to_owned(), Source::Unit));
+        let none = Unit::default();
+        assert_eq!(none.effective_path(Some("/m")), ("/m".to_owned(), Source::Manager));
+        assert_eq!(none.effective_path(None).1, Source::Default);
+        let missing = Unit { env_files: vec![PathBuf::from("/nonexistent/acme.env")], ..own };
+        assert_eq!(missing.effective_path(None).1, Source::Unit);
+    }
+
+    #[test]
+    fn reads_the_manager_path_and_env_files() {
+        assert_eq!(parse_manager_path("HOME=/h\nPATH=/a:/b\n").as_deref(), Some("/a:/b"));
+        assert_eq!(parse_manager_path("PATH=$'/a b:/c\\'d'\n").as_deref(), Some("/a b:/c'd"));
+        assert_eq!(parse_manager_path("HOME=/h\n"), None);
+        let file = "# c\n; c\nPATH=/a\n PATH = \"/b:/c\" \nOTHER=1\n";
+        assert_eq!(env_file_var(file, "PATH").as_deref(), Some("/b:/c"));
+        assert_eq!(env_file_var(file, "NOPE"), None);
+    }
+}

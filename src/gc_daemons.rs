@@ -267,7 +267,56 @@ impl Proc {
     ///
     /// The error from reading `/proc/self`.
     pub fn system() -> io::Result<Self> {
-        Ok(Self::new("/proc", fs::metadata("/proc/self")?.uid()))
+        Self::at("/proc")
+    }
+
+    /// The `/proc` tree at `root` and the user who owns its `self` entry.
+    ///
+    /// # Errors
+    ///
+    /// The error from reading `<root>/self`.
+    pub fn at(root: impl Into<PathBuf>) -> io::Result<Self> {
+        let root = root.into();
+        let uid = fs::metadata(root.join("self"))?.uid();
+        Ok(Self::new(root, uid))
+    }
+
+    /// The PIDs of the user's processes, ordered.
+    ///
+    /// # Errors
+    ///
+    /// The error from listing the `/proc` root.
+    pub fn pids(&self) -> io::Result<Vec<u32>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let Some(pid) = entry?.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+            let status = fs::read(self.root.join(pid.to_string()).join("status")).unwrap_or_default();
+            if owner_matches(&status, self.uid) {
+                out.push(pid);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// The resident set size of `pid` in KiB, from `VmRSS` in its `status`.
+    #[must_use]
+    pub fn rss_kib(&self, pid: u32) -> Option<u64> {
+        let status = fs::read(self.root.join(pid.to_string()).join("status")).ok()?;
+        let line = status.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"VmRSS:"))?;
+        line.split(u8::is_ascii_whitespace).find(|f| !f.is_empty()).and_then(parse_ascii)
+    }
+
+    /// The inotify watches `pid` holds, counted from the fdinfo of its inotify descriptors.
+    #[must_use]
+    pub fn inotify_watches(&self, pid: u32) -> u64 {
+        let dir = self.root.join(pid.to_string());
+        let (_, inotify) = descriptors(&dir.join("fd"));
+        let count = |fd: &OsString| {
+            let info = fs::read(dir.join("fdinfo").join(fd)).unwrap_or_default();
+            info.split(|&b| b == b'\n').filter(|line| line.starts_with(b"inotify wd:")).count() as u64
+        };
+        inotify.iter().map(count).sum()
     }
 
     /// The user's daemons, ordered by PID.

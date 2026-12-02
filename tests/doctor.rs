@@ -27,7 +27,102 @@ impl Sandbox {
         fs::create_dir_all(root.join("home")).unwrap();
         fs::create_dir_all(root.join("work")).unwrap();
         let path = format!("{}:/usr/bin:/bin", root.join("home/.local/bin").display());
-        Self { root, path }
+        let sb = Self { root, path };
+        sb.fake_systemctl();
+        sb.fake_proc();
+        sb
+    }
+
+    fn fake_systemctl(&self) {
+        fs::create_dir_all(self.at("systemd/units")).unwrap();
+        fs::write(self.at("systemd/list-units"), "").unwrap();
+        fs::write(self.at("systemd/environment"), "HOME=/nowhere\nPATH=/usr/local/bin:/usr/bin:/bin\n").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+dir='{}'
+[ "$1" = --user ] || exit 2
+if [ -e "$dir/fail" ]; then cat "$dir/fail" >&2; exit 1; fi
+case "$2" in
+  list-units) cat "$dir/list-units" ;;
+  show-environment) cat "$dir/environment" ;;
+  show)
+    shift 2
+    while [ "$1" != -- ]; do shift; done
+    shift
+    for unit in "$@"; do
+      if [ -f "$dir/units/$unit" ]; then cat "$dir/units/$unit"; else printf 'Id=%s\nLoadState=not-found\n' "$unit"; fi
+      echo
+    done ;;
+  *) exit 1 ;;
+esac
+"#,
+            self.at("systemd").display()
+        );
+        let path = self.at("systemctl");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn unit(&self, name: &str, active: bool, show: &str) {
+        fs::write(self.at("systemd/units").join(name), format!("Id={name}\nLoadState=loaded\n{show}")).unwrap();
+        if active {
+            let mut list = fs::read_to_string(self.at("systemd/list-units")).unwrap();
+            list.push_str(&format!("{name} loaded active running A made-up service\n"));
+            fs::write(self.at("systemd/list-units"), list).unwrap();
+        }
+    }
+
+    fn fake_proc(&self) {
+        fs::create_dir_all(self.at("proc/self")).unwrap();
+        fs::create_dir_all(self.at("proc/sys/fs/inotify")).unwrap();
+        fs::write(self.at("proc/sys/fs/inotify/max_user_watches"), "8192\n").unwrap();
+    }
+
+    fn process(&self, pid: u32, uid: u32, cmdline: &str, rss_kib: u64) -> PathBuf {
+        let dir = self.at(&format!("proc/{pid}"));
+        fs::create_dir_all(dir.join("fd")).unwrap();
+        fs::create_dir_all(dir.join("fdinfo")).unwrap();
+        fs::create_dir_all(dir.join("net")).unwrap();
+        fs::write(
+            dir.join("status"),
+            format!("Name:\tproc\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nVmRSS:\t {rss_kib} kB\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("cmdline"), cmdline.replace(' ', "\0") + "\0").unwrap();
+        let fields = ["S"].into_iter().chain(["0"; 18]).chain(["4242", "0", "0"]).collect::<Vec<_>>().join(" ");
+        fs::write(dir.join("stat"), format!("{pid} (proc) {fields}\n")).unwrap();
+        fs::write(dir.join("net/unix"), "Num       RefCount Protocol Flags    Type St Inode Path\n").unwrap();
+        dir
+    }
+
+    fn inotify(&self, dir: &std::path::Path, fd: u32, root: Option<&std::path::Path>, watches: u32) {
+        symlink("anon_inode:inotify", dir.join("fd").join(fd.to_string())).unwrap();
+        let mut info = "pos:\t0\nflags:\t02004000\nmnt_id:\t15\n".to_owned();
+        for wd in 1..=watches {
+            let (dev, ino) = match root {
+                Some(root) if wd == 1 => {
+                    let meta = fs::metadata(root).unwrap();
+                    (kernel_dev(std::os::unix::fs::MetadataExt::dev(&meta)), std::os::unix::fs::MetadataExt::ino(&meta))
+                }
+                _ => (0x800001, 0x7f000 + u64::from(wd)),
+            };
+            info.push_str(&format!("inotify wd:{wd} ino:{ino:x} sdev:{dev:x} mask:fce ignored_mask:0\n"));
+        }
+        fs::write(dir.join("fdinfo").join(fd.to_string()), info).unwrap();
+    }
+
+    fn fsmonitor_daemon(&self, pid: u32, git_dir: &std::path::Path, root: Option<&std::path::Path>, watches: u32) {
+        let dir = self.process(pid, uid(), "/usr/bin/git fsmonitor--daemon run --detach", 10240);
+        let inode = 900_000 + u64::from(pid);
+        symlink(format!("socket:[{inode}]"), dir.join("fd/3")).unwrap();
+        let line = format!(
+            "0000000000000000: 00000002 00000000 00010000 0001 01 {inode} {}/fsmonitor--daemon.ipc\n",
+            git_dir.display()
+        );
+        let mut table = fs::read_to_string(dir.join("net/unix")).unwrap();
+        table.push_str(&line);
+        fs::write(dir.join("net/unix"), table).unwrap();
+        self.inotify(&dir, 4, root, watches);
     }
 
     fn healthy() -> Self {
@@ -70,6 +165,8 @@ impl Sandbox {
             .env("XDG_CACHE_HOME", self.at("cache"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("DRAWBAR_REAL_GIT", SYSTEM_GIT)
+            .env("DRAWBAR_SYSTEMCTL", self.at("systemctl"))
+            .env("DRAWBAR_PROC", self.at("proc"))
             .current_dir(self.at("work"))
             .stdin(Stdio::null());
         cmd
@@ -110,6 +207,16 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+fn kernel_dev(dev: u64) -> u64 {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major << 20) | minor
 }
 
 fn checks<'a>(report: &'a Value, id: &str) -> Vec<&'a Value> {
@@ -158,11 +265,15 @@ fn a_healthy_install_passes_every_check_and_exits_zero() {
         "gitconfig.fsmonitor",
         "repos.relative-worktrees",
         "repos.lease-lock",
+        "systemd.path",
+        "daemons.fsmonitor",
+        "daemons.inotify",
     ] {
         assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
     }
     assert_eq!(check(&report, "repos.lease-lock")["message"], "the lease is free in 1 of 1 configured repositories");
-    assert!(text.contains("\nhealthy: 11 checks passed\n"), "{text}");
+    assert_eq!(check(&report, "daemons.fsmonitor")["message"], "no git fsmonitor--daemon is running");
+    assert!(text.contains("\nhealthy: 14 checks passed\n"), "{text}");
     assert!(!text.contains("fix:"), "{text}");
 }
 
@@ -383,4 +494,216 @@ fn prints_help_and_refuses_bad_arguments() {
 
     let top = sb.command(DRAWBAR).arg("--help").output().unwrap();
     assert!(String::from_utf8_lossy(&top.stdout).contains("\n  doctor "));
+}
+
+#[test]
+fn user_services_that_run_git_with_the_shim_first_pass() {
+    let sb = Sandbox::healthy();
+    let bin = sb.home(".local/bin");
+    sb.unit(
+        "widgets-sync.service",
+        true,
+        &format!(
+            "ExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c \"git -C /srv/widgets fetch\" ; ignore_errors=no ; pid=0 }}\n\
+             Environment=LANG=C PATH={}:/usr/bin:/bin\n",
+            bin.display()
+        ),
+    );
+    sb.unit("acme-chat.service", true, "ExecStart={ path=/usr/bin/acme-chat ; argv[]=/usr/bin/acme-chat ; pid=0 }\n");
+    sb.unit(
+        "drawbar-maintenance.service",
+        false,
+        &format!(
+            "ExecStart={{ path=/x ; argv[]={}/drawbar maintenance ; pid=0 }}\nEnvironment=PATH={}:/usr/bin\n",
+            bin.display(),
+            bin.display()
+        ),
+    );
+
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    let ok = check(&report, "systemd.path");
+    assert_eq!(ok["level"], "ok");
+    let message = ok["message"].as_str().unwrap();
+    assert!(message.starts_with("2 user services that run git"), "{message}");
+    assert!(message.ends_with(": drawbar-maintenance.service, widgets-sync.service"), "{message}");
+}
+
+#[test]
+fn user_services_that_run_git_without_the_shim_first_warn() {
+    let sb = Sandbox::healthy();
+    sb.unit(
+        "acme-orchestrator.service",
+        true,
+        "ExecStart={ path=/opt/acme/bin/orchestrator ; argv[]=/opt/acme/bin/orchestrator --serve ; pid=0 }\n\
+         Environment=GIT_TERMINAL_PROMPT=0\n",
+    );
+    sb.unit(
+        "widgets-pull.service",
+        true,
+        &format!(
+            "ExecStart={{ path=/bin/sh ; argv[]=/bin/sh -c \"cd /srv/widgets ; git pull\" ; ignore_errors=no ; pid=0 }}\n\
+             Environment=\"PATH=/usr/bin:{}\"\n",
+            sb.home(".local/bin").display()
+        ),
+    );
+    let env_file = sb.at("gadgets.env");
+    fs::write(&env_file, "# made up\nPATH=\"/usr/bin:/bin\"\n").unwrap();
+    sb.unit(
+        "gadgets-mirror.service",
+        true,
+        &format!(
+            "ExecStart={{ path=/usr/bin/git-sync ; argv[]=/usr/bin/git-sync --repo gadgets ; pid=0 }}\n\
+             Environment=PATH={}:/usr/bin\nEnvironmentFiles={} (ignore_errors=no)\n",
+            sb.home(".local/bin").display(),
+            env_file.display()
+        ),
+    );
+    sb.unit(
+        "widgets-fetch.service",
+        true,
+        &format!(
+            "ExecStart={{ path=/usr/bin/git ; argv[]=git -C /srv/widgets fetch ; ignore_errors=no ; pid=0 }}\n\
+             Environment=PATH={}:/usr/bin\n",
+            sb.home(".local/bin").display()
+        ),
+    );
+    sb.unit(
+        "gadgets-fetch.service",
+        true,
+        &format!(
+            "ExecStart={{ path=git ; argv[]=git -C /srv/gadgets fetch ; ignore_errors=no ; pid=0 }}\n\
+             Environment=PATH={}:/usr/bin\n",
+            sb.home(".local/bin").display()
+        ),
+    );
+    sb.unit(
+        "acme-audio.service",
+        true,
+        "ExecStart={ path=/usr/bin/acme-audio ; argv[]=/usr/bin/acme-audio ; pid=0 }\nEnvironment=PATH=/usr/bin\n",
+    );
+
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(1), "{text}");
+    let warns = checks(&report, "systemd.path");
+    assert_eq!(warns.len(), 4, "{text}");
+    assert!(warns.iter().all(|c| c["level"] == "warn"), "{text}");
+    let find = |unit: &str| warns.iter().find(|c| c["message"].as_str().unwrap().starts_with(unit)).unwrap();
+
+    let inherited = find("acme-orchestrator.service");
+    let message = inherited["message"].as_str().unwrap();
+    assert!(message.contains("from the user manager without"), "{message}");
+    assert!(message.ends_with("so git run by name in it skips the shim"), "{message}");
+    assert_eq!(
+        inherited["fix"],
+        "run `systemctl --user edit acme-orchestrator.service`, add `Environment=\"PATH=%h/.local/bin:/usr/local/bin:\
+         /usr/bin:/bin\"` under [Service], then run `systemctl --user restart acme-orchestrator.service`"
+    );
+
+    let own = find("widgets-pull.service");
+    assert!(own["message"].as_str().unwrap().contains("from its Environment= with /usr/bin ahead of"), "{own}");
+    assert!(own["fix"].as_str().unwrap().contains("Environment=\"PATH=%h/.local/bin:/usr/bin\"`"), "{own}");
+
+    let file = find("gadgets-mirror.service");
+    let message = file["message"].as_str().unwrap();
+    assert!(message.contains(&format!("from its EnvironmentFile {} without", env_file.display())), "{message}");
+    assert_eq!(
+        file["fix"],
+        format!(
+            "edit {} so its PATH starts with {}, then run `systemctl --user restart gadgets-mirror.service`",
+            env_file.display(),
+            sb.home(".local/bin").display()
+        )
+    );
+    assert!(text.contains("\n      fix: run `systemctl --user edit acme-orchestrator.service`"), "{text}");
+
+    let direct = find("widgets-fetch.service");
+    assert_eq!(
+        direct["message"],
+        "widgets-fetch.service runs /usr/bin/git directly, so that git skips the shim whatever its PATH"
+    );
+    assert!(
+        direct["fix"].as_str().unwrap().contains("change /usr/bin/git in its Exec lines to %h/.local/bin/git"),
+        "{direct}"
+    );
+    assert!(!text.contains("acme-audio"), "{text}");
+}
+
+#[test]
+fn a_missing_or_unreachable_systemctl_skips_the_service_check() {
+    let sb = Sandbox::healthy();
+    let missing = sb.at("no-systemctl");
+    let (code, report, text) = sb.report(&[("DRAWBAR_SYSTEMCTL", missing.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{text}");
+    let skip = check(&report, "systemd.path");
+    assert_eq!(skip["level"], "skip");
+    assert!(skip["message"].as_str().unwrap().ends_with(&format!("{} not found", missing.display())), "{skip}");
+
+    fs::write(sb.at("systemd/fail"), "Failed to connect to bus: No medium found\n").unwrap();
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    let skip = check(&report, "systemd.path");
+    assert_eq!(skip["level"], "skip");
+    assert!(skip["message"].as_str().unwrap().ends_with("failed: Failed to connect to bus: No medium found"), "{skip}");
+}
+
+#[test]
+fn fsmonitor_daemons_are_counted_and_orphans_warn() {
+    let sb = Sandbox::healthy();
+    sb.git(&["init", "-q", sb.at("src/widgets").to_str().unwrap()]);
+    let widgets = sb.at("src/widgets");
+    sb.fsmonitor_daemon(4101, &widgets.join(".git"), Some(&widgets), 3);
+    let editor = sb.process(4102, uid(), "/usr/bin/acme-editor", 2048);
+    sb.inotify(&editor, 7, None, 5);
+    if uid() != 0 {
+        let other = sb.process(4103, 0, "/usr/bin/acme-indexer", 2048);
+        sb.inotify(&other, 7, None, 50);
+    }
+
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        check(&report, "daemons.fsmonitor")["message"],
+        "1 git fsmonitor--daemon processes use 10.0 MiB RSS and 3 inotify watches: 1 watching a repository that \
+         qualifies"
+    );
+    assert_eq!(
+        check(&report, "daemons.inotify")["message"],
+        "8 of 8192 inotify watches (fs.inotify.max_user_watches) in use, 3 of them by fsmonitor daemons"
+    );
+
+    sb.fsmonitor_daemon(4104, &sb.at("src/gadgets/.git"), None, 2);
+    let warn = assert_problem(&sb, &[], "daemons.fsmonitor", "warn", "run `drawbar gc-daemons`");
+    assert_eq!(
+        warn["message"],
+        "2 git fsmonitor--daemon processes use 20.0 MiB RSS and 5 inotify watches: 1 watching a repository that \
+         qualifies, 1 orphaned"
+    );
+}
+
+#[test]
+fn inotify_watches_near_the_limit_warn() {
+    let sb = Sandbox::healthy();
+    fs::write(sb.at("proc/sys/fs/inotify/max_user_watches"), "10\n").unwrap();
+    let editor = sb.process(4201, uid(), "/usr/bin/acme-editor", 1024);
+    sb.inotify(&editor, 5, None, 9);
+    let warn = assert_problem(&sb, &[], "daemons.inotify", "warn", "fs.inotify.max_user_watches=65536");
+    assert!(warn["message"].as_str().unwrap().starts_with("9 of 10 inotify watches"), "{warn}");
+
+    fs::remove_file(sb.at("proc/sys/fs/inotify/max_user_watches")).unwrap();
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "daemons.inotify")["level"], "skip");
+}
+
+#[test]
+fn a_missing_proc_skips_the_daemon_checks() {
+    let sb = Sandbox::healthy();
+    let (code, report, text) = sb.report(&[("DRAWBAR_PROC", sb.at("no-proc").to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{text}");
+    for id in ["daemons.fsmonitor", "daemons.inotify"] {
+        let skip = check(&report, id);
+        assert_eq!(skip["level"], "skip", "{text}");
+        assert!(skip["message"].as_str().unwrap().starts_with("cannot read "), "{skip}");
+    }
 }
