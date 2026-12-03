@@ -82,10 +82,10 @@ class TestMacosScope(unittest.TestCase):
         self.commit()
         self.assertTrue(self.scope())
 
-    def test_ci_workflow_skips_macos(self) -> None:
+    def test_ci_workflow_needs_macos(self) -> None:
         self.write(".github/workflows/ci.yml", "name: ci\n")
         self.commit()
-        self.assertFalse(self.scope())
+        self.assertTrue(self.scope())
 
     def test_release_workflow_needs_macos(self) -> None:
         self.write(".github/workflows/release.yml", "name: release\n")
