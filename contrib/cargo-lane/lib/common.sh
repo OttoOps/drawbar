@@ -63,7 +63,8 @@ cl_scope_ok() {
   case ${CARGO_LANE_SYSTEMD:-$scope} in
     off|0) return 1 ;;
     on|1) command -v systemd-run >/dev/null 2>&1 ;;
-    *) command -v systemd-run >/dev/null 2>&1 && [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] ;;
+    *) command -v systemd-run >/dev/null 2>&1 && [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] \
+         && systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1 ;;
   esac
 }
 
