@@ -16,6 +16,7 @@
 - [Exit codes and auto-GC guard](exit-codes-and-auto-gc.md)
 - [Troubleshooting](troubleshooting.md)
 - [Security model](security.md)
+- [cargo-lane: routing cargo runs](cargo-lane.md)
 
 # Reference
 
