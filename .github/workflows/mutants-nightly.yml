@@ -81,12 +81,14 @@ jobs:
         with:
           key: mutants
           save-if: ${{ matrix.shard == 0 && github.event_name != 'pull_request' }}
-      - name: Grade
+      - name: Grade, capped at 10G because a mutant can allocate without bound
         env:
           SHARD: ${{ matrix.shard }}
         run: |
           set +e
-          cargo mutants --shard "$SHARD/8" --timeout 60 -j 2 --output "mutants-$SHARD"
+          sudo systemd-run --scope --quiet -p MemoryMax=10G -p MemorySwapMax=0 -p OOMPolicy=continue -- \
+            sudo -E -u "$USER" env "PATH=$PATH" \
+            cargo mutants --shard "$SHARD/8" --timeout 60 -j 2 --output "mutants-$SHARD"
           code=$?
           set -e
           echo "cargo-mutants exited $code"
