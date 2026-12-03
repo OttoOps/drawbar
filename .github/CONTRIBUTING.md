@@ -21,53 +21,81 @@ git commit -s -m "fix: describe the change" --trailer "Github-Issue:#123"
 Leave out the issue trailer when no issue applies.
 
 **Your identity.** `-s` records your name and email from Git configuration, so
-check that they identify you before committing. A DCO signoff is a rights
-attestation separate from a cryptographic commit signature.
+check that they identify you before committing. The signoff is a public, lasting
+record, and a GitHub noreply email is acceptable when it matches your commit
+identity. A DCO signoff is a rights attestation. It is separate from a
+cryptographic commit signature and from GitHub's Verified badge.
+
+**What you certify.** By signing off, you certify that you may submit the work
+under the project's [MIT license](../LICENSE). The Code of Conduct keeps its
+own license. Confirm any employer permission you need. Preserve third-party
+licenses and attribution, and raise unclear rights with the maintainer before
+you submit the material.
 
 **AI-assisted contributions.** A human must review the result, its sources and
 licenses, and their own authority to submit it, then authorize their own
 signoff. A tool must not add someone else's certification without that
 authorization.
 
-**Fixing a missing signoff.**
+**Co-authors.** Each human co-author must add their own signoff as well as any
+`Co-authored-by` credit.
+
+**Fixing a missing signoff.** If your latest commit lacks your signoff and you
+can make the certification:
 
 ```sh
 git commit --amend --no-edit --signoff
 git push --force-with-lease
 ```
 
-**Before merge.** The `DCO` check must pass alongside `check`. Every human
-commit in the PR must carry a `Signed-off-by` matching its author's email; bot
-commits are exempt.
+For several unsigned commits, use an interactive rebase to edit and sign only
+the commits you can certify, then push with `--force-with-lease`. Coordinate
+before rewriting a shared contribution branch. Keep the original authors and
+their signoffs, and never sign for someone else. Published `main` history is
+not rewritten.
+
+**Before merge.** The `DCO` check must pass alongside `check`. It checks that
+every human commit in the PR has a `Signed-off-by` matching its author's email;
+bot commits are exempt. Commits made in GitHub's web editor require a signoff
+too.
 
 ## How changes land
 
-Pull requests merge with **Rebase and merge**: commits replay linearly onto
-`main` with no merge commit. Each commit should stand on its own:
+Pull requests merge with **Rebase and merge**: your commits are replayed onto
+`main` one by one, with no merge commit, and history stays linear. So each
+commit in your branch should stand on its own:
 
 - a Conventional Commit subject (50-char limit, imperative mood),
-- a DCO signoff (`-s`),
+- a signoff (`-s`),
 - a passing build and test suite.
 
-Squash fixup commits before review ends.
+Squash fixup commits yourself before review ends.
 
-## Local checks
+## Releases
 
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --locked
-```
+You do not bump the version or push tags. On every push to `main`,
+[release-plz](https://release-plz.dev) opens or updates a
+`chore: release vX.Y.Z` pull request that bumps `Cargo.toml` and `Cargo.lock`
+and adds the release to `CHANGELOG.md`, from the Conventional Commit subjects
+since the last tag. While the version is `0.x`, `feat` or a breaking change (`!`
+or a `BREAKING CHANGE:` footer) bumps the minor version and anything else the
+patch. From `1.0`, a breaking change bumps the major version. Merging that pull
+request tags the release, and the tag starts the release workflow, which
+builds, signs, attests and publishes it
+([ADR 0010](../docs/adr/0010-adopt-the-t3-codemode-release-pipeline.md)).
 
-## Architecture decisions (ADRs)
+## What this project will and will not take
 
-Record settled, non-obvious architecture choices as MADR ADRs under `docs/adr/`
-and index them in `docs/adr/README.md`. Accepted ADRs are immutable - supersede,
-never edit.
+`drawbar` stays a local, client-side Git performance and coordination layer
+that keeps upstream Git, GitHub/GitLab, and git-lfs unchanged. It runs as the
+user who installed it and does not need privileges. Changes that replace or
+patch Git, require a custom Git server, run as root or install anything
+system-wide, write `core.fsmonitor` into shared Git config files, or weaken the
+install, uninstall and tarball checks will be closed. Semantic merge and rebase
+conflicts between agents are out of scope; they belong to the orchestrator.
+The [roadmap](../docs/src/roadmap.md) lists what is planned next.
 
-## Publication checks
-
-Keep these out of code, fixtures, docs, and issue text:
+Keep these out of code, fixtures, docs and issue text:
 
 - secrets, tokens, and credentials,
 - machine-specific absolute paths,
@@ -79,6 +107,156 @@ Test fixtures use made-up names such as `acme/widgets`.
 ## Find or propose work
 
 Search [existing issues](https://github.com/OttoOps/drawbar/issues) before
-opening one. Issues use the `## Flow` metadata block (`Parent`, `Blocked by`,
-`Track`, `Priority`, `Touches`) so automated workflow tools can read the
-dependency graph.
+opening one. Describe the problem you want to solve and how someone can
+reproduce it. Discuss the approach in an issue before implementing a
+substantial feature or a change to:
+
+- the CLI flags and exit codes,
+- the config file format,
+- the lease lock path or the install layout,
+- the systemd units.
+
+Small fixes and documentation changes can go straight to a pull request.
+
+Look for work in issues labeled
+[good first issue](https://github.com/OttoOps/drawbar/labels/good%20first%20issue)
+or [help wanted](https://github.com/OttoOps/drawbar/labels/help%20wanted).
+Comment on an issue you plan to take so others can coordinate with you. New bug
+reports and feature requests start with `needs-triage`, and maintainers handle
+the triage labels.
+
+Issues use the `## Flow` metadata block (`Parent`, `Blocked by`, `Track`,
+`Priority`, `Touches`) so automated workflow tools can read the dependency
+graph.
+
+## Development setup
+
+**Requirements.** Use Linux or macOS, Git, and Rust 1.85 or newer (the
+`rust-version` in `Cargo.toml`). Linux gets every command. On macOS,
+`drawbar gc-daemons` and the systemd timers are not available, because they
+read Linux `/proc` and need systemd. CI runs the checks on Linux (x86_64 and
+arm64) only, so run them yourself when you change code that branches on the
+operating system. To change the installer or a workflow, also install
+[ShellCheck](https://www.shellcheck.net/) and
+[actionlint](https://github.com/rhysd/actionlint). To change the CI helper
+scripts in `.github/scripts/`, you need Python 3.
+
+**Get the code.** Fork the repository, clone your fork, and create a branch:
+
+```sh
+git clone https://github.com/YOUR_USERNAME/drawbar.git
+cd drawbar
+git remote add upstream https://github.com/OttoOps/drawbar.git
+git switch -c fix/describe-the-change
+```
+
+**What needs a real install.** The test suite builds its own repositories and
+fake `make` and `systemctl` programs, so it never downloads or compiles Git,
+touches your `~/.local`, or reaches your systemd user manager. Only trying the
+installer needs an install.
+
+**Installer changes.** The release workflow's `install` job installs this run's
+own archives from a fake release host on Linux and macOS, checks that
+`~/.local/bin/git` runs the shim, and uninstalls. It runs on pull requests that
+touch `src/`, `deploy/`, the Cargo files, the workflow or its helper scripts.
+To try `deploy/install.sh` locally without replacing your own install, run it in
+a clean environment with a scratch `HOME`, so it touches neither your binary,
+your links, your Git config nor your systemd units:
+
+```sh
+cargo build --locked
+scratch=$(mktemp -d)
+archive=~/Downloads/drawbar-<version>-x86_64-unknown-linux-musl.tar.gz  # the archive you downloaded
+env -i HOME="$scratch" PATH=/usr/bin:/bin bash deploy/install.sh \
+  --archive "$archive" --sums "$(dirname "$archive")/SHA256SUMS"
+env -i HOME="$scratch" PATH=/usr/bin:/bin bash deploy/install.sh --uninstall
+```
+
+To try `drawbar install` from your build instead, run the built binary the same
+way:
+
+```sh
+env -i HOME="$scratch" PATH=/usr/bin:/bin target/debug/drawbar install
+env -i HOME="$scratch" PATH=/usr/bin:/bin target/debug/drawbar uninstall
+```
+
+Leave out `--timers` in a scratch `HOME`: the units land in the scratch
+directory, but `systemctl --user` still talks to your real user manager.
+
+## Make and check your change
+
+Keep a pull request focused on one change and match the surrounding style. For
+a behavior change, add a regression test that exercises what a caller can
+observe: the exit status and output of `git` through the shim, a command's
+report, or what `install` and `uninstall` leave on disk. The files in `tests/`
+show the pattern. For a change to the shim's per-call path, include the
+`drawbar bench` overhead before and after.
+
+Run the checks CI runs, from the repository root:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+shellcheck deploy/install.sh        # when you change the installer
+actionlint                          # when you change a workflow
+python3 -m unittest discover -s tests/ci   # when you change a helper script
+```
+
+`cargo fmt` applies the formatting rather than just reporting it.
+
+For documentation-only changes, build the site with `docs/build.sh`, check the
+examples and links, and say that no code tests were needed. A change that
+touches only `docs/`, `.github/`, `LICENSE`, `.coderabbit.yaml` or `.gitignore`,
+or only Markdown files in the repository root, skips the Rust checks in CI.
+
+## Submit a pull request
+
+1. Use a short, imperative Conventional Commit subject of 50 characters or
+   less, such as `fix: reject an empty lease wait`. When a commit addresses an
+   issue, add its trailer with `git commit -s --trailer "Github-Issue:#123"`.
+2. Push your branch to your fork and open a PR against `OttoOps/drawbar`'s
+   `main` branch. Draft PRs are useful for work that needs early feedback.
+3. Explain the change, link the issue, and list the checks you ran. Use
+   `Closes #123` only when the PR fully addresses that issue.
+4. Keep your branch current with `main` and respond to review comments. Before
+   merge, the `DCO` check and CI must pass and review conversations must be
+   resolved.
+
+Discuss the code and its behavior respectfully. Be specific when reporting a
+problem or suggesting a change, and allow time for maintainer review.
+
+## AI review
+
+[CodeRabbit](https://www.coderabbit.ai/) reviews pull requests that are ready
+for review: when one opens ready or leaves draft, and again after each push
+until it has reviewed two commits, when it pauses. It does not review drafts.
+Merging into `main` needs one approving review from a reviewer with write
+access, and CodeRabbit's approval counts. Only Major and Critical findings
+block: it requests changes for those and approves once its threads are resolved
+and it has reviewed the latest commit. Minor and Trivial findings are advisory;
+fix them or reply and resolve. A push dismisses its earlier approval. It does
+not review the same commit twice, so to have it review a pull request again
+from scratch, a member of the OttoOps organization comments
+`@coderabbitai full review`. While it is paused, `@coderabbitai review` reviews
+the latest commit and `@coderabbitai resume` turns automatic reviews back on.
+
+CodeRabbit skips the release pull requests that `ottoops-release-bot` opens.
+Their changes were reviewed before they merged, so a maintainer approves the
+release pull request.
+
+Changes to the CodeRabbit configuration and to `.github/`, which holds the CI
+workflows and `CODEOWNERS`, also need approval from a code owner listed in
+`.github/CODEOWNERS`. CodeRabbit's approval does not count for those paths.
+
+Repository admins are bypass actors on the `main` ruleset and can merge over a
+CodeRabbit change request. CodeRabbit's settings are in `.coderabbit.yaml`. Its
+inline comments are review conversations, so resolve each one, with a fix or a
+reply, before merge.
+
+## Architecture decisions (ADRs)
+
+Record settled, non-obvious architecture choices as ADRs under `docs/adr/` and
+index them in `docs/adr/README.md`, which has the template. Accepted ADRs are
+immutable - supersede, never edit.
