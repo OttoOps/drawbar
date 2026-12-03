@@ -3,6 +3,8 @@
 System-wide Git shim and maintenance toolkit for machines running many
 concurrent coding agents across linked worktrees.
 
+Documentation: <https://ottoops.com/drawbar/>
+
 In a multi-horse harness, the **drawbar** is the rigid bar every team member
 pulls through to move the load together. `drawbar` plays the same role in front
 of `git`: concurrent worktrees keep using plain upstream `git`, GitHub/GitLab,
