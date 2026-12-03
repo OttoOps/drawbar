@@ -229,31 +229,31 @@ problem or suggesting a change, and allow time for maintainer review.
 
 ## AI review
 
-[CodeRabbit](https://www.coderabbit.ai/) reviews pull requests that are ready
-for review: when one opens ready or leaves draft, and again after each push
-until it has reviewed two commits, when it pauses. It does not review drafts.
-Merging into `main` needs one approving review from a reviewer with write
-access, and CodeRabbit's approval counts. Only Major and Critical findings
-block: it requests changes for those and approves once its threads are resolved
-and it has reviewed the latest commit. Minor and Trivial findings are advisory;
-fix them or reply and resolve. A push dismisses its earlier approval. It does
-not review the same commit twice, so to have it review a pull request again
-from scratch, a member of the OttoOps organization comments
-`@coderabbitai full review`. While it is paused, `@coderabbitai review` reviews
-the latest commit and `@coderabbitai resume` turns automatic reviews back on.
+[Codex code review](https://learn.chatgpt.com/docs/third-party/github) reviews
+pull requests automatically. It comments with P0 and P1 findings, and keeps a
+summary comment that records which commit it reviewed and whether the review
+has finished. Its inline comments are review conversations, so resolve each
+one, with a fix or a reply, before merge. To ask for a review again, comment
+`@codex review`.
 
-CodeRabbit skips the release pull requests that `ottoops-release-bot` opens.
-Their changes were reviewed before they merged, so a maintainer approves the
-release pull request.
+Merging into `main` needs the `codex-review` status to pass. The
+`codex-review gate` workflow sets it on the head commit: pending until Codex
+has finished reviewing that commit, success once it has, and failure if the
+review failed. A push resets it to pending. The workflow passes release pull
+requests from `ottoops-release-bot`, whose changes were reviewed before they
+merged. A maintainer can add the `codex-review-skip` label to pass the check
+when Codex is unavailable.
+
+[CodeRabbit](https://www.coderabbit.ai/) is installed but does not review on
+its own. Comment `@coderabbitai review` for a review of the latest commit. Its
+approval is no longer needed. Its settings are in `.coderabbit.yaml`.
 
 Changes to the CodeRabbit configuration and to `.github/`, which holds the CI
 workflows and `CODEOWNERS`, also need approval from a code owner listed in
-`.github/CODEOWNERS`. CodeRabbit's approval does not count for those paths.
+`.github/CODEOWNERS`.
 
-Repository admins are bypass actors on the `main` ruleset and can merge over a
-CodeRabbit change request. CodeRabbit's settings are in `.coderabbit.yaml`. Its
-inline comments are review conversations, so resolve each one, with a fix or a
-reply, before merge.
+Repository admins are bypass actors on the `main` ruleset and can merge
+without a passing `codex-review` status.
 
 ## Architecture decisions (ADRs)
 
