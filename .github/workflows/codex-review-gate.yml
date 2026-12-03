@@ -1,0 +1,65 @@
+name: codex-review gate
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+  issue_comment:
+    types: [created, edited]
+
+permissions: {}
+
+concurrency:
+  group: codex-review-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request && github.event.comment.user.login == 'chatgpt-codex-connector[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+      pull-requests: read
+      issues: read
+    steps:
+      - name: Set the codex-review status on the head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          head=$(jq -r .head.sha <<<"$pr")
+          author=$(jq -r .user.login <<<"$pr")
+          skip=$(jq -r 'any(.labels[]; .name == "codex-review-skip")' <<<"$pr")
+          url="https://github.com/$REPO/pull/$PR"
+          short=${head:0:7}
+          post() {
+            gh api -X POST "repos/$REPO/statuses/$head" -f state="$1" -f context=codex-review \
+              -f description="$2" -f target_url="$url" >/dev/null
+            echo "codex-review: $1 - $2"
+          }
+          if [[ $skip == true ]]; then post success "Skipped by the codex-review-skip label"; exit 0; fi
+          if [[ $author == "ottoops-release-bot[bot]" ]]; then post success "Release PR: no Codex review needed"; exit 0; fi
+          state=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body' \
+            | grep -o 'codex-review-state:v1 {.*} -->' | tail -n 1 \
+            | sed -E 's/^codex-review-state:v1 //; s/ -->$//' || true)
+          [[ -n $state ]] || state='{}'
+          sha=$(jq -r '.code_review.commit_sha // ""' <<<"$state")
+          status=$(jq -r '.code_review.status // ""' <<<"$state")
+          unresolved=$(jq -r '.code_review.has_unresolved_findings // false' <<<"$state")
+          if [[ $sha != "$head" ]]; then
+            post pending "Waiting for Codex to review $short"
+          elif [[ $status == completed && $unresolved == true ]]; then
+            post success "Codex reviewed $short; resolve its threads to merge"
+          elif [[ $status == completed ]]; then
+            post success "Codex reviewed $short"
+          elif [[ $status =~ ^(failed|error|errored|cancelled|canceled|skipped)$ ]]; then
+            post failure "Codex review $status on $short; comment @codex review to retry"
+          else
+            post pending "Codex is reviewing $short"
+          fi
