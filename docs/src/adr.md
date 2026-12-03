@@ -1,0 +1,18 @@
+# Architecture decisions
+
+Settled, non-obvious architecture choices are recorded as MADR ADRs in the
+repository's `docs/adr/` directory. Accepted ADRs are immutable: a later ADR
+supersedes one rather than editing it. The
+[index](https://github.com/OttoOps/drawbar/blob/main/docs/adr/README.md) lists
+them all.
+
+- [ADR 0001: Compiled Git shim with per-repo flock lease and scoped fsmonitor](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0001-compiled-git-shim-and-per-repo-lease.md)
+- [ADR 0002: Exec-based shim passthrough and a fixed resolution exit status](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0002-exec-based-shim-passthrough.md)
+- [ADR 0003: TOML config file that fails open to the defaults](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0003-toml-config-that-fails-open.md)
+- [ADR 0004: Qualify repositories for fsmonitor from the index header](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0004-fsmonitor-qualification-from-the-index-header.md)
+- [ADR 0005: Spawn-and-wait lease path that forwards and re-raises signals](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0005-spawn-and-wait-lease-with-signal-forwarding.md)
+- [ADR 0006: Find fsmonitor daemons and their repositories through /proc](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0006-find-fsmonitor-daemons-through-proc.md)
+- [ADR 0007: Build Git from a verified tarball, staged and guarded](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0007-build-git-from-a-verified-tarball.md)
+- [ADR 0008: Install by copy, with every replaced file kept and every config edit reversible](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0008-install-by-copy-with-reversible-edits.md)
+- [ADR 0009: Scheduled maintenance runs each repository through the shim](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0009-scheduled-maintenance-through-the-shim.md)
+- [ADR 0010: Adopt the t3-codemode release pipeline](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0010-adopt-the-t3-codemode-release-pipeline.md)

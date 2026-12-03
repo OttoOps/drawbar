@@ -1,0 +1,12 @@
+[book]
+title = "drawbar"
+authors = ["Paul Otto"]
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+site-url = "/drawbar/"
+git-repository-url = "https://github.com/OttoOps/drawbar"

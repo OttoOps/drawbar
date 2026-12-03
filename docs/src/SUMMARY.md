@@ -1,0 +1,25 @@
+# Summary
+
+[Introduction](introduction.md)
+
+# Using drawbar
+
+- [Installing](installing.md)
+- [Configuration](configuration.md)
+- [Which repositories get fsmonitor](fsmonitor-scoping.md)
+- [Per-repo lease](per-repo-lease.md)
+- [Building Git](building-git.md)
+- [Stopping fsmonitor daemons](fsmonitor-daemons.md)
+- [Scheduled maintenance](scheduled-maintenance.md)
+- [Status and doctor](status-and-doctor.md)
+- [Exit codes and auto-GC guard](exit-codes-and-auto-gc.md)
+- [Troubleshooting](troubleshooting.md)
+
+# Reference
+
+- [Architecture decisions](adr.md)
+
+# Project
+
+- [Contributing](contributing.md)
+- [Roadmap](roadmap.md)
