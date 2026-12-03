@@ -18,3 +18,4 @@ them all and has the template.
 - [ADR 0009: Scheduled maintenance runs each repository through the shim](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0009-scheduled-maintenance-through-the-shim.md)
 - [ADR 0010: Adopt the t3-codemode release pipeline](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0010-adopt-the-t3-codemode-release-pipeline.md)
 - [ADR 0011: Run macOS tests when a change can behave differently there, and gate the helper scripts in ci](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0011-run-macos-tests-on-demand-and-gate-the-helper-scripts.md)
+- [ADR 0012: Route cargo runs by cost across the desktop, boat and GitHub Actions](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md)
