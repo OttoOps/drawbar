@@ -1,7 +1,68 @@
 # Architecture Decision Records
 
-Settled, non-obvious architecture choices for `drawbar`, written in MADR style.
-Accepted ADRs are immutable - supersede, never edit.
+Settled, non-obvious architecture choices for `drawbar`. Accepted ADRs are
+immutable - supersede, never edit.
+
+## Format
+
+ADRs 0001 to 0010 predate the template below. They use a plainer shape (a
+`- Status:` and `- Date:` list, then Context, Decision and Consequences), and
+stay as written. New ADRs use [MADR 4](https://adr.github.io/madr/), the same
+template as t3-codemode and Inspan: YAML front matter for the status and date,
+then the sections below. Number a new ADR with the next free `NNNN` and add it
+to the index. An ADR that replaces an earlier one names it in its own context
+and in the index's Status column, and the earlier file stays as it is.
+
+````markdown
+---
+status: proposed | accepted | rejected | deprecated | superseded by NNNN
+date: YYYY-MM-DD
+---
+
+# Short title: the problem solved and the solution chosen
+
+## Context and problem statement
+
+What forces the decision, in a few sentences. State the problem as a question
+or a situation, not the answer.
+
+## Decision drivers
+
+- A requirement or constraint the choice has to meet.
+- Another one.
+
+## Considered options
+
+1. The option chosen.
+2. A second option.
+3. A third option.
+
+## Decision outcome
+
+Chosen: option 1, because ...
+
+What the decision changes, as a list of specifics a reader can check against
+the code.
+
+### Consequences
+
+- What gets easier.
+- What gets harder, or what to revisit and when.
+
+## Pros and cons of the other options
+
+### The second option
+
+- Good, because ...
+- Bad, because ...
+
+### The third option
+
+- Good, because ...
+- Bad, because ...
+````
+
+## Index
 
 | ID | Title | Status | Date |
 |---|---|---|---|
