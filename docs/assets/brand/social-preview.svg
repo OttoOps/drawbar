@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">drawbar</title>
+  <desc id="desc">System-wide Git shim and maintenance toolkit for many concurrent coding agents. Four parallel traces converge onto one rigid bar that feeds one line.</desc>
+  <rect width="1280" height="640" fill="#0c1017"/>
+  <path d="M96 112H1184 M96 528H1184" fill="none" stroke="#233044" stroke-width="2"/>
+  <rect x="96" y="160" width="320" height="320" rx="8" fill="#131c2b" stroke="#233044" stroke-width="2"/>
+  <g transform="translate(96 160) scale(.625)">
+  <g transform="translate(6 0)">
+    <g fill="none" stroke="#8395ae" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M64 124H100L232 256"/>
+      <path d="M64 212H188L232 256"/>
+      <path d="M64 300H188L232 256"/>
+      <path d="M64 388H100L232 256"/>
+    </g>
+    <path d="M344 256H388" fill="none" stroke="#e29524" stroke-width="22"/>
+    <circle cx="412" cy="256" r="24" fill="#131c2b" stroke="#e29524" stroke-width="20"/>
+    <rect x="224" y="226" width="120" height="60" rx="6" fill="#e29524"/>
+    <circle cx="248" cy="256" r="7" fill="#131c2b"/>
+    <circle cx="316" cy="256" r="7" fill="#131c2b"/>
+  </g>
+  </g>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+    <text x="472" y="315" fill="#eef2f7" font-size="92" font-weight="800" letter-spacing="-2.1">drawbar</text>
+    <text x="476" y="377" fill="#a3b3c9" font-size="34" font-weight="400">A Git shim for concurrent coding agents</text>
+  </g>
+</svg>
