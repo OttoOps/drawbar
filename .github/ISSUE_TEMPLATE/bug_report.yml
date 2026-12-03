@@ -30,7 +30,7 @@ body:
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: Smallest command sequence or synthetic repo setup that reproduces the problem.
+      description: Smallest command sequence or synthetic repo setup that reproduces the problem. Use made-up names such as `acme/widgets`.
     validations:
       required: true
   - type: textarea
@@ -43,31 +43,41 @@ body:
     id: actual
     attributes:
       label: Actual behavior
-      description: Exact output, error text, or exit code.
+      description: What happened instead? Include the exact output, error text, or exit code.
     validations:
       required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostics and logs
+      description: Paste `drawbar doctor` and `drawbar status --json`. For a problem with the scheduled timers, add `journalctl --user -u drawbar-maintenance.service` (or `drawbar-gc-daemons.service`). Remove tokens, machine-specific absolute paths, and private repository names.
+      render: text
   - type: markdown
     attributes:
       value: |
         ### Flow metadata (optional)
-        Matches the canonical `## Flow` block (`Parent`, `Blocked by`, `Track`, `Priority`, `Touches`). Leave blank if not applicable.
+        These optional fields match the canonical `## Flow` block (`Parent`, `Blocked by`, `Track`, `Priority`, `Touches`) that automated workflow tools parse into a dependency graph. Leave any field blank if it does not apply.
   - type: input
     id: flow_parent
     attributes:
       label: Parent / Epic
+      description: Parent epic issue for `## Flow` (`Parent:`), such as `#1` or `owner/repo#1`.
       placeholder: "#1"
   - type: input
     id: flow_blocked_by
     attributes:
       label: Blocked by
-      placeholder: "#2, #3"
+      description: Issues that must land first for `## Flow` (`Blocked by:`), comma-separated.
+      placeholder: "#2, owner/repo#3"
   - type: input
     id: flow_track
     attributes:
       label: Track
+      description: Roadmap track slug for `## Flow` (`Track:`), such as `phase-1`.
       placeholder: "phase-1"
   - type: input
     id: flow_touches
     attributes:
       label: Affected files
+      description: Repo-relative paths this fix is likely to touch for `## Flow` (`Touches:`), comma-separated.
       placeholder: "src/shim.rs, src/lease.rs"
