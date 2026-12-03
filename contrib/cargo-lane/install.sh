@@ -15,18 +15,27 @@ while [ $# -gt 0 ]; do
     *) echo "install.sh: unknown arg $1" >&2; exit 2 ;;
   esac
 done
+prefix=$(realpath -m -- "$prefix")
+bin=$(realpath -m -- "$bin")
+marker=.cargo-lane-install
 tools=(cargo cargo-lane mutants-remote boat-cargo)
+units=(cargo-lane-golden.service cargo-lane-golden.timer cargo-lane.slice)
 unit=${CARGO_LANE_UNIT_DIR:-$HOME/.config/systemd/user}
 sctl() { [ -n "${CARGO_LANE_UNIT_DIR:-}" ] || systemctl --user "$@" 2>/dev/null || true; }
+
+owned() { [ -f "$prefix/$marker" ]; }
+if [ -e "$prefix" ] && ! owned && [ -n "$(ls -A "$prefix" 2>/dev/null)" ]; then
+  echo "install.sh: $prefix exists and is not a cargo-lane install; pick another --prefix" >&2; exit 1
+fi
 
 if [ $uninstall = 1 ]; then
   for t in "${tools[@]}"; do
     if [ -L "$bin/$t" ] && [ "$(readlink "$bin/$t")" = "$prefix/bin/$t" ]; then rm -f "$bin/$t" && echo "removed $bin/$t"; fi
   done
   sctl disable --now cargo-lane-golden.timer
-  rm -f "$unit/cargo-lane-golden."{service,timer} "$unit/cargo-lane.slice"
+  for u in "${units[@]}"; do rm -f "$unit/$u"; done
   sctl daemon-reload
-  rm -rf "$prefix"
+  if owned; then rm -rf "$prefix"; fi
   echo "cargo-lane uninstalled; config and state are left in ~/.config/cargo-lane and ~/.local/state/cargo-lane"
   exit 0
 fi
@@ -40,11 +49,15 @@ for t in "${tools[@]}"; do
   fi
 done
 
-rm -rf "$prefix.new"
-mkdir -p "$prefix.new" "$bin"
-cp -r "$src/bin" "$src/lib" "$src/systemd" "$prefix.new/"
-chmod +x "$prefix.new"/bin/*
-rm -rf "$prefix" && mv "$prefix.new" "$prefix"
+mkdir -p "$(dirname "$prefix")" "$bin"
+stage=$(mktemp -d "$(dirname "$prefix")/.cargo-lane-stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cp -r "$src/bin" "$src/lib" "$src/systemd" "$stage/"
+chmod +x "$stage"/bin/*
+: > "$stage/$marker"
+if owned; then rm -rf "$prefix"; else rmdir "$prefix" 2>/dev/null || true; fi
+mv "$stage" "$prefix"
+trap - EXIT
 for t in "${tools[@]}"; do ln -sfn "$prefix/bin/$t" "$bin/$t"; done
 
 cfg=${XDG_CONFIG_HOME:-$HOME/.config}/cargo-lane/config
@@ -55,9 +68,9 @@ if [ ! -e "$cfg" ]; then
 fi
 
 mkdir -p "$unit"
-sed "s|@PREFIX@|$prefix|g" "$src/systemd/cargo-lane-golden.service" > "$unit/cargo-lane-golden.service"
-cp "$src/systemd/cargo-lane-golden.timer" "$unit/cargo-lane-golden.timer"
-cp "$src/systemd/cargo-lane.slice" "$unit/cargo-lane.slice"
+service=$(<"$src/systemd/cargo-lane-golden.service")
+printf '%s\n' "${service//@PREFIX@/"$prefix"}" > "$unit/cargo-lane-golden.service"
+cp "$src/systemd/cargo-lane-golden.timer" "$src/systemd/cargo-lane.slice" "$unit/"
 sctl daemon-reload
 
 case ":$PATH:" in

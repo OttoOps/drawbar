@@ -22,7 +22,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 margs=("$@")
+case $shards in ''|*[!0-9]*|0) cl_say "--shards needs a positive integer, not '$shards'"; exit 2 ;; esac
 
+wt=$(cd "$wt" && pwd -P) || exit 2
 top=$(cd "$wt" && git rev-parse --show-toplevel) || exit 2
 slug=$(cl_repo_slug "$top") || slug=local/$(basename "$top")
 repo=${slug##*/}
@@ -37,6 +39,7 @@ if ! flock -n 8; then
   cl_say "a remote mutants run for $repo is already in progress; not starting another"
   exit 75
 fi
+if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || exit 75; fi
 
 cleanup() { cl_delete_named "$run-"; rm -rf "$work"; }
 trap cleanup EXIT
@@ -59,7 +62,10 @@ if [ -n "$diff_local" ]; then
   case $diff_local in /*) ;; *) diff_local=$PWD/$diff_local ;; esac
   [ -r "$diff_local" ] || { cl_say "cannot read the --in-diff file $diff_local"; exit 2; }
 fi
-rel=$(realpath --relative-to="$top" "$PWD" 2>/dev/null || echo .)
+rel=$(realpath --relative-to="$top" "$wt")
+printf -v qrel '%q' "$rel"
+sha=$(git -C "$top" rev-parse HEAD 2>/dev/null)
+clean_at_start=$(git -C "$top" status --porcelain 2>/dev/null | grep -v -E '^\?\? (.*/)?mutants\.out(\.old)?/$' || true)
 
 cl_tar_worktree "$top" "$work/src.tar.gz" || { cl_say "could not pack $top"; exit 75; }
 quoted=$(printf '%q ' "${remote_args[@]}")
@@ -72,15 +78,27 @@ shard() {
   id=$(cl_new_sandbox "$run-$k" "$type" "$mutants_remote_ttl" "$from") || { echo infra > "$d/failed"; return; }
   if ! boat ssh "$id" -- "mkdir -p ~/src && tar xzf - -C ~/src" < "$work/src.tar.gz" >/dev/null; then echo infra > "$d/failed"; return; fi
   [ -n "$diff_local" ] && boat ssh "$id" -- "cat > ~/in.diff" < "$diff_local" >/dev/null
-  pid=$(boat exec "$id" --detach -- "export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/src/$rel && cargo mutants $quoted --shard $k/$shards -j 1 -o ~/m" | jq -r .pid)
+  pid=$(boat exec "$id" --detach -- "export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/src/$qrel && cargo mutants $quoted --shard $k/$shards -j 1 -o ~/m" | jq -r .pid)
   [ -n "$pid" ] && [ "$pid" != null ] || { echo infra > "$d/failed"; return; }
-  until st=$(boat exec "$id" --status "$pid" 2>/dev/null) && [ "$(jq -r .running <<<"$st")" = false ]; do
+  local fails=0 deadline=$(( $(date +%s) + mutants_remote_ttl ))
+  while :; do
+    if st=$(boat exec "$id" --status "$pid" 2>/dev/null); then
+      fails=0
+      [ "$(jq -r .running <<<"$st")" = false ] && break
+    else
+      fails=$((fails+1))
+    fi
+    if [ "$fails" -ge 15 ] || [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "lost track of the shard" > "$d/failed"; boat usage "$id" --json > "$d/usage.json" 2>/dev/null
+      boat delete "$id" --yes --json >/dev/null 2>&1; return
+    fi
     i=$((i+1)); [ $((i % 15)) = 0 ] && cl_say "shard $k/$shards still running ($(( ($(date +%s)-t0)/60 )) min)"
     sleep 20 & wait $!
   done
   boat ssh "$id" -- 'cd ~/m && tar czf - --exclude="*/target" mutants.out' | tar xzf - -C "$d" 2>/dev/null
   boat usage "$id" --json > "$d/usage.json" 2>/dev/null
   jq -r '.exitCode // 1' <<<"$st" > "$d/exit"
+  jq -e '.total_mutants != null' "$d/mutants.out/outcomes.json" >/dev/null 2>&1 || echo "no result came back" > "$d/failed"
   boat delete "$id" --yes --json >/dev/null 2>&1
 }
 
@@ -107,7 +125,7 @@ for f in caught missed timeout unviable; do
   cat "$work"/shard-*/mutants.out/$f.txt 2>/dev/null | sort > "$out/$f.txt"
 done
 for d in "$work"/shard-*/mutants.out/log; do cp -r "$d"/. "$out/log/" 2>/dev/null; done
-for d in "$work"/shard-*; do [ -f "$d/failed" ] && echo "shard ${d##*-} failed on boat" >> "$out/remote-errors.txt"; done
+for d in "$work"/shard-*; do [ -f "$d/failed" ] && echo "shard ${d##*-} failed on boat: $(cat "$d/failed")" >> "$out/remote-errors.txt"; done
 
 code=0
 for e in $(cat "$work"/shard-*/exit 2>/dev/null); do
@@ -126,10 +144,14 @@ printf '%s on boat (%s x %s) in %d min, $%s\n' "$summary" "$shards" "$type" $(( 
 [ -s "$out/remote-errors.txt" ] && cat "$out/remote-errors.txt" >&2
 
 scoped=0
-for a in "${margs[@]}"; do case $a in --in-diff*|-D*|--file*|-f*|--re*|-F*|--shard*) scoped=1 ;; esac; done
+for a in "${margs[@]}"; do
+  case $a in --in-diff*|-D*|--file*|-f*|--re*|-F*|--exclude*|-e*|-E*|--package*|-p*|--shard*) scoped=1 ;; esac
+done
+now_clean=$(git -C "$top" status --porcelain 2>/dev/null | grep -v -E '^\?\? (.*/)?mutants\.out(\.old)?/$' || true)
 if [ "$scoped" = 0 ] && [ "$status_post" = auto ] && [ ! -s "$out/remote-errors.txt" ] && command -v gh >/dev/null 2>&1 \
-   && [ -z "$(git -C "$top" status --porcelain --untracked-files=no 2>/dev/null)" ] && [ "$rel" = . ]; then
-  sha=$(git -C "$top" rev-parse HEAD)
+   && case $code in 0|2|3) true ;; *) false ;; esac \
+   && [ -n "$sha" ] && [ -z "$clean_at_start" ] && [ -z "$now_clean" ] && [ "$rel" = . ] \
+   && [ "$(git -C "$top" rev-parse HEAD 2>/dev/null)" = "$sha" ]; then
   if gh api "repos/$slug/commits/$sha" --silent >/dev/null 2>&1; then
     gh api -X POST "repos/$slug/statuses/$sha" -f state=success -f context=mutants/full \
       -f description="${summary:0:110} (boat)" --silent >/dev/null 2>&1 \

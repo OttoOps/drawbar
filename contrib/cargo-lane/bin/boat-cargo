@@ -29,6 +29,8 @@ top=$(git rev-parse --show-toplevel 2>/dev/null) || infra "not in a git worktree
 slug=$(cl_repo_slug "$top") || infra "no GitHub origin for $top"
 repo=${slug##*/}
 rel=$(realpath --relative-to="$top" "$PWD")
+printf -v qrel '%q' "$rel"
+printf -v qrepo '%q' "$repo"
 from=$(cl_snapshot_for "$slug")
 name=cargo-lane-run-$repo-$(date +%s)-$$
 work=$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXX")
@@ -41,17 +43,18 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
+if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || infra "boat is not ready"; fi
 t0=$(date +%s)
 cl_tar_worktree "$top" "$work/src.tar.gz" || infra "could not pack $top"
 id=$(cl_new_sandbox "$name" "$type" "$ttl" "$from") || infra "could not start a sandbox"
-boat ssh "$id" -- "mkdir -p ~/$repo && cd ~/$repo \
+boat ssh "$id" -- "mkdir -p ~/$qrepo && cd ~/$qrepo \
   && find . -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + \
   && tar xzf - \
   && find . -path ./target -prune -o -type f -exec touch {} +" < "$work/src.tar.gz" >/dev/null \
   || infra "could not copy the worktree into $id"
 cl_say "sandbox $id ($type, from $from) ready in $(( $(date +%s)-t0 )) s; running cargo $*"
 quoted=$(printf '%q ' "$@")
-boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$repo/$rel && cargo $quoted" \
+boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$qrepo/$qrel && cargo $quoted" \
   | jq --unbuffered -j 'select(.type=="stdout" or .type=="stderr") | .data'
 code=${PIPESTATUS[0]}
 cl_say "cargo finished on boat with exit $code after $(( $(date +%s)-t0 )) s"
