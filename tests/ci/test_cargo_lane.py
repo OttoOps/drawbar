@@ -105,6 +105,7 @@ class CargoLaneTest(unittest.TestCase):
         write_exe(self.fake / "systemd-run", FAKE_SYSTEMD_RUN)
         write_exe(self.fake / "boat", FAKE_BOAT)
         write_exe(self.fake / "gh", FAKE_GH)
+        write_exe(self.fake / "systemctl", "#!/usr/bin/env bash\nexit 0\n")
         self.log = self.tmp / "log"
         self.log.mkdir()
         self.state = self.tmp / "state"
@@ -252,6 +253,18 @@ class CargoLaneTest(unittest.TestCase):
         self.assertIn("cargo test --locked", execs)
         self.assertTrue(any(c.startswith("new ") and "--no-env" in c for c in self.calls("boat")))
         self.assertEqual(self.decisions()[-1]["decision"], "offload")
+
+    def test_per_repo_thresholds_override_the_defaults(self) -> None:
+        quiet = dict(offload="auto", offload_min_rustc="100000", offload_min_mem_avail_gib="0")
+        self.set_config(offload_repos="OttoOps/drawbar:100000:1000", **quiet)
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.set_config(offload_repos="OttoOps/inspan:0 OttoOps/drawbar:0", **quiet)
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), ["test"])
 
     def test_offload_falls_back_when_boat_cannot_start(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar")

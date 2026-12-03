@@ -20,10 +20,29 @@ bash, not part of the `drawbar` binary, and is installed on its own.
 | `cargo mutants` over the cap and over `mutants_local_hard_max` (200) | refused, exit 75 | Grade it on GitHub Actions, which is free for public repositories. |
 | Nightly whole-crate grading | GitHub Actions | `mutants-nightly.yml`, skipped when the commit is already graded. |
 
-"Busy" means at least `offload_min_rustc` (8) `rustc` processes, a load
-average of `offload_min_load` (1.25) per CPU, or less than
-`offload_min_mem_avail_gib` (6) GiB available. Offload covers only the
-repositories listed in `offload_repos`, and only calls from an agent session
+"Busy" means any of:
+
+- at least `offload_min_rustc` (8) `rustc` processes;
+- less than `offload_min_mem_avail_gib` (6) GiB available;
+- a load average per CPU of the repository's `LOAD` (default
+  `offload_min_load`, 1.25);
+- the repository's `RUNS` (default `offload_min_scopes`, 2) other cargo runs
+  active in the slice.
+
+`offload_repos` lists `OWNER/REPO[:LOAD[:RUNS]]`, so each repository gets
+thresholds that match its suite:
+
+| Suite (full `cargo test`) | Here, idle | On boat, from the golden snapshot | Entry |
+|---|---|---|---|
+| Inspan, 1,949 tests | 125 s after a one-file change, 251 s cold | 155 s, $0.003 | `OttoOps/inspan:0.5:1` |
+| drawbar, 276 tests | 12 s | 32 s, $0.0006 | `OttoOps/drawbar:2.5:4` |
+
+One local Inspan run pushes the load average to 24-30 on 16 CPUs, stalls on
+memory (PSI memory 64%), and uses about 12 GiB. A second one at the same
+time would not fit. So Inspan offloads as soon as one other cargo run is
+active or the load reaches half the CPUs. drawbar's suite is light, and boat
+only slows it down, so it offloads under heavy load only. Offload covers only the listed repositories, and only
+calls from an agent session
 (`CLAUDECODE`, `T3CODE_THREAD_ID` or `CODEX_THREAD_ID` set). IDE-style calls
 pass straight through: `--message-format`, `--no-run`, `--target-dir`,
 `--manifest-path`, `--list` and `--fix`. A run that boat cannot start runs
