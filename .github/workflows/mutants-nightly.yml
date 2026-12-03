@@ -105,7 +105,7 @@ jobs:
   report:
     name: mutants report
     needs: [gate, mutants]
-    if: always() && needs.gate.outputs.run == 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       statuses: write
