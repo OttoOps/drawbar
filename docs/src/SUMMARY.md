@@ -12,6 +12,7 @@
 - [Stopping fsmonitor daemons](fsmonitor-daemons.md)
 - [Scheduled maintenance](scheduled-maintenance.md)
 - [Status and doctor](status-and-doctor.md)
+- [Measuring shim overhead](bench.md)
 - [Exit codes and auto-GC guard](exit-codes-and-auto-gc.md)
 - [Troubleshooting](troubleshooting.md)
 
