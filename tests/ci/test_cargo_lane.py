@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import tarfile
@@ -39,6 +40,7 @@ exit "${FAKE_EXIT:-0}"
 
 FAKE_SYSTEMD_RUN = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG/systemd-run.calls"
+[ -n "${FAKE_SYSTEMD_DOWN:-}" ] && { echo "Failed to connect to bus" >&2; exit 1; }
 while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
@@ -186,6 +188,20 @@ class CargoLaneTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["check"])
         self.assertEqual(self.calls("systemd-run"), [])
+
+    def test_auto_scope_falls_back_when_systemd_is_unreachable(self) -> None:
+        runtime = self.tmp / "run"
+        runtime.mkdir()
+        bus = socket.socket(socket.AF_UNIX)
+        bus.bind(str(runtime / "bus"))
+        try:
+            r = self.cargo("build", CARGO_LANE_SYSTEMD="", XDG_RUNTIME_DIR=str(runtime), FAKE_SYSTEMD_DOWN="1")
+        finally:
+            bus.close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["build"])
+        self.assertEqual(len(self.calls("systemd-run")), 1)
+        self.assertTrue(self.calls("systemd-run")[0].endswith("-- true"))
 
     def test_nested_cargo_skips_the_lane(self) -> None:
         r = self.cargo("test", CARGO_LANE_ACTIVE="1", CLAUDECODE="1")
