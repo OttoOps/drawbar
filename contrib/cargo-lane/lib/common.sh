@@ -29,6 +29,8 @@ cl_defaults() {
   offload_ttl=3600
   snapshot_base=rust-base
   golden_repos=""
+  scope=auto
+  scope_slice=cargo-lane.slice
   min_plan_hours=40
   status_post=auto
 }
@@ -49,11 +51,29 @@ cl_load_config() {
       mutants_local_max|mutants_cache_hours|mutants_remote|mutants_remote_type|mutants_remote_shards|\
       mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_seconds_per_mutant|\
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
-      offload_min_mem_avail_gib|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post)
+      offload_min_mem_avail_gib|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
+      scope|scope_slice)
         printf -v "$key" '%s' "$value" ;;
       *) cl_say "ignoring unknown config key '$key' in $CL_CONFIG" ;;
     esac
   done < "$CL_CONFIG"
+}
+
+cl_scope_ok() {
+  case ${CARGO_LANE_SYSTEMD:-$scope} in
+    off|0) return 1 ;;
+    on|1) command -v systemd-run >/dev/null 2>&1 ;;
+    *) command -v systemd-run >/dev/null 2>&1 && [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] ;;
+  esac
+}
+
+cl_scope_exec() {
+  local name=$1; shift
+  export CARGO_LANE_ACTIVE=1
+  if cl_scope_ok; then
+    exec systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "$@"
+  fi
+  exec "$@"
 }
 
 cl_rate() {

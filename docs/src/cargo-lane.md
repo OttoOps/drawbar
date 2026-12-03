@@ -11,8 +11,9 @@ bash, not part of the `drawbar` binary, and is installed on its own.
 
 | Run | Goes to | Why |
 |---|---|---|
-| `cargo build`, `run`, `check` and every other subcommand | local, untouched | Short, and an editor or agent is waiting on them. |
-| `cargo test`, `nextest`, `clippy`, the machine is quiet | local | Fastest when nothing else is building. |
+| `cargo build`, `check`, `doc`, `bench`, `install` and friends | local, in the slice | An editor or agent is waiting on them, and their output is needed here. |
+| `cargo metadata`, `fmt`, `run` and every other subcommand | local, untouched | Light, or the program itself. |
+| `cargo test`, `nextest`, `clippy`, the machine is quiet | local, in the slice | Fastest when nothing else is building. |
 | The same, from an agent session, while the machine is busy | one boat sandbox | Moves the load off the desktop for about a cent a run. |
 | `cargo mutants` with up to `mutants_local_max` (40) mutants | the local lane | One run at a time, in a cgroup with no swap. |
 | `cargo mutants` with more, under `mutants_remote_max_dollars` ($0.50) | boat, sharded | A whole-crate drawbar run takes 17 minutes for about $0.11. |
@@ -28,15 +29,42 @@ pass straight through: `--message-format`, `--no-run`, `--target-dir`,
 `--manifest-path`, `--list` and `--fix`. A run that boat cannot start runs
 locally instead.
 
+## The slice
+
+Every local run that builds goes into one systemd user slice,
+`cargo-lane.slice`, as its own scope (`cargo-lane-<subcommand>-<pid>.scope`).
+The slice caps all of them together:
+
+- `MemoryHigh=40%` of RAM: past this, the kernel reclaims and slows the
+  builds in the slice instead of the rest of the machine.
+- `MemoryMax=50%`: past this, the OOM killer stops the largest process in the
+  slice (a `rustc` or a runaway test), and that one cargo run fails. Nothing
+  outside the slice is touched.
+- `MemorySwapMax=0`: builds never push the desktop into swap.
+- `CPUWeight=50`: when the CPUs are contended, the desktop and other services
+  get twice the share of an agent build.
+
+Four agents each starting a cold build of a large crate can no longer take
+WSL2 down: the worst case is a failed build. Change the limits with
+`systemctl --user edit cargo-lane.slice`. `scope=off` in the config, or
+`CARGO_LANE_SYSTEMD=0`, runs builds without a scope. Without a reachable
+user systemd (`$XDG_RUNTIME_DIR/bus`), builds run directly. Nested cargo
+calls, such as the ones cargo-mutants makes, stay in their parent's scope.
+
 ## The local mutants lane
 
 Every local `cargo mutants` run takes an exclusive `flock` on
 `~/.local/state/cargo-lane/mutants.lock` and runs inside
-`systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0`, with
+its own scope inside the slice with `MemoryMax=12G` and `MemorySwapMax=0`, with
 `CARGO_BUILD_JOBS=4` and `--jobs` lowered to 2. A second run does not queue:
 it exits 75 at once and names the run that holds the lane, so an agent can
 narrow its run or try later instead of stacking another build. Set
 `mutants_lane_wait` to a number of seconds to wait instead.
+
+The cap is not hypothetical: one drawbar mutant allocates without bound, and
+every local run of the shard that holds it peaked at exactly the 12 GiB cap
+before the OOM killer stopped that mutant's test, which cargo-mutants then
+counts as caught.
 
 A finished run is cached for `mutants_cache_hours` (6) under a key built from
 the commit, the uncommitted diff, the untracked files and the arguments, so an
@@ -89,7 +117,8 @@ cargo-lane status
 ```
 
 The installer copies the scripts to `~/.local/opt/cargo-lane`, links `cargo`,
-`cargo-lane`, `mutants-remote` and `boat-cargo` into `~/.local/bin`, and writes
+`cargo-lane`, `mutants-remote` and `boat-cargo` into `~/.local/bin`, installs
+`cargo-lane.slice` and the golden timer in `~/.config/systemd/user`, and writes
 `~/.config/cargo-lane/config` from `config.example` if there is none.
 `~/.local/bin` has to come before `~/.cargo/bin` on `PATH`. It refuses to
 replace a file it did not install. `install.sh --uninstall` removes the links,

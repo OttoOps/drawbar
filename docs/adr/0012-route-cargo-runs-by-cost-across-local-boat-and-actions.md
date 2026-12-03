@@ -30,6 +30,8 @@ Three other places can run the work:
 
 ## Decision drivers
 
+- Agent builds must never exhaust the desktop's memory, however many run at
+  once.
 - One machine-wide limit on local mutation runs, whatever the agent.
 - Keep heavy runs off the desktop when it is busy, without slowing runs when
   it is idle.
@@ -53,9 +55,14 @@ Three other places can run the work:
 
 Chosen: option 1.
 
-- `contrib/cargo-lane/bin/cargo` is first on `PATH` and passes everything
-  through except `test`, `nextest`, `clippy` and `mutants`, which go to
-  `cargo-lane route`. `CARGO_LANE=off` turns it off.
+- `contrib/cargo-lane/bin/cargo` is first on `PATH`. `test`, `nextest`,
+  `clippy` and `mutants` go to `cargo-lane route`. `CARGO_LANE=off` turns it
+  off.
+- Every local run that builds (`build`, `check`, `doc`, `bench`, `install`,
+  and the routed subcommands when they run here) runs as a scope in
+  `cargo-lane.slice`, which caps them together at `MemoryHigh=40%`,
+  `MemoryMax=50%` of RAM, no swap, and `CPUWeight=50`. Light subcommands
+  (`metadata`, `fmt`, `run`) pass straight through.
 - Local `cargo mutants` runs take one machine-wide `flock`, never wait for it
   by default (exit 75 when busy), run in a `systemd-run --user --scope` with
   `MemoryMax=12G` and `MemorySwapMax=0`, and build with 4 jobs and at most 2
@@ -87,12 +94,17 @@ Chosen: option 1.
 
 ### Consequences
 
+- Good: however many agents build at once, their builds share one memory
+  cap. The worst case is a failed build, not a dead WSL2 VM.
 - Good: at most one local mutation run at any time, with a hard memory cap
-  and no swap, so a runaway run cannot take the desktop down.
+  and no swap, so a runaway mutant cannot take the desktop down. One drawbar
+  mutant does allocate without bound and hit the 12 GiB cap on every run.
 - Good: whole-crate grading costs nothing on Actions, and a boat run in the
   daytime saves the nightly run for that commit.
 - Good: an idle machine pays nothing and loses no speed; routing only
   happens under load.
+- Bad: when the slice is full, the OOM killer fails one agent's build with
+  `signal: 9`, which the agent has to read as "retry", not as a code bug.
 - Bad: it is bash beside a Rust project, with its own tests in
   `tests/ci/test_cargo_lane.py`, and depends on `jq`, `flock`, `systemd-run`
   and the boat CLI.

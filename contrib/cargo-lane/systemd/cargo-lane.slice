@@ -1,0 +1,8 @@
+[Unit]
+Description=Agent cargo runs, capped so they cannot take the desktop down (cargo-lane)
+
+[Slice]
+MemoryHigh=40%
+MemoryMax=50%
+MemorySwapMax=0
+CPUWeight=50
