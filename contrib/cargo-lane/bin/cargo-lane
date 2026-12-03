@@ -216,16 +216,27 @@ route_mutants() {
 }
 
 contention() {
-  local rustc load ncpu avail
+  local min_load=${1:-$offload_min_load} min_scopes=${2:-$offload_min_scopes} rustc load ncpu avail scopes
   rustc=$(pgrep -c -x rustc 2>/dev/null); rustc=${rustc:-0}
   ncpu=$(nproc 2>/dev/null || echo 1)
   load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)
   avail=$(awk '/^MemAvailable:/{printf "%.1f", $2/1048576}' /proc/meminfo 2>/dev/null || echo 999)
+  scopes=$(cl_active_scopes)
   reason=""
   [ "$rustc" -ge "$offload_min_rustc" ] && reason="$rustc rustc processes running"
-  awk -v l="$load" -v n="$ncpu" -v m="$offload_min_load" 'BEGIN{exit !(l/n >= m)}' && reason="${reason:+$reason, }load $load on $ncpu CPUs"
+  [ "$scopes" -ge "$min_scopes" ] && reason="${reason:+$reason, }$scopes other cargo runs in $scope_slice"
+  awk -v l="$load" -v n="$ncpu" -v m="$min_load" 'BEGIN{exit !(l/n >= m)}' && reason="${reason:+$reason, }load $load on $ncpu CPUs"
   awk -v a="$avail" -v m="$offload_min_mem_avail_gib" 'BEGIN{exit !(a < m)}' && reason="${reason:+$reason, }${avail} GiB available"
   [ -n "$reason" ]
+}
+
+repo_thresholds() {
+  local slug=$1 item r l c
+  for item in $offload_repos; do
+    IFS=: read -r r l c <<<"$item"
+    if [ "$r" = "$slug" ]; then printf '%s %s\n' "${l:-$offload_min_load}" "${c:-$offload_min_scopes}"; return 0; fi
+  done
+  return 1
 }
 
 route_offload() {
@@ -242,8 +253,10 @@ route_offload() {
     esac
   done
   slug=$(cl_repo_slug .) || local_run "$@"
-  cl_in_list "$slug" $offload_repos || local_run "$@"
-  if [ "$offload" != always ] && ! contention; then local_run "$@"; fi
+  local th
+  th=$(repo_thresholds "$slug") || local_run "$@"
+  # shellcheck disable=SC2086
+  if [ "$offload" != always ] && ! contention $th; then local_run "$@"; fi
   [ "$offload" = always ] && reason="offload=always"
   cl_boat_ready || local_run "$@"
   cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"

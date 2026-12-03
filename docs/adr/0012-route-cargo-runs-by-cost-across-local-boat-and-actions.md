@@ -77,9 +77,15 @@ Chosen: option 1.
 - Finished runs are cached for 6 hours by commit, diff, untracked files and
   arguments.
 - `cargo test`, `nextest` and `clippy` from an agent session, in a repository
-  listed in `offload_repos`, run on one boat sandbox when the machine is busy
-  (8 `rustc`, load 1.25 per CPU, or under 6 GiB available). Otherwise, or
-  when boat cannot start, they run locally.
+  listed in `offload_repos`, run on one boat sandbox when the machine is busy.
+  Otherwise, or when boat cannot start, they run locally. Busy means 8
+  `rustc`, under 6 GiB available, or each repository's own load and
+  concurrent-run thresholds:
+  - Inspan's full suite takes 125 s here warm and 155 s on boat. One local
+    run loads all 16 CPUs and about 12 GiB, so Inspan offloads at a load of
+    0.5 per CPU or one other cargo run.
+  - drawbar's suite takes 12 s here and 32 s on boat, so it offloads at 2.5
+    per CPU or four other runs.
 - Sandboxes start with `--no-env`, receive a tarball of tracked and
   non-ignored files without `.env*`, `*.pem` and `credentials*`, wait for
   hydration, and are deleted by name on every exit path. No sandbox starts

@@ -25,6 +25,7 @@ cl_defaults() {
   offload_min_rustc=8
   offload_min_load=1.25
   offload_min_mem_avail_gib=6
+  offload_min_scopes=2
   offload_type=large
   offload_ttl=3600
   snapshot_base=rust-base
@@ -51,7 +52,7 @@ cl_load_config() {
       mutants_local_max|mutants_cache_hours|mutants_remote|mutants_remote_type|mutants_remote_shards|\
       mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_seconds_per_mutant|\
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
-      offload_min_mem_avail_gib|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
+      offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
       scope|scope_slice)
         printf -v "$key" '%s' "$value" ;;
       *) cl_say "ignoring unknown config key '$key' in $CL_CONFIG" ;;
@@ -75,6 +76,15 @@ cl_scope_exec() {
     exec systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "$@"
   fi
   exec "$@"
+}
+
+cl_active_scopes() {
+  local cg n=0 f
+  cg=$(systemctl --user show -P ControlGroup "$scope_slice" 2>/dev/null)
+  if [ -n "$cg" ]; then
+    for f in "/sys/fs/cgroup$cg"/cargo-lane-*.scope; do [ -d "$f" ] && n=$((n+1)); done
+  fi
+  printf '%s\n' "$n"
 }
 
 cl_rate() {
@@ -137,13 +147,6 @@ cl_repo_slug() {
     ssh://git@github.com/*) printf '%s\n' "${url#ssh://git@github.com/}" ;;
     *) return 1 ;;
   esac
-}
-
-cl_in_list() {
-  local needle=$1 item
-  shift
-  for item in "$@"; do [ "$item" = "$needle" ] && return 0; done
-  return 1
 }
 
 cl_boat_ready() {
