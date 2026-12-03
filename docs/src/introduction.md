@@ -59,5 +59,6 @@ clone:
 - [Measuring shim overhead](bench.md): time what the shim adds to each git call.
 - [Exit codes and auto-GC guard](exit-codes-and-auto-gc.md): when the shim exits with a status of its own.
 - [Troubleshooting](troubleshooting.md): the usual refusals and failed checks, and their fixes.
+- [Security model](security.md): the trust boundary, how the shim finds the real git, and what install, build and the units check.
 - [Architecture decisions](adr.md): the ADRs behind the design.
 - [Contributing](contributing.md) and [Roadmap](roadmap.md).
