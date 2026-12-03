@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034
+cargo_lane_shim=1
+self=$(readlink -f "${BASH_SOURCE[0]}")
+lib=$(dirname "$self")/../lib/common.sh
+# shellcheck source=../lib/common.sh
+. "$lib" 2>/dev/null || { echo "cargo-lane: cannot read $lib" >&2; exit 127; }
+
+real=$(cl_find_real_cargo "$self") || { echo "cargo-lane: no real cargo on PATH after $self" >&2; exit 127; }
+
+if [ -n "${CARGO_LANE_ACTIVE:-}" ] || [ "${CARGO_LANE:-}" = off ]; then
+  exec "$real" "$@"
+fi
+
+sub=""
+skip=0
+for a in "$@"; do
+  if [ $skip = 1 ]; then skip=0; continue; fi
+  case $a in
+    +*|-v|-vv|-q|--verbose|--quiet|--frozen|--locked|--offline) ;;
+    --color|--config|-Z|-C) skip=1 ;;
+    --color=*|--config=*|-Z*) ;;
+    -*) break ;;
+    *) sub=$a; break ;;
+  esac
+done
+
+case $sub in
+  mutants|test|nextest|clippy)
+    exec "$(dirname "$self")/cargo-lane" route "$real" "$sub" "$@" ;;
+esac
+exec "$real" "$@"

@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the cargo-lane golden boat snapshots (warm target/ for offloaded cargo test and clippy)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@PREFIX@/bin/cargo-lane golden
+TimeoutStartSec=3h

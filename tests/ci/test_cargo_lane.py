@@ -1,0 +1,377 @@
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parents[2] / "contrib" / "cargo-lane"
+
+FAKE_CARGO = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG/cargo.calls"
+printf 'ACTIVE=%s JOBS=%s\n' "${CARGO_LANE_ACTIVE:-}" "${CARGO_BUILD_JOBS:-}" >> "$FAKE_LOG/cargo.env"
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [ "${args[$i]}" = mutants ] || continue
+  rest=("${args[@]:$((i + 1))}")
+  for a in "${rest[@]}"; do
+    if [ "$a" = --list ]; then
+      for ((n = 0; n < ${FAKE_MUTANTS:-3}; n++)); do echo "src/lib.rs:$n: replace f -> bool with true"; done
+      exit 0
+    fi
+  done
+  out=$PWD
+  for ((j = 0; j < ${#rest[@]}; j++)); do [ "${rest[$j]}" = -o ] && out=${rest[$((j + 1))]}; done
+  mkdir -p "$out/mutants.out"
+  printf '{"total_mutants":3,"caught":2,"missed":1,"timeout":0,"unviable":0,"success":0,"outcomes":[{"summary":"Success"}]}' > "$out/mutants.out/outcomes.json"
+  [ -n "${FAKE_HOLD:-}" ] && sleep "$FAKE_HOLD"
+  exit "${FAKE_EXIT:-2}"
+done
+exit "${FAKE_EXIT:-0}"
+"""
+
+FAKE_SYSTEMD_RUN = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG/systemd-run.calls"
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"""
+
+FAKE_BOAT = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG/boat.calls"
+case $1 in
+  limits)
+    [ -n "${FAKE_BOAT_DOWN:-}" ] && exit 1
+    echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500}}' ;;
+  snapshots) echo '{"named":[],"saved":[]}' ;;
+  new)
+    [ -n "${FAKE_BOAT_NEW_FAILS:-}" ] && { echo '{"error":"limit_reached"}'; exit 1; }
+    echo '{"event":"ready","id":"bx_fake"}' ;;
+  info) echo '{"sandbox":{"hydrated":true,"state":"running"}}' ;;
+  ssh) cat > /dev/null ;;
+  exec)
+    printf '%s\n' "$*" >> "$FAKE_LOG/boat.exec"
+    echo '{"type":"stdout","data":"ran on boat\n"}'
+    exit "${FAKE_REMOTE_EXIT:-0}" ;;
+  usage) echo '{"dollars":0.01}' ;;
+  list) echo '{"sandboxes":[{"id":"bx_fake","name":"'"${FAKE_BOAT_NAME:-x}"'"}]}' ;;
+  delete) ;;
+esac
+"""
+
+FAKE_GH = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$FAKE_LOG/gh.calls"
+exit 1
+"""
+
+FAKE_MUTANTS_REMOTE = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG/mutants-remote.calls"
+[ "${FAKE_REMOTE_EXIT:-2}" = 75 ] && exit 75
+while [ $# -gt 0 ]; do [ "$1" = --root ] && root=$2; shift; done
+mkdir -p "$root/mutants.out"
+printf '{"total_mutants":100,"caught":99,"missed":1,"timeout":0,"unviable":0,"success":0,"outcomes":[{"summary":"Success"}],"graded_on":"boat"}' > "$root/mutants.out/outcomes.json"
+exit "${FAKE_REMOTE_EXIT:-2}"
+"""
+
+
+def write_exe(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
+class CargoLaneTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.lane = self.tmp / "opt"
+        shutil.copytree(SRC, self.lane)
+        self.shim_bin = self.tmp / "bin"
+        self.shim_bin.mkdir()
+        for tool in ("cargo", "cargo-lane", "mutants-remote", "boat-cargo"):
+            (self.shim_bin / tool).symlink_to(self.lane / "bin" / tool)
+        self.fake = self.tmp / "fake"
+        self.fake.mkdir()
+        write_exe(self.fake / "cargo", FAKE_CARGO)
+        write_exe(self.fake / "systemd-run", FAKE_SYSTEMD_RUN)
+        write_exe(self.fake / "boat", FAKE_BOAT)
+        write_exe(self.fake / "gh", FAKE_GH)
+        self.log = self.tmp / "log"
+        self.log.mkdir()
+        self.state = self.tmp / "state"
+        self.config = self.tmp / "config"
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        self.git("remote", "add", "origin", "https://github.com/OttoOps/drawbar.git")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "lib.rs").write_text("pub fn f() -> bool { false }\n")
+        (self.repo / ".gitignore").write_text("/target\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "init")
+        self.set_config()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=self.repo, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    def set_config(self, **values: str) -> None:
+        lines = [f"{k}={v}" for k, v in values.items()]
+        self.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def env(self, **extra: str) -> dict[str, str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL")
+        }
+        env.update(
+            PATH=f"{self.shim_bin}:{self.fake}:/usr/bin:/bin",
+            HOME=str(self.tmp),
+            CARGO_LANE_STATE=str(self.state),
+            CARGO_LANE_CONFIG=str(self.config),
+            FAKE_LOG=str(self.log),
+        )
+        env.update(extra)
+        return env
+
+    def cargo(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["cargo", *args], cwd=self.repo, env=self.env(**extra), capture_output=True, text=True, timeout=60
+        )
+
+    def calls(self, tool: str) -> list[str]:
+        path = self.log / f"{tool}.calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def decisions(self) -> list[dict[str, object]]:
+        path = self.state / "decisions.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_other_subcommands_pass_through(self) -> None:
+        r = self.cargo("build", "--release")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["build --release"])
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_shim_skips_a_copy_of_itself_on_path(self) -> None:
+        other = self.tmp / "other"
+        other.mkdir()
+        shutil.copy(self.lane / "bin" / "cargo", other / "cargo")
+        env = self.env()
+        env["PATH"] = f"{self.shim_bin}:{other}:{self.fake}:/usr/bin:/bin"
+        r = subprocess.run(["cargo", "fetch"], cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["fetch"])
+
+    def test_cargo_lane_off_passes_everything_through(self) -> None:
+        r = self.cargo("mutants", "--timeout", "60", CARGO_LANE="off")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["mutants --timeout 60"])
+        self.assertEqual(self.calls("systemd-run"), [])
+
+    def test_test_outside_an_agent_session_runs_locally(self) -> None:
+        self.set_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0")
+        r = self.cargo("test", "-q")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test -q"])
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_test_without_contention_runs_locally(self) -> None:
+        self.set_config(
+            offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="100000",
+            offload_min_load="100000", offload_min_mem_avail_gib="0",
+        )
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_test_under_contention_runs_on_boat(self) -> None:
+        self.set_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0")
+        r = self.cargo("test", "--locked", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+        execs = (self.log / "boat.exec").read_text()
+        self.assertIn("cargo test --locked", execs)
+        self.assertTrue(any(c.startswith("new ") and "--no-env" in c for c in self.calls("boat")))
+        self.assertEqual(self.decisions()[-1]["decision"], "offload")
+
+    def test_offload_falls_back_when_boat_cannot_start(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("clippy", FAKE_BOAT_NEW_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["clippy"])
+        self.assertIn("running locally", r.stderr)
+
+    def test_offload_skips_repos_not_listed(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/inspan")
+        r = self.cargo("test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_offload_skips_ide_style_calls(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("test", "--no-run", "--message-format=json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test --no-run --message-format=json"])
+
+    def test_mutants_list_passes_through(self) -> None:
+        r = self.cargo("mutants", "--list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["mutants --list"])
+        self.assertEqual(self.calls("systemd-run"), [])
+
+    def test_small_mutants_run_on_the_capped_local_lane(self) -> None:
+        r = self.cargo("mutants", "--file", "src/lib.rs", "-j", "8", FAKE_BOAT_DOWN="1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.calls("cargo")[-1], "mutants --file src/lib.rs -j 2")
+        self.assertIn("ACTIVE=1 JOBS=4", (self.log / "cargo.env").read_text().splitlines()[-1])
+        scope = self.calls("systemd-run")[-1]
+        self.assertIn("MemoryMax=12G", scope)
+        self.assertIn("MemorySwapMax=0", scope)
+        self.assertTrue((self.repo / "mutants.out" / "outcomes.json").exists())
+
+    def test_second_local_run_waits_for_the_lane(self) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        with open(self.state / "mutants.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            r = self.cargo("mutants", "--file", "src/lib.rs")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("lane is busy", r.stderr)
+        self.assertNotIn("mutants --file src/lib.rs", self.calls("cargo"))
+        self.assertEqual(self.decisions()[-1]["decision"], "lane-busy")
+
+    def test_same_tree_reuses_the_cached_result(self) -> None:
+        first = self.cargo("mutants", "--file", "src/lib.rs")
+        self.assertEqual(first.returncode, 2, first.stderr)
+        runs = len(self.calls("cargo"))
+        second = self.cargo("mutants", "--file", "src/lib.rs")
+        self.assertEqual(second.returncode, 2, second.stderr)
+        self.assertEqual(len(self.calls("cargo")), runs)
+        self.assertIn("reusing the mutants result", second.stderr)
+        (self.repo / "src" / "lib.rs").write_text("pub fn f() -> bool { true }\n")
+        third = self.cargo("mutants", "--file", "src/lib.rs")
+        self.assertEqual(third.returncode, 2, third.stderr)
+        self.assertGreater(len(self.calls("cargo")), runs)
+
+    def test_failed_runs_are_not_cached(self) -> None:
+        self.cargo("mutants", "--file", "src/lib.rs", FAKE_EXIT="1")
+        runs = len(self.calls("cargo"))
+        r = self.cargo("mutants", "--file", "src/lib.rs")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertGreater(len(self.calls("cargo")), runs)
+
+    def test_whole_crate_runs_go_to_boat(self) -> None:
+        write_exe(self.lane / "bin" / "mutants-remote", FAKE_MUTANTS_REMOTE)
+        r = self.cargo("mutants", "--timeout", "60", FAKE_MUTANTS="100")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        remote = self.calls("mutants-remote")
+        self.assertEqual(len(remote), 1)
+        self.assertIn("--shards 3 --type large", remote[0])
+        self.assertTrue(remote[0].endswith("-- --timeout 60"))
+        self.assertNotIn("mutants --timeout 60", self.calls("cargo"))
+        self.assertEqual(self.decisions()[-1]["decision"], "remote")
+
+    def test_boat_failure_falls_back_to_the_local_lane(self) -> None:
+        write_exe(self.lane / "bin" / "mutants-remote", FAKE_MUTANTS_REMOTE)
+        r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_REMOTE_EXIT="75")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("falling back to the local lane", r.stderr)
+        self.assertEqual(self.calls("cargo")[-1], "mutants")
+
+    def test_runs_over_the_cost_cap_and_hard_max_are_refused(self) -> None:
+        self.set_config(mutants_seconds_per_mutant="drawbar=45")
+        r = self.cargo("mutants", FAKE_MUTANTS="2000")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("GitHub Actions", r.stderr)
+        self.assertEqual(self.calls("cargo"), ["mutants --list"])
+        self.assertEqual(self.decisions()[-1]["decision"], "refused")
+
+    def test_runs_over_the_cost_cap_under_the_hard_max_stay_local(self) -> None:
+        self.set_config(mutants_remote_max_dollars="0.001")
+        write_exe(self.lane / "bin" / "mutants-remote", FAKE_MUTANTS_REMOTE)
+        r = self.cargo("mutants", FAKE_MUTANTS="100")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.calls("mutants-remote"), [])
+        self.assertEqual(self.calls("cargo")[-1], "mutants")
+
+    def test_unknown_config_keys_are_ignored(self) -> None:
+        self.config.write_text("offload=sometimes\nrm_rf=/\n# note\n\nmutants_lane_max_jobs = 3 # three\n")
+        r = subprocess.run(
+            ["bash", "-c", f'. "{self.lane}/lib/common.sh"; cl_load_config; echo "$offload $mutants_lane_max_jobs ${{rm_rf:-unset}}"'],
+            env=self.env(), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.stdout.strip(), "sometimes 3 unset")
+        self.assertIn("ignoring unknown config key 'rm_rf'", r.stderr)
+
+    def test_worktree_tarball_leaves_secrets_and_results_out(self) -> None:
+        for name in (".env", ".env.local", "deploy/key.pem", "credentials.json", "mutants.out/outcomes.json", "src/keep.rs"):
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x\n")
+        out = self.tmp / "src.tar.gz"
+        subprocess.run(
+            ["bash", "-c", f'. "{self.lane}/lib/common.sh"; cl_tar_worktree "{self.repo}" "{out}"'],
+            env=self.env(), check=True, timeout=30,
+        )
+        with tarfile.open(out) as tar:
+            names = set(tar.getnames())
+        self.assertIn("src/keep.rs", names)
+        self.assertIn("src/lib.rs", names)
+        for secret in (".env", ".env.local", "deploy/key.pem", "credentials.json", "mutants.out/outcomes.json"):
+            self.assertNotIn(secret, names)
+
+    def test_installer_links_and_uninstalls(self) -> None:
+        prefix = self.tmp / "install" / "cargo-lane"
+        bindir = self.tmp / "install" / "bin"
+        env = self.env(XDG_CONFIG_HOME=str(self.tmp / "xdg"), CARGO_LANE_UNIT_DIR=str(self.tmp / "units"))
+        r = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(bindir)],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for tool in ("cargo", "cargo-lane", "mutants-remote", "boat-cargo"):
+            self.assertEqual(os.readlink(bindir / tool), str(prefix / "bin" / tool))
+        self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
+        unit = (self.tmp / "units" / "cargo-lane-golden.service").read_text()
+        self.assertIn(f"ExecStart={prefix}/bin/cargo-lane golden", unit)
+        r = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(bindir), "--uninstall"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(prefix.exists())
+        self.assertEqual(list(bindir.iterdir()), [])
+        self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
+
+    def test_installer_refuses_to_replace_a_real_file(self) -> None:
+        bindir = self.tmp / "install" / "bin"
+        bindir.mkdir(parents=True)
+        (bindir / "cargo").write_text("#!/bin/sh\n")
+        r = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / "p"), "--bin", str(bindir)],
+            env=self.env(), capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not a link", r.stderr)
+        self.assertFalse((self.tmp / "p").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
