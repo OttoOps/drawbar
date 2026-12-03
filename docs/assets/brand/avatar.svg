@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">drawbar</title>
+  <desc id="desc">Four parallel traces, one per worktree, converge onto a single rigid horizontal bar that feeds one line.</desc>
+  <rect width="512" height="512" fill="#0c1017"/>
+  <g transform="translate(6 0)">
+    <g fill="none" stroke="#8395ae" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M64 124H100L232 256"/>
+      <path d="M64 212H188L232 256"/>
+      <path d="M64 300H188L232 256"/>
+      <path d="M64 388H100L232 256"/>
+    </g>
+    <path d="M344 256H388" fill="none" stroke="#e29524" stroke-width="22"/>
+    <circle cx="412" cy="256" r="24" fill="#0c1017" stroke="#e29524" stroke-width="20"/>
+    <rect x="224" y="226" width="120" height="60" rx="6" fill="#e29524"/>
+    <circle cx="248" cy="256" r="7" fill="#0c1017"/>
+    <circle cx="316" cy="256" r="7" fill="#0c1017"/>
+  </g>
+</svg>
