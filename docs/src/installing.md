@@ -11,8 +11,8 @@ bash install.sh --uninstall # runs drawbar uninstall
 The script downloads `drawbar-<version>-<target>.tar.gz` and `SHA256SUMS`, stops
 before it changes anything when the archive's checksum does not match, and
 checks the build attestation with `gh attestation verify` when `gh` is signed
-in. It then runs `drawbar install` from the unpacked archive and passes it
-`--force`, `--adopt-legacy` and `--timers`. Linux gets the static musl build.
+in. It then runs `drawbar install` from the unpacked archive and passes it the
+`--force`, `--adopt-legacy` and `--timers` flags you gave the script. Linux gets the static musl build.
 `--version vX.Y.Z` picks a release, `--target` picks a build, and
 `--archive <file> --sums <SHA256SUMS>` installs an archive already on disk.
 `DRAWBAR_RELEASES_URL` replaces the GitHub release URL, as an `https` URL or a
