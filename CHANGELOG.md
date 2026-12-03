@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/OttoOps/drawbar/compare/v0.2.0...v0.3.0) - 2026-12-03
+
+### Added
+
+- *(contrib)* tune offload per repository
+- *(contrib)* cap agent builds in one slice
+- *(contrib)* add cargo-lane routing shim
+
+### Fixed
+
+- *(contrib)* harden cache, status and installer
+- *(contrib)* probe systemd before using scopes
+- *(contrib)* delete stopped sandboxes on cleanup
+- *(contrib)* round boat cost in mutants summary
+
+### Other
+
+- let maintainers skip the Codex gate
+- run the Codex gate on pull_request
+- gate merges on a Codex review status
+- cap mutants shards at 10G
+- skip mutants report on cancelled runs
+- add cargo-lane page and ADR 0012
+- grade mutants nightly in 8 shards
+
 ## [0.2.0](https://github.com/OttoOps/drawbar/compare/v0.1.0...v0.2.0) - 2026-12-03
 
 ### Added
