@@ -8,7 +8,7 @@ impl TempDir {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = format!("drawbar-fsmonitor-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-        let dir = std::env::temp_dir().join(name);
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)

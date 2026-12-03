@@ -37,7 +37,7 @@ impl Sandbox {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = format!("drawbar-bg-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-        let root = std::env::temp_dir().join(name);
+        let root = std::env::temp_dir().canonicalize().unwrap().join(name);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("home")).unwrap();
         let make = root.join("fake-make");

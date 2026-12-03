@@ -21,7 +21,7 @@ impl Sandbox {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = format!("drawbar-lease-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-        let dir = std::env::temp_dir().join(name);
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
         let _ = fs::remove_dir_all(&dir);
         for sub in ["bin", "home", "common"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
@@ -131,7 +131,7 @@ fn kill(name: &str, pid: &str) {
 }
 
 fn alive(pid: &str) -> bool {
-    Path::new("/proc").join(pid).exists()
+    Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
 }
 
 #[test]
@@ -212,6 +212,7 @@ fn lease_wait_comes_from_the_environment_then_the_config() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn git_and_its_children_never_inherit_the_lock() {
     let sb = Sandbox::new();
     let fds = sb.at("fds");

@@ -24,7 +24,8 @@ fn parses_uninstall_flags() {
 
 #[test]
 fn global_config_follows_gits_choice() {
-    let root = std::env::temp_dir().join(format!("drawbar-install-unit-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().canonicalize().unwrap().join(format!("drawbar-install-unit-{}", std::process::id()));
     let home = root.join("home");
     let xdg = root.join("xdg");
     fs::create_dir_all(xdg.join("git")).unwrap();

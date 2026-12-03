@@ -81,7 +81,7 @@ fn finds_the_flock_holder_by_inode() {
 
 #[test]
 fn finds_common_dirs_of_work_trees_linked_worktrees_and_bare_repos() {
-    let root = std::env::temp_dir().join(format!("drawbar-doctor-unit-{}", std::process::id()));
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("drawbar-doctor-unit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let main = root.join("widgets");
     std::fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
