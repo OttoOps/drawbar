@@ -15,3 +15,4 @@ Accepted ADRs are immutable - supersede, never edit.
 | [0008](0008-install-by-copy-with-reversible-edits.md) | Install by copy, with every replaced file kept and every config edit reversible | Accepted | 2026-12-02 |
 | [0009](0009-scheduled-maintenance-through-the-shim.md) | Scheduled maintenance runs each repository through the shim | Accepted | 2026-12-02 |
 | [0010](0010-adopt-the-t3-codemode-release-pipeline.md) | Adopt the t3-codemode release pipeline | Accepted | 2026-12-02 |
+| [0011](0011-run-macos-tests-on-demand-and-gate-the-helper-scripts.md) | Run macOS tests when a change can behave differently there, and gate the helper scripts in ci | Accepted | 2026-12-02 |
