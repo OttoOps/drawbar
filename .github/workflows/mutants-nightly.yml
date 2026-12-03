@@ -1,0 +1,155 @@
+name: mutants-nightly
+
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Grade even when this commit already has a mutants/full status
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/mutants-nightly.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-nightly-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  gate:
+    name: already graded?
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ] || [ "$FORCE" = true ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          graded=$(gh api "repos/$REPO/commits/$SHA/statuses" --paginate \
+            --jq '.[] | select(.context == "mutants/full" and .state == "success") | .description' | head -1)
+          if [ -n "$graded" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "$SHA already has mutants/full: $graded" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  mutants:
+    name: mutants (${{ matrix.shard }}/8)
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: cargo-mutants@27.1.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mutants
+          save-if: ${{ matrix.shard == 0 && github.event_name != 'pull_request' }}
+      - name: Grade
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set +e
+          cargo mutants --shard "$SHARD/8" --timeout 60 -j 2 --output "mutants-$SHARD"
+          code=$?
+          set -e
+          echo "cargo-mutants exited $code"
+          case $code in
+            0|2|3) ;;
+            *) exit "$code" ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants-${{ matrix.shard }}/mutants.out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  report:
+    name: mutants report
+    needs: [gate, mutants]
+    if: always() && needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mutants-shard-*
+          path: shards
+      - name: Merge the shards
+        id: merge
+        env:
+          RESULT: ${{ needs.mutants.result }}
+        run: |
+          shopt -s nullglob
+          files=(shards/*/outcomes.json)
+          echo "shards=${#files[@]}" >> "$GITHUB_OUTPUT"
+          [ ${#files[@]} -gt 0 ] || { echo "no shard produced outcomes.json" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          jq -s '{total_mutants: (map(.total_mutants) | add), caught: (map(.caught) | add), missed: (map(.missed) | add),
+                  timeout: (map(.timeout) | add), unviable: (map(.unviable) | add)}' "${files[@]}" > merged.json
+          summary=$(jq -r '"caught \(.caught), missed \(.missed), timeout \(.timeout), unviable \(.unviable) of \(.total_mutants)"' merged.json)
+          echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Mutation grading"
+            echo
+            echo "$summary from ${#files[@]} of 8 shards (shard jobs: $RESULT)."
+            for kind in missed timeout; do
+              list=$(cat shards/*/"$kind".txt 2>/dev/null | sort)
+              [ -n "$list" ] || continue
+              echo
+              echo "### $kind"
+              echo
+              echo '```'
+              echo "$list"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Post mutants/full
+        if: github.event_name != 'pull_request' && needs.mutants.result == 'success' && steps.merge.outputs.shards == '8'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          SUMMARY: ${{ steps.merge.outputs.summary }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api -X POST "repos/$REPO/statuses/$SHA" -f state=success -f context=mutants/full \
+            -f description="${SUMMARY:0:130} (actions)" -f target_url="$URL" --silent
