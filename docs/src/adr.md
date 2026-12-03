@@ -1,10 +1,11 @@
 # Architecture decisions
 
-Settled, non-obvious architecture choices are recorded as MADR ADRs in the
+Settled, non-obvious architecture choices are recorded as ADRs in the
 repository's `docs/adr/` directory. Accepted ADRs are immutable: a later ADR
-supersedes one rather than editing it. The
+supersedes one rather than editing it. ADRs 0001 to 0010 predate the template;
+new ones use MADR 4. The
 [index](https://github.com/OttoOps/drawbar/blob/main/docs/adr/README.md) lists
-them all.
+them all and has the template.
 
 - [ADR 0001: Compiled Git shim with per-repo flock lease and scoped fsmonitor](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0001-compiled-git-shim-and-per-repo-lease.md)
 - [ADR 0002: Exec-based shim passthrough and a fixed resolution exit status](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0002-exec-based-shim-passthrough.md)
