@@ -263,14 +263,15 @@ golden() {
   repo=${slug##*/}
   name=cargo-lane-golden-$repo-$(date +%s)
   cl_boat_ready || return 75
-  trap 'cl_delete_named "$name"' EXIT
+  # shellcheck disable=SC2064
+  trap "cl_delete_named '$name'" EXIT
   id=$(cl_new_sandbox "$name" large 7200 "$snapshot_base") || return 75
   cl_say "building golden-$repo from $slug@$branch on $id"
   boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH; set -e; rm -rf ~/$repo; \
     git clone -q --depth 50 --branch $branch https://github.com/$slug ~/$repo; cd ~/$repo; \
     cargo test --locked --no-run -q; cargo clippy --locked --all-targets -q; \
     if [ -f .config/nextest.toml ] || grep -q nextest .cargo/mutants.toml 2>/dev/null; then cargo nextest list --locked >/dev/null; fi; \
-    git log -1 --format='%h %s'; du -sh target" \
+    cargo --version; git log -1 --format='%h %s'; du -sh target" \
     | jq -j 'select(.type=="stdout" or .type=="stderr") | .data'
   local st=${PIPESTATUS[0]}
   [ "$st" = 0 ] || { cl_say "golden build for $slug failed with exit $st"; return 1; }
