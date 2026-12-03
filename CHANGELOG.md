@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/OttoOps/drawbar/compare/v0.1.0...v0.2.0) - 2026-12-03
+
+### Added
+
+- add drawbar bench command
+- add doctor systemd and daemon checks
+
+### Other
+
+- slim README to point at the site
+- fix install.sh flag passthrough text
+- describe MADR 4 for new ADRs
+- add security model page
+- add logs field and field descriptions
+- restore triage and scope in SECURITY
+- port reference sections to CONTRIBUTING
+- add ADR 0011 for macOS tests in ci
+- run the suite on macOS
+- drop the scripts job from release
+- match the reference pipeline in ci.yml
+- add bench page to the site
+- render social preview in sans
+- add drawbar brand assets
+- deploy docs to GitHub Pages
+- add mdBook site
+- document drawbar bench
+- document doctor systemd and daemon checks
+
 ## [0.1.0](https://github.com/OttoOps/drawbar/releases/tag/v0.1.0) - 2026-12-02
 
 ### Added
