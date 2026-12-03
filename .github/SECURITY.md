@@ -2,24 +2,38 @@
 
 ## Supported code
 
-`drawbar` is under active pre-1.0 development. We investigate suspected
-vulnerabilities on the current `main` branch. Include the commit or version you
-tested so we can identify the affected code.
+`drawbar` is under active pre-1.0 development. Security fixes go to the latest
+release, v0.1.0, and to the current `main` branch. We investigate suspected
+vulnerabilities in those two. Include the commit or version you tested so we can
+identify the affected code.
+
+There is no maintained older release series or backport commitment. When
+`drawbar` reaches 1.0, this section will name the series that receive fixes.
 
 ## Report a vulnerability privately
 
 Use [GitHub private vulnerability reporting](https://github.com/OttoOps/drawbar/security/advisories/new).
 Do not open a public issue or pull request with exploit details or live
 credentials. The maintainer, `potto007`, reviews reports through the private
-advisory and may invite people needed to investigate or fix the problem.
+advisory and may invite the people needed to investigate or fix the problem.
 
 Include what you know:
 
 - The affected component and commit or release version.
 - Your OS, Git version, and relevant `drawbar` config (with private repo names
-  and machine-specific paths redacted).
-- The security impact and minimal reproduction steps.
+  and machine-specific paths redacted). `drawbar doctor` and
+  `drawbar status --json` print most of it.
+- The security impact and the steps to reproduce.
+- A minimal proof of concept that uses made-up repositories and a small script
+  or command sequence.
 - Any mitigation you have found.
+
+Remove tokens, credentials, machine-specific absolute paths, and personal data
+from attachments and from any script or log you paste. Test only on systems you
+control or have permission to assess.
+
+If details have already been posted publicly, link that post in the private
+report and avoid adding further exploit detail there.
 
 ## Scope
 
@@ -28,9 +42,9 @@ Reports about these components belong here:
 - The `drawbar` / `git` shim binary: real-git resolution, loop prevention,
   argument parsing, config injection, and lease file locking.
 - `drawbar build-git` source verification and install/uninstall symlink safety.
-- `drawbard` Unix-socket permissions and single-flight request handling
-  (Phase 2).
-- `drawbar` maintenance and worktree cleanup commands.
+- `drawbar maintenance` and `drawbar gc-daemons`, and the systemd user units
+  that `drawbar install --timers` writes.
+- `deploy/install.sh`: its checksum and attestation checks and what it unpacks.
 
 In scope, for example:
 
@@ -39,7 +53,14 @@ In scope, for example:
 - Option injection through untrusted arguments or repository paths.
 - Unverified tarball extraction or arbitrary file overwrite during `install`,
   `uninstall`, or `build-git`.
-- Socket or lock-file permission flaws on multi-user systems.
+- Lock-file permission flaws on multi-user systems.
+- A release archive that `deploy/install.sh` installs after its checksum or
+  attestation check should have failed.
+
+Planned, so not yet in scope: the `drawbard` user daemon and its Unix socket
+(Phase 2), and the `drawbar worktree audit` and `prune` cleanup commands
+(Phase 3). Neither exists in a release. Once one ships, this policy will cover
+it. See the [roadmap](https://ottoops.com/drawbar/roadmap.html).
 
 Out of scope here:
 
@@ -50,3 +71,15 @@ Out of scope here:
 Ordinary bugs, usage questions, and feature requests belong in
 [GitHub Issues](https://github.com/OttoOps/drawbar/issues).
 Conduct concerns follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Triage and disclosure
+
+The maintainer reviews reports, asks for missing details, and coordinates fixes
+and disclosure with the reporter through the private advisory. Timing depends
+on severity and maintainer availability. There is no guaranteed acknowledgement
+or fix deadline, and no bug bounty.
+
+For a confirmed issue, we aim to publish an advisory alongside a fix or a
+useful mitigation, naming the affected commits or versions and the fix.
+Reporters are credited when they want to be. Keep exploit details and proposed
+fixes in the private advisory while we coordinate publication.
