@@ -57,11 +57,22 @@ case $1 in
     [ -n "${FAKE_BOAT_NEW_FAILS:-}" ] && { echo '{"error":"limit_reached"}'; exit 1; }
     echo '{"event":"ready","id":"bx_fake"}' ;;
   info) echo '{"sandbox":{"hydrated":true,"state":"running"}}' ;;
-  ssh) cat > /dev/null ;;
+  ssh)
+    if [[ "$*" == *"tar czf -"* ]]; then
+      t=$(mktemp -d); mkdir -p "$t/mutants.out"
+      printf '{"total_mutants":2,"caught":1,"missed":1,"timeout":0,"unviable":0,"success":0,"outcomes":[{"summary":"Success"}]}' > "$t/mutants.out/outcomes.json"
+      echo "src/lib.rs:1: replace f" > "$t/mutants.out/missed.txt"
+      tar czf - -C "$t" mutants.out; rm -rf "$t"
+    else
+      cat > /dev/null
+    fi ;;
   exec)
     printf '%s\n' "$*" >> "$FAKE_LOG/boat.exec"
-    echo '{"type":"stdout","data":"ran on boat\n"}'
-    exit "${FAKE_REMOTE_EXIT:-0}" ;;
+    case " $* " in
+      *" --detach "*) echo '{"pid":4242}' ;;
+      *" --status "*) echo '{"running":false,"exitCode":'"${FAKE_SHARD_EXIT:-2}"'}' ;;
+      *) echo '{"type":"stdout","data":"ran on boat\n"}'; exit "${FAKE_REMOTE_EXIT:-0}" ;;
+    esac ;;
   usage) echo '{"dollars":0.01}' ;;
   list) echo '{"sandboxes":[{"id":"bx_fake","name":"'"${FAKE_BOAT_NAME:-x}"'"}]}' ;;
   delete) ;;
@@ -70,6 +81,7 @@ esac
 
 FAKE_GH = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$FAKE_LOG/gh.calls"
+[ -n "${FAKE_GH_OK:-}" ] && exit 0
 exit 1
 """
 
@@ -366,6 +378,70 @@ class CargoLaneTest(unittest.TestCase):
         self.assertEqual(self.calls("mutants-remote"), [])
         self.assertEqual(self.calls("cargo")[-1], "mutants")
 
+    def remote(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["mutants-remote", "--shards", "2", *args], cwd=self.repo, env=self.env(FAKE_GH_OK="1", **extra),
+            capture_output=True, text=True, timeout=120,
+        )
+
+    def posted(self) -> bool:
+        return any("statuses/" in c for c in self.calls("gh"))
+
+    def test_remote_grading_merges_shards_and_posts_the_commit_status(self) -> None:
+        r = self.remote("--", "--timeout", "60")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        merged = json.loads((self.repo / "mutants.out" / "outcomes.json").read_text())
+        self.assertEqual((merged["total_mutants"], merged["missed"], merged["graded_on"]), (4, 2, "boat"))
+        self.assertTrue(self.posted())
+        self.assertTrue(any("--no-env" in c for c in self.calls("boat") if c.startswith("new ")))
+
+    def test_baseline_failure_posts_no_status(self) -> None:
+        r = self.remote(FAKE_SHARD_EXIT="4")
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertFalse(self.posted())
+
+    def test_package_scoped_run_posts_no_status(self) -> None:
+        r = self.remote("--", "-p", "drawbar")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(self.posted())
+
+    def test_untracked_files_block_the_status(self) -> None:
+        (self.repo / "src" / "new.rs").write_text("pub fn g() {}\n")
+        r = self.remote()
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(self.posted())
+
+    def test_zero_shards_is_rejected(self) -> None:
+        r = subprocess.run(["mutants-remote", "--shards", "0"], cwd=self.repo, env=self.env(), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_cache_key_covers_cwd_untracked_files_and_the_diff_file(self) -> None:
+        (self.repo / "sub").mkdir()
+        (self.repo / "sub" / "notes.rs").write_text("a\n")
+        diff = self.tmp / "sel.diff"
+        diff.write_text("one\n")
+
+        def key(cwd: Path) -> str:
+            r = subprocess.run(
+                ["bash", "-c", f'set -u; . "{self.lane}/lib/common.sh"; cl_load_config; '
+                 f'eval "$(sed -n "/^in_diff_file() {{/,/^}}/p;/^cache_key() {{/,/^}}/p" "{self.lane}/bin/cargo-lane")"; '
+                 f'cache_key "{self.repo}" mutants --in-diff "{diff}"'],
+                cwd=cwd, env=self.env(), capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        base = key(self.repo)
+        self.assertEqual(base, key(self.repo))
+        in_sub = key(self.repo / "sub")
+        self.assertNotEqual(base, in_sub)
+        (self.repo / "sub" / "notes.rs").write_text("b\n")
+        self.assertNotEqual(key(self.repo / "sub"), in_sub)
+        before_diff = key(self.repo)
+        diff.write_text("two\n")
+        self.assertNotEqual(key(self.repo), before_diff)
+
     def test_unknown_config_keys_are_ignored(self) -> None:
         self.config.write_text("offload=sometimes\nrm_rf=/\n# note\n\nmutants_lane_max_jobs = 3 # three\n")
         r = subprocess.run(
@@ -374,6 +450,18 @@ class CargoLaneTest(unittest.TestCase):
         )
         self.assertEqual(r.stdout.strip(), "sometimes 3 unset")
         self.assertIn("ignoring unknown config key 'rm_rf'", r.stderr)
+
+    def test_worktree_tarball_skips_deleted_tracked_files(self) -> None:
+        (self.repo / "src" / "lib.rs").unlink()
+        (self.repo / "src" / "other.rs").write_text("x\n")
+        out = self.tmp / "src.tar.gz"
+        r = subprocess.run(
+            ["bash", "-c", f'. "{self.lane}/lib/common.sh"; cl_tar_worktree "{self.repo}" "{out}"'],
+            env=self.env(), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(out) as tar:
+            self.assertEqual(sorted(n for n in tar.getnames() if n.startswith("src/")), ["src/other.rs"])
 
     def test_worktree_tarball_leaves_secrets_and_results_out(self) -> None:
         for name in (".env", ".env.local", "deploy/key.pem", "credentials.json", "mutants.out/outcomes.json", "src/keep.rs"):
@@ -416,6 +504,29 @@ class CargoLaneTest(unittest.TestCase):
         self.assertFalse((self.tmp / "units" / "cargo-lane.slice").exists())
         self.assertEqual(list(bindir.iterdir()), [])
         self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
+
+    def test_installer_refuses_a_foreign_prefix(self) -> None:
+        shared = self.tmp / "shared"
+        shared.mkdir()
+        (shared / "keep.txt").write_text("mine\n")
+        for extra in ([], ["--uninstall"]):
+            r = subprocess.run(
+                ["bash", str(SRC / "install.sh"), "--prefix", str(shared), "--bin", str(self.tmp / "b"), *extra],
+                env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertTrue((shared / "keep.txt").exists())
+
+    def test_installer_normalizes_a_relative_prefix_with_odd_characters(self) -> None:
+        r = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--prefix", "odd|&dir/lane/", "--bin", "b"],
+            cwd=self.tmp, env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units"), XDG_CONFIG_HOME=str(self.tmp / "xdg")),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prefix = self.tmp / "odd|&dir" / "lane"
+        self.assertEqual(os.readlink(self.tmp / "b" / "cargo-lane"), str(prefix / "bin" / "cargo-lane"))
+        self.assertIn(f"ExecStart={prefix}/bin/cargo-lane golden", (self.tmp / "units" / "cargo-lane-golden.service").read_text())
 
     def test_installer_refuses_to_replace_a_real_file(self) -> None:
         bindir = self.tmp / "install" / "bin"

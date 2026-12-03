@@ -179,7 +179,8 @@ cl_tar_worktree() {
   local top=$1 out=$2
   ( cd "$top" && git ls-files -z --cached --others --exclude-standard \
       | grep -z -v -E '(^|/)(\.env[^/]*|[^/]*\.pem|credentials[^/]*)$|/$|(^|/)mutants\.out(\.old)?/' \
-      | tar --null -T - -czf "$out" )
+      | while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done \
+      | sort -z -u | tar --null -T - -czf "$out" )
 }
 
 cl_new_sandbox() {
@@ -190,7 +191,8 @@ cl_new_sandbox() {
   [ -n "$id" ] || { cl_say "boat new gave no ready event: $(tail -1 <<<"$out")"; return 1; }
   local n=0
   until [ "$(boat info "$id" --json 2>/dev/null | jq -r .sandbox.hydrated)" = true ]; do
-    n=$((n+1)); [ $n -gt 300 ] && break
+    n=$((n+1))
+    if [ $n -gt 300 ]; then cl_say "sandbox $id did not finish hydrating in 10 min"; return 1; fi
     sleep 2
   done
   printf '%s\n' "$id"

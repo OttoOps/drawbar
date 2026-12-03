@@ -17,17 +17,6 @@ mutants_info_only() {
   return 1
 }
 
-mutants_scoped() {
-  local a
-  for a in "$@"; do
-    case $a in
-      --in-diff|--in-diff=*|-D|--file|--file=*|-f|--re|--re=*|-F|--shard|--shard=*) return 0 ;;
-      -D?*|-f?*|-F?*) return 0 ;;
-    esac
-  done
-  return 1
-}
-
 mutants_list_args() {
   local skip=0 a out=()
   for a in "$@"; do
@@ -73,13 +62,32 @@ clamp_jobs() {
   [ ${#out[@]} = 0 ] || printf '%s\0' "${out[@]}"
 }
 
+in_diff_file() {
+  local skip=0 a
+  for a in "$@"; do
+    if [ $skip = 1 ]; then printf '%s\n' "$a"; return 0; fi
+    case $a in
+      --in-diff|-D) skip=1 ;;
+      --in-diff=*) printf '%s\n' "${a#--in-diff=}"; return 0 ;;
+      -D?*) printf '%s\n' "${a#-D}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
 cache_key() {
   local top=$1; shift
+  local diff untracked
+  untracked=$(cd "$top" && git ls-files --others --exclude-standard -z \
+    | grep -z -v -E '(^|/)mutants\.out(\.old)?/' | xargs -0 -r sha256sum --) || return 1
+  if diff=$(in_diff_file "$@"); then
+    diff=$(sha256sum < "$diff") || return 1
+  fi
   {
-    printf '%s\n' "$top"
-    git -C "$top" rev-parse HEAD 2>/dev/null
-    git -C "$top" diff HEAD --binary 2>/dev/null
-    git -C "$top" ls-files --others --exclude-standard -z 2>/dev/null | grep -z -v -E '(^|/)mutants\.out(\.old)?/' | xargs -0 -r sha256sum 2>/dev/null
+    printf '%s\n' "$top" "$(pwd -P)"
+    git -C "$top" rev-parse HEAD
+    git -C "$top" diff HEAD --binary
+    printf '%s\n' "$untracked" "$diff"
     printf '%s\0' "$@"
   } | sha256sum | cut -c1-32
 }
@@ -100,9 +108,14 @@ cache_restore() {
 }
 
 cache_store() {
-  local key=$1 root=$2 code=$3 source=$4
+  local key=$1 root=$2 code=$3 source=$4 top=$5; shift 5
   local dir=$CL_STATE/mutants-cache/$key
+  [ -n "$key" ] || return 0
   case $code in 0|2|3|4) ;; *) return 0 ;; esac
+  if [ "$(cache_key "$top" "$@")" != "$key" ]; then
+    cl_say "the tree changed while grading; not caching this result"
+    return 0
+  fi
   [ -f "$root/mutants.out/outcomes.json" ] || return 0
   jq -e '.total_mutants != null and (.outcomes | length) > 0' "$root/mutants.out/outcomes.json" >/dev/null 2>&1 || return 0
   rm -rf "$dir"; mkdir -p "$dir"
@@ -155,8 +168,7 @@ route_mutants() {
   local top root count key="" code source
   top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
   root=$(mutants_output_root "${m[@]}")
-  if [ -n "$top" ]; then
-    key=$(cache_key "$top" "$@")
+  if [ -n "$top" ] && key=$(cache_key "$top" "$@"); then
     if cache_restore "$key" "$root"; then
       cl_log "\"cmd\":\"mutants\",\"decision\":\"cache\",\"key\":\"$key\""
       exit "$(cat "$CL_STATE/mutants-cache/$key/exit")"
@@ -196,13 +208,13 @@ route_mutants() {
   if [ -n "$top" ] && [ ${#pre[@]} = 0 ] && [ "$count" -gt "$mutants_local_max" ] && [ "$mutants_remote" = auto ] && cl_boat_ready; then
     cl_say "$count mutants is more than mutants_local_max=$mutants_local_max: grading on boat, $shards x $mutants_remote_type (about \$$est)"
     cl_log "\"cmd\":\"mutants\",\"decision\":\"remote\",\"mutants\":$count,\"shards\":$shards,\"est_dollars\":$est"
-    "$here/mutants-remote" --shards "$shards" --type "$mutants_remote_type" --root "$root" "$top" -- "${largs[@]}"
+    CARGO_LANE_BOAT_READY=1 "$here/mutants-remote" --shards "$shards" --type "$mutants_remote_type" --root "$root" "$PWD" -- "${largs[@]}"
     code=$?
     source="boat, $shards shards"
     if [ "$code" = 75 ]; then
       cl_say "boat run failed before grading; falling back to the local lane"
     else
-      [ -n "$top" ] && cache_store "$key" "$root" "$code" "$source"
+      cache_store "$key" "$root" "$code" "$source" "$top" "$@"
       exit "$code"
     fi
   fi
@@ -211,7 +223,7 @@ route_mutants() {
   [ "$count" -gt "$mutants_local_max" ] && cl_say "$count mutants on the local lane (boat unavailable or mutants_remote=$mutants_remote); this will take a while"
   run_mutants_lane "$real" "$@"
   code=$?
-  [ "$code" != 75 ] && [ -n "$top" ] && cache_store "$key" "$root" "$code" "local lane"
+  [ "$code" != 75 ] && [ -n "$top" ] && cache_store "$key" "$root" "$code" "local lane" "$top" "$@"
   exit "$code"
 }
 
@@ -261,7 +273,7 @@ route_offload() {
   cl_boat_ready || local_run "$@"
   cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
   cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
-  "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "$@"
+  CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "$@"
   local code=$?
   if [ "$code" = 75 ] && [ -f "${CL_STATE}/boat-cargo.infra.$$" ]; then
     rm -f "${CL_STATE}/boat-cargo.infra.$$"
