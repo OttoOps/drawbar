@@ -128,8 +128,9 @@ run_mutants_lane() {
   local args=()
   while IFS= read -r -d '' a; do args+=("$a"); done < <(clamp_jobs "$mutants_lane_max_jobs" "$@")
   local runner=()
-  if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --quiet -p MemoryMax=64M true >/dev/null 2>&1; then
-    runner=(systemd-run --user --scope --quiet -p "MemoryMax=$mutants_lane_memory_max" -p MemorySwapMax=0 -p OOMPolicy=continue --)
+  if cl_scope_ok; then
+    runner=(systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-mutants-$$"
+            -p "MemoryMax=$mutants_lane_memory_max" -p MemorySwapMax=0 -p OOMPolicy=continue --)
   else
     cl_say "systemd-run --user --scope is unavailable; running without a memory cap"
   fi
@@ -230,20 +231,21 @@ contention() {
 route_offload() {
   local real=$1 sub=$2; shift 2
   local a slug
-  [ "$offload" = off ] && exec "$real" "$@"
+  local_run() { cl_scope_exec "$sub" "$real" "$@"; }
+  [ "$offload" = off ] && local_run "$@"
   if [ "$offload" != always ]; then
-    [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || exec "$real" "$@"
+    [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || local_run "$@"
   fi
   for a in "$@"; do
     case $a in
-      --message-format*|--no-run|--target-dir*|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) exec "$real" "$@" ;;
+      --message-format*|--no-run|--target-dir*|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) local_run "$@" ;;
     esac
   done
-  slug=$(cl_repo_slug .) || exec "$real" "$@"
-  cl_in_list "$slug" $offload_repos || exec "$real" "$@"
-  if [ "$offload" != always ] && ! contention; then exec "$real" "$@"; fi
+  slug=$(cl_repo_slug .) || local_run "$@"
+  cl_in_list "$slug" $offload_repos || local_run "$@"
+  if [ "$offload" != always ] && ! contention; then local_run "$@"; fi
   [ "$offload" = always ] && reason="offload=always"
-  cl_boat_ready || exec "$real" "$@"
+  cl_boat_ready || local_run "$@"
   cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
   cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
   "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "$@"
@@ -251,7 +253,7 @@ route_offload() {
   if [ "$code" = 75 ] && [ -f "${CL_STATE}/boat-cargo.infra.$$" ]; then
     rm -f "${CL_STATE}/boat-cargo.infra.$$"
     cl_say "boat run failed before cargo started; running locally"
-    exec "$real" "$@"
+    local_run "$@"
   fi
   exit "$code"
 }
@@ -283,6 +285,12 @@ status() {
   echo "real cargo: $(cl_find_real_cargo "$(readlink -f "$here/cargo")" || echo 'NOT FOUND')"
   echo "lane: $( [ -s "$CL_STATE/mutants.holder" ] && cat "$CL_STATE/mutants.holder" || echo idle)"
   echo "offload: $offload repos=[$offload_repos] type=$offload_type"
+  if cl_scope_ok; then
+    echo "slice: $scope_slice $(systemctl --user show "$scope_slice" -p MemoryCurrent -p MemoryHigh -p MemoryMax -p CPUWeight 2>/dev/null | tr '\n' ' ')"
+    echo "running: $(systemctl --user list-units --type=scope --state=active --no-legend --plain 'cargo-lane-*' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
+  else
+    echo "slice: off (scope=$scope)"
+  fi
   if contention; then echo "contention now: $reason"; else echo "contention now: none"; fi
   echo "recent decisions:"; tail -n 10 "$CL_STATE/decisions.jsonl" 2>/dev/null || true
 }

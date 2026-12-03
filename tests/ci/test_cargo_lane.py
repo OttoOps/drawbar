@@ -144,6 +144,7 @@ class CargoLaneTest(unittest.TestCase):
             CARGO_LANE_STATE=str(self.state),
             CARGO_LANE_CONFIG=str(self.config),
             FAKE_LOG=str(self.log),
+            CARGO_LANE_SYSTEMD="1",
         )
         env.update(extra)
         return env
@@ -161,11 +162,36 @@ class CargoLaneTest(unittest.TestCase):
         path = self.state / "decisions.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def test_other_subcommands_pass_through(self) -> None:
+    def test_light_subcommands_pass_straight_through(self) -> None:
+        r = self.cargo("metadata", "--format-version", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["metadata --format-version 1"])
+        self.assertEqual(self.calls("systemd-run"), [])
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_builds_run_in_the_capped_slice(self) -> None:
         r = self.cargo("build", "--release")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["build --release"])
+        scope = self.calls("systemd-run")
+        self.assertEqual(len(scope), 1)
+        self.assertIn("--scope", scope[0])
+        self.assertIn("--slice=cargo-lane.slice", scope[0])
+        self.assertIn("ACTIVE=1", (self.log / "cargo.env").read_text())
         self.assertEqual(self.calls("boat"), [])
+
+    def test_scope_off_runs_builds_directly(self) -> None:
+        self.set_config(scope="off")
+        r = self.cargo("check", CARGO_LANE_SYSTEMD="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["check"])
+        self.assertEqual(self.calls("systemd-run"), [])
+
+    def test_nested_cargo_skips_the_lane(self) -> None:
+        r = self.cargo("test", CARGO_LANE_ACTIVE="1", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.calls("systemd-run"), [])
 
     def test_shim_skips_a_copy_of_itself_on_path(self) -> None:
         other = self.tmp / "other"
@@ -351,12 +377,14 @@ class CargoLaneTest(unittest.TestCase):
         self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
         unit = (self.tmp / "units" / "cargo-lane-golden.service").read_text()
         self.assertIn(f"ExecStart={prefix}/bin/cargo-lane golden", unit)
+        self.assertIn("MemorySwapMax=0", (self.tmp / "units" / "cargo-lane.slice").read_text())
         r = subprocess.run(
             ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(bindir), "--uninstall"],
             env=env, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(prefix.exists())
+        self.assertFalse((self.tmp / "units" / "cargo-lane.slice").exists())
         self.assertEqual(list(bindir.iterdir()), [])
         self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
 

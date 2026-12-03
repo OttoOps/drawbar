@@ -29,6 +29,12 @@ offload_min_mem_avail_gib=6
 offload_type=large
 offload_ttl=3600
 
+# Local build, check, test, clippy, doc and mutants runs go into this systemd slice, which caps them
+# together (see cargo-lane.slice; change the limits with systemctl --user edit cargo-lane.slice).
+# scope=off runs them without it.
+scope=auto
+scope_slice=cargo-lane.slice
+
 snapshot_base=rust-base
 golden_repos=OttoOps/drawbar OttoOps/inspan
 min_plan_hours=40

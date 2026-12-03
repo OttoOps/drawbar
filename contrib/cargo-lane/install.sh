@@ -24,7 +24,7 @@ if [ $uninstall = 1 ]; then
     if [ -L "$bin/$t" ] && [ "$(readlink "$bin/$t")" = "$prefix/bin/$t" ]; then rm -f "$bin/$t" && echo "removed $bin/$t"; fi
   done
   sctl disable --now cargo-lane-golden.timer
-  rm -f "$unit/cargo-lane-golden."{service,timer}
+  rm -f "$unit/cargo-lane-golden."{service,timer} "$unit/cargo-lane.slice"
   sctl daemon-reload
   rm -rf "$prefix"
   echo "cargo-lane uninstalled; config and state are left in ~/.config/cargo-lane and ~/.local/state/cargo-lane"
@@ -57,6 +57,7 @@ fi
 mkdir -p "$unit"
 sed "s|@PREFIX@|$prefix|g" "$src/systemd/cargo-lane-golden.service" > "$unit/cargo-lane-golden.service"
 cp "$src/systemd/cargo-lane-golden.timer" "$unit/cargo-lane-golden.timer"
+cp "$src/systemd/cargo-lane.slice" "$unit/cargo-lane.slice"
 sctl daemon-reload
 
 case ":$PATH:" in
