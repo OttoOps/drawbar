@@ -242,7 +242,8 @@ has finished reviewing that commit, success once it has, and failure if the
 review failed. A push resets it to pending. The workflow passes release pull
 requests from `ottoops-release-bot`, whose changes were reviewed before they
 merged. A maintainer can add the `codex-review-skip` label to pass the check
-when Codex is unavailable.
+when Codex is unavailable. On a pull request from a fork, where label events
+cannot set the status, a maintainer comments `/codex-review skip` instead.
 
 [CodeRabbit](https://www.coderabbit.ai/) is installed but does not review on
 its own. Comment `@coderabbitai review` for a review of the latest commit. Its

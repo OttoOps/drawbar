@@ -16,7 +16,9 @@ jobs:
   gate:
     if: >-
       github.event_name == 'pull_request' ||
-      (github.event.issue.pull_request && github.event.comment.user.login == 'chatgpt-codex-connector[bot]')
+      (github.event.issue.pull_request && (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' ||
+        (startsWith(github.event.comment.body, '/codex-review skip') &&
+         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -29,6 +31,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          SKIP_COMMAND: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/codex-review skip') }}
         run: |
           set -euo pipefail
           pr=$(gh api "repos/$REPO/pulls/$PR")
@@ -43,6 +46,7 @@ jobs:
             echo "codex-review: $1 - $2"
           }
           if [[ $skip == true ]]; then post success "Skipped by the codex-review-skip label"; exit 0; fi
+          if [[ $SKIP_COMMAND == true ]]; then post success "Skipped by a maintainer's /codex-review skip"; exit 0; fi
           if [[ $author == "ottoops-release-bot[bot]" ]]; then post success "Release PR: no Codex review needed"; exit 0; fi
           state=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
             --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body' \
