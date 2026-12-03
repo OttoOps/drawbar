@@ -19,7 +19,7 @@
     <circle cx="316" cy="256" r="7" fill="#131c2b"/>
   </g>
   </g>
-  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Liberation Sans', sans-serif">
     <text x="472" y="315" fill="#eef2f7" font-size="92" font-weight="800" letter-spacing="-2.1">drawbar</text>
     <text x="476" y="377" fill="#a3b3c9" font-size="34" font-weight="400">A Git shim for concurrent coding agents</text>
   </g>
