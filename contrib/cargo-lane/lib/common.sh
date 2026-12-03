@@ -1,0 +1,179 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034
+# Sourced by the cargo-lane scripts. Nothing here runs on its own.
+
+CL_STATE=${CARGO_LANE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/cargo-lane}
+CL_CONFIG=${CARGO_LANE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/cargo-lane/config}
+
+cl_defaults() {
+  mutants_lane_memory_max=12G
+  mutants_lane_build_jobs=4
+  mutants_lane_max_jobs=2
+  mutants_lane_wait=0
+  mutants_local_max=40
+  mutants_cache_hours=6
+  mutants_remote=auto
+  mutants_remote_type=large
+  mutants_remote_shards=8
+  mutants_remote_per_shard=40
+  mutants_remote_ttl=14400
+  mutants_remote_max_dollars=0.50
+  mutants_seconds_per_mutant="default=10 drawbar=6.5 inspan=45 t3-codemode=45"
+  mutants_local_hard_max=200
+  offload=auto
+  offload_repos=""
+  offload_min_rustc=8
+  offload_min_load=1.25
+  offload_min_mem_avail_gib=6
+  offload_type=large
+  offload_ttl=3600
+  snapshot_base=rust-base
+  golden_repos=""
+  min_plan_hours=40
+  status_post=auto
+}
+
+cl_load_config() {
+  cl_defaults
+  [ -r "$CL_CONFIG" ] || return 0
+  local key value
+  while IFS='=' read -r key value; do
+    key=${key//[[:space:]]/}
+    case $key in ''|\#*) continue ;; esac
+    value=${value%%#*}
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    value=${value#\"}; value=${value%\"}
+    case $key in
+      mutants_lane_memory_max|mutants_lane_build_jobs|mutants_lane_max_jobs|mutants_lane_wait|\
+      mutants_local_max|mutants_cache_hours|mutants_remote|mutants_remote_type|mutants_remote_shards|\
+      mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_seconds_per_mutant|\
+      mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
+      offload_min_mem_avail_gib|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post)
+        printf -v "$key" '%s' "$value" ;;
+      *) cl_say "ignoring unknown config key '$key' in $CL_CONFIG" ;;
+    esac
+  done < "$CL_CONFIG"
+}
+
+cl_rate() {
+  case $1 in small) echo 0.018 ;; default) echo 0.036 ;; large) echo 0.072 ;; xlarge) echo 0.20 ;; *) echo 0.072 ;; esac
+}
+
+cl_spm() {
+  local repo=$1 item def=10
+  for item in $mutants_seconds_per_mutant; do
+    case $item in default=*) def=${item#default=} ;; "$repo"=*) printf '%s\n' "${item#*=}"; return ;; esac
+  done
+  printf '%s\n' "$def"
+}
+
+cl_say() { printf 'cargo-lane: %s\n' "$*" >&2; }
+
+cl_log() {
+  mkdir -p "$CL_STATE" 2>/dev/null || return 0
+  local now; now=$(date -u +%FT%TZ)
+  printf '{"t":"%s","pid":%d,"cwd":%s,%s}\n' "$now" "$$" "$(cl_json "$PWD")" "$*" >> "$CL_STATE/decisions.jsonl" 2>/dev/null || true
+}
+
+cl_json() {
+  local s=$1
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}
+  printf '"%s"' "$s"
+}
+
+cl_is_real_cargo() {
+  local c=$1 first
+  [ -x "$c" ] && [ ! -d "$c" ] || return 1
+  IFS= read -r -n 2 first < "$c" 2>/dev/null
+  if [ "$first" = '#!' ] && grep -q '^cargo_lane_shim=1$' "$c" 2>/dev/null; then return 1; fi
+  return 0
+}
+
+cl_find_real_cargo() {
+  if [ -n "${CARGO_LANE_REAL:-}" ] && cl_is_real_cargo "$CARGO_LANE_REAL"; then
+    printf '%s\n' "$CARGO_LANE_REAL"; return 0
+  fi
+  local self=${1:-} dir c
+  local IFS=:
+  for dir in $PATH; do
+    [ -n "$dir" ] || continue
+    c=$dir/cargo
+    [ -x "$c" ] || continue
+    if [ -n "$self" ] && [ "$(readlink -f "$c")" = "$self" ]; then continue; fi
+    cl_is_real_cargo "$c" && { printf '%s\n' "$c"; return 0; }
+  done
+  return 1
+}
+
+cl_repo_slug() {
+  local url
+  url=$(git -C "${1:-.}" remote get-url origin 2>/dev/null) || return 1
+  url=${url%.git}
+  case $url in
+    git@github.com:*) printf '%s\n' "${url#git@github.com:}" ;;
+    https://github.com/*) printf '%s\n' "${url#https://github.com/}" ;;
+    ssh://git@github.com/*) printf '%s\n' "${url#ssh://git@github.com/}" ;;
+    *) return 1 ;;
+  esac
+}
+
+cl_in_list() {
+  local needle=$1 item
+  shift
+  for item in "$@"; do [ "$item" = "$needle" ] && return 0; done
+  return 1
+}
+
+cl_boat_ready() {
+  command -v boat >/dev/null 2>&1 || { cl_say "boat CLI not found"; return 1; }
+  command -v jq >/dev/null 2>&1 || { cl_say "jq not found"; return 1; }
+  local lim
+  lim=$(timeout 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed (signed out or API down)"; return 1; }
+  jq -e '.canStart == true' >/dev/null <<<"$lim" || { cl_say "boat says no sandbox can start now: $(jq -r '.startBlockedReason // .blockedReason // "unknown"' <<<"$lim")"; return 1; }
+  local left
+  left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
+  if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
+    cl_say "only ${left} included boat hours left (min_plan_hours=$min_plan_hours); not starting sandboxes"
+    return 1
+  fi
+  return 0
+}
+
+cl_snapshot_for() {
+  local slug=$1 name list
+  name=golden-${slug##*/}
+  list=$(timeout 20 boat snapshots --json 2>/dev/null) || { printf '%s\n' "$snapshot_base"; return; }
+  if jq -e --arg n "$name" '[.named[]?, .saved[]?] | map(.name) | index($n)' >/dev/null 2>&1 <<<"$list"; then
+    printf '%s\n' "$name"
+  else
+    printf '%s\n' "$snapshot_base"
+  fi
+}
+
+cl_tar_worktree() {
+  local top=$1 out=$2
+  ( cd "$top" && git ls-files -z --cached --others --exclude-standard \
+      | grep -z -v -E '(^|/)(\.env[^/]*|[^/]*\.pem|credentials[^/]*)$|/$|(^|/)mutants\.out(\.old)?/' \
+      | tar --null -T - -czf "$out" )
+}
+
+cl_new_sandbox() {
+  local name=$1 type=$2 ttl=$3 from=$4 out id
+  out=$(boat new --from "$from" --type "$type" --ttl "$ttl" --no-env --name "$name" --json 2>&1) || {
+    cl_say "boat new failed: $(tail -1 <<<"$out")"; return 1; }
+  id=$(jq -r 'select(.event=="ready") | .id' <<<"$out" 2>/dev/null | head -1)
+  [ -n "$id" ] || { cl_say "boat new gave no ready event: $(tail -1 <<<"$out")"; return 1; }
+  local n=0
+  until [ "$(boat info "$id" --json 2>/dev/null | jq -r .sandbox.hydrated)" = true ]; do
+    n=$((n+1)); [ $n -gt 300 ] && break
+    sleep 2
+  done
+  printf '%s\n' "$id"
+}
+
+cl_delete_named() {
+  local prefix=$1
+  boat list --json 2>/dev/null | jq -r --arg p "$prefix" '.sandboxes[] | select(.name | startswith($p)) | .id' \
+    | while read -r i; do boat delete "$i" --yes --json >/dev/null 2>&1 && cl_say "deleted sandbox $i"; done
+}

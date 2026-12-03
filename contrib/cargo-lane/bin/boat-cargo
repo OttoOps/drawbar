@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154
+# usage: boat-cargo [--type T] [--ttl SECS] -- CARGO-ARGS...
+# Runs one cargo command for the current worktree on a fresh boat sandbox and exits with its code.
+# Exits 75 and leaves $CL_STATE/boat-cargo.infra.$PPID when boat failed before cargo started.
+set -uo pipefail
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=../lib/common.sh
+. "$here/../lib/common.sh"
+cl_load_config
+
+type=$offload_type ttl=$offload_ttl
+while [ $# -gt 0 ]; do
+  case $1 in
+    --type) type=$2; shift 2 ;;
+    --ttl) ttl=$2; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+infra() {
+  cl_say "$*"
+  mkdir -p "$CL_STATE" && : > "$CL_STATE/boat-cargo.infra.$PPID"
+  exit 75
+}
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) || infra "not in a git worktree"
+slug=$(cl_repo_slug "$top") || infra "no GitHub origin for $top"
+repo=${slug##*/}
+rel=$(realpath --relative-to="$top" "$PWD")
+from=$(cl_snapshot_for "$slug")
+name=cargo-lane-run-$repo-$(date +%s)-$$
+work=$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXX")
+id=""
+cleanup() {
+  if [ -n "$id" ]; then boat usage "$id" --json 2>/dev/null | jq -r '"cargo-lane: boat cost $\(.dollars)"' >&2; fi
+  cl_delete_named "$name"
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+t0=$(date +%s)
+cl_tar_worktree "$top" "$work/src.tar.gz" || infra "could not pack $top"
+id=$(cl_new_sandbox "$name" "$type" "$ttl" "$from") || infra "could not start a sandbox"
+boat ssh "$id" -- "rm -rf ~/w && mkdir -p ~/w && tar xzf - -C ~/w \
+  && find ~/w -type f -exec touch {} + \
+  && if [ -d ~/$repo/target ]; then mv ~/$repo/target ~/w/target; fi" < "$work/src.tar.gz" >/dev/null \
+  || infra "could not copy the worktree into $id"
+cl_say "sandbox $id ($type, from $from) ready in $(( $(date +%s)-t0 )) s; running cargo $*"
+quoted=$(printf '%q ' "$@")
+boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/w/$rel && cargo $quoted" \
+  | jq --unbuffered -j 'select(.type=="stdout" or .type=="stderr") | .data'
+code=${PIPESTATUS[0]}
+cl_say "cargo finished on boat with exit $code after $(( $(date +%s)-t0 )) s"
+exit "$code"

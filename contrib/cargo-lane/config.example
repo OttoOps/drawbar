@@ -1,0 +1,35 @@
+# cargo-lane config. One key=value per line; unknown keys are ignored with a warning.
+
+# Local mutants lane: one cargo-mutants run at a time on this machine, inside a cgroup with no swap.
+mutants_lane_memory_max=12G
+mutants_lane_build_jobs=4
+mutants_lane_max_jobs=2
+mutants_lane_wait=0
+mutants_cache_hours=6
+
+# Runs with more mutants than this go to boat, if the estimated cost fits the cap.
+mutants_local_max=40
+# Above the cap, runs up to this size stay on the local lane; bigger ones are refused with a pointer to GitHub Actions.
+mutants_local_hard_max=200
+mutants_remote=auto
+mutants_remote_type=large
+mutants_remote_shards=8
+mutants_remote_per_shard=40
+mutants_remote_max_dollars=0.50
+# Measured shard-seconds per mutant on boat large, per repository name.
+mutants_seconds_per_mutant=default=10 drawbar=6.5 inspan=45 t3-codemode=45
+
+# Offload cargo test, nextest and clippy from agent sessions to boat when this machine is busy.
+# offload=off never offloads; offload=always offloads every agent run in these repos (for testing).
+offload=auto
+offload_repos=OttoOps/drawbar OttoOps/inspan
+offload_min_rustc=8
+offload_min_load=1.25
+offload_min_mem_avail_gib=6
+offload_type=large
+offload_ttl=3600
+
+snapshot_base=rust-base
+golden_repos=OttoOps/drawbar OttoOps/inspan
+min_plan_hours=40
+status_post=auto

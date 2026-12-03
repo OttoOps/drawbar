@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154
+# usage: mutants-remote [--shards N] [--type T] [--from SNAPSHOT] [--root DIR] [WORKTREE] [-- CARGO-MUTANTS-ARGS...]
+# Grades WORKTREE (uncommitted changes included) on N boat sandboxes, one shard each,
+# and writes the merged result to DIR/mutants.out. Exits like cargo-mutants; 75 when boat failed first.
+set -uo pipefail
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=../lib/common.sh
+. "$here/../lib/common.sh"
+cl_load_config
+
+shards=$mutants_remote_shards type=$mutants_remote_type from="" root="" wt=.
+while [ $# -gt 0 ]; do
+  case $1 in
+    --shards) shards=$2; shift 2 ;;
+    --type) type=$2; shift 2 ;;
+    --from) from=$2; shift 2 ;;
+    --root) root=$2; shift 2 ;;
+    --) shift; break ;;
+    -*) echo "mutants-remote: unknown arg $1" >&2; exit 2 ;;
+    *) wt=$1; shift ;;
+  esac
+done
+margs=("$@")
+
+top=$(cd "$wt" && git rev-parse --show-toplevel) || exit 2
+slug=$(cl_repo_slug "$top") || slug=local/$(basename "$top")
+repo=${slug##*/}
+root=${root:-$top}
+from=${from:-$(cl_snapshot_for "$slug")}
+run=cargo-lane-mutants-$repo-$(date +%s)-$$
+work=$(mktemp -d "${TMPDIR:-/tmp}/$run.XXXX")
+mkdir -p "$CL_STATE"
+
+exec 8>"$CL_STATE/mutants-remote-$repo.lock"
+if ! flock -n 8; then
+  cl_say "a remote mutants run for $repo is already in progress; not starting another"
+  exit 75
+fi
+
+cleanup() { cl_delete_named "$run-"; rm -rf "$work"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+remote_args=()
+diff_local=""
+skip=""
+for a in "${margs[@]}"; do
+  if [ -n "$skip" ]; then
+    diff_local=$a; remote_args+=("/home/user/in.diff"); skip=""; continue
+  fi
+  case $a in
+    --in-diff|-D) skip=1; remote_args+=("$a") ;;
+    --in-diff=*) diff_local=${a#--in-diff=}; remote_args+=("--in-diff=/home/user/in.diff") ;;
+    *) remote_args+=("$a") ;;
+  esac
+done
+if [ -n "$diff_local" ]; then
+  case $diff_local in /*) ;; *) diff_local=$PWD/$diff_local ;; esac
+  [ -r "$diff_local" ] || { cl_say "cannot read the --in-diff file $diff_local"; exit 2; }
+fi
+rel=$(realpath --relative-to="$top" "$PWD" 2>/dev/null || echo .)
+
+cl_tar_worktree "$top" "$work/src.tar.gz" || { cl_say "could not pack $top"; exit 75; }
+quoted=$(printf '%q ' "${remote_args[@]}")
+cl_say "grading $slug on $shards x $type from snapshot $from ($(du -h "$work/src.tar.gz" | cut -f1) of source)"
+t0=$(date +%s)
+
+shard() {
+  local k=$1 d=$work/shard-$1 id pid st i=0
+  mkdir -p "$d"
+  id=$(cl_new_sandbox "$run-$k" "$type" "$mutants_remote_ttl" "$from") || { echo infra > "$d/failed"; return; }
+  if ! boat ssh "$id" -- "mkdir -p ~/src && tar xzf - -C ~/src" < "$work/src.tar.gz" >/dev/null; then echo infra > "$d/failed"; return; fi
+  [ -n "$diff_local" ] && boat ssh "$id" -- "cat > ~/in.diff" < "$diff_local" >/dev/null
+  pid=$(boat exec "$id" --detach -- "export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/src/$rel && cargo mutants $quoted --shard $k/$shards -j 1 -o ~/m" | jq -r .pid)
+  [ -n "$pid" ] && [ "$pid" != null ] || { echo infra > "$d/failed"; return; }
+  until st=$(boat exec "$id" --status "$pid" 2>/dev/null) && [ "$(jq -r .running <<<"$st")" = false ]; do
+    i=$((i+1)); [ $((i % 15)) = 0 ] && cl_say "shard $k/$shards still running ($(( ($(date +%s)-t0)/60 )) min)"
+    sleep 20 & wait $!
+  done
+  boat ssh "$id" -- 'cd ~/m && tar czf - --exclude="*/target" mutants.out' | tar xzf - -C "$d" 2>/dev/null
+  boat usage "$id" --json > "$d/usage.json" 2>/dev/null
+  jq -r '.exitCode // 1' <<<"$st" > "$d/exit"
+  boat delete "$id" --yes --json >/dev/null 2>&1
+}
+
+for k in $(seq 0 $((shards-1))); do shard "$k" & sleep 1; done
+wait
+
+if compgen -G "$work/shard-*/failed" >/dev/null && ! compgen -G "$work/shard-*/mutants.out/outcomes.json" >/dev/null; then
+  cl_say "no shard produced a result; boat failed before grading"
+  exit 75
+fi
+
+out=$root/mutants.out
+mkdir -p "$root"
+if [ -d "$out" ]; then rm -rf "$out.old"; mv "$out" "$out.old"; fi
+mkdir -p "$out/log"
+jq -s '{
+    outcomes: [.[].outcomes[]],
+    total_mutants: (map(.total_mutants) | add),
+    missed: (map(.missed) | add), caught: (map(.caught) | add), timeout: (map(.timeout) | add),
+    unviable: (map(.unviable) | add), success: (map(.success) | add),
+    cargo_mutants_version: (.[0].cargo_mutants_version), graded_on: "boat"
+  }' "$work"/shard-*/mutants.out/outcomes.json > "$out/outcomes.json"
+for f in caught missed timeout unviable; do
+  cat "$work"/shard-*/mutants.out/$f.txt 2>/dev/null | sort > "$out/$f.txt"
+done
+for d in "$work"/shard-*/mutants.out/log; do cp -r "$d"/. "$out/log/" 2>/dev/null; done
+for d in "$work"/shard-*; do [ -f "$d/failed" ] && echo "shard ${d##*-} failed on boat" >> "$out/remote-errors.txt"; done
+
+code=0
+for e in $(cat "$work"/shard-*/exit 2>/dev/null); do
+  case $e in
+    0) ;;
+    4) code=4 ;;
+    2) [ "$code" = 4 ] || code=2 ;;
+    3) [ "$code" = 0 ] && code=3 ;;
+    *) [ "$code" = 0 ] && code=$e ;;
+  esac
+done
+[ -s "$out/remote-errors.txt" ] && [ "$code" = 0 ] && code=1
+dollars=$(cat "$work"/shard-*/usage.json 2>/dev/null | jq -s 'map(.dollars // 0) | add // 0')
+summary=$(jq -r '"caught \(.caught), missed \(.missed), timeout \(.timeout), unviable \(.unviable) of \(.total_mutants)"' "$out/outcomes.json")
+printf '%s on boat (%s x %s) in %d min, $%s\n' "$summary" "$shards" "$type" $(( ($(date +%s)-t0)/60 )) "$dollars" | tee "$out/summary.txt" >&2
+[ -s "$out/remote-errors.txt" ] && cat "$out/remote-errors.txt" >&2
+
+scoped=0
+for a in "${margs[@]}"; do case $a in --in-diff*|-D*|--file*|-f*|--re*|-F*|--shard*) scoped=1 ;; esac; done
+if [ "$scoped" = 0 ] && [ "$status_post" = auto ] && [ ! -s "$out/remote-errors.txt" ] && command -v gh >/dev/null 2>&1 \
+   && [ -z "$(git -C "$top" status --porcelain --untracked-files=no 2>/dev/null)" ] && [ "$rel" = . ]; then
+  sha=$(git -C "$top" rev-parse HEAD)
+  if gh api "repos/$slug/commits/$sha" --silent >/dev/null 2>&1; then
+    gh api -X POST "repos/$slug/statuses/$sha" -f state=success -f context=mutants/full \
+      -f description="${summary:0:110} (boat)" --silent >/dev/null 2>&1 \
+      && cl_say "posted commit status mutants/full on $slug@${sha:0:9}"
+  fi
+fi
+exit "$code"

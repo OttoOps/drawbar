@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154
+# usage: cargo-lane route REAL_CARGO SUBCOMMAND ARGS...   (called by the cargo shim)
+#        cargo-lane status
+set -u
+self=$(readlink -f "${BASH_SOURCE[0]}")
+here=$(dirname "$self")
+# shellcheck source=../lib/common.sh
+. "$here/../lib/common.sh"
+cl_load_config
+
+mutants_info_only() {
+  local a
+  for a in "$@"; do
+    case $a in --list|--list-files|--version|-V|--help|-h|--completions|--emit-diff) return 0 ;; esac
+  done
+  return 1
+}
+
+mutants_scoped() {
+  local a
+  for a in "$@"; do
+    case $a in
+      --in-diff|--in-diff=*|-D|--file|--file=*|-f|--re|--re=*|-F|--shard|--shard=*) return 0 ;;
+      -D?*|-f?*|-F?*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+mutants_list_args() {
+  local skip=0 a out=()
+  for a in "$@"; do
+    if [ $skip = 1 ]; then skip=0; continue; fi
+    case $a in
+      -o|--output|-j|--jobs) skip=1 ;;
+      --output=*|--jobs=*|-j?*|-o?*) ;;
+      *) out+=("$a") ;;
+    esac
+  done
+  [ ${#out[@]} = 0 ] || printf '%s\0' "${out[@]}"
+}
+
+mutants_output_root() {
+  local skip=0 a
+  for a in "$@"; do
+    if [ $skip = 1 ]; then printf '%s\n' "$a"; return; fi
+    case $a in
+      -o|--output) skip=1 ;;
+      --output=*) printf '%s\n' "${a#--output=}"; return ;;
+      -o?*) printf '%s\n' "${a#-o}"; return ;;
+    esac
+  done
+  git rev-parse --show-toplevel 2>/dev/null || pwd
+}
+
+clamp_jobs() {
+  local max=$1 skip=0 a out=()
+  shift
+  for a in "$@"; do
+    if [ $skip = 1 ]; then
+      skip=0
+      [ "$a" -gt "$max" ] 2>/dev/null && { cl_say "lowering mutants --jobs $a to $max (mutants_lane_max_jobs)"; a=$max; }
+      out+=("$a"); continue
+    fi
+    case $a in
+      -j|--jobs) skip=1; out+=("$a") ;;
+      --jobs=*) v=${a#--jobs=}; [ "$v" -gt "$max" ] 2>/dev/null && v=$max; out+=("--jobs=$v") ;;
+      -j?*) v=${a#-j}; [ "$v" -gt "$max" ] 2>/dev/null && v=$max; out+=("-j$v") ;;
+      *) out+=("$a") ;;
+    esac
+  done
+  [ ${#out[@]} = 0 ] || printf '%s\0' "${out[@]}"
+}
+
+cache_key() {
+  local top=$1; shift
+  {
+    printf '%s\n' "$top"
+    git -C "$top" rev-parse HEAD 2>/dev/null
+    git -C "$top" diff HEAD --binary 2>/dev/null
+    git -C "$top" ls-files --others --exclude-standard -z 2>/dev/null | grep -z -v -E '(^|/)mutants\.out(\.old)?/' | xargs -0 -r sha256sum 2>/dev/null
+    printf '%s\0' "$@"
+  } | sha256sum | cut -c1-32
+}
+
+cache_restore() {
+  local key=$1 root=$2
+  local dir=$CL_STATE/mutants-cache/$key
+  [ -f "$dir/exit" ] && [ -d "$dir/mutants.out" ] || return 1
+  local age=$(( $(date +%s) - $(stat -c %Y "$dir/exit") ))
+  [ "$age" -le $(( mutants_cache_hours * 3600 )) ] || return 1
+  [ -n "${CARGO_LANE_FORCE:-}" ] && return 1
+  mkdir -p "$root"
+  if [ -d "$root/mutants.out" ]; then rm -rf "$root/mutants.out.old"; mv "$root/mutants.out" "$root/mutants.out.old"; fi
+  cp -r "$dir/mutants.out" "$root/mutants.out"
+  cl_say "reusing the mutants result for this exact tree from $((age/60)) min ago ($(cat "$dir/source")); set CARGO_LANE_FORCE=1 to run again"
+  cat "$root/mutants.out/summary.txt" 2>/dev/null >&2
+  return 0
+}
+
+cache_store() {
+  local key=$1 root=$2 code=$3 source=$4
+  local dir=$CL_STATE/mutants-cache/$key
+  case $code in 0|2|3|4) ;; *) return 0 ;; esac
+  [ -f "$root/mutants.out/outcomes.json" ] || return 0
+  jq -e '.total_mutants != null and (.outcomes | length) > 0' "$root/mutants.out/outcomes.json" >/dev/null 2>&1 || return 0
+  rm -rf "$dir"; mkdir -p "$dir"
+  cp -r "$root/mutants.out" "$dir/mutants.out" 2>/dev/null || return 0
+  rm -rf "$dir/mutants.out/log"
+  printf '%s\n' "$source" > "$dir/source"
+  printf '%s\n' "$code" > "$dir/exit"
+  find "$CL_STATE/mutants-cache" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null
+}
+
+run_mutants_lane() {
+  local real=$1; shift
+  mkdir -p "$CL_STATE"
+  exec 9>"$CL_STATE/mutants.lock"
+  if ! flock -w "$mutants_lane_wait" 9; then
+    local holder; holder=$(cat "$CL_STATE/mutants.holder" 2>/dev/null)
+    cl_say "the local mutants lane is busy (${holder:-unknown holder}); only one local cargo-mutants run at a time"
+    cl_say "retry later, or narrow it with --in-diff/--file; whole-crate runs go to boat automatically"
+    cl_log "\"cmd\":\"mutants\",\"decision\":\"lane-busy\""
+    return 75
+  fi
+  printf 'pid %d since %s in %s\n' "$$" "$(date -u +%FT%TZ)" "$PWD" > "$CL_STATE/mutants.holder"
+  local args=()
+  while IFS= read -r -d '' a; do args+=("$a"); done < <(clamp_jobs "$mutants_lane_max_jobs" "$@")
+  local runner=()
+  if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --quiet -p MemoryMax=64M true >/dev/null 2>&1; then
+    runner=(systemd-run --user --scope --quiet -p "MemoryMax=$mutants_lane_memory_max" -p MemorySwapMax=0 -p OOMPolicy=continue --)
+  else
+    cl_say "systemd-run --user --scope is unavailable; running without a memory cap"
+  fi
+  cl_say "local mutants lane: MemoryMax=$mutants_lane_memory_max, no swap, CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$mutants_lane_build_jobs}"
+  CARGO_LANE_ACTIVE=1 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$mutants_lane_build_jobs} "${runner[@]}" "$real" "${args[@]}"
+  local code=$?
+  rm -f "$CL_STATE/mutants.holder"
+  return $code
+}
+
+route_mutants() {
+  local real=$1; shift
+  local pre=() m=() seen=0 a
+  for a in "$@"; do
+    if [ $seen = 0 ]; then
+      if [ "$a" = mutants ]; then seen=1; else pre+=("$a"); fi
+    else
+      m+=("$a")
+    fi
+  done
+  if mutants_info_only "${m[@]}"; then exec "$real" "$@"; fi
+  local top root count key="" code source
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
+  root=$(mutants_output_root "${m[@]}")
+  if [ -n "$top" ]; then
+    key=$(cache_key "$top" "$@")
+    if cache_restore "$key" "$root"; then
+      cl_log "\"cmd\":\"mutants\",\"decision\":\"cache\",\"key\":\"$key\""
+      exit "$(cat "$CL_STATE/mutants-cache/$key/exit")"
+    fi
+  fi
+
+  local largs=()
+  while IFS= read -r -d '' a; do largs+=("$a"); done < <(mutants_list_args "${m[@]}")
+  count=$(CARGO_LANE_ACTIVE=1 timeout 300 "$real" "${pre[@]}" mutants "${largs[@]}" --list 2>/dev/null | grep -c .) || count=""
+  [ -n "$count" ] || count=-1
+
+  local shards=$(( (count + mutants_remote_per_shard - 1) / mutants_remote_per_shard ))
+  [ "$shards" -gt "$mutants_remote_shards" ] && shards=$mutants_remote_shards
+  [ "$shards" -lt 1 ] && shards=1
+  local slug repo est
+  slug=$(cl_repo_slug "${top:-.}" 2>/dev/null) || slug=""
+  repo=${slug##*/}
+  est=$(awk -v c="$count" -v s="$(cl_spm "${repo:-default}")" -v n="$shards" -v r="$(cl_rate "$mutants_remote_type")" \
+        'BEGIN{printf "%.2f", (c*s + n*90)/3600*r}')
+  if [ "$count" -gt "$mutants_local_max" ] && awk -v e="$est" -v m="$mutants_remote_max_dollars" 'BEGIN{exit !(e > m)}'; then
+    if [ "$count" -gt "$mutants_local_hard_max" ]; then
+      cl_say "$count mutants would cost about \$$est of boat time (cap \$$mutants_remote_max_dollars) and are too many for the local lane (mutants_local_hard_max=$mutants_local_hard_max)"
+      cl_say "grade them on GitHub Actions instead, which is free for public repos:"
+      if [ -n "$slug" ] && gh workflow view mutants-nightly.yml -R "$slug" >/dev/null 2>&1; then
+        cl_say "  gh workflow run mutants-nightly.yml -R $slug --ref $(git rev-parse --abbrev-ref HEAD 2>/dev/null) -f force=true"
+      elif [ -n "$slug" ] && gh workflow view chaos-nightly.yml -R "$slug" >/dev/null 2>&1; then
+        cl_say "  gh workflow run chaos-nightly.yml -R $slug --ref $(git rev-parse --abbrev-ref HEAD 2>/dev/null) -f mutants=true"
+      fi
+      cl_say "or narrow the run with --in-diff, --file or --re"
+      cl_log "\"cmd\":\"mutants\",\"decision\":\"refused\",\"mutants\":$count,\"est_dollars\":$est"
+      exit 75
+    fi
+    cl_say "$count mutants would cost about \$$est on boat (cap \$$mutants_remote_max_dollars); using the local lane"
+    mutants_remote=over-budget
+  fi
+
+  if [ -n "$top" ] && [ ${#pre[@]} = 0 ] && [ "$count" -gt "$mutants_local_max" ] && [ "$mutants_remote" = auto ] && cl_boat_ready; then
+    cl_say "$count mutants is more than mutants_local_max=$mutants_local_max: grading on boat, $shards x $mutants_remote_type (about \$$est)"
+    cl_log "\"cmd\":\"mutants\",\"decision\":\"remote\",\"mutants\":$count,\"shards\":$shards,\"est_dollars\":$est"
+    "$here/mutants-remote" --shards "$shards" --type "$mutants_remote_type" --root "$root" "$top" -- "${largs[@]}"
+    code=$?
+    source="boat, $shards shards"
+    if [ "$code" = 75 ]; then
+      cl_say "boat run failed before grading; falling back to the local lane"
+    else
+      [ -n "$top" ] && cache_store "$key" "$root" "$code" "$source"
+      exit "$code"
+    fi
+  fi
+
+  cl_log "\"cmd\":\"mutants\",\"decision\":\"local-lane\",\"mutants\":$count"
+  [ "$count" -gt "$mutants_local_max" ] && cl_say "$count mutants on the local lane (boat unavailable or mutants_remote=$mutants_remote); this will take a while"
+  run_mutants_lane "$real" "$@"
+  code=$?
+  [ "$code" != 75 ] && [ -n "$top" ] && cache_store "$key" "$root" "$code" "local lane"
+  exit "$code"
+}
+
+contention() {
+  local rustc load ncpu avail
+  rustc=$(pgrep -c -x rustc 2>/dev/null); rustc=${rustc:-0}
+  ncpu=$(nproc 2>/dev/null || echo 1)
+  load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)
+  avail=$(awk '/^MemAvailable:/{printf "%.1f", $2/1048576}' /proc/meminfo 2>/dev/null || echo 999)
+  reason=""
+  [ "$rustc" -ge "$offload_min_rustc" ] && reason="$rustc rustc processes running"
+  awk -v l="$load" -v n="$ncpu" -v m="$offload_min_load" 'BEGIN{exit !(l/n >= m)}' && reason="${reason:+$reason, }load $load on $ncpu CPUs"
+  awk -v a="$avail" -v m="$offload_min_mem_avail_gib" 'BEGIN{exit !(a < m)}' && reason="${reason:+$reason, }${avail} GiB available"
+  [ -n "$reason" ]
+}
+
+route_offload() {
+  local real=$1 sub=$2; shift 2
+  local a slug
+  [ "$offload" = off ] && exec "$real" "$@"
+  if [ "$offload" != always ]; then
+    [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || exec "$real" "$@"
+  fi
+  for a in "$@"; do
+    case $a in
+      --message-format*|--no-run|--target-dir*|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) exec "$real" "$@" ;;
+    esac
+  done
+  slug=$(cl_repo_slug .) || exec "$real" "$@"
+  cl_in_list "$slug" $offload_repos || exec "$real" "$@"
+  if [ "$offload" != always ] && ! contention; then exec "$real" "$@"; fi
+  [ "$offload" = always ] && reason="offload=always"
+  cl_boat_ready || exec "$real" "$@"
+  cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
+  cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
+  "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "$@"
+  local code=$?
+  if [ "$code" = 75 ] && [ -f "${CL_STATE}/boat-cargo.infra.$$" ]; then
+    rm -f "${CL_STATE}/boat-cargo.infra.$$"
+    cl_say "boat run failed before cargo started; running locally"
+    exec "$real" "$@"
+  fi
+  exit "$code"
+}
+
+golden() {
+  local slug=$1 branch=${2:-main} repo name id
+  repo=${slug##*/}
+  name=cargo-lane-golden-$repo-$(date +%s)
+  cl_boat_ready || return 75
+  trap 'cl_delete_named "$name"' EXIT
+  id=$(cl_new_sandbox "$name" large 7200 "$snapshot_base") || return 75
+  cl_say "building golden-$repo from $slug@$branch on $id"
+  boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH; set -e; rm -rf ~/$repo; \
+    git clone -q --depth 50 --branch $branch https://github.com/$slug ~/$repo; cd ~/$repo; \
+    cargo test --locked --no-run -q; cargo clippy --locked --all-targets -q; \
+    if [ -f .config/nextest.toml ] || grep -q nextest .cargo/mutants.toml 2>/dev/null; then cargo nextest list --locked >/dev/null; fi; \
+    git log -1 --format='%h %s'; du -sh target" \
+    | jq -j 'select(.type=="stdout" or .type=="stderr") | .data'
+  local st=${PIPESTATUS[0]}
+  [ "$st" = 0 ] || { cl_say "golden build for $slug failed with exit $st"; return 1; }
+  boat stop "$id" --json >/dev/null || return 1
+  until [ "$(boat info "$id" --json | jq -r .sandbox.state)" = stopped ]; do sleep 3; done
+  boat snapshot "$id" "golden-$repo" --json >/dev/null && cl_say "saved snapshot golden-$repo"
+}
+
+status() {
+  echo "config: $CL_CONFIG $( [ -r "$CL_CONFIG" ] && echo '(present)' || echo '(defaults)')"
+  echo "state:  $CL_STATE"
+  echo "real cargo: $(cl_find_real_cargo "$(readlink -f "$here/cargo")" || echo 'NOT FOUND')"
+  echo "lane: $( [ -s "$CL_STATE/mutants.holder" ] && cat "$CL_STATE/mutants.holder" || echo idle)"
+  echo "offload: $offload repos=[$offload_repos] type=$offload_type"
+  if contention; then echo "contention now: $reason"; else echo "contention now: none"; fi
+  echo "recent decisions:"; tail -n 10 "$CL_STATE/decisions.jsonl" 2>/dev/null || true
+}
+
+case ${1:-} in
+  route)
+    real=$2 sub=$3; shift 3
+    if [ "$sub" = mutants ]; then
+      route_mutants "$real" "$@"
+    else
+      route_offload "$real" "$sub" "$@"
+    fi ;;
+  status) status ;;
+  golden) shift
+    # shellcheck disable=SC2086
+    [ $# -ge 1 ] || set -- $golden_repos
+    [ $# -ge 1 ] || { echo "usage: cargo-lane golden OWNER/REPO... (or set golden_repos in $CL_CONFIG)" >&2; exit 2; }
+    rc=0; for s in "$@"; do ( golden "$s" ) || rc=$?; done; exit $rc ;;
+  *) echo "usage: cargo-lane route REAL SUB ARGS... | cargo-lane status | cargo-lane golden OWNER/REPO..." >&2; exit 2 ;;
+esac
