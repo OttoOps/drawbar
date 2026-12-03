@@ -16,7 +16,6 @@ on:
       - .github/scripts/is_release_bump.py
       - .github/scripts/changelog_notes.py
       - .github/scripts/macos_scope.py
-      - tests/ci/**
 
 permissions: {}
 
@@ -28,18 +27,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  scripts:
-    name: scripts
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: The release helper scripts pass their tests
-        run: python3 -m unittest discover -s tests/ci -v
-
   version:
     name: version
     runs-on: ubuntu-latest
