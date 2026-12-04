@@ -46,8 +46,9 @@ other cargo runs are active. Offload covers only the listed repositories, and on
 calls from an agent session
 (`CLAUDECODE`, `T3CODE_THREAD_ID` or `CODEX_THREAD_ID` set). A copy of a
 repository without `.git`, such as a reviewer's export in `/tmp`, is matched by
-the `repository` URL in its `Cargo.toml` and packed by its `.gitignore`; a
-copy with neither `.git` nor `.gitignore` runs locally. IDE-style calls
+the `repository` URL in its root `Cargo.toml` (the workspace root, the same
+tree that is packed) and packed by its `.gitignore`, plus any ignored
+`Cargo.lock`. A copy with neither `.git` nor `.gitignore` runs locally. IDE-style calls
 pass straight through: `--message-format`, `--no-run`, `--target-dir`,
 `--manifest-path`, `--list` and `--fix`. A run that boat cannot start runs
 locally instead.
@@ -66,7 +67,8 @@ The slice caps all of them together:
 - `MemorySwapMax=0`: builds never push the desktop into swap.
 - `CPUWeight=50`: when the CPUs are contended, the desktop and other services
   get twice the share of an agent build.
-- `CPUQuota` at 75% of the CPUs, set by `install.sh`: agent builds and tests
+- `CPUQuota` at 75% of the CPUs, in the drop-in `install.sh` writes
+  (`cargo-lane.slice.d/50-cargo-lane-cpu.conf`): agent builds and tests
   together never take every core, so the desktop keeps a quarter of the
   machine however many agents build at once.
 
