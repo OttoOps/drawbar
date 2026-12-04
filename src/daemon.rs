@@ -435,6 +435,8 @@ pub struct Key {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     umask: u32,
+    wait_secs: Option<u64>,
+    cwd_id: Option<(u64, u64)>,
 }
 
 impl Key {
@@ -447,6 +449,8 @@ impl Key {
             args: request.args.clone(),
             env: git_env(&request.env),
             umask: request.umask,
+            wait_secs: request.wait_secs,
+            cwd_id: request.cwd_id,
         }
     }
 }
@@ -522,16 +526,20 @@ impl Daemon {
         if resolve::is_drawbar_binary(&request.git) {
             return Err("the git path is the drawbar shim, not the real git".to_owned());
         }
+        same_dir(request)?;
         let common_dir = real_path(path_query(request, COMMON_DIR)?)?;
         let mut stderr = Vec::new();
-        let wait = lease::wait(
-            |name| lookup(&request.env, name),
-            || self.lease_secs,
-            |line| {
-                stderr.extend_from_slice(line.as_bytes());
-                stderr.push(b'\n');
-            },
-        );
+        let wait = match request.wait_secs {
+            Some(secs) => Duration::from_secs(secs),
+            None => lease::wait(
+                |name| lookup(&request.env, name),
+                || self.lease_secs,
+                |line| {
+                    stderr.extend_from_slice(line.as_bytes());
+                    stderr.push(b'\n');
+                },
+            ),
+        };
         let lock = common_dir.join(lease::LOCK_FILE);
         let held = match acquire(&lock, wait) {
             Ok(held) => held,
@@ -552,6 +560,7 @@ impl Daemon {
         let start = view(request)?;
         let mut cmd = command(request);
         cmd.args(&request.args);
+        same_dir(request)?;
         let output = capture(&mut cmd, request.umask, true).map_err(|err| format!("cannot run git: {err}"))?;
         let state = if self.table.ttl.is_zero() {
             None
@@ -591,6 +600,16 @@ fn acquire(lock: &Path, wait: Duration) -> Result<File, AcquireError> {
             }
             other => return other,
         }
+    }
+}
+
+/// Refuses a request whose working directory path no longer names the directory the caller runs
+/// in, so the daemon does not take a lease for, or fetch into, a directory put in its place.
+fn same_dir(request: &Request) -> Result<(), String> {
+    let Some(id) = request.cwd_id else { return Ok(()) };
+    match fs::metadata(&request.cwd) {
+        Ok(meta) if (meta.dev(), meta.ino()) == id => Ok(()),
+        _ => Err("the working directory is no longer the caller's".to_owned()),
     }
 }
 

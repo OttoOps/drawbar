@@ -13,7 +13,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -23,8 +23,9 @@ use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
 use rustix::net::sockopt::socket_error;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
 
-/// Protocol version, the first byte of every payload.
-pub const VERSION: u8 = 1;
+/// Protocol version, the first byte of every payload. Version 2 added the request's lease wait and
+/// working-directory identity.
+pub const VERSION: u8 = 2;
 /// The socket below `$XDG_RUNTIME_DIR`.
 pub const SOCKET: &str = "drawbar/drawbard.sock";
 /// Largest request payload the daemon reads.
@@ -50,6 +51,12 @@ pub struct Request {
     pub args: Vec<OsString>,
     /// The caller's whole environment.
     pub env: Vec<(OsString, OsString)>,
+    /// How long the fetch waits for the lease, in seconds, as the caller resolved it. `None` leaves it
+    /// to the environment and the daemon's config.
+    pub wait_secs: Option<u64>,
+    /// The device and inode of the working directory the caller runs in. The daemon runs no fetch in
+    /// a `cwd` that names another directory.
+    pub cwd_id: Option<(u64, u64)>,
 }
 
 /// How the fetch ended.
@@ -183,7 +190,11 @@ pub fn send(socket: &Path, request: &Request, timeout: Duration) -> io::Result<R
     if !private.is_dir() || private.uid() != me || private.mode() & 0o077 != 0 {
         return Err(untrusted(format!("{} is not private to this user", dir.display())));
     }
-    if fs::symlink_metadata(socket)?.uid() != me {
+    let entry = fs::symlink_metadata(socket)?;
+    if !entry.file_type().is_socket() {
+        return Err(untrusted(format!("{} is not a socket", socket.display())));
+    }
+    if entry.uid() != me {
         return Err(untrusted(format!("{} belongs to another user", socket.display())));
     }
     let deadline = Instant::now().checked_add(timeout);
@@ -305,6 +316,8 @@ impl Request {
             put(&mut out, name.as_bytes());
             put(&mut out, value.as_bytes());
         }
+        put_option(&mut out, self.wait_secs.map(|secs| vec![secs]));
+        put_option(&mut out, self.cwd_id.map(|(dev, ino)| vec![dev, ino]));
         out
     }
 
@@ -320,8 +333,10 @@ impl Request {
         let umask = input.u32()?;
         let args = (0..input.count()?).map(|_| input.os()).collect::<Result<_, _>>()?;
         let env = (0..input.count()?).map(|_| Ok((input.os()?, input.os()?))).collect::<Result<_, _>>()?;
+        let wait_secs = input.option(1)?.map(|values| values[0]);
+        let cwd_id = input.option(2)?.map(|values| (values[0], values[1]));
         input.end()?;
-        Ok(Self { git, cwd, umask, args, env })
+        Ok(Self { git, cwd, umask, args, env, wait_secs, cwd_id })
     }
 }
 
@@ -390,6 +405,14 @@ fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// An absent value as `0`, or `1` and each number as 8 big-endian bytes.
+fn put_option(out: &mut Vec<u8>, values: Option<Vec<u64>>) {
+    out.push(u8::from(values.is_some()));
+    for value in values.unwrap_or_default() {
+        out.extend(value.to_be_bytes());
+    }
+}
+
 fn put_count(out: &mut Vec<u8>, count: usize) {
     out.extend(u32::try_from(count).unwrap_or(u32::MAX).to_be_bytes());
 }
@@ -422,6 +445,19 @@ impl<'a> Input<'a> {
     fn u32(&mut self) -> Result<u32, DecodeError> {
         let raw = self.take(4)?;
         Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        let raw = self.take(8)?;
+        Ok(u64::from_be_bytes(raw.try_into().map_err(|_| DecodeError("truncated"))?))
+    }
+
+    fn option(&mut self, len: usize) -> Result<Option<Vec<u64>>, DecodeError> {
+        match self.byte()? {
+            0 => Ok(None),
+            1 => (0..len).map(|_| self.u64()).collect::<Result<_, _>>().map(Some),
+            _ => Err(DecodeError("bad option flag")),
+        }
     }
 
     fn count(&mut self) -> Result<usize, DecodeError> {
@@ -460,13 +496,17 @@ mod tests {
                 (OsString::from("HOME"), OsString::from("/home/acme")),
                 (OsString::from("EMPTY"), OsString::new()),
             ],
+            wait_secs: Some(u64::MAX),
+            cwd_id: Some((2049, 1 << 40)),
         }
     }
 
     #[test]
     fn request_round_trips_bytes_that_are_not_utf8() {
         let request = request();
-        assert_eq!(Request::decode(&request.encode()), Ok(request));
+        assert_eq!(Request::decode(&request.encode()), Ok(request.clone()));
+        let bare = Request { wait_secs: None, cwd_id: None, ..request };
+        assert_eq!(Request::decode(&bare.encode()), Ok(bare));
     }
 
     #[test]

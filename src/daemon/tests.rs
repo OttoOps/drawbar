@@ -139,6 +139,8 @@ fn the_key_is_the_request_with_its_environment_sorted_without_shell_bookkeeping(
         umask: 0o022,
         args: vec![OsString::from("fetch")],
         env: env(pairs),
+        wait_secs: None,
+        cwd_id: None,
     };
     let a = Key::of(&request("/srv/acme", &[("PWD", "/a"), ("HOME", "/home/acme"), ("_", "/x"), ("SHLVL", "2")]));
     let b = Key::of(&request("/srv/acme", &[("HOME", "/home/acme"), ("OLDPWD", "/b"), ("PWD", "/c")]));
@@ -146,6 +148,9 @@ fn the_key_is_the_request_with_its_environment_sorted_without_shell_bookkeeping(
     assert_eq!(a.env, env(&[("HOME", "/home/acme")]));
     assert_ne!(a, Key::of(&request("/srv/acme/sub", &[("HOME", "/home/acme")])));
     assert_ne!(a, Key::of(&request("/srv/acme", &[("HOME", "/home/acme"), ("GIT_SSH_COMMAND", "ssh")])));
+    let base = request("/srv/acme", &[("HOME", "/home/acme")]);
+    assert_ne!(a, Key::of(&Request { wait_secs: Some(5), ..base.clone() }));
+    assert_ne!(a, Key::of(&Request { cwd_id: Some((1, 2)), ..base }));
 }
 
 #[test]
@@ -226,6 +231,8 @@ fn fetches_that_read_standard_input_are_refused() {
         umask: 0o022,
         args: args.iter().map(OsString::from).collect(),
         env: Vec::new(),
+        wait_secs: None,
+        cwd_id: None,
     };
     assert!(check(&request(&["fetch", "origin"])).is_ok());
     assert!(check(&request(&["-c", "a.b=c", "fetch", "origin", "--", "--stdin"])).is_ok());
