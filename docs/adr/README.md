@@ -79,3 +79,4 @@ the code.
 | [0011](0011-run-macos-tests-on-demand-and-gate-the-helper-scripts.md) | Run macOS tests when a change can behave differently there, and gate the helper scripts in ci | Accepted | 2026-12-02 |
 | [0012](0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md) | Route cargo runs by cost across the desktop, boat and GitHub Actions | Accepted | 2026-12-03 |
 | [0013](0013-gate-merges-on-a-codex-review-status.md) | Gate merges on a Codex review status instead of CodeRabbit's approval | Accepted | 2026-12-03 |
+| [0014](0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md) | Coalesce equivalent fetches in a per-user daemon that fails open to the lease | Accepted | 2026-12-03 |
