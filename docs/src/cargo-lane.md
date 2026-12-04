@@ -53,6 +53,13 @@ pass straight through: `--message-format`, `--no-run`, `--manifest-path`,
 `--list` and `--fix`. An offloaded run drops `--target-dir`, since its build
 stays on the sandbox. A run that boat cannot start runs locally instead.
 
+Agent runs that stay local share `local_slots` slots (default 2). That covers runs
+below the thresholds, repositories not in `offload_repos`, and runs boat cannot
+start, for example once the plan's daily sandbox starts are used up. A run that
+finds every slot taken waits up to `local_slot_wait` seconds (default 1800), then
+exits 75. The slot lock is not passed to cargo, so a process a test leaks cannot
+hold a slot.
+
 ## The slice
 
 Every local run that builds goes into one systemd user slice,
@@ -67,9 +74,9 @@ The slice caps all of them together:
 - `MemorySwapMax=0`: builds never push the desktop into swap.
 - `CPUWeight=50`: when the CPUs are contended, the desktop and other services
   get twice the share of an agent build.
-- `CPUQuota` at 75% of the CPUs, in the drop-in `install.sh` writes
+- `CPUQuota` at half of the CPUs, in the drop-in `install.sh` writes
   (`cargo-lane.slice.d/50-cargo-lane-cpu.conf`): agent builds and tests
-  together never take every core, so the desktop keeps a quarter of the
+  together never take every core, so the desktop keeps half of the
   machine however many agents build at once.
 
 Four agents each starting a cold build of a large crate can no longer take

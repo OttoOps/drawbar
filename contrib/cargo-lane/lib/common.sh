@@ -28,6 +28,8 @@ cl_defaults() {
   offload_min_scopes=2
   offload_type=large
   offload_ttl=3600
+  local_slots=2
+  local_slot_wait=1800
   snapshot_base=rust-base
   golden_repos=""
   scope=auto
@@ -53,7 +55,7 @@ cl_load_config() {
       mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_seconds_per_mutant|\
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
       offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
-      scope|scope_slice)
+      local_slots|local_slot_wait|scope|scope_slice)
         printf -v "$key" '%s' "$value" ;;
       *) cl_say "ignoring unknown config key '$key' in $CL_CONFIG" ;;
     esac
@@ -189,6 +191,8 @@ cl_boat_ready() {
   local lim
   lim=$(timeout 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed (signed out or API down)"; return 1; }
   jq -e '.canStart == true' >/dev/null <<<"$lim" || { cl_say "boat says no sandbox can start now: $(jq -r '.startBlockedReason // .blockedReason // "unknown"' <<<"$lim")"; return 1; }
+  jq -e '.startWindowFull == null and (.starts.day.remaining // 1) > 0' >/dev/null <<<"$lim" || {
+    cl_say "boat has no sandbox starts left until $(jq -r '.startWindowFull.freesAt // "later"' <<<"$lim")"; return 1; }
   local left
   left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
   if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
@@ -196,6 +200,25 @@ cl_boat_ready() {
     return 1
   fi
   return 0
+}
+
+cl_local_slot() {
+  local i waited=0
+  mkdir -p "$CL_STATE"
+  while :; do
+    for ((i = 1; i <= local_slots; i++)); do
+      exec 8>"$CL_STATE/local-slot.$i.lock"
+      if flock -n 8; then
+        printf 'pid %d %s since %s in %s\n' "$$" "$1" "$(date -u +%FT%TZ)" "$PWD" > "$CL_STATE/local-slot.$i.holder"
+        return 0
+      fi
+    done
+    exec 8>&-
+    [ "$waited" -ge "$local_slot_wait" ] && return 1
+    [ "$waited" = 0 ] && cl_say "$local_slots local cargo runs are already going; waiting up to ${local_slot_wait} s for one to finish"
+    sleep 5
+    waited=$((waited + 5))
+  done
 }
 
 cl_snapshot_for() {

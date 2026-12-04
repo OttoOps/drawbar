@@ -74,7 +74,7 @@ service=$(<"$src/systemd/cargo-lane-golden.service")
 printf '%s\n' "${service//@PREFIX@/"$prefix"}" > "$unit/cargo-lane-golden.service"
 cp "$src/systemd/cargo-lane-golden.timer" "$src/systemd/cargo-lane.slice" "$unit/"
 mkdir -p "$unit/cargo-lane.slice.d"
-printf '[Slice]\nCPUQuota=%d%%\n' $(( $(nproc) * 75 )) > "$unit/cargo-lane.slice.d/50-cargo-lane-cpu.conf"
+printf '[Slice]\nCPUQuota=%d%%\n' $(( $(nproc) * 50 )) > "$unit/cargo-lane.slice.d/50-cargo-lane-cpu.conf"
 sctl daemon-reload
 
 case ":$PATH:" in

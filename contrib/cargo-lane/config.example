@@ -32,6 +32,10 @@ offload_min_rustc=8
 offload_min_mem_avail_gib=6
 offload_type=large
 offload_ttl=3600
+# Agent runs that stay local (below the thresholds, or boat cannot start a sandbox) run at most
+# local_slots at a time; the rest wait up to local_slot_wait seconds, then exit 75.
+local_slots=2
+local_slot_wait=1800
 
 # Local build, check, test, clippy, doc and mutants runs go into this systemd slice, which caps them
 # together (see cargo-lane.slice; change the limits with systemctl --user edit cargo-lane.slice).
