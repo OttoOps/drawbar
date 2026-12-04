@@ -146,6 +146,7 @@ run_mutants_lane() {
             -p "MemoryMax=$mutants_lane_memory_max" -p MemorySwapMax=0 -p OOMPolicy=continue --)
   else
     cl_say "systemd-run --user --scope is unavailable; running without a memory cap"
+    cl_log_unscoped mutants
   fi
   cl_say "local mutants lane: MemoryMax=$mutants_lane_memory_max, no swap, CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$mutants_lane_build_jobs}"
   CARGO_LANE_ACTIVE=1 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$mutants_lane_build_jobs} "${runner[@]}" "$real" "${args[@]}"
@@ -268,7 +269,8 @@ route_offload() {
       --message-format*|--no-run|--target-dir*|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) local_run "$a stays local" "$@" ;;
     esac
   done
-  slug=$(cl_repo_slug .) || slug=$(cl_manifest_repo .) || local_run "no GitHub repository for this directory" "$@"
+  if cl_in_git .; then slug=$(cl_repo_slug .); else slug=$(cl_manifest_repo .); fi \
+    || local_run "no GitHub repository for this directory" "$@"
   local th
   th=$(repo_thresholds "$slug") || local_run "$slug is not in offload_repos" "$@"
   # shellcheck disable=SC2086

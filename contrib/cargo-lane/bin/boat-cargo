@@ -25,8 +25,12 @@ infra() {
   exit 75
 }
 
-top=$(git rev-parse --show-toplevel 2>/dev/null) || top=$(cl_cargo_root .) || infra "not in a git worktree or a Cargo project"
-slug=$(cl_repo_slug "$top") || slug=$(cl_manifest_repo .) || infra "no GitHub repository for $top"
+if top=$(git rev-parse --show-toplevel 2>/dev/null); then
+  slug=$(cl_repo_slug "$top") || infra "no GitHub origin for $top"
+else
+  top=$(cl_cargo_root .) || infra "not in a git worktree or a Cargo project"
+  slug=$(cl_manifest_repo "$top") || infra "no GitHub repository in $top/Cargo.toml"
+fi
 repo=${slug##*/}
 rel=$(realpath --relative-to="$top" "$PWD")
 printf -v qrel '%q' "$rel"

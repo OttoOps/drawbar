@@ -296,12 +296,14 @@ class CargoLaneTest(unittest.TestCase):
         (copy / "src").mkdir(parents=True)
         (copy / "target" / "debug").mkdir(parents=True)
         (copy / "Cargo.toml").write_text(
-            '[package]\nname = "drawbar"\nrepository = "https://github.com/OttoOps/drawbar"\n'
+            "[package]\nname = 'drawbar'\nrepository = 'https://github.com/OttoOps/drawbar'\n"
         )
         (copy / "src" / "lib.rs").write_text("pub fn f() {}\n")
         (copy / "target" / "debug" / "big").write_text("x")
+        (copy / "target" / "debug" / "Cargo.lock").write_text("x")
+        (copy / "Cargo.lock").write_text("version = 4\n")
         (copy / ".env").write_text("TOKEN=x\n")
-        (copy / ".gitignore").write_text("/target\n/private.key\n")
+        (copy / ".gitignore").write_text("/target\n/private.key\nCargo.lock\n")
         (copy / "private.key").write_text("secret\n")
         r = subprocess.run(
             ["cargo", "test", "--locked"], cwd=copy / "src", env=self.env(CODEX_THREAD_ID="t"),
@@ -316,7 +318,29 @@ class CargoLaneTest(unittest.TestCase):
         ).stdout.split()
         self.assertIn("src/lib.rs", packed)
         self.assertIn("Cargo.toml", packed)
+        self.assertIn("Cargo.lock", packed)
         self.assertFalse([f for f in packed if "target" in f or ".env" in f or "private" in f], packed)
+
+    def test_a_member_repository_does_not_offload_its_workspace(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        root = self.tmp / "workspace"
+        member = root / "public"
+        (member / "src").mkdir(parents=True)
+        (root / "private").mkdir()
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["public", "private"]\n')
+        (root / ".gitignore").write_text("/target\n")
+        (root / "private" / "data.txt").write_text("secret\n")
+        (member / "Cargo.toml").write_text(
+            '[package]\nname = "drawbar"\nrepository = "https://github.com/OttoOps/drawbar"\n'
+        )
+        r = subprocess.run(
+            ["cargo", "test"], cwd=member, env=self.env(CODEX_THREAD_ID="t"),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.calls("boat"), [])
+        self.assertEqual(self.decisions()[-1]["reason"], "no GitHub repository for this directory")
 
     def test_copy_without_git_or_gitignore_stays_local(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar")
@@ -383,6 +407,17 @@ class CargoLaneTest(unittest.TestCase):
         self.assertIn("MemoryMax=12G", scope)
         self.assertIn("MemorySwapMax=0", scope)
         self.assertTrue((self.repo / "mutants.out" / "outcomes.json").exists())
+
+    def test_unscoped_mutants_lane_is_logged(self) -> None:
+        runtime = self.tmp / "run"
+        runtime.mkdir()
+        r = self.cargo(
+            "mutants", "--file", "src/lib.rs", FAKE_BOAT_DOWN="1", CARGO_LANE_SYSTEMD="", XDG_RUNTIME_DIR=str(runtime)
+        )
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn({"cmd": "mutants", "decision": "unscoped"}, [
+            {"cmd": d["cmd"], "decision": d["decision"]} for d in self.decisions() if "cmd" in d
+        ])
 
     def test_second_local_run_waits_for_the_lane(self) -> None:
         self.state.mkdir(parents=True, exist_ok=True)
@@ -565,6 +600,9 @@ class CargoLaneTest(unittest.TestCase):
         unit = (self.tmp / "units" / "cargo-lane-golden.service").read_text()
         self.assertIn(f"ExecStart={prefix}/bin/cargo-lane golden", unit)
         self.assertIn("MemorySwapMax=0", (self.tmp / "units" / "cargo-lane.slice").read_text())
+        dropins = self.tmp / "units" / "cargo-lane.slice.d"
+        self.assertIn(f"CPUQuota={len(os.sched_getaffinity(0)) * 75}%", (dropins / "50-cargo-lane-cpu.conf").read_text())
+        (dropins / "override.conf").write_text("[Slice]\nMemoryMax=30%\n")
         r = subprocess.run(
             ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(bindir), "--uninstall"],
             env=env, capture_output=True, text=True, timeout=60,
@@ -572,6 +610,7 @@ class CargoLaneTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(prefix.exists())
         self.assertFalse((self.tmp / "units" / "cargo-lane.slice").exists())
+        self.assertEqual([f.name for f in dropins.iterdir()], ["override.conf"])
         self.assertEqual(list(bindir.iterdir()), [])
         self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
 

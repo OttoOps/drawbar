@@ -76,11 +76,13 @@ cl_scope_exec() {
   if cl_scope_ok; then
     exec systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "$@"
   fi
-  case ${CARGO_LANE_SYSTEMD:-$scope} in
-    off|0) ;;
-    *) cl_log "\"cmd\":\"$name\",\"decision\":\"unscoped\",\"reason\":\"no systemd user bus\"" ;;
-  esac
+  cl_log_unscoped "$name"
   exec "$@"
+}
+
+cl_log_unscoped() {
+  case ${CARGO_LANE_SYSTEMD:-$scope} in off|0) return 0 ;; esac
+  cl_log "\"cmd\":\"$1\",\"decision\":\"unscoped\",\"reason\":\"no systemd user bus\""
 }
 
 cl_active_scopes() {
@@ -142,6 +144,8 @@ cl_find_real_cargo() {
   return 1
 }
 
+cl_in_git() { git -C "${1:-.}" rev-parse --git-dir >/dev/null 2>&1; }
+
 cl_repo_slug() {
   local url
   url=$(git -C "${1:-.}" remote get-url origin 2>/dev/null) || return 1
@@ -149,16 +153,10 @@ cl_repo_slug() {
 }
 
 cl_manifest_repo() {
-  local d url
-  d=$(realpath "${1:-.}" 2>/dev/null) || return 1
-  while :; do
-    if [ -f "$d/Cargo.toml" ]; then
-      url=$(sed -n 's/^repository *= *"\([^"]*\)".*/\1/p' "$d/Cargo.toml" | head -1)
-      [ -n "$url" ] && { cl_github_slug "${url%/}"; return; }
-    fi
-    [ "$d" = / ] && return 1
-    d=$(dirname "$d")
-  done
+  local root url
+  root=$(cl_cargo_root "${1:-.}") || return 1
+  url=$(sed -nE "s/^repository[[:space:]]*=[[:space:]]*[\"']([^\"']*)[\"'].*/\\1/p" "$root/Cargo.toml" | head -1)
+  [ -n "$url" ] && cl_github_slug "${url%/}"
 }
 
 cl_cargo_root() {
@@ -213,14 +211,16 @@ cl_snapshot_for() {
 
 cl_tar_worktree() {
   local top=$1 out=$2 gd="" rc
-  local -a list=(git -C "$top" ls-files -z --cached --others --exclude-standard)
-  if ! git -C "$top" rev-parse --git-dir >/dev/null 2>&1; then
+  local -a list=(git -C "$top" ls-files -z --cached --others --exclude-standard) locks=()
+  if ! cl_in_git "$top"; then
     [ -f "$top/.gitignore" ] || { cl_say "$top has neither .git nor .gitignore, so ignored files cannot be left out"; return 1; }
     gd=$(mktemp -d) || return 1
     git init -q --bare "$gd" || { rm -rf "$gd"; return 1; }
     list=(git --git-dir="$gd" --work-tree="$top" -c core.bare=false ls-files -z --others --exclude-standard)
+    locks=(git --git-dir="$gd" --work-tree="$top" -c core.bare=false ls-files -z --others --ignored --exclude-standard
+           -- ':(glob)**/Cargo.lock')
   fi
-  ( cd "$top" && "${list[@]}" \
+  ( cd "$top" && { "${list[@]}"; [ ${#locks[@]} = 0 ] || "${locks[@]}" | grep -z -v -E '(^|/)target/'; } \
       | grep -z -v -E '(^|/)(\.env[^/]*|[^/]*\.pem|credentials[^/]*)$|/$|(^|/)mutants\.out(\.old)?/' \
       | while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done \
       | sort -z -u | tar --null -T - -czf "$out" )
