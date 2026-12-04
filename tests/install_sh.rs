@@ -27,8 +27,23 @@ impl Sandbox {
         fs::create_dir_all(root.join("home")).unwrap();
         fs::create_dir_all(root.join("dist")).unwrap();
         let systemctl = root.join("systemctl");
-        fs::write(&systemctl, format!("#!/bin/sh\necho \"$*\" >> '{}'\n", root.join("systemctl.log").display()))
-            .unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+if [ "$2" = show ]; then
+  units=
+  for arg; do
+    [ -n "$units" ] && printf 'Id=%s
+
+' "$arg"
+    [ "$arg" = -- ] && units=1
+  done
+fi
+exit 0
+"#,
+            root.join("systemctl.log").display()
+        );
+        fs::write(&systemctl, script).unwrap();
         fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
         Self { root }
     }

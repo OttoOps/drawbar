@@ -33,9 +33,29 @@ impl Sandbox {
         fs::create_dir_all(root.join("home")).unwrap();
         let systemctl = root.join("systemctl");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{log}'\n[ ! -e '{root}/fail-'\"$2\" ] || exit 1\n\
-             if [ \"$2\" = show ]; then for unit; do if [ -e '{root}/fragment-'\"$unit\" ]; then \
-             printf 'Id=%s\\nFragmentPath=%s\\n\\n' \"$unit\" \"$(cat '{root}/fragment-'\"$unit\")\"; fi; done; fi\n",
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+if [ -e '{root}/fail-'"$2" ]; then
+  [ -e '{root}/stderr' ] && cat '{root}/stderr' >&2
+  exit 1
+fi
+if [ "$2" = show ] && [ ! -e '{root}/silent-show' ]; then
+  units=
+  for arg; do
+    if [ -n "$units" ]; then
+      fragment=
+      [ -e '{root}/fragment-'"$arg" ] && fragment=$(cat '{root}/fragment-'"$arg")
+      printf 'Id=%s
+FragmentPath=%s
+DropInPaths=
+
+' "$arg" "$fragment"
+    fi
+    [ "$arg" = -- ] && units=1
+  done
+fi
+exit 0
+"#,
             log = root.join("systemctl.log").display(),
             root = root.display(),
         );
@@ -639,7 +659,7 @@ fn install_and_uninstall_leave_a_drawbard_unit_systemd_loads_from_elsewhere() {
     assert_eq!(sandbox.snapshot(), before);
     assert_eq!(
         sandbox.all_systemctl_calls(),
-        ["--user show-environment", "--user show -p Id -p FragmentPath -- drawbard.service"]
+        ["--user show-environment", "--user show -p Id -p FragmentPath -p DropInPaths -- drawbard.service"]
     );
 
     fs::remove_file(sandbox.root.join("fragment-drawbard.service")).unwrap();
@@ -649,6 +669,23 @@ fn install_and_uninstall_leave_a_drawbard_unit_systemd_loads_from_elsewhere() {
     assert!(out.contains("left drawbard.service running: systemd loads it from"), "{out}");
     assert!(!sandbox.systemctl_calls().iter().any(|call| call.contains("disable")), "{:?}", sandbox.systemctl_calls());
     assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+}
+
+#[test]
+fn install_refuses_when_systemctl_names_no_unit_or_fails_and_says_why() {
+    let sandbox = Sandbox::with_local_dirs();
+    let before = sandbox.snapshot();
+    fs::write(sandbox.root.join("silent-show"), "").unwrap();
+    let err = sandbox.refused(&["install", "--drawbard"]);
+    assert!(err.contains("reported nothing for drawbard.service"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+
+    fs::remove_file(sandbox.root.join("silent-show")).unwrap();
+    sandbox.fail_systemctl("show", true);
+    fs::write(sandbox.root.join("stderr"), "Failed to connect to bus: acme bus is down\n").unwrap();
+    let err = sandbox.refused(&["install", "--drawbard"]);
+    assert!(err.contains("Failed to connect to bus: acme bus is down"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
 }
 
 #[test]

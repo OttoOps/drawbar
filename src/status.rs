@@ -134,12 +134,27 @@ pub enum DaemonState {
     NoRuntimeDir,
     /// Nothing is at the socket path.
     NotRunning,
+    /// Something that is not a socket is at the socket path, which drawbard refuses to replace.
+    NotSocket,
     /// The shim will not use the socket, for this reason.
     Untrusted(String),
     /// The socket is there, but no daemon answered, for this reason.
     NoAnswer(String),
     /// A daemon answered in this protocol version.
     Running(u8),
+}
+
+/// Whether `entry`, at `socket`, belongs to this user, in a directory only this user can reach,
+/// below a directory no other user can replace: the checks [`protocol::probe`] makes before it
+/// looks at the socket itself.
+fn private_entry(socket: &Path, entry: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let me = rustix::process::geteuid().as_raw();
+    socket.parent().is_some_and(|dir| {
+        protocol::trusted_dir(dir).is_ok()
+            && std::fs::symlink_metadata(dir)
+                .is_ok_and(|meta| meta.is_dir() && meta.uid() == me && meta.mode() & 0o077 == 0)
+    }) && entry.uid() == me
 }
 
 impl DrawbardReport {
@@ -156,6 +171,12 @@ impl DrawbardReport {
             None => DaemonState::NoRuntimeDir,
             Some(socket) => match socket.symlink_metadata() {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => DaemonState::NotRunning,
+                Ok(meta)
+                    if !std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type())
+                        && private_entry(socket, &meta) =>
+                {
+                    DaemonState::NotSocket
+                }
                 _ => match protocol::probe(socket, PROBE_TIMEOUT) {
                     Ok(version) => DaemonState::Running(version),
                     Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -174,6 +195,7 @@ impl DrawbardReport {
         match self.state {
             DaemonState::NoRuntimeDir => "no-runtime-dir",
             DaemonState::NotRunning => "not-running",
+            DaemonState::NotSocket => "not-a-socket",
             DaemonState::Untrusted(_) => "untrusted",
             DaemonState::NoAnswer(_) => "no-answer",
             DaemonState::Running(version) if version == VERSION => "running",
@@ -185,7 +207,7 @@ impl DrawbardReport {
         let (protocol, error) = match &self.state {
             DaemonState::Running(version) => (Some(*version), None),
             DaemonState::Untrusted(why) | DaemonState::NoAnswer(why) => (None, Some(why)),
-            DaemonState::NoRuntimeDir | DaemonState::NotRunning => (None, None),
+            DaemonState::NoRuntimeDir | DaemonState::NotRunning | DaemonState::NotSocket => (None, None),
         };
         json!({
             "socket": self.socket.as_deref().map(output::path),
@@ -214,6 +236,9 @@ impl DrawbardReport {
         let state = match &self.state {
             DaemonState::NoRuntimeDir => "XDG_RUNTIME_DIR is not set, so git does not look for drawbard".to_owned(),
             DaemonState::NotRunning => "not running, so each fetch takes the lease".to_owned(),
+            DaemonState::NotSocket => {
+                "not a socket, so drawbard cannot start and each fetch takes the lease".to_owned()
+            }
             DaemonState::Untrusted(why) => format!("not used, so each fetch takes the lease: {why}"),
             DaemonState::NoAnswer(why) => format!("not answering, so each fetch takes the lease: {why}"),
             DaemonState::Running(version) if *version == VERSION => format!("running, protocol {version}"),

@@ -484,8 +484,8 @@ pub fn drawbard_checks(ctx: &Context<'_>) -> Vec<Check> {
         )];
     }
     let present = report.unit_state.present();
-    let restart = match report.unit_state {
-        UnitState::Installed => format!("run `systemctl --user restart {DRAWBARD}`"),
+    let restart = || match report.unit_state {
+        UnitState::Installed => restart_installed(ctx, &unit),
         UnitState::Foreign => format!(
             "drawbar did not write {unit}: make it run `drawbar daemon` and restart it, or move it away and run \
              `drawbar install --drawbard`"
@@ -505,24 +505,30 @@ pub fn drawbard_checks(ctx: &Context<'_>) -> Vec<Check> {
         DaemonState::NotRunning if present => Check::warn(
             ID,
             format!("{unit} is there, but nothing listens on {socket}, so each fetch takes the lease"),
-            format!("{restart}; `journalctl --user -u {DRAWBARD}` says why it stopped"),
+            format!("{}; `journalctl --user -u {DRAWBARD}` says why it stopped", restart()),
         ),
         DaemonState::NotRunning => Check::ok(
             ID,
             "drawbard is not running, so each fetch takes the lease; `drawbar install --drawbard` runs it",
         ),
+        DaemonState::NotSocket => Check::warn(
+            ID,
+            format!("{socket} is not a socket, so drawbard refuses to start there and each fetch takes the lease"),
+            format!("look at what {socket} is and remove it, then {}", restart()),
+        ),
         DaemonState::Untrusted(why) => Check::warn(
             ID,
             format!("git will not use {socket}, so each fetch takes the lease: {why}"),
             format!(
-                "{restart}, which gives drawbard's directory mode 0700 (or run `chmod 0700` on it); give any other path \
-                 the message names to this user or root, with no write access for other users"
+                "{}, which gives drawbard's directory mode 0700 (or run `chmod 0700` on it); give any other path the \
+                 message names to this user or root, with no write access for other users",
+                restart()
             ),
         ),
         DaemonState::NoAnswer(why) => Check::warn(
             ID,
             format!("{socket} is there, but drawbard does not answer, so each fetch takes the lease: {why}"),
-            restart,
+            restart(),
         ),
         DaemonState::Running(version) if *version == VERSION => {
             Check::ok(ID, format!("drawbard answers on {socket} in protocol {version}"))
@@ -533,10 +539,33 @@ pub fn drawbard_checks(ctx: &Context<'_>) -> Vec<Check> {
                 "drawbard on {socket} speaks protocol {version}, not this drawbar's {VERSION}, so it refuses every \
                  fetch and each takes the lease"
             ),
-            format!("restart drawbard so it runs this drawbar: {restart}"),
+            format!("restart drawbard so it runs this drawbar: {}", restart()),
         ),
     };
     vec![check]
+}
+
+/// The restart fix for drawbar's own unit. It says to restart only once systemd confirms it loads
+/// that file with no drop-ins: a unit file systemd searches first, such as one in `user.control`,
+/// or a drop-in that replaces `ExecStart`, would make the restart start another program.
+fn restart_installed(ctx: &Context<'_>, unit: &str) -> String {
+    let inspect = format!(
+        "check that `systemctl --user cat {DRAWBARD}` shows {unit} running `drawbar daemon`, then run \
+         `systemctl --user restart {DRAWBARD}`"
+    );
+    let Some(layout) = ctx.layout() else { return inspect };
+    let Ok(loaded) = crate::install::fragments(&layout, &[DRAWBARD]).map(|mut found| found.remove(0)) else {
+        return inspect;
+    };
+    let then = if loaded.drop_ins { inspect } else { format!("run `systemctl --user restart {DRAWBARD}`") };
+    if crate::install::loads_ours(&layout, DRAWBARD, loaded.fragment.as_deref()) {
+        return then;
+    }
+    format!(
+        "systemd loads {DRAWBARD} from {}, not {unit}; move that file away and run `systemctl --user daemon-reload`, \
+         then {then}",
+        loaded.fragment.unwrap_or_default().display()
+    )
 }
 
 #[cfg(target_os = "linux")]

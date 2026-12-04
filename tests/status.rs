@@ -392,6 +392,15 @@ fn drawbard_is_reported_with_its_socket_and_unit() {
     assert_eq!(drawbard["unit"]["path"], s(&sb.home(".config/systemd/user/drawbard.service")));
     assert_eq!(report["config"]["settings"]["drawbard"]["coalesce_ttl_secs"], 0);
 
+    std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+        .create(sb.at("run/drawbar"))
+        .unwrap();
+    fs::write(sb.at("run/drawbar/drawbard.sock"), "").unwrap();
+    let out =
+        sb.command(DRAWBAR, &sb.at("work")).env("XDG_RUNTIME_DIR", sb.at("run")).args(["status", "--json"]).output();
+    let report: Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+    assert_eq!(report["drawbard"]["state"], "not-a-socket");
+
     fs::write(sb.home(".config/systemd/user/drawbard.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
     let report = sb.json();
     assert_eq!(report["drawbard"]["unit"]["state"], "foreign");
