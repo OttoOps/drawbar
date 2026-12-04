@@ -81,3 +81,4 @@ the code.
 | [0013](0013-gate-merges-on-a-codex-review-status.md) | Gate merges on a Codex review status instead of CodeRabbit's approval | Accepted | 2026-12-03 |
 | [0014](0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md) | Coalesce equivalent fetches in a per-user daemon that fails open to the lease | Accepted | 2026-12-03 |
 | [0015](0015-carry-the-lease-wait-and-directory-identity-in-drawbard-requests.md) | Carry the lease wait and the working directory's identity in drawbard requests | Accepted | 2026-12-03 |
+| [0016](0016-serve-only-working-directories-no-other-user-can-change.md) | drawbard serves only working directories no other user can change | Accepted | 2026-12-03 |
