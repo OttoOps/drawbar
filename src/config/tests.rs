@@ -71,6 +71,7 @@ fn defaults_match_the_documented_values() {
     assert!(config.fsmonitor.exclude.is_empty());
     assert_eq!(config.lease.timeout_secs, 120);
     assert!(config.lease.suppress_auto_gc);
+    assert_eq!(config.drawbard.coalesce_ttl_secs, 0);
 }
 
 #[test]
@@ -113,6 +114,9 @@ fn parses_every_key() {
         [lease]
         timeout_secs = 30
         suppress_auto_gc = false
+
+        [drawbard]
+        coalesce_ttl_secs = 2
         "#,
     );
     let (config, lines) = load_warning(&location);
@@ -131,6 +135,7 @@ fn parses_every_key() {
                 exclude: vec![PathBuf::from("/srv/acme/scratch")],
             },
             lease: Lease { timeout_secs: 30, suppress_auto_gc: false },
+            drawbard: Drawbard { coalesce_ttl_secs: 2 },
         }
     );
 }
@@ -197,7 +202,7 @@ fn rejects_an_unknown_mode() {
 
 #[test]
 fn rejects_negative_or_non_integer_numbers() {
-    for key in ["fsmonitor.min_tracked_files", "lease.timeout_secs"] {
+    for key in ["fsmonitor.min_tracked_files", "lease.timeout_secs", "drawbard.coalesce_ttl_secs"] {
         for (value, shown) in [
             ("-1", "not -1"),
             ("1.5", "not 1.5"),
@@ -216,6 +221,7 @@ fn rejects_wrong_types() {
     let cases = [
         ("fsmonitor = 1", "fsmonitor", "must be a table, not 1"),
         ("lease = \"short\"", "lease", r#"must be a table, not "short""#),
+        ("drawbard = 2", "drawbard", "must be a table, not 2"),
         ("fsmonitor = [1]", "fsmonitor", "must be a table, not an array"),
         ("fsmonitor.include = \"/srv/acme\"", "fsmonitor.include", r#"not "/srv/acme""#),
         ("fsmonitor.include = [1]", "fsmonitor.include", "not 1"),
@@ -245,6 +251,7 @@ fn rejects_unknown_keys() {
     for (text, key) in [
         ("fsmonitor.min_tracked_file = 10", "fsmonitor.min_tracked_file"),
         ("lease.timeout = 10", "lease.timeout"),
+        ("drawbard.ttl = 2", "drawbard.ttl"),
         ("[maintenance]\nenabled = true", "maintenance"),
         ("mode = \"auto\"", "mode"),
     ] {

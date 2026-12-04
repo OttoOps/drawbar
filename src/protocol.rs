@@ -1,0 +1,528 @@
+//! The wire format between the shim and `drawbard`, the fetch coalescer.
+//!
+//! A client connects to the daemon's Unix socket, writes one request frame, and reads one response
+//! frame. A frame is a 4-byte big-endian payload length, then the payload. Payloads start with
+//! [`VERSION`] and hold length-prefixed byte strings, so paths, arguments and environment values
+//! that are not UTF-8 cross unchanged.
+//!
+//! Every failure on the client side, from a missing socket to a refusal, means the caller runs its
+//! own fetch under the per-repo lease instead.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
+use rustix::net::sockopt::socket_error;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
+
+/// Protocol version, the first byte of every payload.
+pub const VERSION: u8 = 1;
+/// The socket below `$XDG_RUNTIME_DIR`.
+pub const SOCKET: &str = "drawbar/drawbard.sock";
+/// Largest request payload the daemon reads.
+pub const MAX_REQUEST: u32 = 1 << 20;
+/// Largest response payload a client reads.
+pub const MAX_RESPONSE: u32 = 64 << 20;
+
+const DONE: u8 = 0;
+const REFUSED: u8 = 1;
+const EXITED: u8 = 0;
+const SIGNALED: u8 = 1;
+
+/// One fetch to run, exactly as the caller would run it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// Absolute path of the real git the caller resolved.
+    pub git: PathBuf,
+    /// The caller's absolute working directory.
+    pub cwd: PathBuf,
+    /// The caller's umask, which the fetch runs with.
+    pub umask: u32,
+    /// The arguments git runs with: global options, then `fetch` and its arguments.
+    pub args: Vec<OsString>,
+    /// The caller's whole environment.
+    pub env: Vec<(OsString, OsString)>,
+}
+
+/// How the fetch ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Exited with this code.
+    Exited(i32),
+    /// Killed by this signal.
+    Signaled(i32),
+}
+
+impl Status {
+    /// Whether the fetch exited 0.
+    #[must_use]
+    pub fn success(self) -> bool {
+        self == Self::Exited(0)
+    }
+}
+
+/// The daemon's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Response {
+    /// The fetch ran, for this caller or for an equivalent one it joined.
+    Done {
+        /// How the fetch ended.
+        status: Status,
+        /// Whether another caller's fetch served this one.
+        joined: bool,
+        /// The fetch's standard output.
+        stdout: Vec<u8>,
+        /// The fetch's standard error.
+        stderr: Vec<u8>,
+    },
+    /// The daemon did not run the fetch for this caller, which runs its own under the lease.
+    Refused {
+        /// One line saying why.
+        reason: String,
+    },
+}
+
+/// A payload that does not decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeError(pub &'static str);
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl From<DecodeError> for io::Error {
+    fn from(err: DecodeError) -> Self {
+        Self::new(io::ErrorKind::InvalidData, err)
+    }
+}
+
+/// The socket path: [`SOCKET`] below `XDG_RUNTIME_DIR`, or `None` when that is unset or relative.
+#[must_use]
+pub fn socket_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let dir = PathBuf::from(var("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?);
+    dir.is_absolute().then(|| dir.join(SOCKET))
+}
+
+/// Checks that no other user can replace `dir`: walking from the root and following each symlink
+/// as the kernel would, every directory and symlink on the way belongs to root or this user, and no
+/// directory on the way that another user can write to lacks the sticky bit.
+///
+/// # Errors
+///
+/// A line naming the first path that fails, or that cannot be read.
+pub fn trusted_dir(dir: &Path) -> Result<(), String> {
+    const MAX_LINKS: usize = 40;
+    let me = rustix::process::geteuid().as_raw();
+    if !dir.is_absolute() {
+        return Err(format!("{} is not absolute", dir.display()));
+    }
+    let mut left: Vec<OsString> = dir.components().rev().map(|part| part.as_os_str().to_owned()).collect();
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&part);
+        let meta = fs::symlink_metadata(&next).map_err(|err| format!("cannot inspect {}: {err}", next.display()))?;
+        if meta.uid() != 0 && meta.uid() != me {
+            return Err(format!("{} belongs to another user", next.display()));
+        }
+        if meta.file_type().is_symlink() {
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(format!("too many symlinks below {}", dir.display()));
+            }
+            let target = fs::read_link(&next).map_err(|err| format!("cannot read {}: {err}", next.display()))?;
+            if target.is_absolute() {
+                at = PathBuf::new();
+            }
+            left.extend(target.components().rev().map(|part| part.as_os_str().to_owned()));
+            continue;
+        }
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", next.display()));
+        }
+        if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
+            return Err(format!("other users can write to {}", next.display()));
+        }
+        at = next;
+    }
+    Ok(())
+}
+
+/// Sends `request` to the daemon at `socket` and waits up to `timeout` for each read and write. The
+/// socket must be this user's, in a directory only this user can reach, below a [`trusted_dir`], so
+/// the request, which carries the caller's environment, reaches no one else.
+///
+/// # Errors
+///
+/// An untrusted socket, or any connection, I/O or decoding failure, including a timeout.
+pub fn send(socket: &Path, request: &Request, timeout: Duration) -> io::Result<Response> {
+    let untrusted = |reason: String| io::Error::new(io::ErrorKind::PermissionDenied, reason);
+    let dir = socket.parent().ok_or_else(|| untrusted("the socket path has no directory".to_owned()))?;
+    trusted_dir(dir).map_err(untrusted)?;
+    let me = rustix::process::geteuid().as_raw();
+    let private = fs::symlink_metadata(dir)?;
+    if !private.is_dir() || private.uid() != me || private.mode() & 0o077 != 0 {
+        return Err(untrusted(format!("{} is not private to this user", dir.display())));
+    }
+    if fs::symlink_metadata(socket)?.uid() != me {
+        return Err(untrusted(format!("{} belongs to another user", socket.display())));
+    }
+    let mut stream = connect(socket, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    write_frame(&mut stream, &request.encode())?;
+    Ok(Response::decode(&read_frame(&mut stream, MAX_RESPONSE)?)?)
+}
+
+/// Connects to `socket`, waiting at most `timeout`, so a daemon that stopped accepting cannot hold
+/// the caller. A daemon whose backlog is full refuses at once.
+fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::empty(), None)?;
+    fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+    ioctl_fionbio(&fd, true)?;
+    match rustix::net::connect(&fd, &SocketAddrUnix::new(socket)?) {
+        Ok(()) => {}
+        Err(Errno::INPROGRESS) => {
+            let mut ready = [PollFd::new(&fd, PollFlags::OUT)];
+            if poll(&mut ready, Timespec::try_from(timeout).ok().as_ref())? == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the daemon did not accept the connection"));
+            }
+            socket_error(&fd)??;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    ioctl_fionbio(&fd, false)?;
+    Ok(UnixStream::from(fd))
+}
+
+/// Writes one frame.
+///
+/// # Errors
+///
+/// A write error, or [`io::ErrorKind::InvalidInput`] for a payload longer than `u32::MAX`.
+pub fn write_frame(out: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    let len =
+        u32::try_from(payload.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too long"))?;
+    out.write_all(&len.to_be_bytes())?;
+    out.write_all(payload)?;
+    out.flush()
+}
+
+/// Reads one frame of at most `max` bytes.
+///
+/// # Errors
+///
+/// A read error, or [`io::ErrorKind::InvalidData`] for a frame longer than `max`.
+pub fn read_frame(input: &mut impl Read, max: u32) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len);
+    if len > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes is over {max}")));
+    }
+    let mut payload = vec![0; len as usize];
+    input.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+impl Request {
+    /// The request payload.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![VERSION];
+        put(&mut out, self.git.as_os_str().as_bytes());
+        put(&mut out, self.cwd.as_os_str().as_bytes());
+        out.extend(self.umask.to_be_bytes());
+        put_count(&mut out, self.args.len());
+        for arg in &self.args {
+            put(&mut out, arg.as_bytes());
+        }
+        put_count(&mut out, self.env.len());
+        for (name, value) in &self.env {
+            put(&mut out, name.as_bytes());
+            put(&mut out, value.as_bytes());
+        }
+        out
+    }
+
+    /// Decodes a request payload.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] for another version, a truncated payload or trailing bytes.
+    pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
+        let mut input = Input::new(payload)?;
+        let git = PathBuf::from(input.os()?);
+        let cwd = PathBuf::from(input.os()?);
+        let umask = input.u32()?;
+        let args = (0..input.count()?).map(|_| input.os()).collect::<Result<_, _>>()?;
+        let env = (0..input.count()?).map(|_| Ok((input.os()?, input.os()?))).collect::<Result<_, _>>()?;
+        input.end()?;
+        Ok(Self { git, cwd, umask, args, env })
+    }
+}
+
+impl Response {
+    /// The response payload.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![VERSION];
+        match self {
+            Self::Done { status, joined, stdout, stderr } => {
+                out.push(DONE);
+                let (kind, value) = match *status {
+                    Status::Exited(code) => (EXITED, code),
+                    Status::Signaled(signo) => (SIGNALED, signo),
+                };
+                out.push(kind);
+                out.extend(value.to_be_bytes());
+                out.push(u8::from(*joined));
+                put(&mut out, stdout);
+                put(&mut out, stderr);
+            }
+            Self::Refused { reason } => {
+                out.push(REFUSED);
+                put(&mut out, reason.as_bytes());
+            }
+        }
+        out
+    }
+
+    /// Decodes a response payload.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] for another version, an unknown tag, a truncated payload or trailing bytes.
+    pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
+        let mut input = Input::new(payload)?;
+        let response = match input.byte()? {
+            DONE => {
+                let kind = input.byte()?;
+                let value = i32::from_be_bytes(input.u32()?.to_be_bytes());
+                let status = match kind {
+                    EXITED => Status::Exited(value),
+                    SIGNALED => Status::Signaled(value),
+                    _ => return Err(DecodeError("unknown status kind")),
+                };
+                let joined = match input.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DecodeError("bad joined flag")),
+                };
+                Self::Done { status, joined, stdout: input.bytes()?.to_vec(), stderr: input.bytes()?.to_vec() }
+            }
+            REFUSED => {
+                let reason = String::from_utf8_lossy(input.bytes()?).into_owned();
+                Self::Refused { reason }
+            }
+            _ => return Err(DecodeError("unknown response tag")),
+        };
+        input.end()?;
+        Ok(response)
+    }
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_count(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn put_count(out: &mut Vec<u8>, count: usize) {
+    out.extend(u32::try_from(count).unwrap_or(u32::MAX).to_be_bytes());
+}
+
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn new(payload: &'a [u8]) -> Result<Self, DecodeError> {
+        let mut input = Self(payload);
+        match input.byte() {
+            Ok(VERSION) => Ok(input),
+            Ok(_) => Err(DecodeError("unsupported protocol version")),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        if self.0.len() < n {
+            return Err(DecodeError("truncated"));
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn byte(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        let raw = self.take(4)?;
+        Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+
+    fn count(&mut self) -> Result<usize, DecodeError> {
+        let n = self.u32()? as usize;
+        if n > self.0.len() {
+            return Err(DecodeError("truncated"));
+        }
+        Ok(n)
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
+        let n = self.count()?;
+        self.take(n)
+    }
+
+    fn os(&mut self) -> Result<OsString, DecodeError> {
+        Ok(OsString::from_vec(self.bytes()?.to_vec()))
+    }
+
+    fn end(&self) -> Result<(), DecodeError> {
+        if self.0.is_empty() { Ok(()) } else { Err(DecodeError("trailing bytes")) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request {
+            git: PathBuf::from("/opt/acme/git"),
+            cwd: PathBuf::from(OsString::from_vec(b"/srv/caf\xff/widgets".to_vec())),
+            umask: 0o022,
+            args: ["-c", "gc.auto=0", "fetch", "origin"].map(OsString::from).to_vec(),
+            env: vec![
+                (OsString::from("HOME"), OsString::from("/home/acme")),
+                (OsString::from("EMPTY"), OsString::new()),
+            ],
+        }
+    }
+
+    #[test]
+    fn request_round_trips_bytes_that_are_not_utf8() {
+        let request = request();
+        assert_eq!(Request::decode(&request.encode()), Ok(request));
+    }
+
+    #[test]
+    fn responses_round_trip() {
+        let responses = [
+            Response::Done { status: Status::Exited(0), joined: true, stdout: vec![], stderr: b"From x\n".to_vec() },
+            Response::Done { status: Status::Exited(128), joined: false, stdout: b"\xff".to_vec(), stderr: vec![] },
+            Response::Done { status: Status::Signaled(15), joined: false, stdout: vec![], stderr: vec![] },
+            Response::Done { status: Status::Exited(-1), joined: false, stdout: vec![], stderr: vec![] },
+            Response::Refused { reason: "not a fetch".to_owned() },
+        ];
+        for response in responses {
+            assert_eq!(Response::decode(&response.encode()), Ok(response));
+        }
+    }
+
+    #[test]
+    fn decoding_rejects_damaged_payloads() {
+        let payload = request().encode();
+        for cut in [0, 1, 5, payload.len() - 1] {
+            assert!(Request::decode(&payload[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut long = payload.clone();
+        long.push(0);
+        assert_eq!(Request::decode(&long), Err(DecodeError("trailing bytes")));
+        let mut other = payload;
+        other[0] = VERSION + 1;
+        assert_eq!(Request::decode(&other), Err(DecodeError("unsupported protocol version")));
+        assert_eq!(Response::decode(&[VERSION, 9]), Err(DecodeError("unknown response tag")));
+        assert_eq!(Request::decode(&[VERSION, 0xff, 0xff, 0xff, 0xff]), Err(DecodeError("truncated")));
+    }
+
+    #[test]
+    fn frames_round_trip_and_refuse_oversized_lengths() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, b"payload").unwrap();
+        assert_eq!(read_frame(&mut wire.as_slice(), 16).unwrap(), b"payload");
+        let err = read_frame(&mut wire.as_slice(), 4).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_frame(&mut &wire[..6], 16).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn socket_lives_below_an_absolute_runtime_dir() {
+        let path = |value: Option<&str>| socket_path(|name| (name == "XDG_RUNTIME_DIR").then_some(value?.into()));
+        assert_eq!(path(Some("/run/user/1000")), Some(PathBuf::from("/run/user/1000/drawbar/drawbard.sock")));
+        assert_eq!(path(Some("run/user")), None);
+        assert_eq!(path(Some("")), None);
+        assert_eq!(path(None), None);
+    }
+
+    #[test]
+    fn a_trusted_dir_has_no_path_another_user_could_change() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!("drawbar-trust-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mode = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        for dir in ["safe", "open/x", "shared/mine"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        mode(&base, 0o755);
+        mode(&base.join("open"), 0o777);
+        mode(&base.join("shared"), 0o1777);
+        symlink("open/x/../../safe", base.join("through-open")).unwrap();
+        symlink(base.join("safe"), base.join("direct")).unwrap();
+
+        assert_eq!(trusted_dir(&base.join("safe")), Ok(()));
+        assert_eq!(trusted_dir(&base.join("direct")), Ok(()));
+        assert_eq!(trusted_dir(&base.join("shared/mine")), Ok(()));
+        let err = trusted_dir(&base.join("through-open")).unwrap_err();
+        assert!(err.contains("other users can write to") && err.ends_with("/open"), "{err}");
+        assert!(trusted_dir(&base.join("open/x")).is_err());
+        assert!(trusted_dir(Path::new("relative")).is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_connection_the_daemon_never_accepts_gives_up() {
+        let dir = std::env::temp_dir().join(format!("drawbar-backlog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("full.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let started = std::time::Instant::now();
+        let mut held = Vec::new();
+        let refused = loop {
+            match connect(&path, Duration::from_millis(100)) {
+                Ok(stream) => held.push(stream),
+                Err(err) => break err,
+            }
+            assert!(held.len() < 10_000, "every connection was accepted");
+        };
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(
+            matches!(
+                refused.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
+            ),
+            "{refused}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -15,9 +15,15 @@ exclude = []               # repository paths that never get it
 [lease]
 timeout_secs = 120         # how long fetch, gc and the like wait for the lease
 suppress_auto_gc = true    # run agent calls with -c gc.auto=0
+
+[drawbard]
+coalesce_ttl_secs = 0      # seconds a successful fetch also answers later equivalent fetches
 ```
 
 Paths in `include` and `exclude` are absolute or start with `~/`.
+
+`coalesce_ttl_secs` is read by `drawbar daemon` when it starts. At `0`, only
+fetches still running are shared. See [ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md).
 
 A missing file means the defaults. When the file is unreadable, is not a
 regular file such as a FIFO or a directory, is not valid TOML, or holds an unknown key or a

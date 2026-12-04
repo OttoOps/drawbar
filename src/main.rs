@@ -14,6 +14,7 @@ fn main() -> ExitCode {
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
         Some("bench") => drawbar::bench::run(args),
         Some("build-git") => drawbar::build_git::run(args),
+        Some("daemon") => drawbar::daemon::run(args),
         Some("doctor") => drawbar::doctor::run(args),
         Some("gc-daemons") => gc_daemons(args),
         Some("install") => drawbar::install::run_install(args),
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
                  Commands:\n  \
                    bench       Time git run through the shim against the real git, and report the overhead\n  \
                    build-git   Build Git from the official source tarball into ~/.local/opt\n  \
+                   daemon      Run drawbard, which shares one git fetch among equivalent concurrent fetches\n  \
                    doctor      Check the install, PATH, git config and repositories, with a fix for each problem\n  \
                    gc-daemons  Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
                    install     Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar\n  \

@@ -1,0 +1,462 @@
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use drawbar::protocol::{self, Request, Response, Status};
+use rustix::fs::{FlockOperation, flock};
+use rustix::process::{Pid, Signal, kill_process};
+
+const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
+const REAL_GIT: &str = "/usr/bin/git";
+const WAIT: Duration = Duration::from_secs(60);
+
+/// A bare remote with `main` and `topic`, a clone of it with a linked worktree `wt`, and a stand-in
+/// git that logs each fetch and holds it until the `go` file exists. It lives under `/tmp`, whose
+/// short path keeps the socket path within the 104 bytes macOS allows.
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = format!("drawbar-daemon-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let dir = Path::new("/tmp").canonicalize().unwrap().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("home")).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(dir.join("run")).unwrap();
+        let sb = Self(dir);
+        sb.real(&["init", "-q", "--bare", "-b", "main", "remote.git"], "");
+        sb.real(&["clone", "-q", "remote.git", "seed"], "");
+        sb.real(&["commit", "-q", "--allow-empty", "-m", "first"], "seed");
+        sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+        sb.real(&["clone", "-q", "remote.git", "clone"], "");
+        sb.real(&["branch", "--unset-upstream"], "clone");
+        sb.real(&["worktree", "add", "-q", "--detach", "../wt"], "clone");
+        sb.real(&["remote", "add", "broken", &sb.at("missing.git").display().to_string()], "clone");
+        sb.real(&["commit", "-q", "--allow-empty", "-m", "topic"], "seed");
+        sb.real(&["push", "-q", "origin", "HEAD:topic"], "seed");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) echo fetch >> '{log}'; while [ ! -e '{go}' ]; do sleep 0.05; done;; esac\n\
+             exec {REAL_GIT} \"$@\"\n",
+            log = sb.at("fetches").display(),
+            go = sb.at("go").display(),
+        );
+        fs::write(sb.git(), script).unwrap();
+        fs::set_permissions(sb.git(), fs::Permissions::from_mode(0o755)).unwrap();
+        sb
+    }
+
+    fn at(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+
+    fn git(&self) -> PathBuf {
+        self.at("git")
+    }
+
+    fn env(&self) -> Vec<(OsString, OsString)> {
+        [
+            ("PATH", "/usr/bin:/bin".into()),
+            ("HOME", self.at("home").display().to_string()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("LANG", "C".into()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect()
+    }
+
+    fn real(&self, args: &[&str], dir: &str) {
+        let out = Command::new(REAL_GIT)
+            .args(["-c", "user.name=Acme", "-c", "user.email=dev@example.com"])
+            .args(args)
+            .env_clear()
+            .envs(self.env())
+            .current_dir(self.at(dir))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn request(&self, dir: &str, args: &[&str]) -> Request {
+        Request {
+            git: self.git(),
+            cwd: self.at(dir),
+            umask: 0o022,
+            args: args.iter().map(OsString::from).collect(),
+            env: self.env(),
+        }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.at("run/drawbar/drawbard.sock")
+    }
+
+    fn send(&self, request: &Request) -> Response {
+        protocol::send(&self.socket(), request, WAIT).unwrap()
+    }
+
+    fn fetches(&self) -> usize {
+        fs::read_to_string(self.at("fetches")).unwrap_or_default().lines().count()
+    }
+
+    fn go(&self) {
+        fs::write(self.at("go"), "").unwrap();
+    }
+
+    fn config(&self, toml: &str) {
+        let file = self.at("home/.config/drawbar/config.toml");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, toml).unwrap();
+    }
+
+    fn daemon(&self) -> Daemon {
+        let mut child = self.daemon_command().stderr(File::create(self.at("daemon.log")).unwrap()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(self.socket()).is_err() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("drawbard exited {status}: {}", fs::read_to_string(self.at("daemon.log")).unwrap());
+            }
+            assert!(Instant::now() < deadline, "drawbard never listened");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Daemon(child)
+    }
+
+    fn daemon_command(&self) -> Command {
+        let mut cmd = Command::new(DRAWBAR);
+        cmd.arg("daemon")
+            .env_clear()
+            .envs(self.env())
+            .env("XDG_RUNTIME_DIR", self.at("run"))
+            .current_dir(&self.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        cmd
+    }
+
+    /// Sends every request at once from its own thread, opens the gate once they have all had time
+    /// to be seated, and returns the responses in order.
+    fn race(&self, requests: Vec<Request>) -> Vec<Response> {
+        thread::scope(|scope| {
+            let handles: Vec<_> = requests.iter().map(|request| scope.spawn(move || self.send(request))).collect();
+            thread::sleep(Duration::from_millis(1500));
+            self.go();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Daemon(Child);
+
+impl Daemon {
+    fn stop(&mut self) {
+        kill_process(Pid::from_child(&self.0), Signal::TERM).unwrap();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn done(response: &Response) -> (Status, bool, &[u8]) {
+    match response {
+        Response::Done { status, joined, stderr, .. } => (*status, *joined, stderr),
+        Response::Refused { reason } => panic!("refused: {reason}"),
+    }
+}
+
+fn refused(response: &Response) -> &str {
+    match response {
+        Response::Refused { reason } => reason,
+        Response::Done { .. } => panic!("expected a refusal, got {response:?}"),
+    }
+}
+
+#[test]
+fn equivalent_fetches_share_one_fetch_per_directory() {
+    let sb = Sandbox::new();
+    let _daemon = sb.daemon();
+    let dirs = ["clone", "wt"];
+    let requests = (0..8).map(|i| sb.request(dirs[i % 2], &["fetch", "origin"])).collect();
+    let responses = sb.race(requests);
+    assert_eq!(sb.fetches(), 2);
+    for (i, dir) in dirs.iter().enumerate() {
+        let group: Vec<_> = responses.iter().skip(i).step_by(2).map(done).collect();
+        assert!(group.iter().all(|(status, _, stderr)| *status == Status::Exited(0) && *stderr == group[0].2), "{dir}");
+        assert_eq!(group.iter().filter(|(_, joined, _)| !joined).count(), 1, "{dir}");
+    }
+    let stderr: Vec<_> = responses[..2].iter().map(|r| String::from_utf8_lossy(done(r).2).into_owned()).collect();
+    assert!(stderr.iter().any(|text| text.contains("topic")), "{stderr:?}");
+    assert!(sb.at("clone/.git/refs/remotes/origin/topic").exists());
+}
+
+#[test]
+fn a_failed_fetch_hands_its_status_and_stderr_to_every_caller() {
+    let sb = Sandbox::new();
+    let _daemon = sb.daemon();
+    let responses = sb.race((0..4).map(|_| sb.request("wt", &["fetch", "broken"])).collect());
+    assert_eq!(sb.fetches(), 1);
+    let (status, _, first) = done(&responses[0]);
+    assert_eq!(status, Status::Exited(128));
+    assert!(String::from_utf8_lossy(first).contains("fatal:"), "{}", String::from_utf8_lossy(first));
+    assert!(responses.iter().all(|r| done(r) == (Status::Exited(128), done(r).1, first)));
+}
+
+#[test]
+fn requests_that_could_differ_fetch_separately() {
+    let sb = Sandbox::new();
+    let _daemon = sb.daemon();
+    let mut ssh = sb.request("clone", &["fetch", "origin"]);
+    ssh.env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
+    let mut private = sb.request("clone", &["fetch", "origin"]);
+    private.umask = 0o077;
+    let requests = vec![
+        sb.request("clone", &["fetch", "origin"]),
+        sb.request("clone", &["fetch", "origin", "main"]),
+        sb.request("clone", &["fetch", "--depth=1", "origin"]),
+        sb.request("clone", &["-c", "fetch.prune=true", "fetch", "origin"]),
+        ssh,
+        private,
+    ];
+    let responses = sb.race(requests);
+    assert_eq!(sb.fetches(), 6);
+    for response in &responses {
+        assert_eq!(done(response).0, Status::Exited(0), "{response:?}");
+        assert!(!done(response).1);
+    }
+}
+
+#[test]
+fn finished_fetches_answer_later_requests_only_within_the_ttl() {
+    let sb = Sandbox::new();
+    sb.go();
+    {
+        let _daemon = sb.daemon();
+        let request = sb.request("clone", &["fetch", "origin"]);
+        assert!(!done(&sb.send(&request)).1);
+        assert!(!done(&sb.send(&request)).1);
+        assert_eq!(sb.fetches(), 2);
+    }
+    sb.config("[drawbard]\ncoalesce_ttl_secs = 60\n");
+    let _daemon = sb.daemon();
+    let request = sb.request("clone", &["fetch", "origin"]);
+    assert!(!done(&sb.send(&request)).1);
+    assert_eq!(done(&sb.send(&request)), (Status::Exited(0), true, &b""[..]));
+    assert!(!done(&sb.send(&sb.request("wt", &["fetch", "origin"]))).1);
+    assert_eq!(sb.fetches(), 4);
+
+    sb.real(&["fetch", "-q", "origin", "main"], "clone");
+    assert!(!done(&sb.send(&request)).1, "a FETCH_HEAD rewritten since must not be reused");
+    sb.real(&["config", "fetch.prune", "true"], "clone");
+    assert!(!done(&sb.send(&request)).1, "a changed config must not be reused");
+    assert_eq!(sb.fetches(), 6);
+
+    fs::create_dir(sb.at("clone/sub")).unwrap();
+    let mut below = sb.request("clone/sub", &["fetch", "origin"]);
+    below.env.push(("GIT_CONFIG".into(), sb.at("home/elsewhere").into_os_string()));
+    fs::write(sb.at("home/elsewhere"), "").unwrap();
+    assert!(!done(&sb.send(&below)).1);
+    assert!(done(&sb.send(&below)).1);
+    sb.real(&["config", "fetch.prune", "false"], "clone");
+    sb.real(&["config", "fetch.prune", "true"], "clone");
+    assert!(!done(&sb.send(&below)).1, "a rewritten repository config must not be reused");
+    assert_eq!(sb.fetches(), 8);
+}
+
+#[test]
+fn the_fetch_runs_under_the_per_repo_lease() {
+    let sb = Sandbox::new();
+    sb.go();
+    let _daemon = sb.daemon();
+    let lock = sb.at("clone/.git/drawbar-lease.lock");
+    let held = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).unwrap();
+    flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let mut request = sb.request("wt", &["fetch", "origin"]);
+    request.env.push(("DRAWBAR_LEASE_WAIT".into(), "1".into()));
+    let response = sb.send(&request);
+    let (status, _, stderr) = done(&response);
+    assert_eq!(status, Status::Exited(75));
+    let stderr = String::from_utf8_lossy(stderr);
+    assert!(stderr.contains("gave up after 1s") && stderr.contains(&lock.display().to_string()), "{stderr}");
+    assert_eq!(sb.fetches(), 0);
+    drop(held);
+    assert_eq!(done(&sb.send(&request)).0, Status::Exited(0));
+    assert_eq!(sb.fetches(), 1);
+}
+
+#[test]
+fn a_repository_that_changes_during_the_lease_wait_is_refused() {
+    let sb = Sandbox::new();
+    sb.go();
+    let _daemon = sb.daemon();
+    fs::create_dir(sb.at("alias")).unwrap();
+    std::os::unix::fs::symlink(sb.at("clone/.git"), sb.at("alias/.git")).unwrap();
+    let lock = sb.at("clone/.git/drawbar-lease.lock");
+    let held = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).unwrap();
+    flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let mut request = sb.request("alias", &["fetch", "origin"]);
+    request.env.push(("DRAWBAR_LEASE_WAIT".into(), "30".into()));
+    let response = thread::scope(|scope| {
+        let pending = scope.spawn(|| sb.send(&request));
+        thread::sleep(Duration::from_millis(500));
+        fs::remove_file(sb.at("alias/.git")).unwrap();
+        std::os::unix::fs::symlink(sb.at("seed/.git"), sb.at("alias/.git")).unwrap();
+        drop(held);
+        pending.join().unwrap()
+    });
+    assert!(refused(&response).contains("repository changed"), "{response:?}");
+    assert_eq!(sb.fetches(), 0);
+}
+
+#[test]
+fn the_socket_is_private_to_the_user() {
+    let sb = Sandbox::new();
+    fs::DirBuilder::new().mode(0o755).create(sb.at("run/drawbar")).unwrap();
+    fs::set_permissions(sb.at("run/drawbar"), fs::Permissions::from_mode(0o755)).unwrap();
+    let _daemon = sb.daemon();
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&sb.at("run/drawbar")), 0o700);
+    assert!(fs::symlink_metadata(sb.socket()).unwrap().file_type().is_socket());
+    assert_eq!(mode(&sb.socket()), 0o600);
+
+    let second = sb.daemon_command().stderr(Stdio::piped()).output().unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("another drawbard"), "{second:?}");
+    assert!(sb.socket().exists());
+
+    fs::set_permissions(sb.at("run/drawbar"), fs::Permissions::from_mode(0o755)).unwrap();
+    let err = protocol::send(&sb.socket(), &sb.request("clone", &["fetch"]), WAIT).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+}
+
+#[test]
+fn a_runtime_dir_other_users_can_write_to_is_refused() {
+    let sb = Sandbox::new();
+    fs::set_permissions(sb.at("run"), fs::Permissions::from_mode(0o777)).unwrap();
+    let out = sb.daemon_command().stderr(Stdio::piped()).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("other users can write to"), "{out:?}");
+    assert!(!sb.at("run/drawbar").exists());
+}
+
+#[test]
+fn a_caller_that_finds_the_config_changed_does_not_take_a_running_fetch() {
+    let sb = Sandbox::new();
+    let _daemon = sb.daemon();
+    let request = sb.request("clone", &["fetch", "origin"]);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| sb.send(&request));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sb.fetches() == 0 {
+            assert!(Instant::now() < deadline, "the fetch never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        sb.real(&["config", "fetch.prune", "true"], "clone");
+        let second = scope.spawn(|| sb.send(&request));
+        thread::sleep(Duration::from_millis(500));
+        sb.go();
+        assert!(!done(&first.join().unwrap()).1);
+        assert!(!done(&second.join().unwrap()).1, "the second caller joined a fetch made under the old config");
+    });
+    assert_eq!(sb.fetches(), 2);
+}
+
+#[test]
+fn a_stale_socket_is_replaced_and_a_missing_runtime_dir_is_refused() {
+    let sb = Sandbox::new();
+    drop(sb.daemon());
+    assert!(sb.socket().exists(), "a killed daemon leaves its socket behind");
+    sb.go();
+    let _daemon = sb.daemon();
+    assert_eq!(done(&sb.send(&sb.request("clone", &["fetch", "origin"]))).0, Status::Exited(0));
+
+    let out = sb.daemon_command().env_remove("XDG_RUNTIME_DIR").stderr(Stdio::piped()).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("XDG_RUNTIME_DIR"), "{out:?}");
+}
+
+#[test]
+fn it_refuses_what_it_does_not_run() {
+    let sb = Sandbox::new();
+    sb.go();
+    let _daemon = sb.daemon();
+    assert!(refused(&sb.send(&sb.request("clone", &["status"]))).contains("not a git fetch"));
+    assert!(refused(&sb.send(&sb.request("clone", &["-C"]))).contains("not a git fetch"));
+    assert!(refused(&sb.send(&sb.request("clone", &["fetch", "--stdin"]))).contains("standard input"));
+    let mut relative = sb.request("clone", &["fetch"]);
+    relative.git = PathBuf::from("git");
+    assert!(refused(&sb.send(&relative)).contains("not absolute"));
+    let mut shim = sb.request("clone", &["fetch"]);
+    shim.git = PathBuf::from(DRAWBAR);
+    assert!(refused(&sb.send(&shim)).contains("drawbar shim"));
+    assert!(refused(&sb.send(&sb.request("home", &["fetch"]))).contains("cannot name the repository"));
+    let mut missing = sb.request("clone", &["fetch"]);
+    missing.git = sb.at("missing/git");
+    assert!(refused(&sb.send(&missing)).contains("cannot run git"));
+
+    let mut stream = UnixStream::connect(sb.socket()).unwrap();
+    protocol::write_frame(&mut stream, b"\x07junk").unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    let reason = match Response::decode(&reply[4..]).unwrap() {
+        Response::Refused { reason } => reason,
+        other => panic!("{other:?}"),
+    };
+    assert!(reason.contains("cannot read the request"), "{reason}");
+
+    let mut stream = UnixStream::connect(sb.socket()).unwrap();
+    stream.write_all(&u32::MAX.to_be_bytes()).unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    assert!(String::from_utf8_lossy(&reply).contains("over"), "{reply:?}");
+    assert_eq!(sb.fetches(), 0);
+}
+
+#[test]
+fn a_stop_removes_the_socket_and_finishes_open_fetches() {
+    let sb = Sandbox::new();
+    let mut daemon = sb.daemon();
+    let request = sb.request("clone", &["fetch", "origin"]);
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| sb.send(&request));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sb.fetches() == 0 {
+            assert!(Instant::now() < deadline, "the fetch never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        daemon.stop();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sb.socket().exists() {
+            assert!(Instant::now() < deadline, "the socket outlived the stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(daemon.0.try_wait().unwrap().is_none(), "drawbard exited with a fetch open");
+        sb.go();
+        assert_eq!(done(&pending.join().unwrap()).0, Status::Exited(0));
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "drawbard did not exit");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status}");
+}

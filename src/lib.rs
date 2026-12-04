@@ -7,6 +7,7 @@ pub mod args;
 pub mod bench;
 pub mod build_git;
 pub mod config;
+pub mod daemon;
 pub mod doctor;
 pub mod fsmonitor;
 #[cfg(target_os = "linux")]
@@ -15,6 +16,7 @@ pub mod install;
 pub mod lease;
 pub mod maintenance;
 pub mod output;
+pub mod protocol;
 pub mod resolve;
 pub mod shim;
 pub mod status;
