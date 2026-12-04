@@ -22,8 +22,10 @@ coalesce_ttl_secs = 0      # seconds a successful fetch also answers later equiv
 
 Paths in `include` and `exclude` are absolute or start with `~/`.
 
-`coalesce_ttl_secs` is read by `drawbar daemon` when it starts. At `0`, only
-fetches still running are shared. See [ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md).
+`coalesce_ttl_secs` is read by `drawbar daemon` when it starts, so restart
+drawbard after you change it (`systemctl --user restart drawbard.service`; see
+[Running drawbard](drawbard.md)). At `0`, only fetches still running are
+shared. See [ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md).
 
 A missing file means the defaults. When the file is unreadable, is not a
 regular file such as a FIFO or a directory, is not valid TOML, or holds an unknown key or a

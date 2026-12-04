@@ -40,8 +40,11 @@ rewrites them to match. Change them with `systemctl --user edit <unit>`
 drop-ins, which install leaves alone.
 
 Install refuses, and changes nothing, when a file at one of those names was
-not written by drawbar or the systemd user manager is not reachable.
-`drawbar uninstall` disables the timers before it removes the unit files.
+not written by drawbar, the systemd user manager is not reachable, or
+`systemctl --user show -p FragmentPath` says systemd loads one of the units
+from another file, such as one in `~/.config/systemd/user.control`.
+`drawbar uninstall` disables the timers before it removes the unit files, and
+leaves running a timer systemd loads from another file.
 When `systemctl` fails, it keeps the files, along with the links and the
 binary their services run, reports the error, and removes them all on the next
 uninstall. `DRAWBAR_SYSTEMCTL` names a `systemctl` other

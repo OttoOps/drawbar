@@ -28,10 +28,15 @@ config
   fsmonitor.exclude = []
   lease.timeout_secs = 120
   lease.suppress_auto_gc = true
+  drawbard.coalesce_ttl_secs = 0
 
 fsmonitor
   /home/acme/src/widgets, 48210 tracked files
   gets core.fsmonitor: its tracked files reach fsmonitor.min_tracked_files
+
+drawbard
+  /run/user/1000/drawbar/drawbard.sock: running, protocol 2
+  /home/acme/.config/systemd/user/drawbard.service: installed
 ```
 
 Each section of the report answers one question:
@@ -51,11 +56,17 @@ Each section of the report answers one question:
 - `fsmonitor` names the repository in the current directory and its
   tracked-file count, and says whether the shim adds `core.fsmonitor` there
   and why.
+- `drawbard` names drawbard's socket and says whether a daemon answers there
+  and in which protocol, and whether `drawbard.service` is installed, is a
+  file drawbar did not write, or cannot be read. See
+  [Running drawbard](drawbard.md).
 
 `drawbar status --json` prints the same report as one JSON object, for scripts
 and monitoring. Status takes the real git from a fresh resolve cache, the way
 the shim does, and otherwise runs each candidate git with `--version`. It never
-writes the resolve cache or any other file. It exits `0` once the report is
+writes the resolve cache or any other file. It asks a listening drawbard only
+for its protocol, with a request every daemon refuses before it runs anything,
+and waits at most 2 seconds for the answer. It exits `0` once the report is
 printed and `2` for a bad argument.
 
 ## Health checks
@@ -85,8 +96,10 @@ warn  systemd.path: acme-orchestrator.service gets PATH from the user manager wi
       fix: run `systemctl --user edit acme-orchestrator.service`, add `Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"` under [Service], then run `systemctl --user restart acme-orchestrator.service`
 ok    daemons.fsmonitor: 4 git fsmonitor--daemon processes use 38.2 MiB RSS and 61004 inotify watches: 4 watching a repository that qualifies
 ok    daemons.inotify: 63117 of 524288 inotify watches (fs.inotify.max_user_watches) in use, 61004 of them by fsmonitor daemons
+warn  drawbard.daemon: drawbard on /run/user/1000/drawbar/drawbard.sock speaks protocol 1, not this drawbar's 2, so it refuses every fetch and each takes the lease
+      fix: restart drawbard so it runs this drawbar: run `systemctl --user restart drawbard.service`
 
-unhealthy: 2 failed, 1 warned
+unhealthy: 2 failed, 2 warned
 ```
 
 | Check | Level | Problem it reports |
@@ -104,6 +117,7 @@ unhealthy: 2 failed, 1 warned
 | `systemd.path` | warn | A systemd user service that runs git has no `~/.local/bin` on the `PATH` it runs with, or has `/usr/bin` ahead of it, or runs a git other than the shim by its path, so its git skips the shim. Linux only. |
 | `daemons.fsmonitor` | warn | A `git fsmonitor--daemon` is orphaned, excluded, or below the tracked-file threshold, so `drawbar gc-daemons` would stop it. The message counts the daemons, their total RSS and their inotify watches. Linux only. |
 | `daemons.inotify` | warn | The user's inotify watches reach 90% of `fs.inotify.max_user_watches`. Linux only. |
+| `drawbard.daemon` | warn | drawbard speaks another protocol, so it refuses every fetch; a socket is there but nothing answers; the shim will not use the socket because another user could reach or replace it; a `drawbard.service`, drawbar's or not, is there but nothing listens, or `XDG_RUNTIME_DIR` is not set; or the unit file cannot be read. drawbard is optional, so no daemon and no unit passes. |
 
 The configured repositories are the `maintenance.repo` registry that
 `drawbar maintenance` runs on, each `fsmonitor.include` entry that is itself a

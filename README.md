@@ -34,7 +34,8 @@ When 10+ coding agents work in linked worktrees of one clone:
 
 Status: pre-1.0, so CLI flags, config keys and daemon protocols may still
 change. Linux has full support. macOS runs the shim, `drawbar install`,
-`status` and `doctor`, but has no `drawbar gc-daemons` and no systemd timers.
+`status` and `doctor`, but has no `drawbar gc-daemons`, no systemd timers and
+no `drawbard` service unit.
 
 Documentation: https://ottoops.com/drawbar/
 

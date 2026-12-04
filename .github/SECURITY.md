@@ -44,6 +44,8 @@ Reports about these components belong here:
 - `drawbar build-git` source verification and install/uninstall symlink safety.
 - `drawbar maintenance` and `drawbar gc-daemons`, and the systemd user units
   that `drawbar install --timers` writes.
+- The `drawbard` user daemon (`drawbar daemon`), its Unix socket and protocol,
+  and the `drawbard.service` unit that `drawbar install --drawbard` writes.
 - `deploy/install.sh`: its checksum and attestation checks and what it unpacks.
 
 In scope, for example:
@@ -54,13 +56,15 @@ In scope, for example:
 - Unverified tarball extraction or arbitrary file overwrite during `install`,
   `uninstall`, or `build-git`.
 - Lock-file permission flaws on multi-user systems.
+- A drawbard request, which carries the caller's environment, or its answer
+  reaching another user, or drawbard running a fetch in a directory or with a
+  git another user chose.
 - A release archive that `deploy/install.sh` installs after its checksum or
   attestation check should have failed.
 
-Planned, so not yet in scope: the `drawbard` user daemon and its Unix socket
-(Phase 2), and the `drawbar worktree audit` and `prune` cleanup commands
-(Phase 3). Neither exists in a release. Once one ships, this policy will cover
-it. See the [roadmap](https://ottoops.com/drawbar/roadmap.html).
+Planned, so not yet in scope: the `drawbar worktree audit` and `prune` cleanup
+commands (Phase 3). They do not exist in a release. Once they ship, this policy
+will cover them. See the [roadmap](https://ottoops.com/drawbar/roadmap.html).
 
 Out of scope here:
 

@@ -8,6 +8,7 @@
 - [Configuration](configuration.md)
 - [Which repositories get fsmonitor](fsmonitor-scoping.md)
 - [Per-repo lease](per-repo-lease.md)
+- [Running drawbard](drawbard.md)
 - [Building Git](building-git.md)
 - [Stopping fsmonitor daemons](fsmonitor-daemons.md)
 - [Scheduled maintenance](scheduled-maintenance.md)
