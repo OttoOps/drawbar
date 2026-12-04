@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/OttoOps/drawbar/compare/v0.4.0...v0.5.0) - 2026-12-04
+
+### Added
+
+- report drawbard in status and doctor
+- install drawbard as a user service
+- route shim fetches through drawbard
+- send lease wait and cwd identity to drawbard
+
+### Fixed
+
+- *(contrib)* pack git-less copies from their root
+- *(contrib)* honor .gitignore in git-less copies
+- *(contrib)* cap slice CPU, offload drawbar sooner
+- *(contrib)* scope and offload Codex cargo runs
+- refuse a cwd another user can replace
+- bound the whole drawbard exchange
+
+### Other
+
+- ship and test drawbard.service in releases
+- describe running drawbard
+- describe fetches through drawbard
+- review PRs with Daybreak Blue
+
 ## [0.4.0](https://github.com/OttoOps/drawbar/compare/v0.3.1...v0.4.0) - 2026-12-04
 
 ### Added
