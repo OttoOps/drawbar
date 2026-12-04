@@ -91,6 +91,8 @@ impl Sandbox {
             umask: 0o022,
             args: args.iter().map(OsString::from).collect(),
             env: self.env(),
+            wait_secs: None,
+            cwd_id: None,
         }
     }
 
@@ -459,4 +461,39 @@ fn a_stop_removes_the_socket_and_finishes_open_fetches() {
         thread::sleep(Duration::from_millis(10));
     };
     assert!(status.success(), "{status}");
+}
+
+#[test]
+fn a_request_for_a_directory_that_was_replaced_is_refused_and_the_wait_comes_from_the_request() {
+    use std::os::unix::fs::MetadataExt;
+    let sb = Sandbox::new();
+    let _daemon = sb.daemon();
+    sb.go();
+    let meta = fs::metadata(sb.at("wt")).unwrap();
+    let elsewhere = Request { cwd_id: Some((meta.dev(), meta.ino())), ..sb.request("clone", &["fetch", "origin"]) };
+    assert!(refused(&sb.send(&elsewhere)).contains("no longer the caller's"));
+    assert_eq!(sb.fetches(), 0);
+
+    let meta = fs::metadata(sb.at("clone")).unwrap();
+    let mut held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(sb.at("clone/.git/drawbar-lease.lock"))
+        .unwrap();
+    flock(&held, FlockOperation::LockExclusive).unwrap();
+    let mut request = sb.request("clone", &["fetch", "origin"]);
+    request.cwd_id = Some((meta.dev(), meta.ino()));
+    request.wait_secs = Some(1);
+    request.env.push(("DRAWBAR_LEASE_WAIT".into(), "600".into()));
+    let started = Instant::now();
+    let response = sb.send(&request);
+    let (status, _, stderr) = done(&response);
+    assert_eq!(status, Status::Exited(75));
+    assert!(String::from_utf8_lossy(stderr).contains("gave up after 1s"));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    held.flush().unwrap();
+    drop(held);
+    assert_eq!(done(&sb.send(&request)).0, Status::Exited(0));
+    assert_eq!(sb.fetches(), 1);
 }
