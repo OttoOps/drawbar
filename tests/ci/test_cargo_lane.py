@@ -40,6 +40,7 @@ exit "${FAKE_EXIT:-0}"
 
 FAKE_SYSTEMD_RUN = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG/systemd-run.calls"
+printf '%s\n' "${XDG_RUNTIME_DIR:-}" >> "$FAKE_LOG/systemd-run.xdg"
 [ -n "${FAKE_SYSTEMD_DOWN:-}" ] && { echo "Failed to connect to bus" >&2; exit 1; }
 while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
@@ -64,7 +65,7 @@ case $1 in
       echo "src/lib.rs:1: replace f" > "$t/mutants.out/missed.txt"
       tar czf - -C "$t" mutants.out; rm -rf "$t"
     else
-      cat > /dev/null
+      cat > "$FAKE_LOG/upload.tar.gz"
     fi ;;
   exec)
     printf '%s\n' "$*" >> "$FAKE_LOG/boat.exec"
@@ -216,6 +217,22 @@ class CargoLaneTest(unittest.TestCase):
         self.assertEqual(len(self.calls("systemd-run")), 1)
         self.assertTrue(self.calls("systemd-run")[0].endswith("-- true"))
 
+    def test_scope_finds_the_user_bus_without_xdg_runtime_dir(self) -> None:
+        env = self.env()
+        env.pop("XDG_RUNTIME_DIR", None)
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        r = subprocess.run(["cargo", "build"], cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.log / "systemd-run.xdg").read_text().split(), [f"/run/user/{os.getuid()}"])
+
+    def test_unscoped_fallback_is_logged(self) -> None:
+        runtime = self.tmp / "run"
+        runtime.mkdir()
+        r = self.cargo("build", CARGO_LANE_SYSTEMD="", XDG_RUNTIME_DIR=str(runtime))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["build"])
+        self.assertEqual(self.decisions()[-1]["decision"], "unscoped")
+
     def test_nested_cargo_skips_the_lane(self) -> None:
         r = self.cargo("test", CARGO_LANE_ACTIVE="1", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -265,6 +282,39 @@ class CargoLaneTest(unittest.TestCase):
         self.assertIn("cargo test --locked", execs)
         self.assertTrue(any(c.startswith("new ") and "--no-env" in c for c in self.calls("boat")))
         self.assertEqual(self.decisions()[-1]["decision"], "offload")
+
+    def test_local_runs_record_why_they_stayed(self) -> None:
+        self.set_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0")
+        r = self.cargo("test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.decisions()[-1]["decision"], "local")
+        self.assertEqual(self.decisions()[-1]["reason"], "not an agent session")
+
+    def test_copy_without_git_offloads_by_its_manifest(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        copy = self.tmp / "review-copy"
+        (copy / "src").mkdir(parents=True)
+        (copy / "target" / "debug").mkdir(parents=True)
+        (copy / "Cargo.toml").write_text(
+            '[package]\nname = "drawbar"\nrepository = "https://github.com/OttoOps/drawbar"\n'
+        )
+        (copy / "src" / "lib.rs").write_text("pub fn f() {}\n")
+        (copy / "target" / "debug" / "big").write_text("x")
+        (copy / ".env").write_text("TOKEN=x\n")
+        r = subprocess.run(
+            ["cargo", "test", "--locked"], cwd=copy / "src", env=self.env(CODEX_THREAD_ID="t"),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertIn("cd ~/drawbar/src && cargo test --locked", (self.log / "boat.exec").read_text())
+        packed = subprocess.run(
+            ["tar", "tzf", str(self.log / "upload.tar.gz")], capture_output=True, text=True, check=True
+        ).stdout.split()
+        self.assertIn("./src/lib.rs", packed)
+        self.assertIn("./Cargo.toml", packed)
+        self.assertFalse([f for f in packed if "target" in f or ".env" in f], packed)
 
     def test_per_repo_thresholds_override_the_defaults(self) -> None:
         quiet = dict(offload="auto", offload_min_rustc="100000", offload_min_mem_avail_gib="0")
