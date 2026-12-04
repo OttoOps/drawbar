@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::{Check, Context, Order, path_order};
-use crate::install::{Layout, UNITS};
+use crate::install::{ALL_UNITS, Layout};
 
 /// The `PATH` systemd gives a service when the user manager sets none.
 pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -37,7 +37,7 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
 fn inspect(layout: &Layout) -> Result<Vec<Check>, String> {
     let active = systemctl(layout, &["list-units", "--type=service", "--state=active", "--no-legend", "--plain"])?;
     let manager = parse_manager_path(&systemctl(layout, &["show-environment"])?);
-    let ours: Vec<&str> = UNITS.iter().map(|(name, _)| *name).filter(|name| name.ends_with(".service")).collect();
+    let ours: Vec<&str> = ALL_UNITS.iter().map(|(name, _)| *name).filter(|name| name.ends_with(".service")).collect();
     let mut names: Vec<String> = ours.iter().map(|name| (*name).to_owned()).collect();
     for name in parse_unit_list(&active) {
         if !names.contains(&name) {

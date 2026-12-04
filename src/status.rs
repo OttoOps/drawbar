@@ -3,20 +3,23 @@
 //!
 //! Status only reads. It takes the real git from a fresh resolve cache, as the shim does, and
 //! otherwise probes the candidates with `--version` without writing the cache or any other file. A config file the shim would ignore
-//! is reported with its reason instead of the shim's stderr warning.
+//! is reported with its reason instead of the shim's stderr warning. It asks a listening
+//! `drawbard` which protocol it speaks with a request every daemon refuses without running anything.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::config::{self, Config, FsmonitorMode, Location};
 use crate::fsmonitor::{self, Decision, Globals, Judgment, MIN_GIT, Repo};
-use crate::install::{self, Layout, Slot};
+use crate::install::{self, DRAWBARD, Layout, Slot};
 use crate::lease::{LEGACY_WAIT_ENV, WAIT_ENV};
 use crate::output;
+use crate::protocol::{self, VERSION};
 use crate::resolve::{self, CacheState, LEGACY_REAL_GIT_ENV, REAL_GIT_ENV, RealGit, ResolveError, Resolver};
 use crate::shim::GC_AUTO_GUARD_ENV;
 
@@ -31,8 +34,9 @@ Usage: drawbar status [--json]
 
 Reports the ~/.local/bin/git and ~/.local/bin/drawbar entries and whether each
 is drawbar, the real git the shim runs and its version, the real-git resolve
-cache, the config file and the settings in force, and whether the repository
-in the current directory gets core.fsmonitor. Status changes nothing.
+cache, the config file and the settings in force, whether drawbard listens
+and which protocol it speaks, and whether the repository in the current
+directory gets core.fsmonitor. Status changes nothing.
 
 Options:
   --json      Print one JSON object instead of text
@@ -82,6 +86,155 @@ pub struct Status {
     pub env: Vec<(&'static str, OsString)>,
     /// The repository in the working directory and its fsmonitor verdict.
     pub repo: RepoReport,
+    /// drawbard's socket and unit, and whether it answers.
+    pub drawbard: DrawbardReport,
+}
+
+/// How long status and doctor wait for drawbard to answer a probe.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// drawbard's socket, its unit, and whether it answers.
+#[derive(Debug, Clone)]
+pub struct DrawbardReport {
+    /// The socket, when `XDG_RUNTIME_DIR` is an absolute path.
+    pub socket: Option<PathBuf>,
+    /// The unit file `install --drawbard` writes, when `HOME` is absolute.
+    pub unit: Option<PathBuf>,
+    /// What is at that path.
+    pub unit_state: UnitState,
+    /// What the socket answered.
+    pub state: DaemonState,
+}
+
+/// What is at the path of drawbard's unit file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitState {
+    /// Nothing, or no path to look at.
+    Absent,
+    /// The unit `install --drawbard` wrote.
+    Installed,
+    /// A file drawbar did not write, which `install --drawbard` refuses to replace.
+    Foreign,
+    /// A file that cannot be read, for this reason.
+    Unreadable(String),
+}
+
+impl UnitState {
+    /// Whether a unit file is there, drawbar's or not.
+    #[must_use]
+    pub fn present(&self) -> bool {
+        *self != Self::Absent
+    }
+}
+
+/// What drawbard's socket answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonState {
+    /// `XDG_RUNTIME_DIR` is unset or relative, so the shim never looks for drawbard.
+    NoRuntimeDir,
+    /// Nothing is at the socket path.
+    NotRunning,
+    /// The shim will not use the socket, for this reason.
+    Untrusted(String),
+    /// The socket is there, but no daemon answered, for this reason.
+    NoAnswer(String),
+    /// A daemon answered in this protocol version.
+    Running(u8),
+}
+
+impl DrawbardReport {
+    fn gather(var: impl Fn(&str) -> Option<OsString>, layout: Option<&Layout>) -> Self {
+        let socket = protocol::socket_path(var);
+        let unit = layout.map(|layout| layout.units.join(DRAWBARD));
+        let unit_state = match unit.as_deref().map(install::unit_is_ours) {
+            None | Some(Ok(None)) => UnitState::Absent,
+            Some(Ok(Some(true))) => UnitState::Installed,
+            Some(Ok(Some(false))) => UnitState::Foreign,
+            Some(Err(err)) => UnitState::Unreadable(err.to_string()),
+        };
+        let state = match &socket {
+            None => DaemonState::NoRuntimeDir,
+            Some(socket) => match socket.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => DaemonState::NotRunning,
+                _ => match protocol::probe(socket, PROBE_TIMEOUT) {
+                    Ok(version) => DaemonState::Running(version),
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        DaemonState::Untrusted(err.to_string())
+                    }
+                    Err(err) => DaemonState::NoAnswer(err.to_string()),
+                },
+            },
+        };
+        Self { socket, unit, unit_state, state }
+    }
+
+    /// The state's name in the JSON report.
+    #[must_use]
+    pub fn state_name(&self) -> &'static str {
+        match self.state {
+            DaemonState::NoRuntimeDir => "no-runtime-dir",
+            DaemonState::NotRunning => "not-running",
+            DaemonState::Untrusted(_) => "untrusted",
+            DaemonState::NoAnswer(_) => "no-answer",
+            DaemonState::Running(version) if version == VERSION => "running",
+            DaemonState::Running(_) => "other-protocol",
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let (protocol, error) = match &self.state {
+            DaemonState::Running(version) => (Some(*version), None),
+            DaemonState::Untrusted(why) | DaemonState::NoAnswer(why) => (None, Some(why)),
+            DaemonState::NoRuntimeDir | DaemonState::NotRunning => (None, None),
+        };
+        json!({
+            "socket": self.socket.as_deref().map(output::path),
+            "state": self.state_name(),
+            "protocol": protocol,
+            "expected_protocol": VERSION,
+            "error": error,
+            "unit": {
+                "path": self.unit.as_deref().map(output::path),
+                "installed": self.unit_state == UnitState::Installed,
+                "state": match self.unit_state {
+                    UnitState::Absent => "absent",
+                    UnitState::Installed => "installed",
+                    UnitState::Foreign => "foreign",
+                    UnitState::Unreadable(_) => "unreadable",
+                },
+                "error": match &self.unit_state {
+                    UnitState::Unreadable(err) => Some(err),
+                    _ => None,
+                },
+            },
+        })
+    }
+
+    fn render(&self, out: &mut String) {
+        let state = match &self.state {
+            DaemonState::NoRuntimeDir => "XDG_RUNTIME_DIR is not set, so git does not look for drawbard".to_owned(),
+            DaemonState::NotRunning => "not running, so each fetch takes the lease".to_owned(),
+            DaemonState::Untrusted(why) => format!("not used, so each fetch takes the lease: {why}"),
+            DaemonState::NoAnswer(why) => format!("not answering, so each fetch takes the lease: {why}"),
+            DaemonState::Running(version) if *version == VERSION => format!("running, protocol {version}"),
+            DaemonState::Running(version) => format!(
+                "running protocol {version}, not this drawbar's {VERSION}, so it refuses every fetch and each takes the lease"
+            ),
+        };
+        match &self.socket {
+            Some(socket) => line(out, &format!("{}: {state}", socket.display())),
+            None => line(out, &state),
+        }
+        if let Some(unit) = &self.unit {
+            let state = match &self.unit_state {
+                UnitState::Absent => "not installed".to_owned(),
+                UnitState::Installed => "installed".to_owned(),
+                UnitState::Foreign => "not drawbar's, so install --drawbard refuses to replace it".to_owned(),
+                UnitState::Unreadable(err) => format!("cannot read it: {err}"),
+            };
+            line(out, &format!("{}: {state}", unit.display()));
+        }
+    }
 }
 
 /// The installed copy and the `~/.local/bin` entries.
@@ -159,9 +312,11 @@ impl Status {
         };
         let config = ConfigReport::gather(&Location::from_lookup(&var));
         let repo = RepoReport::gather(&config.settings, real_git.as_ref().ok(), cwd, &var);
+        let layout = Layout::from_lookup(&var);
         Self {
             version: crate::version(),
-            install: Layout::from_lookup(&var).map(|layout| Install::gather(&layout)),
+            drawbard: DrawbardReport::gather(&var, layout.as_ref().ok()),
+            install: layout.map(|layout| Install::gather(&layout)),
             real_git,
             cache_file: resolver.cache_file,
             cache,
@@ -188,6 +343,7 @@ impl Status {
             "config": self.config.to_json(),
             "env": self.env.iter().map(|(name, value)| (name.to_string(), json!(value.to_string_lossy()))).collect::<serde_json::Map<_, _>>(),
             "fsmonitor": self.repo.to_json(&self.config.settings),
+            "drawbard": self.drawbard.to_json(),
         })
     }
 
@@ -237,6 +393,8 @@ impl Status {
         }
         out.push_str("\nfsmonitor\n");
         self.repo.render(&self.config.settings, &mut out);
+        out.push_str("\ndrawbard\n");
+        self.drawbard.render(&mut out);
         out
     }
 }
@@ -341,6 +499,9 @@ impl ConfigReport {
                     "timeout_secs": self.settings.lease.timeout_secs,
                     "suppress_auto_gc": self.settings.lease.suppress_auto_gc,
                 },
+                "drawbard": {
+                    "coalesce_ttl_secs": self.settings.drawbard.coalesce_ttl_secs,
+                },
             },
         })
     }
@@ -367,6 +528,7 @@ impl ConfigReport {
         line(out, &format!("fsmonitor.exclude = {}", paths(&fsm.exclude)));
         line(out, &format!("lease.timeout_secs = {}", self.settings.lease.timeout_secs));
         line(out, &format!("lease.suppress_auto_gc = {}", self.settings.lease.suppress_auto_gc));
+        line(out, &format!("drawbard.coalesce_ttl_secs = {}", self.settings.drawbard.coalesce_ttl_secs));
     }
 }
 

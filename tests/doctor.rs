@@ -268,12 +268,13 @@ fn a_healthy_install_passes_every_check_and_exits_zero() {
         "systemd.path",
         "daemons.fsmonitor",
         "daemons.inotify",
+        "drawbard.daemon",
     ] {
         assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
     }
     assert_eq!(check(&report, "repos.lease-lock")["message"], "the lease is free in 1 of 1 configured repositories");
     assert_eq!(check(&report, "daemons.fsmonitor")["message"], "no git fsmonitor--daemon is running");
-    assert!(text.contains("\nhealthy: 14 checks passed\n"), "{text}");
+    assert!(text.contains("\nhealthy: 15 checks passed\n"), "{text}");
     assert!(!text.contains("fix:"), "{text}");
 }
 
@@ -706,4 +707,120 @@ fn a_missing_proc_skips_the_daemon_checks() {
         assert_eq!(skip["level"], "skip", "{text}");
         assert!(skip["message"].as_str().unwrap().starts_with("cannot read "), "{skip}");
     }
+}
+
+impl Sandbox {
+    /// A private `run` directory for `XDG_RUNTIME_DIR`, with drawbard's private directory in it.
+    fn runtime(&self) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(self.at("run/drawbar")).unwrap();
+        self.at("run")
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.at("run/drawbar/drawbard.sock")
+    }
+
+    fn drawbard_unit(&self) {
+        fs::create_dir_all(self.home(".config/systemd/user")).unwrap();
+        fs::write(self.home(".config/systemd/user/drawbard.service"), drawbar::install::DRAWBARD_UNIT).unwrap();
+    }
+}
+
+/// Answers every connection on `socket` as a daemon that speaks only `version` answers a request
+/// it cannot read: a refusal in its own version.
+fn old_daemon(socket: &std::path::Path, version: u8) {
+    use std::io::{Read, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let mut len = [0; 4];
+            stream.read_exact(&mut len).unwrap();
+            stream.read_exact(&mut vec![0; u32::from_be_bytes(len) as usize]).unwrap();
+            let reason = b"unsupported protocol version";
+            let mut payload = vec![version, 1];
+            payload.extend(u32::try_from(reason.len()).unwrap().to_be_bytes());
+            payload.extend(reason);
+            stream.write_all(&u32::try_from(payload.len()).unwrap().to_be_bytes()).unwrap();
+            stream.write_all(&payload).unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_drawbard_on_an_older_protocol_warns_to_restart_it() {
+    let sb = Sandbox::healthy();
+    sb.drawbard_unit();
+    let run = sb.runtime();
+    old_daemon(&sb.socket(), 1);
+    let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "systemctl --user restart drawbard.service");
+    let message = problem["message"].as_str().unwrap();
+    assert!(message.contains("speaks protocol 1, not this drawbar's 2"), "{message}");
+}
+
+#[test]
+fn a_running_drawbard_passes() {
+    let sb = Sandbox::healthy();
+    let run = sb.runtime();
+    let mut daemon =
+        sb.command(DRAWBAR).arg("daemon").env("XDG_RUNTIME_DIR", &run).stderr(Stdio::null()).spawn().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(sb.socket()).is_err() {
+        assert!(std::time::Instant::now() < deadline, "drawbard never listened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (code, report, text) = sb.report(&[("XDG_RUNTIME_DIR", run.to_str().unwrap())]);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(code, Some(0), "{text}");
+    let found = check(&report, "drawbard.daemon");
+    assert_eq!(found["level"], "ok", "{text}");
+    assert!(found["message"].as_str().unwrap().contains("in protocol 2"), "{text}");
+}
+
+#[test]
+fn an_installed_drawbard_that_does_not_listen_warns() {
+    let sb = Sandbox::healthy();
+    sb.drawbard_unit();
+    let run = sb.runtime();
+    let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "journalctl --user -u drawbard.service");
+    assert!(problem["message"].as_str().unwrap().contains("nothing listens on"), "{problem}");
+
+    drop(std::os::unix::net::UnixListener::bind(sb.socket()).unwrap());
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "systemctl --user restart drawbard.service");
+    assert!(problem["message"].as_str().unwrap().contains("drawbard does not answer"), "{problem}");
+
+    let problem = assert_problem(&sb, &[], "drawbard.daemon", "warn", "systemctl --user show-environment");
+    assert!(problem["message"].as_str().unwrap().contains("XDG_RUNTIME_DIR is not set"), "{problem}");
+}
+
+#[test]
+fn a_drawbard_socket_others_can_reach_warns() {
+    let sb = Sandbox::healthy();
+    let run = sb.runtime();
+    old_daemon(&sb.socket(), 2);
+    fs::set_permissions(sb.at("run/drawbar"), fs::Permissions::from_mode(0o750)).unwrap();
+    let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "`chmod 0700`");
+    assert!(problem["message"].as_str().unwrap().contains("is not private to this user"), "{problem}");
+}
+
+#[test]
+fn a_drawbard_unit_drawbar_did_not_write_still_warns_when_nothing_listens() {
+    let sb = Sandbox::healthy();
+    fs::create_dir_all(sb.home(".config/systemd/user")).unwrap();
+    let unit = sb.home(".config/systemd/user/drawbard.service");
+    fs::write(&unit, "[Service]\nExecStart=/bin/true\n").unwrap();
+    let run = sb.runtime();
+    let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
+    let problem =
+        assert_problem(&sb, &env, "drawbard.daemon", "warn", "move it away and run `drawbar install --drawbard`");
+    assert!(problem["message"].as_str().unwrap().contains("nothing listens on"), "{problem}");
+    assert!(!problem["fix"].as_str().unwrap().contains("systemctl --user restart"), "{problem}");
+
+    fs::set_permissions(&unit, fs::Permissions::from_mode(0o000)).unwrap();
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "readable, or remove it");
+    assert!(problem["message"].as_str().unwrap().contains("cannot read"), "{problem}");
 }

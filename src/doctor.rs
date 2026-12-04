@@ -17,6 +17,7 @@
 //!   `/usr/bin` on their effective `PATH`.
 //! - `daemons::checks` (Linux): the `git fsmonitor--daemon` processes, their RSS and verdicts, and
 //!   inotify watches against `fs.inotify.max_user_watches`.
+//! - [`drawbard_checks`]: whether `drawbard` answers on its socket in this drawbar's protocol.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -27,11 +28,12 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::fsmonitor::normalize;
-use crate::install::{Layout, Slot};
+use crate::install::{DRAWBARD, Layout, Slot};
 use crate::maintenance::LOCATION_VARS;
 use crate::output;
+use crate::protocol::VERSION;
 use crate::resolve::{self, RealGit, Rejection, ResolveError, SYSTEM_GIT};
-use crate::status::{ConfigState, Status};
+use crate::status::{ConfigState, DaemonState, Status, UnitState};
 
 #[cfg(target_os = "linux")]
 pub mod daemons;
@@ -71,8 +73,10 @@ per check, with a one-line fix under each problem:
   daemons    the git fsmonitor--daemon processes: count, total RSS, and how
              many are orphaned or unneeded; inotify watches in use against
              fs.inotify.max_user_watches (Linux)
+  drawbard   drawbard answers on $XDG_RUNTIME_DIR/drawbar/drawbard.sock in this
+             drawbar's protocol, and runs when drawbard.service is installed
 
-Doctor changes nothing. DRAWBAR_SYSTEMCTL names the systemctl program, and
+Doctor changes nothing; it asks drawbard only for its protocol version. DRAWBAR_SYSTEMCTL names the systemctl program, and
 DRAWBAR_PROC the /proc tree to read.
 
 Options:
@@ -240,8 +244,15 @@ impl Report {
     /// working directory.
     pub fn gather(var: &dyn Fn(&str) -> Option<OsString>, cwd: Option<&Path>) -> Self {
         let ctx = Context { var, cwd, status: Status::gather(var, cwd) };
-        let groups: [fn(&Context<'_>) -> Vec<Check>; 6] =
-            [install_checks, path_checks, gitconfig::checks, repos::checks, systemd_checks, daemon_checks];
+        let groups: [fn(&Context<'_>) -> Vec<Check>; 7] = [
+            install_checks,
+            path_checks,
+            gitconfig::checks,
+            repos::checks,
+            systemd_checks,
+            daemon_checks,
+            drawbard_checks,
+        ];
         Self { version: crate::version(), checks: groups.iter().flat_map(|group| group(&ctx)).collect() }
     }
 
@@ -456,6 +467,76 @@ pub fn path_order(dirs: &[PathBuf], bin: &Path) -> Order {
         (Some(local), Some(system)) if system < local => Order::After,
         (Some(_), _) => Order::Ok,
     }
+}
+
+/// Whether `drawbard` answers on its socket in this drawbar's protocol. drawbard is optional, so
+/// a daemon that is not running is a problem only when its unit is installed.
+#[must_use]
+pub fn drawbard_checks(ctx: &Context<'_>) -> Vec<Check> {
+    const ID: &str = "drawbard.daemon";
+    let report = &ctx.status.drawbard;
+    let unit = report.unit.as_deref().map_or_else(|| DRAWBARD.to_owned(), |p| p.display().to_string());
+    if let UnitState::Unreadable(err) = &report.unit_state {
+        return vec![Check::warn(
+            ID,
+            format!("cannot read {unit}: {err}"),
+            format!("make {unit} readable, or remove it"),
+        )];
+    }
+    let present = report.unit_state.present();
+    let restart = match report.unit_state {
+        UnitState::Installed => format!("run `systemctl --user restart {DRAWBARD}`"),
+        UnitState::Foreign => format!(
+            "drawbar did not write {unit}: make it run `drawbar daemon` and restart it, or move it away and run \
+             `drawbar install --drawbard`"
+        ),
+        UnitState::Absent | UnitState::Unreadable(_) => {
+            "stop the running `drawbar daemon` and start it again, or run `drawbar install --drawbard`".to_owned()
+        }
+    };
+    let socket = report.socket.as_deref().map_or_else(String::new, |p| p.display().to_string());
+    let check = match &report.state {
+        DaemonState::NoRuntimeDir if present => Check::warn(
+            ID,
+            format!("{unit} is there, but XDG_RUNTIME_DIR is not set here, so git does not look for drawbard"),
+            "set XDG_RUNTIME_DIR to the directory `systemctl --user show-environment` prints for it",
+        ),
+        DaemonState::NoRuntimeDir => Check::ok(ID, "XDG_RUNTIME_DIR is not set, so git does not look for drawbard"),
+        DaemonState::NotRunning if present => Check::warn(
+            ID,
+            format!("{unit} is there, but nothing listens on {socket}, so each fetch takes the lease"),
+            format!("{restart}; `journalctl --user -u {DRAWBARD}` says why it stopped"),
+        ),
+        DaemonState::NotRunning => Check::ok(
+            ID,
+            "drawbard is not running, so each fetch takes the lease; `drawbar install --drawbard` runs it",
+        ),
+        DaemonState::Untrusted(why) => Check::warn(
+            ID,
+            format!("git will not use {socket}, so each fetch takes the lease: {why}"),
+            format!(
+                "{restart}, which gives drawbard's directory mode 0700 (or run `chmod 0700` on it); give any other path \
+                 the message names to this user or root, with no write access for other users"
+            ),
+        ),
+        DaemonState::NoAnswer(why) => Check::warn(
+            ID,
+            format!("{socket} is there, but drawbard does not answer, so each fetch takes the lease: {why}"),
+            restart,
+        ),
+        DaemonState::Running(version) if *version == VERSION => {
+            Check::ok(ID, format!("drawbard answers on {socket} in protocol {version}"))
+        }
+        DaemonState::Running(version) => Check::warn(
+            ID,
+            format!(
+                "drawbard on {socket} speaks protocol {version}, not this drawbar's {VERSION}, so it refuses every \
+                 fetch and each takes the lease"
+            ),
+            format!("restart drawbard so it runs this drawbar: {restart}"),
+        ),
+    };
+    vec![check]
 }
 
 #[cfg(target_os = "linux")]
