@@ -53,13 +53,17 @@ The shim runs its own fetch under the lease, as above, when the socket is
 missing or not private to this user, the daemon refuses the fetch, the whole
 answer does not arrive within the lease wait plus 10 minutes, or the working
 directory's path names a different directory by the time it does. The daemon
-refuses a request whose path no longer names the caller's directory. A shim
+refuses a request whose path no longer names the caller's directory, and one
+whose path passes through a directory another user owns or can write to
+without the sticky bit, since that user could put another repository there
+before git starts. A shim
 that asked the daemon and got no answer it can use finds its lease again before
 its own fetch, since the repository it selects may have changed while it
 waited. A fetch the daemon runs has no terminal, so git cannot prompt there for a password or
 passphrase, though an askpass program still runs. Interrupting the shim does
 not stop a fetch the daemon has started, and a daemon killed with `SIGKILL`
 releases the lease while its fetch may still be writing refs. See
-[ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md)
+[ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md),
+[ADR 0015](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0015-carry-the-lease-wait-and-directory-identity-in-drawbard-requests.md)
 and
-[ADR 0015](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0015-carry-the-lease-wait-and-directory-identity-in-drawbard-requests.md).
+[ADR 0016](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0016-serve-only-working-directories-no-other-user-can-change.md).

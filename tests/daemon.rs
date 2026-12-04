@@ -497,3 +497,17 @@ fn a_request_for_a_directory_that_was_replaced_is_refused_and_the_wait_comes_fro
     assert_eq!(done(&sb.send(&request)).0, Status::Exited(0));
     assert_eq!(sb.fetches(), 1);
 }
+
+#[test]
+fn a_directory_another_user_could_replace_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let _daemon = sb.daemon();
+    fs::create_dir_all(sb.at("open/repo")).unwrap();
+    fs::set_permissions(sb.at("open"), fs::Permissions::from_mode(0o777)).unwrap();
+    let reason = refused(&sb.send(&sb.request("open/repo", &["fetch", "origin"]))).to_owned();
+    assert!(reason.contains("another user could replace the working directory"), "{reason}");
+    fs::set_permissions(sb.at("open"), fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(!refused(&sb.send(&sb.request("open/repo", &["fetch", "origin"]))).contains("another user"));
+    assert_eq!(sb.fetches(), 0);
+}

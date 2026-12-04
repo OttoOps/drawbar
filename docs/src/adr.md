@@ -22,3 +22,4 @@ them all and has the template.
 - [ADR 0013: Gate merges on a Codex review status instead of CodeRabbit's approval](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0013-gate-merges-on-a-codex-review-status.md)
 - [ADR 0014: Coalesce equivalent fetches in a per-user daemon that fails open to the lease](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md)
 - [ADR 0015: Carry the lease wait and the working directory's identity in drawbard requests](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0015-carry-the-lease-wait-and-directory-identity-in-drawbard-requests.md)
+- [ADR 0016: drawbard serves only working directories no other user can change](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0016-serve-only-working-directories-no-other-user-can-change.md)

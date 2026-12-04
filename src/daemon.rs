@@ -498,7 +498,7 @@ impl Daemon {
     /// Runs or joins the fetch `request` asks for.
     #[must_use]
     pub fn answer(&self, request: &Request) -> Response {
-        if let Err(reason) = check(request) {
+        if let Err(reason) = check(request).and_then(|()| only_mine(&request.cwd)) {
             return Response::Refused { reason };
         }
         let request = &Request { env: git_env(&request.env), ..request.clone() };
@@ -611,6 +611,13 @@ fn same_dir(request: &Request) -> Result<(), String> {
         Ok(meta) if (meta.dev(), meta.ino()) == id => Ok(()),
         _ => Err("the working directory is no longer the caller's".to_owned()),
     }
+}
+
+/// Refuses a working directory another user could rename, or put another directory in place of,
+/// between any check of its path and a git the daemon starts there. Such a caller fetches under its
+/// own lease, from the directory it runs in.
+fn only_mine(cwd: &Path) -> Result<(), String> {
+    protocol::trusted_dir(cwd).map_err(|why| format!("another user could replace the working directory: {why}"))
 }
 
 /// Refuses what the daemon does not run, before it spends a process on it: relative paths,

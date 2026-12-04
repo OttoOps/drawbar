@@ -20,7 +20,12 @@ directory and symlink from the root to `$XDG_RUNTIME_DIR` belongs to root or
 this user, any of them another user can write to is sticky, the `drawbar`
 directory below it belongs to this user with no group or other access, and the
 socket is a socket, not a symlink, that belongs to this user. Otherwise it
-runs its own fetch under the lease.
+runs its own fetch under the lease. The daemon opens the working directory by
+its path, so it refuses a request whose path passes through a directory that
+belongs to another user, or that another user can write to without the sticky
+bit: no other user can then put their own repository at that path between the
+daemon's check and the git it starts there
+([ADR 0016](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0016-serve-only-working-directories-no-other-user-can-change.md)).
 
 Other processes that run as the same user share that trust boundary. They can
 already run anything drawbar can, so drawbar treats these inputs as trusted:
