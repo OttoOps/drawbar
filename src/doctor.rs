@@ -547,7 +547,9 @@ pub fn drawbard_checks(ctx: &Context<'_>) -> Vec<Check> {
 
 /// The restart fix for drawbar's own unit. It says to restart only once systemd confirms it loads
 /// that file with no drop-ins: a unit file systemd searches first, such as one in `user.control`,
-/// or a drop-in that replaces `ExecStart`, would make the restart start another program.
+/// or a drop-in that replaces `ExecStart`, would make the restart start another program. A unit
+/// systemd has no file for, or loads from another file, may only need a reload, so the fix asks
+/// for one and another doctor run before anything else.
 fn restart_installed(ctx: &Context<'_>, unit: &str) -> String {
     let inspect = format!(
         "check that `systemctl --user cat {DRAWBARD}` shows {unit} running `drawbar daemon`, then run \
@@ -557,15 +559,20 @@ fn restart_installed(ctx: &Context<'_>, unit: &str) -> String {
     let Ok(loaded) = crate::install::fragments(&layout, &[DRAWBARD]).map(|mut found| found.remove(0)) else {
         return inspect;
     };
-    let then = if loaded.drop_ins { inspect } else { format!("run `systemctl --user restart {DRAWBARD}`") };
-    if crate::install::loads_ours(&layout, DRAWBARD, loaded.fragment.as_deref()) {
-        return then;
+    let Some(fragment) = loaded.fragment else {
+        return format!(
+            "systemd has not loaded {unit}; run `systemctl --user daemon-reload` and run `drawbar doctor` again"
+        );
+    };
+    if !crate::install::loads_ours(&layout, DRAWBARD, Some(&fragment)) {
+        return format!(
+            "systemd loads {DRAWBARD} from {}, not {unit}; run `systemctl --user daemon-reload` and run \
+             `drawbar doctor` again, and if that file still wins, move it away and reload before you restart \
+             drawbard",
+            fragment.display()
+        );
     }
-    format!(
-        "systemd loads {DRAWBARD} from {}, not {unit}; move that file away and run `systemctl --user daemon-reload`, \
-         then {then}",
-        loaded.fragment.unwrap_or_default().display()
-    )
+    if loaded.drop_ins { inspect } else { format!("run `systemctl --user restart {DRAWBARD}`") }
 }
 
 #[cfg(target_os = "linux")]

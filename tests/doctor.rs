@@ -721,9 +721,12 @@ impl Sandbox {
         self.at("run/drawbar/drawbard.sock")
     }
 
+    /// Installs drawbar's unit, and has the stand-in `systemctl` report that systemd loads it.
     fn drawbard_unit(&self) {
-        fs::create_dir_all(self.home(".config/systemd/user")).unwrap();
-        fs::write(self.home(".config/systemd/user/drawbard.service"), drawbar::install::DRAWBARD_UNIT).unwrap();
+        let unit = self.home(".config/systemd/user/drawbard.service");
+        fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        fs::write(&unit, drawbar::install::DRAWBARD_UNIT).unwrap();
+        self.unit("drawbard.service", false, &format!("FragmentPath={}\n", unit.display()));
     }
 }
 
@@ -836,9 +839,17 @@ fn a_restart_fix_names_a_drawbard_unit_systemd_loads_from_elsewhere() {
     assert!(!problem["fix"].as_str().unwrap().contains("systemd loads"), "{problem}");
 
     sb.unit("drawbard.service", false, "FragmentPath=/home/acme/.config/systemd/user.control/drawbard.service\n");
-    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "move that file away");
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "run `systemctl --user daemon-reload`");
     let fix = problem["fix"].as_str().unwrap();
     assert!(fix.contains("systemd loads drawbard.service from /home/acme/.config/systemd/user.control"), "{fix}");
+    assert!(fix.contains("run `drawbar doctor` again, and if that file still wins, move it away"), "{fix}");
+    assert!(!fix.contains("run `systemctl --user restart"), "{fix}");
+
+    sb.unit("drawbard.service", false, "");
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "run `drawbar doctor` again");
+    let fix = problem["fix"].as_str().unwrap();
+    assert!(fix.contains("systemd has not loaded"), "{fix}");
+    assert!(!fix.contains("run `systemctl --user restart"), "{fix}");
 }
 
 #[test]
@@ -856,10 +867,14 @@ fn a_restart_fix_for_a_drawbard_unit_with_drop_ins_says_to_inspect_it_first() {
     let sb = Sandbox::healthy();
     sb.drawbard_unit();
     let run = sb.runtime();
+    let ours = sb.home(".config/systemd/user/drawbard.service");
     sb.unit(
         "drawbard.service",
         false,
-        "DropInPaths=/home/acme/.config/systemd/user/drawbard.service.d/override.conf\n",
+        &format!(
+            "FragmentPath={}\nDropInPaths=/home/acme/.config/systemd/user/drawbard.service.d/override.conf\n",
+            ours.display()
+        ),
     );
     let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
     let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "systemctl --user cat drawbard.service");
@@ -871,9 +886,9 @@ fn a_restart_fix_for_a_drawbard_unit_with_drop_ins_says_to_inspect_it_first() {
         "FragmentPath=/home/acme/.config/systemd/user.control/drawbard.service\n\
          DropInPaths=/home/acme/.config/systemd/user/drawbard.service.d/override.conf\n",
     );
-    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "move that file away");
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "move it away");
     let fix = problem["fix"].as_str().unwrap();
-    assert!(fix.contains("then check that `systemctl --user cat drawbard.service`"), "{fix}");
+    assert!(!fix.contains("run `systemctl --user restart"), "{fix}");
 }
 
 #[test]
