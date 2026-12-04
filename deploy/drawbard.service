@@ -1,0 +1,18 @@
+# drawbar unit: drawbar install --drawbard writes this file and drawbar uninstall removes it.
+[Unit]
+Description=drawbard: run one git fetch for each set of equivalent fetches in flight
+Documentation=https://ottoops.com/drawbar/drawbard.html
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=XDG_RUNTIME_DIR=%t
+LimitNOFILE=1048576
+ExecStart=%h/.local/bin/drawbar daemon
+KillMode=mixed
+TimeoutStopSec=10min
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target
