@@ -254,7 +254,8 @@ repo_thresholds() {
 
 route_offload() {
   local real=$1 sub=$2; shift 2
-  local a slug
+  local a slug drop="" rest=""
+  local -a args=()
   local_run() {
     cl_log "\"cmd\":\"$sub\",\"decision\":\"local\",\"reason\":$(cl_json "$1")"
     shift
@@ -266,7 +267,17 @@ route_offload() {
   fi
   for a in "$@"; do
     case $a in
-      --message-format*|--no-run|--target-dir*|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) local_run "$a stays local" "$@" ;;
+      --message-format*|--no-run|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) local_run "$a stays local" "$@" ;;
+    esac
+  done
+  for a in "$@"; do
+    if [ -n "$rest" ]; then args+=("$a"); continue; fi
+    if [ -n "$drop" ]; then drop=""; continue; fi
+    case $a in
+      --) rest=1; args+=("$a") ;;
+      --target-dir) drop=1 ;;
+      --target-dir=*) ;;
+      *) args+=("$a") ;;
     esac
   done
   if cl_in_git .; then slug=$(cl_repo_slug .); else slug=$(cl_manifest_repo .); fi \
@@ -279,7 +290,7 @@ route_offload() {
   cl_boat_ready || local_run "boat cannot start a sandbox" "$@"
   cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
   cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
-  CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "$@"
+  CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
   local code=$?
   if [ "$code" = 75 ] && [ -f "${CL_STATE}/boat-cargo.infra.$$" ]; then
     rm -f "${CL_STATE}/boat-cargo.infra.$$"

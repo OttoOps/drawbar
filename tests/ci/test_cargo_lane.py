@@ -321,6 +321,43 @@ class CargoLaneTest(unittest.TestCase):
         self.assertIn("Cargo.lock", packed)
         self.assertFalse([f for f in packed if "target" in f or ".env" in f or "private" in f], packed)
 
+    def test_copy_without_git_or_ignored_lockfile_offloads(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/inspan")
+        copy = self.tmp / "review-copy"
+        (copy / "src").mkdir(parents=True)
+        (copy / "target" / "debug").mkdir(parents=True)
+        (copy / "Cargo.toml").write_text(
+            '[package]\nname = "inspan"\nrepository = "https://github.com/OttoOps/inspan"\n'
+        )
+        (copy / "src" / "lib.rs").write_text("pub fn f() {}\n")
+        (copy / "Cargo.lock").write_text("version = 4\n")
+        (copy / "target" / "debug" / "Cargo.lock").write_text("x")
+        (copy / ".gitignore").write_text("/target\n")
+        r = subprocess.run(
+            ["cargo", "test"], cwd=copy, env=self.env(CODEX_THREAD_ID="t"),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+        packed = subprocess.run(
+            ["tar", "tzf", str(self.log / "upload.tar.gz")], capture_output=True, text=True, check=True
+        ).stdout.split()
+        self.assertIn("Cargo.lock", packed)
+        self.assertFalse([f for f in packed if "target" in f], packed)
+
+    def test_offload_drops_target_dir(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        for args in (["--target-dir", "/tmp/t"], ["--target-dir=/tmp/t"]):
+            r = self.cargo("test", *args, "--locked", "--", "--target-dir", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+        execs = (self.log / "boat.exec").read_text().splitlines()
+        self.assertEqual(len(execs), 2)
+        self.assertTrue(all("cargo test --locked -- --target-dir" in e for e in execs), execs)
+        self.assertFalse([e for e in execs if "/tmp/t" in e], execs)
+
     def test_a_member_repository_does_not_offload_its_workspace(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar")
         root = self.tmp / "workspace"

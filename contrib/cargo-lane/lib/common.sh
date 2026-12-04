@@ -218,9 +218,9 @@ cl_tar_worktree() {
     git init -q --bare "$gd" || { rm -rf "$gd"; return 1; }
     list=(git --git-dir="$gd" --work-tree="$top" -c core.bare=false ls-files -z --others --exclude-standard)
     locks=(git --git-dir="$gd" --work-tree="$top" -c core.bare=false ls-files -z --others --ignored --exclude-standard
-           -- ':(glob)**/Cargo.lock')
+           -- ':(glob)**/Cargo.lock' ':(glob,exclude)**/target/**')
   fi
-  ( cd "$top" && { "${list[@]}"; [ ${#locks[@]} = 0 ] || "${locks[@]}" | grep -z -v -E '(^|/)target/'; } \
+  ( cd "$top" && { "${list[@]}"; [ ${#locks[@]} = 0 ] || "${locks[@]}"; } \
       | grep -z -v -E '(^|/)(\.env[^/]*|[^/]*\.pem|credentials[^/]*)$|/$|(^|/)mutants\.out(\.old)?/' \
       | while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done \
       | sort -z -u | tar --null -T - -czf "$out" )

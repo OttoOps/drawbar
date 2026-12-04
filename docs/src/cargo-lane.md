@@ -49,9 +49,9 @@ repository without `.git`, such as a reviewer's export in `/tmp`, is matched by
 the `repository` URL in its root `Cargo.toml` (the workspace root, the same
 tree that is packed) and packed by its `.gitignore`, plus any ignored
 `Cargo.lock`. A copy with neither `.git` nor `.gitignore` runs locally. IDE-style calls
-pass straight through: `--message-format`, `--no-run`, `--target-dir`,
-`--manifest-path`, `--list` and `--fix`. A run that boat cannot start runs
-locally instead.
+pass straight through: `--message-format`, `--no-run`, `--manifest-path`,
+`--list` and `--fix`. An offloaded run drops `--target-dir`, since its build
+stays on the sandbox. A run that boat cannot start runs locally instead.
 
 ## The slice
 
