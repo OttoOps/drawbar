@@ -13,17 +13,23 @@
 //! install directory. Uninstall strips those exact bytes again, so the file returns byte for byte.
 //!
 //! With `--timers`, install writes the systemd user units in [`UNITS`] to the user unit directory
-//! and enables their timers. Uninstall disables the timers and removes the units. Every `systemctl`
-//! call goes through [`SYSTEMCTL_ENV`], so tests never reach the real one.
+//! and enables their timers. With `--drawbard`, it writes [`DRAWBARD`], enables it and restarts it,
+//! so the daemon runs the copy just installed. Uninstall stops and disables them, removes the units,
+//! and removes drawbard's socket directory once no daemon holds its lock. Every `systemctl` call
+//! goes through [`SYSTEMCTL_ENV`], so tests never reach the real one.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use rustix::fs::{FlockOperation, Mode, OFlags, flock};
+
+use crate::daemon::LOCK_FILE;
+use crate::protocol;
 use crate::resolve::Resolver;
 
 /// Exit status when install or uninstall was refused or failed.
@@ -52,10 +58,16 @@ pub const UNITS: [(&str, &str); 4] = [
 ];
 /// The timers in [`UNITS`] that install enables.
 pub const TIMERS: [&str; 2] = ["drawbar-maintenance.timer", "drawbar-gc-daemons.timer"];
+/// The systemd user service that runs `drawbard`, which `install --drawbard` writes.
+pub const DRAWBARD: &str = "drawbard.service";
+/// [`DRAWBARD`]'s unit file, from `deploy/`.
+pub const DRAWBARD_UNIT: &str = include_str!("../deploy/drawbard.service");
+/// Every unit drawbar can write: [`UNITS`], then [`DRAWBARD`].
+pub const ALL_UNITS: [(&str, &str); 5] = [UNITS[0], UNITS[1], UNITS[2], UNITS[3], (DRAWBARD, DRAWBARD_UNIT)];
 
 /// `drawbar install`'s help text.
 pub const INSTALL_USAGE: &str = "\
-Usage: drawbar install [--force] [--adopt-legacy] [--timers]
+Usage: drawbar install [--force] [--adopt-legacy] [--timers] [--drawbard]
 
 Copies this drawbar binary to ~/.local/opt/drawbar/drawbar, links
 ~/.local/bin/drawbar and ~/.local/bin/git to it, and sets
@@ -68,9 +80,13 @@ Options:
                   at ~/.local/opt/agent-git/git; uninstall puts it back
   --timers        Also install the drawbar-maintenance and drawbar-gc-daemons
                   systemd user units and enable their timers
+  --drawbard      Also install the drawbard.service systemd user unit, which
+                  runs drawbar daemon, then enable and restart it
   -h, --help      Print this help message
 
-DRAWBAR_SYSTEMCTL names the systemctl program, systemctl when unset.
+Without --drawbard, an installed drawbard.service is restarted, so drawbard
+runs the new copy. DRAWBAR_SYSTEMCTL names the systemctl program, systemctl
+when unset.
 
 Exit status: 0 when drawbar is installed; 1 when install was refused or
 failed; 2 for a bad argument.";
@@ -81,8 +97,9 @@ Usage: drawbar uninstall
 
 Removes the links and the binary copy that drawbar install made, puts back
 anything install replaced, removes the init.defaultRefFormat setting install
-added, and disables and removes the systemd user units install --timers
-wrote.
+added, stops, disables and removes the systemd user units install --timers
+and --drawbard wrote, and removes $XDG_RUNTIME_DIR/drawbar once no drawbard
+holds it.
 
 Options:
   -h, --help  Print this help message
@@ -99,6 +116,8 @@ pub struct Options {
     pub adopt_legacy: bool,
     /// `--timers`.
     pub timers: bool,
+    /// `--drawbard`.
+    pub drawbard: bool,
     /// `--help`.
     pub help: bool,
 }
@@ -116,6 +135,7 @@ impl Options {
                 Some("--force") => out.force = true,
                 Some("--adopt-legacy") => out.adopt_legacy = true,
                 Some("--timers") => out.timers = true,
+                Some("--drawbard") => out.drawbard = true,
                 Some("-h" | "--help") => out.help = true,
                 _ => return Err(format!("unknown argument '{}'", arg.to_string_lossy())),
             }
@@ -162,6 +182,8 @@ pub struct Layout {
     pub units: PathBuf,
     /// The `systemctl` program, from [`SYSTEMCTL_ENV`].
     pub systemctl: OsString,
+    /// drawbard's socket, below `XDG_RUNTIME_DIR`, when that is set to an absolute path.
+    pub socket: Option<PathBuf>,
 }
 
 impl Layout {
@@ -177,6 +199,7 @@ impl Layout {
         Ok(Self {
             units: config_home.unwrap_or_else(|| home.join(".config")).join("systemd/user"),
             systemctl: env(SYSTEMCTL_ENV).unwrap_or_else(|| OsString::from("systemctl")),
+            socket: protocol::socket_path(&env),
             bin: home.join(".local/bin"),
             binary: opt.join("drawbar"),
             displaced: opt.join("displaced"),
@@ -377,8 +400,9 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
         slots.push((name, slot));
     }
     let config = plan_config(layout)?;
-    if options.timers {
-        check_units(layout)?;
+    let units = requested_units(options);
+    if !units.is_empty() {
+        check_units(layout, &units)?;
     }
 
     for dir in [&layout.opt, &layout.bin] {
@@ -410,10 +434,26 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
         ConfigStep::Leave(why) => println!("drawbar: {why}"),
         ConfigStep::Append => println!("drawbar: {}", append_block(layout)?),
     }
-    if options.timers {
-        install_units(layout)?;
+    if !units.is_empty() {
+        install_units(layout, options, &units)?;
+    }
+    if !options.drawbard && unit_is_ours(&layout.units.join(DRAWBARD)).ok().flatten() == Some(true) {
+        match systemctl(layout, &["try-restart", DRAWBARD], Stdio::inherit()) {
+            Ok(()) => println!("drawbar: restarted {DRAWBARD} if it was running"),
+            Err(err) => println!(
+                "drawbar: {err}; run `systemctl --user restart {DRAWBARD}` so drawbard runs {}",
+                layout.binary.display()
+            ),
+        }
     }
     Ok(())
+}
+
+/// The units the options ask install to write.
+fn requested_units(options: &Options) -> Vec<(&'static str, &'static str)> {
+    let timers = UNITS.iter().filter(|_| options.timers);
+    let drawbard = std::iter::once(&(DRAWBARD, DRAWBARD_UNIT)).filter(|_| options.drawbard);
+    timers.chain(drawbard).copied().collect()
 }
 
 /// Whether the unit file at `path` is one drawbar wrote: a regular file that starts with
@@ -431,32 +471,88 @@ pub fn unit_is_ours(path: &Path) -> io::Result<Option<bool>> {
     }
 }
 
-fn check_units(layout: &Layout) -> Result<(), String> {
-    for (name, _) in UNITS {
+fn check_units(layout: &Layout, units: &[(&str, &str)]) -> Result<(), String> {
+    for (name, _) in units {
         let path = layout.units.join(name);
         if unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? == Some(false) {
             return Err(format!("{} is not drawbar's; move it away first, nothing was changed", path.display()));
         }
     }
     systemctl(layout, &["show-environment"], Stdio::null()).map_err(|err| {
-        format!("the systemd user manager is not reachable ({err}); install --timers needs it, nothing was changed")
+        format!("the systemd user manager is not reachable ({err}); its units need it, nothing was changed")
+    })?;
+    let names: Vec<&str> = units.iter().map(|(name, _)| *name).collect();
+    for (name, fragment) in fragments(layout, &names)? {
+        if !loads_ours(layout, &name, fragment.as_deref()) {
+            return Err(format!(
+                "systemd loads {name} from {}, not from {}; move that file away first, nothing was changed",
+                fragment.unwrap_or_default().display(),
+                layout.units.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The unit file systemd loads for each of `names`, by `systemctl --user show -p FragmentPath`:
+/// `None` for a unit it finds no file for.
+fn fragments(layout: &Layout, names: &[&str]) -> Result<Vec<(String, Option<PathBuf>)>, String> {
+    let mut args = vec!["--user", "show", "-p", "Id", "-p", "FragmentPath", "--"];
+    args.extend(names);
+    let shown = format!("systemctl {}", args.join(" "));
+    let output = Command::new(&layout.systemctl)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|err| format!("cannot run `{shown}`: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("`{shown}` failed ({})", output.status));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for block in text.split("\n\n") {
+        let field = |key: &str| block.lines().find_map(|line| line.strip_prefix(key)).filter(|v| !v.is_empty());
+        if let Some(id) = field("Id=") {
+            out.push((id.to_owned(), field("FragmentPath=").map(PathBuf::from)));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether systemd loads `name` from drawbar's unit directory, or finds no file for it.
+fn loads_ours(layout: &Layout, name: &str, fragment: Option<&Path>) -> bool {
+    let ours = layout.units.join(name);
+    fragment.is_none_or(|fragment| {
+        fragment == ours || fs::canonicalize(fragment).is_ok_and(|a| fs::canonicalize(&ours).is_ok_and(|b| a == b))
     })
 }
 
-fn install_units(layout: &Layout) -> Result<(), String> {
+fn install_units(layout: &Layout, options: &Options, units: &[(&str, &str)]) -> Result<(), String> {
     fs::create_dir_all(&layout.units).map_err(|err| format!("cannot create {}: {err}", layout.units.display()))?;
-    for (name, contents) in UNITS {
+    for (name, contents) in units {
         let path = layout.units.join(name);
         write_atomic(&path, contents.as_bytes()).map_err(|err| format!("cannot write {}: {err}", path.display()))?;
         println!("drawbar: wrote {}", path.display());
     }
-    let enable = ["enable", "--now"].into_iter().chain(TIMERS).collect::<Vec<_>>();
-    for args in [&["daemon-reload"][..], &enable] {
+    let mut steps: Vec<Vec<&str>> = vec![vec!["daemon-reload"]];
+    if options.timers {
+        steps.push(["enable", "--now"].into_iter().chain(TIMERS).collect());
+    }
+    if options.drawbard {
+        steps.extend([vec!["enable", DRAWBARD], vec!["restart", DRAWBARD]]);
+    }
+    for args in &steps {
         systemctl(layout, args, Stdio::inherit()).map_err(|err| {
             format!("{err}; the units are in {}, and drawbar uninstall removes them", layout.units.display())
         })?;
     }
-    println!("drawbar: enabled {}", TIMERS.join(" and "));
+    if options.timers {
+        println!("drawbar: enabled {}", TIMERS.join(" and "));
+    }
+    if options.drawbard {
+        println!("drawbar: enabled and started {DRAWBARD}");
+    }
     Ok(())
 }
 
@@ -656,27 +752,75 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     result
 }
 
+/// The units install enables, which uninstall stops and disables before it removes them.
+const ENABLED: [&str; 3] = [TIMERS[0], TIMERS[1], DRAWBARD];
+
 /// Removes what [`install`] put in `layout`, putting back what it replaced. Every step runs even
 /// when an earlier one fails, and each step's error is in the result, except that the links and the
-/// binary stay while one of drawbar's timers is still installed, because its service runs them.
+/// binary stay while one of drawbar's timers or drawbard's unit is still installed, because its
+/// service runs them.
 pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
-    let mut results = vec![remove_units(layout)];
-    let timers_left = TIMERS.iter().any(|name| unit_is_ours(&layout.units.join(name)).ok().flatten() == Some(true));
-    if timers_left {
-        println!("drawbar: kept the links and {} while drawbar's timers are installed", layout.binary.display());
+    let mut results = vec![remove_units(layout), remove_socket_dir(layout)];
+    let units_left = ENABLED.iter().any(|name| unit_is_ours(&layout.units.join(name)).ok().flatten() == Some(true));
+    if units_left {
+        println!("drawbar: kept the links and {} while drawbar's units are installed", layout.binary.display());
     } else {
         results.extend(LINKS.iter().map(|name| remove_link(layout, name)));
     }
     results.push(remove_ref_format(layout));
-    if !timers_left {
+    if !units_left {
         results.push(remove_install_dir(layout));
     }
     results
 }
 
+/// Removes drawbard's socket directory, its socket and its lock file, unless a daemon still holds
+/// the lock, or another user could reach the directory or put files in it, as the shim's own trust
+/// checks in [`protocol::send`] decide.
+fn remove_socket_dir(layout: &Layout) -> Result<(), String> {
+    let Some((socket, dir)) = layout.socket.as_deref().and_then(|socket| Some((socket, socket.parent()?))) else {
+        return Ok(());
+    };
+    let meta = match dir.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("cannot inspect {}: {err}", dir.display())),
+    };
+    let me = rustix::process::geteuid().as_raw();
+    if !meta.is_dir() || meta.uid() != me || meta.mode() & 0o077 != 0 || protocol::trusted_dir(dir).is_err() {
+        println!("drawbar: left {} alone: it is not a directory private to this user", dir.display());
+        return Ok(());
+    }
+    let lock = dir.join(LOCK_FILE);
+    let flags = OFlags::RDONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let held = rustix::fs::open(&lock, flags, Mode::RUSR | Mode::WUSR)
+        .map(fs::File::from)
+        .map_err(|err| format!("cannot open {}: {}", lock.display(), io::Error::from(err)))?;
+    if held.metadata().is_ok_and(|meta| !meta.is_file() || meta.uid() != me) {
+        println!("drawbar: left {} alone: {} is not drawbard's lock file", dir.display(), lock.display());
+        return Ok(());
+    }
+    if flock(&held, FlockOperation::NonBlockingLockExclusive).is_err() {
+        println!("drawbar: left {} alone: a drawbard is still running", dir.display());
+        return Ok(());
+    }
+    if socket.symlink_metadata().is_ok_and(|meta| meta.file_type().is_socket()) {
+        fs::remove_file(socket).map_err(|err| format!("cannot remove {}: {err}", socket.display()))?;
+    }
+    fs::remove_file(&lock).map_err(|err| format!("cannot remove {}: {err}", lock.display()))?;
+    match fs::remove_dir(dir) {
+        Ok(()) => println!("drawbar: removed {}", dir.display()),
+        Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            println!("drawbar: kept {}: it still holds files drawbar did not remove", dir.display());
+        }
+        Err(err) => return Err(format!("cannot remove {}: {err}", dir.display())),
+    }
+    Ok(())
+}
+
 fn remove_units(layout: &Layout) -> Result<(), String> {
     let mut ours = Vec::new();
-    for (name, _) in UNITS {
+    for (name, _) in ALL_UNITS {
         let path = layout.units.join(name);
         match unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? {
             Some(true) => ours.push(name),
@@ -687,13 +831,27 @@ fn remove_units(layout: &Layout) -> Result<(), String> {
     if ours.is_empty() {
         return Ok(());
     }
-    let timers: Vec<&str> = ours.iter().copied().filter(|name| TIMERS.contains(name)).collect();
-    if !timers.is_empty() {
-        let disable = ["disable", "--now"].into_iter().chain(timers.iter().copied()).collect::<Vec<_>>();
+    let mut enabled: Vec<&str> = ours.iter().copied().filter(|name| ENABLED.contains(name)).collect();
+    if !enabled.is_empty() {
+        let loaded = fragments(layout, &enabled).map_err(|err| {
+            format!("{err}; kept the units in {} so uninstall can disable them later", layout.units.display())
+        })?;
+        for (name, fragment) in loaded {
+            if !loads_ours(layout, &name, fragment.as_deref()) {
+                println!(
+                    "drawbar: left {name} running: systemd loads it from {}",
+                    fragment.unwrap_or_default().display()
+                );
+                enabled.retain(|n| *n != name);
+            }
+        }
+    }
+    if !enabled.is_empty() {
+        let disable = ["disable", "--now"].into_iter().chain(enabled.iter().copied()).collect::<Vec<_>>();
         systemctl(layout, &disable, Stdio::inherit()).map_err(|err| {
             format!("{err}; kept the units in {} so uninstall can disable them later", layout.units.display())
         })?;
-        println!("drawbar: disabled {}", timers.join(" and "));
+        println!("drawbar: stopped and disabled {}", enabled.join(" and "));
     }
     for name in ours {
         let path = layout.units.join(name);

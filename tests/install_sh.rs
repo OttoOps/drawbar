@@ -184,7 +184,7 @@ fn a_local_archive_installs_and_uninstall_reverses_it() {
 }
 
 #[test]
-fn force_and_timers_pass_through_to_drawbar_install() {
+fn force_timers_and_drawbard_pass_through_to_drawbar_install() {
     let sandbox = Sandbox::new();
     fs::create_dir_all(sandbox.home(".local/bin")).unwrap();
     fs::write(sandbox.home(".local/bin/git"), "#!/bin/sh\n").unwrap();
@@ -198,17 +198,31 @@ fn force_and_timers_pass_through_to_drawbar_install() {
     assert!(!sandbox.home(".local/opt").exists());
 
     let timers = cfg!(target_os = "linux");
-    let extra: &[&str] = if timers { &["--force", "--timers"] } else { &["--force"] };
+    let extra: &[&str] = if timers { &["--force", "--timers", "--drawbard"] } else { &["--force"] };
     sandbox.ok(&[&args[..], extra].concat(), &[]);
     sandbox.assert_installed();
     assert_eq!(sandbox.home(".config/systemd/user/drawbar-maintenance.timer").is_file(), timers);
+    assert_eq!(sandbox.home(".config/systemd/user/drawbard.service").is_file(), timers);
     let calls = sandbox.systemctl_calls();
     let enable = "--user enable --now drawbar-maintenance.timer drawbar-gc-daemons.timer".to_owned();
     assert_eq!(calls.contains(&enable), timers);
+    assert_eq!(calls.contains(&"--user restart drawbard.service".to_owned()), timers);
 
     sandbox.ok(&["--uninstall"], &[]);
     assert_eq!(fs::read(sandbox.home(".local/bin/git")).unwrap(), b"#!/bin/sh\n");
     assert!(!sandbox.home(".config/systemd/user/drawbar-maintenance.timer").exists());
+    assert!(!sandbox.home(".config/systemd/user/drawbard.service").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn systemd_flags_are_refused_on_macos() {
+    let sandbox = Sandbox::new();
+    for flag in ["--timers", "--drawbard"] {
+        let err = sandbox.refused(&[flag], &[]);
+        assert!(err.contains(&format!("{flag} installs systemd user units")), "{err}");
+    }
+    sandbox.assert_untouched();
 }
 
 #[test]

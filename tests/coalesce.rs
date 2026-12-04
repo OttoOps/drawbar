@@ -518,3 +518,118 @@ fn a_fetch_the_daemon_gave_up_on_finds_its_lease_again() {
     assert!(stderr(&out).contains("other/.git/drawbar-lease.lock"), "{}", stderr(&out));
     assert_eq!(sb.starts(), 0);
 }
+
+/// A `systemctl` that runs `drawbard.service` from its unit file as systemd would: stopping it
+/// sends `SIGTERM` to the main process alone under `KillMode=mixed`, else to its whole process
+/// group as the default `control-group` does, and waits for it to exit; `restart` stops it, then
+/// starts its `ExecStart` with its `Environment`; `disable --now` stops it.
+#[cfg(target_os = "linux")]
+fn service_manager(sb: &Sandbox) -> PathBuf {
+    let script = format!(
+        r#"#!/bin/sh
+echo "$*" >> '{log}'
+[ "$1" = --user ] || exit 2
+unit="$HOME/.config/systemd/user/drawbard.service"
+field() {{ sed -n "s/^$1=//p" "$unit" | sed -e "s|%h|$HOME|g" -e "s|%t|$XDG_RUNTIME_DIR|g"; }}
+stop() {{
+  pid=$(cat '{pid}' 2> /dev/null) || return 0
+  if grep -qx KillMode=mixed "$unit"; then kill -TERM "$pid"; else kill -TERM "-$pid"; fi
+  while kill -0 "$pid" 2> /dev/null; do sleep 0.05; done
+  rm '{pid}'
+}}
+case "$2" in
+  show-environment | show | daemon-reload | enable) ;;
+  restart)
+    stop
+    env -i HOME="$HOME" $(field Environment) $(field ExecStart) < /dev/null >> '{daemon_log}' 2>&1 &
+    echo $! > '{pid}' ;;
+  disable) stop ;;
+  *) exit 1 ;;
+esac
+"#,
+        log = sb.at("systemctl.log").display(),
+        daemon_log = sb.at("daemon.log").display(),
+        pid = sb.at("drawbard.pid").display(),
+    );
+    let path = sb.at("systemctl");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(target_os = "linux")]
+impl Sandbox {
+    fn drawbar(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(DRAWBAR);
+        cmd.args(args)
+            .env_clear()
+            .envs(self.env())
+            .env("DRAWBAR_SYSTEMCTL", service_manager(self))
+            .current_dir(&self.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// Installs drawbar with `--drawbard`, waits for drawbard to listen, then edits the unit file
+    /// `install` wrote, which the stand-in `systemctl` reads again when it stops the service.
+    fn install_service(&self, edit: impl Fn(&str) -> String) {
+        let out = self.drawbar(&["install", "--drawbard"]).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let unit = self.at("home/.config/systemd/user/drawbard.service");
+        fs::write(&unit, edit(&fs::read_to_string(&unit).unwrap())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(self.socket()).is_err() {
+            let log = fs::read_to_string(self.at("daemon.log")).unwrap_or_default();
+            assert!(Instant::now() < deadline, "drawbard.service never listened: {log}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Holds eight fetches in drawbard's one real fetch, runs `drawbar uninstall`, which stops
+    /// drawbard.service, starts four more fetches once the socket is gone, then lets them all finish.
+    fn uninstall_mid_swarm(&self) -> (Vec<Output>, Output) {
+        let held: Vec<Child> = (0..8).map(|_| self.git("clone", &["fetch", "origin"]).spawn().unwrap()).collect();
+        thread::sleep(SEATED);
+        assert_eq!(self.starts(), 1, "{:?}", self.fetches());
+        let uninstall = self.drawbar(&["uninstall"]).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.socket().exists() {
+            assert!(Instant::now() < deadline, "the stopping drawbard kept its socket");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let after: Vec<Child> = (0..4).map(|_| self.git("clone", &["fetch", "origin"]).spawn().unwrap()).collect();
+        thread::sleep(Duration::from_millis(500));
+        self.go();
+        let outputs = held.into_iter().chain(after).map(|child| child.wait_with_output().unwrap()).collect();
+        (outputs, uninstall.wait_with_output().unwrap())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stopping_drawbard_service_in_a_fetch_swarm_fails_no_fetch() {
+    let sb = Sandbox::new();
+    sb.install_service(str::to_owned);
+    let (outputs, uninstall) = sb.uninstall_mid_swarm();
+    assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+    assert_clean(&outputs);
+    assert_serial(&sb.fetches());
+    assert_eq!(sb.starts(), 5, "{:?}", sb.fetches());
+    assert!(!sb.at("home/.config/systemd/user/drawbard.service").exists());
+    assert!(sb.at("run/drawbar").symlink_metadata().is_err(), "uninstall left the socket directory");
+    let calls = fs::read_to_string(sb.at("systemctl.log")).unwrap();
+    assert!(calls.contains("--user disable --now drawbard.service\n"), "{calls}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn without_kill_mode_mixed_stopping_drawbard_service_kills_its_fetch() {
+    let sb = Sandbox::new();
+    sb.install_service(|unit| unit.replace("KillMode=mixed\n", ""));
+    let (outputs, uninstall) = sb.uninstall_mid_swarm();
+    assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+    assert!(outputs[..8].iter().all(|out| !out.status.success()), "the held fetches survived SIGTERM");
+    assert_clean(&outputs[8..]);
+}

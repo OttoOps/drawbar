@@ -33,7 +33,9 @@ impl Sandbox {
         fs::create_dir_all(root.join("home")).unwrap();
         let systemctl = root.join("systemctl");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{log}'\n[ ! -e '{root}/fail-'\"$2\" ]\n",
+            "#!/bin/sh\necho \"$*\" >> '{log}'\n[ ! -e '{root}/fail-'\"$2\" ] || exit 1\n\
+             if [ \"$2\" = show ]; then for unit; do if [ -e '{root}/fragment-'\"$unit\" ]; then \
+             printf 'Id=%s\\nFragmentPath=%s\\n\\n' \"$unit\" \"$(cat '{root}/fragment-'\"$unit\")\"; fi; done; fi\n",
             log = root.join("systemctl.log").display(),
             root = root.display(),
         );
@@ -42,9 +44,20 @@ impl Sandbox {
         Self { root }
     }
 
+    /// The `systemctl` calls, leaving out the `show` calls that ask which unit file systemd loads.
     fn systemctl_calls(&self) -> Vec<String> {
+        self.all_systemctl_calls().into_iter().filter(|call| !call.starts_with("--user show -p")).collect()
+    }
+
+    fn all_systemctl_calls(&self) -> Vec<String> {
         let log = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
         log.lines().map(str::to_owned).collect()
+    }
+
+    /// Makes systemd load `unit` from `path`, as when a file in a directory ahead of drawbar's
+    /// unit directory, such as `~/.config/systemd/user.control`, defines it.
+    fn shadow(&self, unit: &str, path: &str) {
+        fs::write(self.root.join(format!("fragment-{unit}")), path).unwrap();
     }
 
     fn fail_systemctl(&self, verb: &str, fail: bool) {
@@ -82,6 +95,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.home(".config"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("DRAWBAR_SYSTEMCTL", self.root.join("systemctl"))
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .stdin(Stdio::null());
         cmd
     }
@@ -456,6 +470,7 @@ fn bad_arguments_exit_two_and_help_exits_zero() {
     }
     assert!(sandbox.ok(&["install", "--help"]).contains("--adopt-legacy"));
     assert!(sandbox.ok(&["install", "--help"]).contains("--timers"));
+    assert!(sandbox.ok(&["install", "--help"]).contains("--drawbard"));
     assert!(sandbox.ok(&["uninstall", "-h"]).starts_with("Usage: drawbar uninstall"));
     assert!(sandbox.home(".local").symlink_metadata().is_err());
 }
@@ -467,7 +482,7 @@ fn every_service_unit_raises_the_fd_limit_and_puts_the_shim_first_on_path() {
         assert!(names.contains(&timer), "{timer}");
         assert!(names.contains(&timer.replace(".timer", ".service").as_str()), "{timer}");
     }
-    for (name, unit) in drawbar::install::UNITS {
+    for (name, unit) in drawbar::install::ALL_UNITS {
         assert!(unit.starts_with(drawbar::install::UNIT_HEADER), "{name}");
         let lines: Vec<&str> = unit.lines().collect();
         if name.ends_with(".service") {
@@ -481,6 +496,227 @@ fn every_service_unit_raises_the_fd_limit_and_puts_the_shim_first_on_path() {
             assert!(lines.contains(&"Persistent=true"), "{name}");
         }
     }
+}
+
+#[test]
+fn the_drawbard_unit_runs_the_daemon_and_stops_it_without_killing_its_fetches() {
+    let lines: Vec<&str> = drawbar::install::DRAWBARD_UNIT.lines().collect();
+    for want in [
+        "ExecStart=%h/.local/bin/drawbar daemon",
+        "Environment=XDG_RUNTIME_DIR=%t",
+        "KillMode=mixed",
+        "Restart=on-failure",
+        "WantedBy=default.target",
+    ] {
+        assert!(lines.contains(&want), "{want}");
+    }
+    assert_eq!(drawbar::install::ALL_UNITS[4], (drawbar::install::DRAWBARD, drawbar::install::DRAWBARD_UNIT));
+}
+
+/// Leaves what a stopped drawbard leaves: its private directory, its lock file, and with `socket`,
+/// a socket nothing listens on.
+fn leave_daemon_files(sandbox: &Sandbox, socket: bool) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = sandbox.root.join("run/drawbar");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+    fs::write(dir.join("drawbard.lock"), "").unwrap();
+    if socket {
+        drop(std::os::unix::net::UnixListener::bind(dir.join("drawbard.sock")).unwrap());
+    }
+    dir
+}
+
+#[test]
+fn drawbard_round_trip_leaves_no_unit_and_no_socket_directory() {
+    let sandbox = Sandbox::with_local_dirs();
+    let out = sandbox.ok(&["install", "--drawbard"]);
+    assert!(out.contains("enabled and started drawbard.service"), "{out}");
+    sandbox.assert_installed();
+    assert_eq!(sandbox.unit_files(), ["drawbard.service"]);
+    let unit = fs::read_to_string(sandbox.home(UNIT_DIR).join("drawbard.service")).unwrap();
+    assert_eq!(unit, drawbar::install::DRAWBARD_UNIT);
+    assert_eq!(
+        sandbox.systemctl_calls(),
+        [
+            "--user show-environment",
+            "--user daemon-reload",
+            "--user enable drawbard.service",
+            "--user restart drawbard.service"
+        ]
+    );
+    let dir = leave_daemon_files(&sandbox, true);
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("stopped and disabled drawbard.service"), "{out}");
+    assert_eq!(sandbox.systemctl_calls()[4..], ["--user disable --now drawbard.service", "--user daemon-reload"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert!(dir.symlink_metadata().is_err(), "the socket directory is still there");
+    assert!(sandbox.root.join("run").is_dir());
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+    sandbox.assert_no_dangling_links();
+}
+
+#[test]
+fn timers_and_drawbard_install_and_uninstall_together() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install", "--timers", "--drawbard"]);
+    assert_eq!(sandbox.unit_files().len(), 5);
+    assert_eq!(
+        sandbox.systemctl_calls(),
+        [
+            "--user show-environment",
+            "--user daemon-reload",
+            ENABLE,
+            "--user enable drawbard.service",
+            "--user restart drawbard.service"
+        ]
+    );
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert_eq!(
+        sandbox.systemctl_calls()[5..],
+        [format!("{DISABLE} drawbard.service"), "--user daemon-reload".to_owned()]
+    );
+}
+
+#[test]
+fn uninstall_leaves_the_socket_directory_while_a_drawbard_holds_its_lock() {
+    use rustix::fs::{FlockOperation, flock};
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install"]);
+    let dir = leave_daemon_files(&sandbox, false);
+    let held = fs::File::open(dir.join("drawbard.lock")).unwrap();
+    flock(&held, FlockOperation::LockExclusive).unwrap();
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("a drawbard is still running"), "{out}");
+    assert!(dir.join("drawbard.lock").is_file());
+
+    drop(held);
+    sandbox.ok(&["uninstall"]);
+    assert!(dir.symlink_metadata().is_err(), "the socket directory is still there");
+}
+
+#[test]
+fn uninstall_leaves_a_socket_directory_with_other_files() {
+    let sandbox = Sandbox::with_local_dirs();
+    let dir = leave_daemon_files(&sandbox, true);
+    fs::write(dir.join("notes"), "acme").unwrap();
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("still holds files drawbar did not remove"), "{out}");
+    let mut left: Vec<String> =
+        fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["notes"]);
+}
+
+#[test]
+fn uninstall_leaves_a_socket_directory_others_can_reach_or_a_lock_that_is_not_a_file() {
+    let sandbox = Sandbox::with_local_dirs();
+    let dir = leave_daemon_files(&sandbox, true);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("not a directory private to this user"), "{out}");
+    assert!(dir.join("drawbard.lock").is_file() && dir.join("drawbard.sock").exists());
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(dir.join("drawbard.lock")).unwrap();
+    let fifo = Command::new("mkfifo").arg(dir.join("drawbard.lock")).status().unwrap();
+    assert!(fifo.success());
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("is not drawbard's lock file"), "{out}");
+    assert!(dir.join("drawbard.sock").exists());
+}
+
+#[test]
+fn install_and_uninstall_leave_a_drawbard_unit_systemd_loads_from_elsewhere() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.shadow("drawbard.service", "/home/acme/.config/systemd/user.control/drawbard.service");
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install", "--drawbard"]);
+    assert!(err.contains("systemd loads drawbard.service from /home/acme/.config/systemd/user.control"), "{err}");
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+    assert_eq!(
+        sandbox.all_systemctl_calls(),
+        ["--user show-environment", "--user show -p Id -p FragmentPath -- drawbard.service"]
+    );
+
+    fs::remove_file(sandbox.root.join("fragment-drawbard.service")).unwrap();
+    sandbox.ok(&["install", "--drawbard"]);
+    sandbox.shadow("drawbard.service", "/home/acme/.config/systemd/user.control/drawbard.service");
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("left drawbard.service running: systemd loads it from"), "{out}");
+    assert!(!sandbox.systemctl_calls().iter().any(|call| call.contains("disable")), "{:?}", sandbox.systemctl_calls());
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+}
+
+#[test]
+fn install_accepts_the_unit_systemd_loads_from_drawbars_directory() {
+    let sandbox = Sandbox::with_local_dirs();
+    let ours = sandbox.home(UNIT_DIR).join("drawbard.service");
+    sandbox.shadow("drawbard.service", ours.to_str().unwrap());
+    sandbox.ok(&["install", "--drawbard"]);
+    sandbox.ok(&["uninstall"]);
+    assert!(sandbox.systemctl_calls().contains(&"--user disable --now drawbard.service".to_owned()));
+}
+
+#[test]
+fn uninstall_removes_a_socket_directory_with_no_lock_file() {
+    let sandbox = Sandbox::with_local_dirs();
+    let dir = leave_daemon_files(&sandbox, true);
+    fs::remove_file(dir.join("drawbard.lock")).unwrap();
+    sandbox.ok(&["uninstall"]);
+    assert!(dir.symlink_metadata().is_err(), "the socket directory is still there");
+}
+
+#[test]
+fn reinstalling_without_the_flag_restarts_an_installed_drawbard() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install", "--drawbard"]);
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("restarted drawbard.service if it was running"), "{out}");
+    assert_eq!(sandbox.systemctl_calls()[4..], ["--user try-restart drawbard.service"]);
+
+    sandbox.fail_systemctl("try-restart", true);
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("run `systemctl --user restart drawbard.service`"), "{out}");
+    sandbox.fail_systemctl("try-restart", false);
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+}
+
+#[test]
+fn install_drawbard_refuses_a_unit_drawbar_did_not_write() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+    fs::write(sandbox.home(UNIT_DIR).join("drawbard.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install", "--drawbard"]);
+    assert!(err.contains("drawbard.service is not drawbar's"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+    assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
+
+    let out = sandbox.ok(&["install"]);
+    assert!(!out.contains("drawbard"), "{out}");
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+    assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
+}
+
+#[test]
+fn uninstall_keeps_the_binary_until_systemctl_stops_drawbard() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install", "--drawbard"]);
+    sandbox.fail_systemctl("disable", true);
+    let err = sandbox.refused(&["uninstall"]);
+    assert!(err.contains("kept the units"), "{err}");
+    assert_eq!(sandbox.unit_files(), ["drawbard.service"]);
+    sandbox.assert_installed();
+    sandbox.fail_systemctl("disable", false);
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
 }
 
 #[test]
