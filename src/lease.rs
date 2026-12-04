@@ -165,13 +165,24 @@ fn create(path: &Path) -> io::Result<File> {
 /// takes turns. A process that starts children from several threads, as `drawbard` does, spawns
 /// them inside `f` so each child starts with the umask it was meant to have.
 pub fn with_umask<T>(mask: u32, f: impl FnOnce() -> T) -> T {
-    static TURN: Mutex<()> = Mutex::new(());
-    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let _turn = UMASK_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let caller = umask(Mode::from_bits_truncate(RawMode::try_from(mask & 0o777).unwrap_or(0o077)));
     let out = f();
     umask(caller);
     out
 }
+
+/// The process umask. Reading it means setting it, so this takes the same turn as [`with_umask`].
+#[must_use]
+#[allow(clippy::useless_conversion, reason = "the raw mode is u16 on macOS")]
+pub fn current_umask() -> u32 {
+    let _turn = UMASK_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let caller = umask(Mode::from_bits_truncate(0o077));
+    umask(caller);
+    u32::from(caller.bits())
+}
+
+static UMASK_TURN: Mutex<()> = Mutex::new(());
 
 fn lock(file: &File, operation: FlockOperation) -> Result<(), Errno> {
     loop {

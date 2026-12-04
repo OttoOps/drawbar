@@ -14,6 +14,12 @@
 //! Leased commands ([`args::Lease::Leased`]) take the lease, then spawn git and wait on it. The shim
 //! forwards `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` to git, releases the lease once git exits,
 //! and then exits with git's status, or dies of the signal that killed git.
+//!
+//! A leased `git fetch` first asks `drawbard` to run it ([`coalesce`]), holding no lease while it
+//! waits, and replays the answer. With no daemon, or any answer but a fetch's result, it runs its own
+//! fetch under the lease.
+
+mod coalesce;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -21,7 +27,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
@@ -33,6 +39,7 @@ use signal_hook::iterator::Signals;
 
 use crate::args::{self, Invocation};
 use crate::lease::{self, AcquireError};
+use crate::protocol::Status;
 use crate::resolve::{self, DEPTH_ENV, REAL_GIT_ENV, ResolveError};
 use crate::{config, fsmonitor};
 
@@ -69,10 +76,19 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         args::Lease::Leased => lease::lock_path(&real.path, &invocation.context, depth),
         args::Lease::Unleased => None,
     };
-    let args = fsmonitor::inject(&settings.fsmonitor, real.version, args);
-    let mut cmd = command(&real.path, git_args(args, guard, lock.is_some()), depth);
-    let Some(lock) = lock else { return exec(&mut cmd) };
+    let fetch = invocation.name().is_some_and(|name| name == "fetch");
+    let args = git_args(fsmonitor::inject(&settings.fsmonitor, real.version, args), guard, lock.is_some());
+    let Some(lock) = lock else { return exec(&mut command(&real.path, args, depth)) };
     let wait = lease::wait(|name| env::var_os(name), || settings.lease.timeout_secs, |line| eprintln!("{line}"));
+    let lock = match fetch.then(|| coalesce::fetch(&real.path, &args, wait)) {
+        Some(coalesce::Delegated::Answered(code)) => return code,
+        Some(coalesce::Delegated::Relock) => match lease::lock_path(&real.path, &args::parse(&args).context, depth) {
+            Some(lock) => lock,
+            None => return exec(&mut command(&real.path, args, depth)),
+        },
+        Some(coalesce::Delegated::Declined) | None => lock,
+    };
+    let mut cmd = command(&real.path, args, depth);
     match lease::acquire(&lock, wait) {
         Ok(held) => supervise(&mut cmd, held),
         Err(AcquireError::TimedOut) => {
@@ -169,7 +185,9 @@ pub fn supervise(cmd: &mut Command, lease: File) -> ExitCode {
     let status = child.wait();
     drop(lease);
     match status {
-        Ok(status) => exit_like(status),
+        Ok(status) => {
+            exit_with(status.code().map_or_else(|| Status::Signaled(status.signal().unwrap_or(0)), Status::Exited))
+        }
         Err(err) => {
             eprintln!("drawbar: cannot wait for git: {err}");
             ExitCode::from(EXEC_FAILED)
@@ -177,13 +195,13 @@ pub fn supervise(cmd: &mut Command, lease: File) -> ExitCode {
     }
 }
 
-/// Exits the way `status` says the child did: its exit code, or death by the same signal with no
-/// core dump. A signal this process cannot die of falls back to `128 + signo`.
-fn exit_like(status: ExitStatus) -> ExitCode {
-    if let Some(code) = status.code() {
-        return ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX));
-    }
-    let signo = status.signal().unwrap_or(0);
+/// Exits the way `status` says git did: its exit code, or death by the same signal with no core
+/// dump. A signal this process cannot die of falls back to `128 + signo`.
+fn exit_with(status: Status) -> ExitCode {
+    let signo = match status {
+        Status::Exited(code) => return ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX)),
+        Status::Signaled(signo) => signo,
+    };
     let maximum = getrlimit(Resource::Core).maximum;
     let _ = setrlimit(Resource::Core, Rlimit { current: Some(0), maximum });
     #[cfg(any(target_os = "linux", target_os = "android"))]
