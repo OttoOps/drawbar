@@ -52,7 +52,11 @@ printf '%s\n' "$*" >> "$FAKE_LOG/boat.calls"
 case $1 in
   limits)
     [ -n "${FAKE_BOAT_DOWN:-}" ] && exit 1
-    echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500}}' ;;
+    if [ -n "${FAKE_BOAT_NO_STARTS:-}" ]; then
+      echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":0}},"startWindowFull":{"freesAt":"2026-12-04T22:56:19Z"}}'
+    else
+      echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500}}'
+    fi ;;
   snapshots) echo '{"named":[],"saved":[]}' ;;
   new)
     [ -n "${FAKE_BOAT_NEW_FAILS:-}" ] && { echo '{"error":"limit_reached"}'; exit 1; }
@@ -282,6 +286,43 @@ class CargoLaneTest(unittest.TestCase):
         self.assertIn("cargo test --locked", execs)
         self.assertTrue(any(c.startswith("new ") and "--no-env" in c for c in self.calls("boat")))
         self.assertEqual(self.decisions()[-1]["decision"], "offload")
+
+    def test_no_starts_left_runs_locally(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no sandbox starts left until 2026-12-04T22:56:19Z", r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertFalse([c for c in self.calls("boat") if c.startswith("new ")])
+        self.assertEqual(self.decisions()[-1]["reason"], "boat cannot start a sandbox")
+
+    def test_local_runs_wait_for_a_slot(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", local_slots="1", local_slot_wait="0")
+        self.state.mkdir(parents=True, exist_ok=True)
+        held = os.open(self.state / "local-slot.1.lock", os.O_WRONLY | os.O_CREAT)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
+            self.assertEqual(r.returncode, 75, r.stderr)
+            self.assertIn("no local slot freed up", r.stderr)
+            self.assertEqual(self.calls("cargo"), [])
+            self.assertEqual(self.decisions()[-1]["decision"], "lane-busy")
+        finally:
+            os.close(held)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+
+    def test_local_slot_is_not_held_by_the_build(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", local_slots="1", local_slot_wait="0")
+        write_exe(
+            self.fake / "cargo",
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG/cargo.calls\"\n"
+            "ls -l /proc/$$/fd > \"$FAKE_LOG/cargo.fds\"\n",
+        )
+        r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("local-slot", (self.log / "cargo.fds").read_text())
 
     def test_local_runs_record_why_they_stayed(self) -> None:
         self.set_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0")
@@ -638,7 +679,7 @@ class CargoLaneTest(unittest.TestCase):
         self.assertIn(f"ExecStart={prefix}/bin/cargo-lane golden", unit)
         self.assertIn("MemorySwapMax=0", (self.tmp / "units" / "cargo-lane.slice").read_text())
         dropins = self.tmp / "units" / "cargo-lane.slice.d"
-        self.assertIn(f"CPUQuota={len(os.sched_getaffinity(0)) * 75}%", (dropins / "50-cargo-lane-cpu.conf").read_text())
+        self.assertIn(f"CPUQuota={len(os.sched_getaffinity(0)) * 50}%", (dropins / "50-cargo-lane-cpu.conf").read_text())
         (dropins / "override.conf").write_text("[Slice]\nMemoryMax=30%\n")
         r = subprocess.run(
             ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(bindir), "--uninstall"],

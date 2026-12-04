@@ -261,6 +261,17 @@ route_offload() {
     shift
     cl_scope_exec "$sub" "$real" "$@"
   }
+  queued_run() {
+    local why=$1; shift
+    if ! cl_local_slot "$sub"; then
+      cl_log "\"cmd\":\"$sub\",\"decision\":\"lane-busy\",\"reason\":$(cl_json "$why")"
+      cl_say "no local slot freed up in ${local_slot_wait} s ($why); retry later"
+      exit 75
+    fi
+    cl_log "\"cmd\":\"$sub\",\"decision\":\"local\",\"reason\":$(cl_json "$why")"
+    ( cl_scope_exec "$sub" "$real" "$@" ) 8>&-
+    exit $?
+  }
   [ "$offload" = off ] && local_run "offload=off" "$@"
   if [ "$offload" != always ]; then
     [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || local_run "not an agent session" "$@"
@@ -281,13 +292,13 @@ route_offload() {
     esac
   done
   if cl_in_git .; then slug=$(cl_repo_slug .); else slug=$(cl_manifest_repo .); fi \
-    || local_run "no GitHub repository for this directory" "$@"
+    || queued_run "no GitHub repository for this directory" "$@"
   local th
-  th=$(repo_thresholds "$slug") || local_run "$slug is not in offload_repos" "$@"
+  th=$(repo_thresholds "$slug") || queued_run "$slug is not in offload_repos" "$@"
   # shellcheck disable=SC2086
-  if [ "$offload" != always ] && ! contention $th; then local_run "below the offload thresholds" "$@"; fi
+  if [ "$offload" != always ] && ! contention $th; then queued_run "below the offload thresholds" "$@"; fi
   [ "$offload" = always ] && reason="offload=always"
-  cl_boat_ready || local_run "boat cannot start a sandbox" "$@"
+  cl_boat_ready || queued_run "boat cannot start a sandbox" "$@"
   cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
   cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
   CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
@@ -295,7 +306,7 @@ route_offload() {
   if [ "$code" = 75 ] && [ -f "${CL_STATE}/boat-cargo.infra.$$" ]; then
     rm -f "${CL_STATE}/boat-cargo.infra.$$"
     cl_say "boat run failed before cargo started; running locally"
-    local_run "boat run failed before cargo started" "$@"
+    queued_run "boat run failed before cargo started" "$@"
   fi
   exit "$code"
 }
