@@ -33,7 +33,8 @@ git's status, or dies of the same signal git died of. See
 
 ## Fetches through drawbard
 
-When `drawbard` listens on `$XDG_RUNTIME_DIR/drawbar/drawbard.sock`, a leased
+When `drawbard` ([Running drawbard](drawbard.md)) listens on
+`$XDG_RUNTIME_DIR/drawbar/drawbard.sock`, a leased
 `git fetch` asks it to run the fetch and holds no lease while it waits. The
 daemon runs one real fetch, under this lease, for all the fetches in flight
 that would start the same git with the same arguments, environment and umask in

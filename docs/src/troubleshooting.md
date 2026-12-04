@@ -76,11 +76,39 @@ Install checks everything first and changes nothing when it refuses.
   the agent-git wrapper at `~/.local/opt/agent-git/git`, which must still
   exist, or `--force` for any file or symlink. Install never replaces a
   directory.
-- With `--timers`, a file at one of the unit names was not written by drawbar,
-  or the systemd user manager is not reachable.
+- With `--timers` or `--drawbard`, a file at one of the unit names was not
+  written by drawbar, the systemd user manager is not reachable, or systemd
+  loads one of the units from another file. `systemctl --user cat <unit>`
+  names that file.
 
-See [Installing](installing.md) and
-[Scheduled maintenance](scheduled-maintenance.md).
+See [Installing](installing.md),
+[Scheduled maintenance](scheduled-maintenance.md) and
+[Running drawbard](drawbard.md).
+
+## Fetches do not go through drawbard
+
+Every fetch still works without drawbard: it takes the lease instead.
+`drawbard.daemon` in `drawbar doctor` says why drawbard is not answering, and
+`drawbar status` shows its socket and protocol.
+
+- **Another protocol.** The daemon is from an older or newer drawbar, so it
+  refuses every fetch. This happens after an upgrade when drawbard was not
+  restarted. Run `systemctl --user restart drawbard.service`.
+- **Nothing listens.** A `drawbard.service` is there, but no socket is.
+  `journalctl --user -u drawbard.service` says why the daemon stopped or did not
+  start: another daemon holds `drawbard.lock`, another user could replace
+  `XDG_RUNTIME_DIR` or a directory above it, or something that is not a socket
+  is at the socket path.
+- **Nothing answers.** A socket is there, but no daemon answers on it, as after
+  a daemon was killed with `SIGKILL`. Restart drawbard, which replaces the
+  socket.
+- **Not private.** The shim does not use a socket that another user could
+  reach or replace. The message names the path to fix.
+- **No `XDG_RUNTIME_DIR`.** A shell or service without it, such as a cron job or
+  a `su` session, never looks for drawbard. Set it to the directory
+  `systemctl --user show-environment` prints.
+
+See [Running drawbard](drawbard.md).
 
 ## `drawbar build-git` refuses
 

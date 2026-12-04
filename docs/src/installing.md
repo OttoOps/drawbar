@@ -12,7 +12,7 @@ The script downloads `drawbar-<version>-<target>.tar.gz` and `SHA256SUMS`, stops
 before it changes anything when the archive's checksum does not match, and
 checks the build attestation with `gh attestation verify` when `gh` is signed
 in. It then runs `drawbar install` from the unpacked archive and passes it the
-`--force`, `--adopt-legacy` and `--timers` flags you gave the script. Linux gets the static musl build.
+`--force`, `--adopt-legacy`, `--timers` and `--drawbard` flags you gave the script. Linux gets the static musl build.
 `--version vX.Y.Z` picks a release, `--target` picks a build, and
 `--archive <file> --sums <SHA256SUMS>` installs an archive already on disk.
 `DRAWBAR_RELEASES_URL` replaces the GitHub release URL, as an `https` URL or a
@@ -75,7 +75,10 @@ drawbar. Run `hash -r` in open shells afterwards, or bash keeps trying the
 cached `~/.local/bin/git` path.
 
 `drawbar install --timers` also installs the systemd user units described in
-[Scheduled maintenance](scheduled-maintenance.md), and uninstall removes them.
+[Scheduled maintenance](scheduled-maintenance.md), and `--drawbard` the
+`drawbard.service` unit described in [Running drawbard](drawbard.md). Uninstall
+stops and removes them, along with drawbard's socket directory. Both are Linux
+only.
 
 Both commands exit `0` on success, `1` when they refuse or a step fails, and
 `2` for a bad argument. See
