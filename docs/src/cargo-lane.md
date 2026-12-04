@@ -35,15 +35,18 @@ thresholds that match its suite:
 | Suite (full `cargo test`) | Here, idle | On boat, from the golden snapshot | Entry |
 |---|---|---|---|
 | Inspan, 1,949 tests | 125 s after a one-file change, 251 s cold | 155 s, $0.003 | `OttoOps/inspan:0.5:1` |
-| drawbar, 276 tests | 12 s | 32 s, $0.0006 | `OttoOps/drawbar:2.5:4` |
+| drawbar, 276 tests | 12 s | 32 s, $0.0006 | `OttoOps/drawbar:1.0:2` |
 
 One local Inspan run pushes the load average to 24-30 on 16 CPUs, stalls on
 memory (PSI memory 64%), and uses about 12 GiB. A second one at the same
 time would not fit. So Inspan offloads as soon as one other cargo run is
 active or the load reaches half the CPUs. drawbar's suite is light, and boat
-only slows it down, so it offloads under heavy load only. Offload covers only the listed repositories, and only
+slows it down, so it offloads only once the load reaches the CPU count or two
+other cargo runs are active. Offload covers only the listed repositories, and only
 calls from an agent session
-(`CLAUDECODE`, `T3CODE_THREAD_ID` or `CODEX_THREAD_ID` set). IDE-style calls
+(`CLAUDECODE`, `T3CODE_THREAD_ID` or `CODEX_THREAD_ID` set). A copy of a
+repository without `.git`, such as a reviewer's export in `/tmp`, is matched by
+the `repository` URL in its `Cargo.toml`. IDE-style calls
 pass straight through: `--message-format`, `--no-run`, `--target-dir`,
 `--manifest-path`, `--list` and `--fix`. A run that boat cannot start runs
 locally instead.
@@ -62,12 +65,17 @@ The slice caps all of them together:
 - `MemorySwapMax=0`: builds never push the desktop into swap.
 - `CPUWeight=50`: when the CPUs are contended, the desktop and other services
   get twice the share of an agent build.
+- `CPUQuota` at 75% of the CPUs, set by `install.sh`: agent builds and tests
+  together never take every core, so the desktop keeps a quarter of the
+  machine however many agents build at once.
 
 Four agents each starting a cold build of a large crate can no longer take
 WSL2 down: the worst case is a failed build. Change the limits with
 `systemctl --user edit cargo-lane.slice`. `scope=off` in the config, or
-`CARGO_LANE_SYSTEMD=0`, runs builds without a scope. Without a reachable
-user systemd (`$XDG_RUNTIME_DIR/bus`), builds run directly. Nested cargo
+`CARGO_LANE_SYSTEMD=0`, runs builds without a scope. When `XDG_RUNTIME_DIR` is unset, as in
+Codex shells, cargo-lane uses `/run/user/$UID`. Without a reachable user
+systemd there, builds run directly and `decisions.jsonl` records them as
+`unscoped`. Nested cargo
 calls, such as the ones cargo-mutants makes, stay in their parent's scope.
 
 ## The local mutants lane

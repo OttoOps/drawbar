@@ -33,6 +33,7 @@ if [ $uninstall = 1 ]; then
     if [ -L "$bin/$t" ] && [ "$(readlink "$bin/$t")" = "$prefix/bin/$t" ]; then rm -f "$bin/$t" && echo "removed $bin/$t"; fi
   done
   sctl disable --now cargo-lane-golden.timer
+  sctl revert cargo-lane.slice
   for u in "${units[@]}"; do rm -f "$unit/$u"; done
   sctl daemon-reload
   if owned; then rm -rf "$prefix"; fi
@@ -72,6 +73,7 @@ service=$(<"$src/systemd/cargo-lane-golden.service")
 printf '%s\n' "${service//@PREFIX@/"$prefix"}" > "$unit/cargo-lane-golden.service"
 cp "$src/systemd/cargo-lane-golden.timer" "$src/systemd/cargo-lane.slice" "$unit/"
 sctl daemon-reload
+sctl set-property cargo-lane.slice CPUQuota=$(( $(nproc) * 75 ))%
 
 case ":$PATH:" in
   *":$bin:"*) ;;
