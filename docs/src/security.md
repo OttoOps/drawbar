@@ -10,8 +10,17 @@ changes your machine checks before it does.
 drawbar runs as the user who installed it. It needs no root, installs nothing
 system-wide, and Phase 1 has no daemon and no socket
 ([ADR 0001](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0001-compiled-git-shim-and-per-repo-lease.md)).
-The `drawbard` daemon, with its Unix socket, is on the [roadmap](roadmap.md)
-for Phase 2 and does not exist yet.
+Phase 2 adds `drawbard`, a per-user daemon on a Unix socket that runs a
+`git fetch` for the shim
+([ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md)).
+A leased `git fetch` sends it the real git's path, the working directory with
+its device and inode, the umask, the arguments, the lease wait and the whole
+environment, which can hold tokens. The shim sends nothing unless every
+directory and symlink from the root to `$XDG_RUNTIME_DIR` belongs to root or
+this user, any of them another user can write to is sticky, the `drawbar`
+directory below it belongs to this user with no group or other access, and the
+socket is a socket, not a symlink, that belongs to this user. Otherwise it
+runs its own fetch under the lease.
 
 Other processes that run as the same user share that trust boundary. They can
 already run anything drawbar can, so drawbar treats these inputs as trusted:
