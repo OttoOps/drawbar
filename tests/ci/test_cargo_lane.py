@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import textwrap
 import unittest
 from pathlib import Path
@@ -323,6 +324,34 @@ class CargoLaneTest(unittest.TestCase):
         r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("local-slot", (self.log / "cargo.fds").read_text())
+
+    def test_cancelling_a_queued_run_stops_cargo_first(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", local_slots="1", local_slot_wait="0")
+        pidfile = self.log / "cargo.pid"
+        write_exe(
+            self.fake / "cargo",
+            "#!/usr/bin/env bash\nread -r line\nprintf '%s\\n' \"$line\" > \"$FAKE_LOG/cargo.stdin\"\n"
+            "echo $$ > \"$FAKE_LOG/cargo.pid\"\nexec sleep 30\n",
+        )
+        run = subprocess.Popen(
+            ["cargo", "test"], cwd=self.repo, env=self.env(CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1"),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert run.stdin is not None
+            run.stdin.write("from stdin\n")
+            run.stdin.flush()
+            deadline = time.monotonic() + 20
+            while not pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            child = int(pidfile.read_text())
+            run.terminate()
+            run.wait(timeout=10)
+            self.assertFalse(Path(f"/proc/{child}").exists(), "cargo outlived its cancelled wrapper")
+        finally:
+            run.kill()
+            run.communicate()
+        self.assertEqual((self.log / "cargo.stdin").read_text(), "from stdin\n")
 
     def test_local_runs_record_why_they_stayed(self) -> None:
         self.set_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0")
