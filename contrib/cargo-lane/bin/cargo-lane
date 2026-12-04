@@ -269,8 +269,17 @@ route_offload() {
       exit 75
     fi
     cl_log "\"cmd\":\"$sub\",\"decision\":\"local\",\"reason\":$(cl_json "$why")"
-    ( cl_scope_exec "$sub" "$real" "$@" ) 8>&-
-    exit $?
+    local child code
+    ( cl_scope_exec "$sub" "$real" "$@" ) 8>&- 0<&0 &
+    child=$!
+    trap 'kill -TERM "$child" 2>/dev/null' TERM HUP
+    trap 'kill -INT "$child" 2>/dev/null' INT
+    while :; do
+      wait "$child"
+      code=$?
+      kill -0 "$child" 2>/dev/null || break
+    done
+    exit "$code"
   }
   [ "$offload" = off ] && local_run "offload=off" "$@"
   if [ "$offload" != always ]; then
