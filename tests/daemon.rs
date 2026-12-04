@@ -3,15 +3,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use drawbar::protocol::{self, Request, Response, Status};
 use rustix::fs::{FlockOperation, flock};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::Signal;
+
+mod reap;
+
+use reap::{Daemon, Group};
 
 const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
 const REAL_GIT: &str = "/usr/bin/git";
@@ -19,8 +24,12 @@ const WAIT: Duration = Duration::from_secs(60);
 
 /// A bare remote with `main` and `topic`, a clone of it with a linked worktree `wt`, and a stand-in
 /// git that logs each fetch and holds it until the `go` file exists. It lives under `/tmp`, whose
-/// short path keeps the socket path within the 104 bytes macOS allows.
-struct Sandbox(PathBuf);
+/// short path keeps the socket path within the 104 bytes macOS allows. Every process it starts
+/// runs in its process group, which dropping it kills.
+struct Sandbox {
+    dir: PathBuf,
+    group: Group,
+}
 
 impl Sandbox {
     fn new() -> Self {
@@ -30,7 +39,7 @@ impl Sandbox {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("home")).unwrap();
         fs::DirBuilder::new().mode(0o700).create(dir.join("run")).unwrap();
-        let sb = Self(dir);
+        let sb = Self { group: Group::new(&dir), dir };
         sb.real(&["init", "-q", "--bare", "-b", "main", "remote.git"], "");
         sb.real(&["clone", "-q", "remote.git", "seed"], "");
         sb.real(&["commit", "-q", "--allow-empty", "-m", "first"], "seed");
@@ -42,10 +51,9 @@ impl Sandbox {
         sb.real(&["commit", "-q", "--allow-empty", "-m", "topic"], "seed");
         sb.real(&["push", "-q", "origin", "HEAD:topic"], "seed");
         let script = format!(
-            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) echo fetch >> '{log}'; while [ ! -e '{go}' ]; do sleep 0.05; done;; esac\n\
-             exec {REAL_GIT} \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) echo fetch >> '{log}'\n{gate};; esac\nexec {REAL_GIT} \"$@\"\n",
             log = sb.at("fetches").display(),
-            go = sb.at("go").display(),
+            gate = sb.group.until(&format!("[ -e '{}' ]", sb.at("go").display())),
         );
         fs::write(sb.git(), script).unwrap();
         fs::set_permissions(sb.git(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -53,7 +61,7 @@ impl Sandbox {
     }
 
     fn at(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
+        self.dir.join(rel)
     }
 
     fn git(&self) -> PathBuf {
@@ -79,6 +87,7 @@ impl Sandbox {
             .env_clear()
             .envs(self.env())
             .current_dir(self.at(dir))
+            .process_group(self.group.id())
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -119,28 +128,28 @@ impl Sandbox {
     }
 
     fn daemon(&self) -> Daemon {
-        let mut child = self.daemon_command().stderr(File::create(self.at("daemon.log")).unwrap()).spawn().unwrap();
+        let log = File::create(self.at("daemon.log")).unwrap();
+        let mut daemon = Daemon::start(&self.group, &self.daemon_command(), log);
         let deadline = Instant::now() + Duration::from_secs(10);
         while UnixStream::connect(self.socket()).is_err() {
-            if let Some(status) = child.try_wait().unwrap() {
+            if let Some(status) = daemon.try_wait() {
                 panic!("drawbard exited {status}: {}", fs::read_to_string(self.at("daemon.log")).unwrap());
             }
             assert!(Instant::now() < deadline, "drawbard never listened");
             thread::sleep(Duration::from_millis(10));
         }
-        Daemon(child)
+        daemon
     }
 
     fn daemon_command(&self) -> Command {
         let mut cmd = Command::new(DRAWBAR);
-        cmd.arg("daemon")
-            .env_clear()
-            .envs(self.env())
-            .env("XDG_RUNTIME_DIR", self.at("run"))
-            .current_dir(&self.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
+        cmd.arg("daemon").env_clear().envs(self.env()).env("XDG_RUNTIME_DIR", self.at("run")).current_dir(&self.dir);
         cmd
+    }
+
+    /// Runs `drawbard`, which should refuse to start, and returns its status and stderr.
+    fn refused_daemon(&self, drawbard: &Command) -> Output {
+        Daemon::start(&self.group, drawbard, Stdio::piped()).output_within(Duration::from_secs(10))
     }
 
     /// Sends every request at once from its own thread, opens the gate once they have all had time
@@ -157,22 +166,8 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Daemon(Child);
-
-impl Daemon {
-    fn stop(&mut self) {
-        kill_process(Pid::from_child(&self.0), Signal::TERM).unwrap();
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.group.kill();
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -337,7 +332,7 @@ fn the_socket_is_private_to_the_user() {
     assert!(fs::symlink_metadata(sb.socket()).unwrap().file_type().is_socket());
     assert_eq!(mode(&sb.socket()), 0o600);
 
-    let second = sb.daemon_command().stderr(Stdio::piped()).output().unwrap();
+    let second = sb.refused_daemon(&sb.daemon_command());
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stderr).contains("another drawbard"), "{second:?}");
     assert!(sb.socket().exists());
@@ -351,7 +346,7 @@ fn the_socket_is_private_to_the_user() {
 fn a_runtime_dir_other_users_can_write_to_is_refused() {
     let sb = Sandbox::new();
     fs::set_permissions(sb.at("run"), fs::Permissions::from_mode(0o777)).unwrap();
-    let out = sb.daemon_command().stderr(Stdio::piped()).output().unwrap();
+    let out = sb.refused_daemon(&sb.daemon_command());
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("other users can write to"), "{out:?}");
     assert!(!sb.at("run/drawbar").exists());
@@ -388,7 +383,9 @@ fn a_stale_socket_is_replaced_and_a_missing_runtime_dir_is_refused() {
     let _daemon = sb.daemon();
     assert_eq!(done(&sb.send(&sb.request("clone", &["fetch", "origin"]))).0, Status::Exited(0));
 
-    let out = sb.daemon_command().env_remove("XDG_RUNTIME_DIR").stderr(Stdio::piped()).output().unwrap();
+    let mut drawbard = sb.daemon_command();
+    drawbard.env_remove("XDG_RUNTIME_DIR");
+    let out = sb.refused_daemon(&drawbard);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("XDG_RUNTIME_DIR"), "{out:?}");
 }
@@ -442,24 +439,17 @@ fn a_stop_removes_the_socket_and_finishes_open_fetches() {
             assert!(Instant::now() < deadline, "the fetch never started");
             thread::sleep(Duration::from_millis(10));
         }
-        daemon.stop();
+        daemon.signal(Signal::TERM);
         let deadline = Instant::now() + Duration::from_secs(10);
         while sb.socket().exists() {
             assert!(Instant::now() < deadline, "the socket outlived the stop");
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(daemon.0.try_wait().unwrap().is_none(), "drawbard exited with a fetch open");
+        assert!(daemon.try_wait().is_none(), "drawbard exited with a fetch open");
         sb.go();
         assert_eq!(done(&pending.join().unwrap()).0, Status::Exited(0));
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = daemon.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "drawbard did not exit");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let status = daemon.exit_within(Duration::from_secs(10));
     assert!(status.success(), "{status}");
 }
 
