@@ -12,11 +12,11 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use rustix::fs::{FlockOperation, Mode, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, flock, futimens};
+use rustix::fs::{FlockOperation, Mode, RawMode, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, flock, futimens};
 use rustix::io::Errno;
 use rustix::process::umask;
 
@@ -63,7 +63,13 @@ fn common_dir(real_git: &Path, context: &[&OsStr], depth: u32) -> Option<PathBuf
 
 /// The directory git starts from: this process's working directory, moved by each non-empty `-C`.
 fn start_dir(context: &[&OsStr]) -> Option<PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
+    Some(start_dir_from(std::env::current_dir().ok()?, context))
+}
+
+/// The directory git starts from when it runs in `dir`: `dir`, moved by each non-empty `-C` in
+/// `context`.
+#[must_use]
+pub fn start_dir_from(mut dir: PathBuf, context: &[&OsStr]) -> PathBuf {
     let mut flags = context.iter();
     while let Some(&flag) = flags.next() {
         let takes_value = ["-C", "-c", "--git-dir", "--work-tree", "--config-env"].iter().any(|f| flag == *f);
@@ -72,7 +78,7 @@ fn start_dir(context: &[&OsStr]) -> Option<PathBuf> {
             dir.push(value);
         }
     }
-    Some(dir)
+    dir
 }
 
 /// How long to wait for the lease: [`WAIT_ENV`], else [`LEGACY_WAIT_ENV`], else `config_secs`.
@@ -148,13 +154,23 @@ fn stamp(file: File) -> File {
 }
 
 /// Creates the lock file as `0644` whatever the caller's umask, so every user of the repository can
-/// open it to lock it from the moment it exists. Runs before the shim starts any thread, so the
-/// briefly changed umask reaches no other file.
+/// open it to lock it from the moment it exists.
 fn create(path: &Path) -> io::Result<File> {
-    let caller = umask(Mode::from_bits_truncate(0o022));
-    let created = OpenOptions::new().read(true).write(true).create_new(true).mode(0o644).open(path);
+    with_umask(0o022, || OpenOptions::new().read(true).write(true).create_new(true).mode(0o644).open(path))
+}
+
+/// Runs `f` with the process umask set to `mask`, then puts the umask back.
+///
+/// The umask belongs to the whole process, so every caller that changes it goes through here and
+/// takes turns. A process that starts children from several threads, as `drawbard` does, spawns
+/// them inside `f` so each child starts with the umask it was meant to have.
+pub fn with_umask<T>(mask: u32, f: impl FnOnce() -> T) -> T {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let caller = umask(Mode::from_bits_truncate(RawMode::try_from(mask & 0o777).unwrap_or(0o077)));
+    let out = f();
     umask(caller);
-    created
+    out
 }
 
 fn lock(file: &File, operation: FlockOperation) -> Result<(), Errno> {

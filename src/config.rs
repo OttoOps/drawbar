@@ -33,6 +33,8 @@ pub struct Config {
     pub fsmonitor: Fsmonitor,
     /// The `[lease]` table.
     pub lease: Lease,
+    /// The `[drawbard]` table.
+    pub drawbard: Drawbard,
 }
 
 /// When the shim injects `core.fsmonitor` and `core.untrackedCache`.
@@ -84,6 +86,14 @@ impl Default for Lease {
     fn default() -> Self {
         Self { timeout_secs: DEFAULT_LEASE_TIMEOUT_SECS, suppress_auto_gc: true }
     }
+}
+
+/// The `[drawbard]` settings for the fetch coalescer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Drawbard {
+    /// `drawbard.coalesce_ttl_secs`: how long a successful fetch's result also answers equivalent
+    /// requests that arrive after it finished. `0` coalesces only fetches still in flight.
+    pub coalesce_ttl_secs: u64,
 }
 
 /// Why a config file was ignored.
@@ -227,6 +237,7 @@ pub fn parse(text: &str, home: Option<&Path>) -> Result<Config, ConfigError> {
         match name.as_str() {
             "fsmonitor" => parse_fsmonitor(section(name, value)?, home, &mut config.fsmonitor)?,
             "lease" => parse_lease(section(name, value)?, &mut config.lease)?,
+            "drawbard" => parse_drawbard(section(name, value)?, &mut config.drawbard)?,
             _ => return Err(ConfigError::UnknownKey(name.clone())),
         }
     }
@@ -277,6 +288,17 @@ fn parse_lease(table: &Table, out: &mut Lease) -> Result<(), ConfigError> {
             "suppress_auto_gc" => {
                 out.suppress_auto_gc = value.as_bool().ok_or_else(|| invalid(&key, "true or false", value))?;
             }
+            _ => return Err(ConfigError::UnknownKey(key)),
+        }
+    }
+    Ok(())
+}
+
+fn parse_drawbard(table: &Table, out: &mut Drawbard) -> Result<(), ConfigError> {
+    for (name, value) in table {
+        let key = format!("drawbard.{name}");
+        match name.as_str() {
+            "coalesce_ttl_secs" => out.coalesce_ttl_secs = count(&key, value)?,
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }
