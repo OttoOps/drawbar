@@ -301,6 +301,8 @@ class CargoLaneTest(unittest.TestCase):
         (copy / "src" / "lib.rs").write_text("pub fn f() {}\n")
         (copy / "target" / "debug" / "big").write_text("x")
         (copy / ".env").write_text("TOKEN=x\n")
+        (copy / ".gitignore").write_text("/target\n/private.key\n")
+        (copy / "private.key").write_text("secret\n")
         r = subprocess.run(
             ["cargo", "test", "--locked"], cwd=copy / "src", env=self.env(CODEX_THREAD_ID="t"),
             capture_output=True, text=True, timeout=60,
@@ -312,9 +314,27 @@ class CargoLaneTest(unittest.TestCase):
         packed = subprocess.run(
             ["tar", "tzf", str(self.log / "upload.tar.gz")], capture_output=True, text=True, check=True
         ).stdout.split()
-        self.assertIn("./src/lib.rs", packed)
-        self.assertIn("./Cargo.toml", packed)
-        self.assertFalse([f for f in packed if "target" in f or ".env" in f], packed)
+        self.assertIn("src/lib.rs", packed)
+        self.assertIn("Cargo.toml", packed)
+        self.assertFalse([f for f in packed if "target" in f or ".env" in f or "private" in f], packed)
+
+    def test_copy_without_git_or_gitignore_stays_local(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        copy = self.tmp / "bare-copy"
+        (copy / "src").mkdir(parents=True)
+        (copy / "Cargo.toml").write_text(
+            '[package]\nname = "drawbar"\nrepository = "https://github.com/OttoOps/drawbar"\n'
+        )
+        (copy / "private.key").write_text("secret\n")
+        r = subprocess.run(
+            ["cargo", "test"], cwd=copy, env=self.env(CODEX_THREAD_ID="t"),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertFalse((self.log / "upload.tar.gz").exists())
+        self.assertFalse([c for c in self.calls("boat") if c.startswith("new ")])
+        self.assertEqual(self.decisions()[-1]["reason"], "boat run failed before cargo started")
 
     def test_per_repo_thresholds_override_the_defaults(self) -> None:
         quiet = dict(offload="auto", offload_min_rustc="100000", offload_min_mem_avail_gib="0")
