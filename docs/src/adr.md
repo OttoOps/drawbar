@@ -19,3 +19,5 @@ them all and has the template.
 - [ADR 0010: Adopt the t3-codemode release pipeline](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0010-adopt-the-t3-codemode-release-pipeline.md)
 - [ADR 0011: Run macOS tests when a change can behave differently there, and gate the helper scripts in ci](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0011-run-macos-tests-on-demand-and-gate-the-helper-scripts.md)
 - [ADR 0012: Route cargo runs by cost across the desktop, boat and GitHub Actions](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md)
+- [ADR 0013: Gate merges on a Codex review status instead of CodeRabbit's approval](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0013-gate-merges-on-a-codex-review-status.md)
+- [ADR 0014: Coalesce equivalent fetches in a per-user daemon that fails open to the lease](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md)
