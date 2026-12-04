@@ -61,10 +61,11 @@ cl_load_config() {
 }
 
 cl_scope_ok() {
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
   case ${CARGO_LANE_SYSTEMD:-$scope} in
     off|0) return 1 ;;
     on|1) command -v systemd-run >/dev/null 2>&1 ;;
-    *) command -v systemd-run >/dev/null 2>&1 && [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] \
+    *) command -v systemd-run >/dev/null 2>&1 && [ -S "$XDG_RUNTIME_DIR/bus" ] \
          && systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1 ;;
   esac
 }
@@ -75,6 +76,10 @@ cl_scope_exec() {
   if cl_scope_ok; then
     exec systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "$@"
   fi
+  case ${CARGO_LANE_SYSTEMD:-$scope} in
+    off|0) ;;
+    *) cl_log "\"cmd\":\"$name\",\"decision\":\"unscoped\",\"reason\":\"no systemd user bus\"" ;;
+  esac
   exec "$@"
 }
 
@@ -140,7 +145,38 @@ cl_find_real_cargo() {
 cl_repo_slug() {
   local url
   url=$(git -C "${1:-.}" remote get-url origin 2>/dev/null) || return 1
-  url=${url%.git}
+  cl_github_slug "$url"
+}
+
+cl_manifest_repo() {
+  local d url
+  d=$(realpath "${1:-.}" 2>/dev/null) || return 1
+  while :; do
+    if [ -f "$d/Cargo.toml" ]; then
+      url=$(sed -n 's/^repository *= *"\([^"]*\)".*/\1/p' "$d/Cargo.toml" | head -1)
+      [ -n "$url" ] && { cl_github_slug "${url%/}"; return; }
+    fi
+    [ "$d" = / ] && return 1
+    d=$(dirname "$d")
+  done
+}
+
+cl_cargo_root() {
+  local d nearest=""
+  d=$(realpath "${1:-.}" 2>/dev/null) || return 1
+  while :; do
+    if [ -f "$d/Cargo.toml" ]; then
+      grep -q '^\[workspace\]' "$d/Cargo.toml" && { printf '%s\n' "$d"; return 0; }
+      [ -n "$nearest" ] || nearest=$d
+    fi
+    [ "$d" = / ] && break
+    d=$(dirname "$d")
+  done
+  [ -n "$nearest" ] && printf '%s\n' "$nearest"
+}
+
+cl_github_slug() {
+  local url=${1%.git}
   case $url in
     git@github.com:*) printf '%s\n' "${url#git@github.com:}" ;;
     https://github.com/*) printf '%s\n' "${url#https://github.com/}" ;;
@@ -177,6 +213,11 @@ cl_snapshot_for() {
 
 cl_tar_worktree() {
   local top=$1 out=$2
+  if ! git -C "$top" rev-parse --git-dir >/dev/null 2>&1; then
+    tar -czf "$out" -C "$top" --exclude=./target --exclude=.git --exclude=node_modules \
+      --exclude='.env*' --exclude='*.pem' --exclude='credentials*' --exclude=mutants.out --exclude=mutants.out.old .
+    return
+  fi
   ( cd "$top" && git ls-files -z --cached --others --exclude-standard \
       | grep -z -v -E '(^|/)(\.env[^/]*|[^/]*\.pem|credentials[^/]*)$|/$|(^|/)mutants\.out(\.old)?/' \
       | while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done \
