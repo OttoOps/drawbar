@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "models": {
+    "reviewer": {
+      "provider": "codex",
+      "model": "gpt-daybreak-blue-latest",
+      "effort": "high"
+    }
+  }
+}
