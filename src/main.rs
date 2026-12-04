@@ -21,6 +21,7 @@ fn main() -> ExitCode {
         Some("uninstall") => drawbar::install::run_uninstall(args),
         Some("maintenance") => drawbar::maintenance::run(args),
         Some("status") => drawbar::status::run(args),
+        Some("update" | "upgrade") => drawbar::update::run(args),
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
             ExitCode::SUCCESS
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
                    maintenance Run git maintenance in each registered repository under its lease\n  \
                    status      Report the install, the real git, the config and the current repo's fsmonitor\n  \
                    uninstall   Remove what install added and put back what it replaced\n  \
+                   update      Check for a newer release with --check (alias: upgrade)\n  \
                    version     Print version information\n  \
                    help        Print this help message",
                 drawbar::version()

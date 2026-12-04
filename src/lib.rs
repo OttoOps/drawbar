@@ -20,6 +20,7 @@ pub mod protocol;
 pub mod resolve;
 pub mod shim;
 pub mod status;
+pub mod update;
 
 /// Returns the crate version string.
 #[must_use]
