@@ -30,3 +30,36 @@ While a leased git runs, the shim waits on it and forwards `SIGTERM`,
 `SIGINT`, `SIGHUP` and `SIGQUIT` to it. Once git exits, the shim exits with
 git's status, or dies of the same signal git died of. See
 [ADR 0005](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0005-spawn-and-wait-lease-with-signal-forwarding.md).
+
+## Fetches through drawbard
+
+When `drawbard` listens on `$XDG_RUNTIME_DIR/drawbar/drawbard.sock`, a leased
+`git fetch` asks it to run the fetch and holds no lease while it waits. The
+daemon runs one real fetch, under this lease, for all the fetches in flight
+that would start the same git with the same arguments, environment and umask in
+the same directory, and each caller prints that fetch's output and exits with
+its status. A fetch with its own refspec, `GIT_SSH_COMMAND` or credential
+variables differs from the others, so it gets a fetch of its own and waits its
+turn for the lease. A fetch with `--append`, `--depth`, `--deepen`,
+`--shallow-since`, `--shallow-exclude` or `--unshallow` would do something
+different the second time, and the daemon cannot pass on the refspecs a
+`--stdin` fetch reads, so the shim never sends those to the daemon. The shim
+sends the lease wait it resolved with the request, so the daemon waits as long
+as the shim would have. Git sees the caller's environment as it is, except for
+`PWD`, `OLDPWD`, `SHLVL` and `_`, which the daemon leaves out of every git it
+starts and out of the comparison.
+
+The shim runs its own fetch under the lease, as above, when the socket is
+missing or not private to this user, the daemon refuses the fetch, the whole
+answer does not arrive within the lease wait plus 10 minutes, or the working
+directory's path names a different directory by the time it does. The daemon
+refuses a request whose path no longer names the caller's directory. A shim
+that asked the daemon and got no answer it can use finds its lease again before
+its own fetch, since the repository it selects may have changed while it
+waited. A fetch the daemon runs has no terminal, so git cannot prompt there for a password or
+passphrase, though an askpass program still runs. Interrupting the shim does
+not stop a fetch the daemon has started, and a daemon killed with `SIGKILL`
+releases the lease while its fetch may still be writing refs. See
+[ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md)
+and
+[ADR 0015](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0015-carry-the-lease-wait-and-directory-identity-in-drawbard-requests.md).
