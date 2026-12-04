@@ -212,16 +212,21 @@ cl_snapshot_for() {
 }
 
 cl_tar_worktree() {
-  local top=$1 out=$2
+  local top=$1 out=$2 gd="" rc
+  local -a list=(git -C "$top" ls-files -z --cached --others --exclude-standard)
   if ! git -C "$top" rev-parse --git-dir >/dev/null 2>&1; then
-    tar -czf "$out" -C "$top" --exclude=./target --exclude=.git --exclude=node_modules \
-      --exclude='.env*' --exclude='*.pem' --exclude='credentials*' --exclude=mutants.out --exclude=mutants.out.old .
-    return
+    [ -f "$top/.gitignore" ] || { cl_say "$top has neither .git nor .gitignore, so ignored files cannot be left out"; return 1; }
+    gd=$(mktemp -d) || return 1
+    git init -q --bare "$gd" || { rm -rf "$gd"; return 1; }
+    list=(git --git-dir="$gd" --work-tree="$top" -c core.bare=false ls-files -z --others --exclude-standard)
   fi
-  ( cd "$top" && git ls-files -z --cached --others --exclude-standard \
+  ( cd "$top" && "${list[@]}" \
       | grep -z -v -E '(^|/)(\.env[^/]*|[^/]*\.pem|credentials[^/]*)$|/$|(^|/)mutants\.out(\.old)?/' \
       | while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done \
       | sort -z -u | tar --null -T - -czf "$out" )
+  rc=$?
+  [ -z "$gd" ] || rm -rf "$gd"
+  return $rc
 }
 
 cl_new_sandbox() {

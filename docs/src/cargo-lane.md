@@ -46,7 +46,8 @@ other cargo runs are active. Offload covers only the listed repositories, and on
 calls from an agent session
 (`CLAUDECODE`, `T3CODE_THREAD_ID` or `CODEX_THREAD_ID` set). A copy of a
 repository without `.git`, such as a reviewer's export in `/tmp`, is matched by
-the `repository` URL in its `Cargo.toml`. IDE-style calls
+the `repository` URL in its `Cargo.toml` and packed by its `.gitignore`; a
+copy with neither `.git` nor `.gitignore` runs locally. IDE-style calls
 pass straight through: `--message-format`, `--no-run`, `--target-dir`,
 `--manifest-path`, `--list` and `--fix`. A run that boat cannot start runs
 locally instead.
