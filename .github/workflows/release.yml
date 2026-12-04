@@ -146,7 +146,7 @@ jobs:
           mkdir -p "dist/$ARCHIVE"
           cp "$BIN" README.md LICENSE "dist/$ARCHIVE/"
           case "$TARGET" in
-            *-linux-*) cp deploy/drawbar-*.service deploy/drawbar-*.timer "dist/$ARCHIVE/" ;;
+            *-linux-*) cp deploy/drawbar-*.service deploy/drawbar-*.timer deploy/drawbard.service "dist/$ARCHIVE/" ;;
           esac
           cd dist
           tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
@@ -439,7 +439,7 @@ jobs:
         run: |
           timers=()
           if [ "$RUNNER_OS" = Linux ]; then
-            timers=(--timers)
+            timers=(--timers --drawbard)
           fi
           deploy/install.sh --archive "dist/$ARCHIVE" --sums dist/SHA256SUMS ${timers[@]+"${timers[@]}"}
           test "$("$HOME/.local/bin/drawbar" --version)" = "drawbar $VERSION"
@@ -447,15 +447,29 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           units="$HOME/.config/systemd/user"
-          systemd-analyze --user verify "$units"/drawbar-*.service "$units"/drawbar-*.timer
-          systemctl --user is-enabled drawbar-maintenance.timer drawbar-gc-daemons.timer
+          systemd-analyze --user verify "$units"/drawbar-*.service "$units"/drawbar-*.timer "$units"/drawbard.service
+          systemctl --user is-enabled drawbar-maintenance.timer drawbar-gc-daemons.timer drawbard.service
+      - name: drawbard answers
+        if: runner.os == 'Linux'
+        run: |
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          for _ in $(seq 50); do
+            state=$("$HOME/.local/bin/drawbar" status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["drawbard"]["state"])')
+            [ "$state" = running ] && break
+            sleep 0.2
+          done
+          if [ "$state" != running ]; then
+            echo "::error::drawbard is $state after drawbar install --drawbard"
+            systemctl --user status drawbard.service || true
+            exit 1
+          fi
       - name: Uninstall
         run: |
           deploy/install.sh --uninstall
           test ! -e "$HOME/.local/bin/drawbar"
           test ! -e "$HOME/.local/bin/git"
           test ! -e "$HOME/.local/opt/drawbar/drawbar"
-          if compgen -G "$HOME/.config/systemd/user/drawbar-*" > /dev/null; then
+          if compgen -G "$HOME/.config/systemd/user/drawbar*" > /dev/null; then
             echo "::error::drawbar units are still installed"
             ls -l "$HOME/.config/systemd/user"
             exit 1
