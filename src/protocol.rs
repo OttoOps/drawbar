@@ -16,7 +16,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
@@ -167,8 +167,8 @@ pub fn trusted_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Sends `request` to the daemon at `socket` and waits up to `timeout` for each read and write. The
-/// socket must be this user's, in a directory only this user can reach, below a [`trusted_dir`], so
+/// Sends `request` to the daemon at `socket` and waits up to `timeout` in all for the connection,
+/// the request and the whole response. The socket must be this user's, in a directory only this user can reach, below a [`trusted_dir`], so
 /// the request, which carries the caller's environment, reaches no one else.
 ///
 /// # Errors
@@ -186,11 +186,55 @@ pub fn send(socket: &Path, request: &Request, timeout: Duration) -> io::Result<R
     if fs::symlink_metadata(socket)?.uid() != me {
         return Err(untrusted(format!("{} belongs to another user", socket.display())));
     }
-    let mut stream = connect(socket, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let deadline = Instant::now().checked_add(timeout);
+    let mut stream = Bounded { stream: connect(socket, timeout)?, deadline };
     write_frame(&mut stream, &request.encode())?;
     Ok(Response::decode(&read_frame(&mut stream, MAX_RESPONSE)?)?)
+}
+
+/// A stream whose every read and write gives up at `deadline`, so a daemon that answers a little at
+/// a time cannot hold the caller past it. `None` is a deadline too far off to name.
+struct Bounded {
+    stream: UnixStream,
+    deadline: Option<Instant>,
+}
+
+impl Bounded {
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let Some(deadline) = self.deadline else { return Ok(None) };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the daemon did not answer in time"));
+        }
+        Ok(Some(left))
+    }
+}
+
+/// macOS refuses to set a timeout on a socket whose peer has hung up, with `EINVAL`. A read there
+/// cannot block, since the answer and then the end of the stream are waiting, so it goes ahead.
+fn timeout_set(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(err) if err.raw_os_error() == Some(Errno::INVAL.raw_os_error()) => Ok(()),
+        other => other,
+    }
+}
+
+impl Read for Bounded {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        timeout_set(self.stream.set_read_timeout(self.left()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        timeout_set(self.stream.set_write_timeout(self.left()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// Connects to `socket`, waiting at most `timeout`, so a daemon that stopped accepting cannot hold
@@ -497,6 +541,35 @@ mod tests {
         assert!(trusted_dir(&base.join("open/x")).is_err());
         assert!(trusted_dir(Path::new("relative")).is_err());
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_answers_a_little_at_a_time_cannot_outlast_the_timeout() {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let dir = base.join(format!("drawbar-trickle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("drawbard.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let trickle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream, MAX_REQUEST);
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &Response::Refused { reason: "slow".to_owned() }.encode()).unwrap();
+            for byte in frame {
+                if stream.write_all(&[byte]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let started = std::time::Instant::now();
+        let err = send(&path, &request(), Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(600), "{:?}", started.elapsed());
+        assert!(matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock), "{err}");
+        trickle.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
