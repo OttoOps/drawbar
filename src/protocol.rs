@@ -182,6 +182,41 @@ pub fn trusted_dir(dir: &Path) -> Result<(), String> {
 ///
 /// An untrusted socket, or any connection, I/O or decoding failure, including a timeout.
 pub fn send(socket: &Path, request: &Request, timeout: Duration) -> io::Result<Response> {
+    let mut stream = open(socket, timeout)?;
+    write_frame(&mut stream, &request.encode())?;
+    Ok(Response::decode(&read_frame(&mut stream, MAX_RESPONSE)?)?)
+}
+
+/// Asks the daemon at `socket` for the protocol version it speaks, with the same checks and
+/// `timeout` as [`send`]. The probe is a request every daemon refuses before it runs anything, and
+/// the first byte of its answer is the daemon's version, which a daemon puts there even when it
+/// cannot read the request.
+///
+/// # Errors
+///
+/// What [`send`] returns, or [`io::ErrorKind::InvalidData`] for an empty answer.
+pub fn probe(socket: &Path, timeout: Duration) -> io::Result<u8> {
+    let request = Request {
+        git: PathBuf::new(),
+        cwd: PathBuf::new(),
+        umask: 0o022,
+        args: Vec::new(),
+        env: Vec::new(),
+        wait_secs: None,
+        cwd_id: None,
+    };
+    let mut stream = open(socket, timeout)?;
+    write_frame(&mut stream, &request.encode())?;
+    let answer = read_frame(&mut stream, MAX_RESPONSE)?;
+    let version = *answer.first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "an empty answer"))?;
+    if version == VERSION {
+        Response::decode(&answer)?;
+    }
+    Ok(version)
+}
+
+/// Connects to the daemon at `socket` once it passes [`send`]'s checks.
+fn open(socket: &Path, timeout: Duration) -> io::Result<Bounded> {
     let untrusted = |reason: String| io::Error::new(io::ErrorKind::PermissionDenied, reason);
     let dir = socket.parent().ok_or_else(|| untrusted("the socket path has no directory".to_owned()))?;
     trusted_dir(dir).map_err(untrusted)?;
@@ -198,9 +233,7 @@ pub fn send(socket: &Path, request: &Request, timeout: Duration) -> io::Result<R
         return Err(untrusted(format!("{} belongs to another user", socket.display())));
     }
     let deadline = Instant::now().checked_add(timeout);
-    let mut stream = Bounded { stream: connect(socket, timeout)?, deadline };
-    write_frame(&mut stream, &request.encode())?;
-    Ok(Response::decode(&read_frame(&mut stream, MAX_RESPONSE)?)?)
+    Ok(Bounded { stream: connect(socket, timeout)?, deadline })
 }
 
 /// A stream whose every read and write gives up at `deadline`, so a daemon that answers a little at

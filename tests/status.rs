@@ -370,3 +370,31 @@ fn prints_help_and_refuses_bad_arguments() {
     let top = sb.command(DRAWBAR, &sb.at("work")).arg("--help").output().unwrap();
     assert!(String::from_utf8_lossy(&top.stdout).contains("\n  status "));
 }
+
+#[test]
+fn drawbard_is_reported_with_its_socket_and_unit() {
+    let sb = Sandbox::new();
+    let report = sb.json();
+    assert_eq!(report["drawbard"]["state"], "no-runtime-dir");
+    assert_eq!(report["drawbard"]["socket"], Value::Null);
+    assert_eq!(report["drawbard"]["expected_protocol"], 2);
+    assert!(sb.text().contains("\ndrawbard\n  XDG_RUNTIME_DIR is not set"), "{}", sb.text());
+
+    fs::create_dir_all(sb.home(".config/systemd/user")).unwrap();
+    fs::write(sb.home(".config/systemd/user/drawbard.service"), drawbar::install::DRAWBARD_UNIT).unwrap();
+    let out =
+        sb.command(DRAWBAR, &sb.at("work")).env("XDG_RUNTIME_DIR", sb.at("run")).args(["status", "--json"]).output();
+    let report: Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+    let drawbard = &report["drawbard"];
+    assert_eq!(drawbard["state"], "not-running");
+    assert_eq!(drawbard["socket"], s(&sb.at("run/drawbar/drawbard.sock")));
+    assert_eq!(drawbard["unit"]["installed"], true);
+    assert_eq!(drawbard["unit"]["path"], s(&sb.home(".config/systemd/user/drawbard.service")));
+    assert_eq!(report["config"]["settings"]["drawbard"]["coalesce_ttl_secs"], 0);
+
+    fs::write(sb.home(".config/systemd/user/drawbard.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
+    let report = sb.json();
+    assert_eq!(report["drawbard"]["unit"]["state"], "foreign");
+    assert_eq!(report["drawbard"]["unit"]["installed"], false);
+    assert!(sb.text().contains("drawbard.service: not drawbar's"), "{}", sb.text());
+}
