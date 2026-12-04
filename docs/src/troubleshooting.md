@@ -102,6 +102,9 @@ Every fetch still works without drawbard: it takes the lease instead.
 - **Nothing answers.** A socket is there, but no daemon answers on it, as after
   a daemon was killed with `SIGKILL`. Restart drawbard, which replaces the
   socket.
+- **Not a socket.** Something other than a socket is at
+  `$XDG_RUNTIME_DIR/drawbar/drawbard.sock`, and drawbard refuses to replace it.
+  Look at what it is, remove it, then restart drawbard.
 - **Not private.** The shim does not use a socket that another user could
   reach or replace. The message names the path to fix.
 - **No `XDG_RUNTIME_DIR`.** A shell or service without it, such as a cron job or

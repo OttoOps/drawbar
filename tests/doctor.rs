@@ -824,3 +824,65 @@ fn a_drawbard_unit_drawbar_did_not_write_still_warns_when_nothing_listens() {
     let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "readable, or remove it");
     assert!(problem["message"].as_str().unwrap().contains("cannot read"), "{problem}");
 }
+
+#[test]
+fn a_restart_fix_names_a_drawbard_unit_systemd_loads_from_elsewhere() {
+    let sb = Sandbox::healthy();
+    sb.drawbard_unit();
+    let run = sb.runtime();
+    let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
+    let problem =
+        assert_problem(&sb, &env, "drawbard.daemon", "warn", "run `systemctl --user restart drawbard.service`");
+    assert!(!problem["fix"].as_str().unwrap().contains("systemd loads"), "{problem}");
+
+    sb.unit("drawbard.service", false, "FragmentPath=/home/acme/.config/systemd/user.control/drawbard.service\n");
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "move that file away");
+    let fix = problem["fix"].as_str().unwrap();
+    assert!(fix.contains("systemd loads drawbard.service from /home/acme/.config/systemd/user.control"), "{fix}");
+}
+
+#[test]
+fn something_that_is_not_a_socket_at_the_socket_path_warns_to_remove_it() {
+    let sb = Sandbox::healthy();
+    let run = sb.runtime();
+    fs::write(sb.socket(), "").unwrap();
+    let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "and remove it");
+    assert!(problem["message"].as_str().unwrap().contains("is not a socket"), "{problem}");
+}
+
+#[test]
+fn a_restart_fix_for_a_drawbard_unit_with_drop_ins_says_to_inspect_it_first() {
+    let sb = Sandbox::healthy();
+    sb.drawbard_unit();
+    let run = sb.runtime();
+    sb.unit(
+        "drawbard.service",
+        false,
+        "DropInPaths=/home/acme/.config/systemd/user/drawbard.service.d/override.conf\n",
+    );
+    let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "systemctl --user cat drawbard.service");
+    assert!(problem["fix"].as_str().unwrap().contains("running `drawbar daemon`"), "{problem}");
+
+    sb.unit(
+        "drawbard.service",
+        false,
+        "FragmentPath=/home/acme/.config/systemd/user.control/drawbard.service\n\
+         DropInPaths=/home/acme/.config/systemd/user/drawbard.service.d/override.conf\n",
+    );
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "move that file away");
+    let fix = problem["fix"].as_str().unwrap();
+    assert!(fix.contains("then check that `systemctl --user cat drawbard.service`"), "{fix}");
+}
+
+#[test]
+fn something_that_is_not_a_socket_in_a_directory_others_can_reach_is_not_offered_for_removal() {
+    let sb = Sandbox::healthy();
+    let run = sb.runtime();
+    fs::write(sb.socket(), "").unwrap();
+    fs::set_permissions(sb.at("run/drawbar"), fs::Permissions::from_mode(0o750)).unwrap();
+    let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
+    let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "`chmod 0700`");
+    assert!(!problem["fix"].as_str().unwrap().contains("remove it"), "{problem}");
+}

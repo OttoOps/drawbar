@@ -482,7 +482,7 @@ fn check_units(layout: &Layout, units: &[(&str, &str)]) -> Result<(), String> {
         format!("the systemd user manager is not reachable ({err}); its units need it, nothing was changed")
     })?;
     let names: Vec<&str> = units.iter().map(|(name, _)| *name).collect();
-    for (name, fragment) in fragments(layout, &names)? {
+    for Loaded { name, fragment, .. } in fragments(layout, &names)? {
         if !loads_ours(layout, &name, fragment.as_deref()) {
             return Err(format!(
                 "systemd loads {name} from {}, not from {}; move that file away first, nothing was changed",
@@ -494,34 +494,64 @@ fn check_units(layout: &Layout, units: &[(&str, &str)]) -> Result<(), String> {
     Ok(())
 }
 
-/// The unit file systemd loads for each of `names`, by `systemctl --user show -p FragmentPath`:
-/// `None` for a unit it finds no file for.
-fn fragments(layout: &Layout, names: &[&str]) -> Result<Vec<(String, Option<PathBuf>)>, String> {
-    let mut args = vec!["--user", "show", "-p", "Id", "-p", "FragmentPath", "--"];
+/// What systemd loads for one unit, as `systemctl --user show` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    /// The unit's name.
+    pub name: String,
+    /// The unit file, or `None` when systemd finds no file for it.
+    pub fragment: Option<PathBuf>,
+    /// Whether drop-ins, such as `systemctl --user edit` writes, change the unit.
+    pub drop_ins: bool,
+}
+
+/// What systemd loads for each of `names`, in their order, by `systemctl --user show -p Id -p
+/// FragmentPath -p DropInPaths`.
+///
+/// # Errors
+///
+/// When `systemctl` cannot run, fails, or reports no record for one of `names`.
+pub fn fragments(layout: &Layout, names: &[&str]) -> Result<Vec<Loaded>, String> {
+    let mut args = vec!["--user", "show", "-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths", "--"];
     args.extend(names);
     let shown = format!("systemctl {}", args.join(" "));
     let output = Command::new(&layout.systemctl)
         .args(&args)
         .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
         .output()
         .map_err(|err| format!("cannot run `{shown}`: {err}"))?;
     if !output.status.success() {
-        return Err(format!("`{shown}` failed ({})", output.status));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no error output");
+        return Err(format!("`{shown}` failed ({}): {first}", output.status));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut out = Vec::new();
-    for block in text.split("\n\n") {
-        let field = |key: &str| block.lines().find_map(|line| line.strip_prefix(key)).filter(|v| !v.is_empty());
-        if let Some(id) = field("Id=") {
-            out.push((id.to_owned(), field("FragmentPath=").map(PathBuf::from)));
-        }
-    }
-    Ok(out)
+    let records: Vec<Loaded> = text
+        .split("\n\n")
+        .filter_map(|block| {
+            let field = |key: &str| block.lines().find_map(|line| line.strip_prefix(key)).filter(|v| !v.is_empty());
+            Some(Loaded {
+                name: field("Id=")?.to_owned(),
+                fragment: field("FragmentPath=").map(PathBuf::from),
+                drop_ins: field("DropInPaths=").is_some(),
+            })
+        })
+        .collect();
+    names
+        .iter()
+        .map(|name| {
+            records
+                .iter()
+                .find(|record| record.name == *name)
+                .cloned()
+                .ok_or_else(|| format!("`{shown}` reported nothing for {name}"))
+        })
+        .collect()
 }
 
 /// Whether systemd loads `name` from drawbar's unit directory, or finds no file for it.
-fn loads_ours(layout: &Layout, name: &str, fragment: Option<&Path>) -> bool {
+#[must_use]
+pub fn loads_ours(layout: &Layout, name: &str, fragment: Option<&Path>) -> bool {
     let ours = layout.units.join(name);
     fragment.is_none_or(|fragment| {
         fragment == ours || fs::canonicalize(fragment).is_ok_and(|a| fs::canonicalize(&ours).is_ok_and(|b| a == b))
@@ -836,7 +866,7 @@ fn remove_units(layout: &Layout) -> Result<(), String> {
         let loaded = fragments(layout, &enabled).map_err(|err| {
             format!("{err}; kept the units in {} so uninstall can disable them later", layout.units.display())
         })?;
-        for (name, fragment) in loaded {
+        for Loaded { name, fragment, .. } in loaded {
             if !loads_ours(layout, &name, fragment.as_deref()) {
                 println!(
                     "drawbar: left {name} running: systemd loads it from {}",

@@ -538,7 +538,14 @@ stop() {{
   rm '{pid}'
 }}
 case "$2" in
-  show-environment | show | daemon-reload | enable) ;;
+  show-environment | daemon-reload | enable) ;;
+  show)
+    units=
+    for arg; do
+      [ -n "$units" ] && printf 'Id=%s\n\n' "$arg"
+      [ "$arg" = -- ] && units=1
+    done
+    true ;;
   restart)
     stop
     env -i HOME="$HOME" $(field Environment) $(field ExecStart) < /dev/null >> '{daemon_log}' 2>&1 &
