@@ -151,12 +151,15 @@ pool_foreign() {
 }
 
 pool_info() {
-  local out row=""
-  PI_NAME="" PI_STATE=""
+  local out row="" archive ttl
+  PI_NAME="" PI_STATE="" PI_TOUCHED=""
   out=$(timeout -k 10 20 boat info "$1" --json 2>/dev/null) || return 1
-  row=$(jq -r --arg id "$1" '.sandbox | select(.id == $id) | [(.name // ""), (.state // "")] | @tsv' <<<"$out" 2>/dev/null) || return 1
+  row=$(jq -r --arg id "$1" '.sandbox | select(.id == $id)
+      | [(.name // "-"), (.state // "-"), (.archiveAfter // "-"),
+         (if (.ttlSeconds | type) == "number" then .ttlSeconds | floor | tostring else "-" end)] | @tsv' <<<"$out" 2>/dev/null) || return 1
   [ -n "$row" ] || return 1
-  IFS=$'\t' read -r PI_NAME PI_STATE <<<"$row"
+  IFS=$'\t' read -r PI_NAME PI_STATE archive ttl <<<"$row"
+  if [[ $ttl =~ ^[0-9]+$ ]] && archive=$(date -d "$archive" +%s 2>/dev/null); then PI_TOUCHED=$((archive - ttl)); fi
 }
 
 pool_stale() {
@@ -169,7 +172,7 @@ pool_stale() {
 
 pool_reaped() {
   [ -n "$(pool_json_get "$1" .reaped)" ] || return 1
-  ! { pool_info "$2" && [ "$(pool_state_kind "$PI_STATE")" = running ]; }
+  ! { pool_info "$2" && [ "$PI_NAME" = "$(pool_name "$1")" ] && [ "$(pool_state_kind "$PI_STATE")" = running ]; }
 }
 
 pool_soft_error() {

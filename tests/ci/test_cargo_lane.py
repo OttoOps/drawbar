@@ -135,6 +135,7 @@ case $1 in
     [ -z "${FAKE_INFO_ERRS:-}" ] || { jq -c '{sandbox:.}' "$boxes/$2"; exit 1; }
     [[ " ${FAKE_INFO_GONE:-} " != *" $2 "* ]] || { echo '{"error":"not_found"}'; exit 1; }
     [[ " ${FAKE_INFO_STOPPING:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.state = "stopping")}' "$boxes/$2"; exit 0; }
+    [[ " ${FAKE_INFO_TOUCHED:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.archiveAfter = (now + .ttlSeconds | todate))}' "$boxes/$2"; exit 0; }
     if [ -n "${FAKE_SLOW_HYDRATE:-}" ] && [ "$(jq -r .hydrated "$boxes/$2")" = false ]; then
       echo >> "$FAKE_LOG/hydrating-$2"
       [ "$(wc -l < "$FAKE_LOG/hydrating-$2")" -le 4 ] || box "$2" '.hydrated = true' >/dev/null
@@ -870,12 +871,39 @@ class CargoLaneTest(LaneHarness):
         args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
         r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        write_exe(self.fake / "systemctl", '#!/usr/bin/env bash\n[ "$2" != stop ] || exit 1\nexit 0\n')
+        write_exe(self.fake / "systemctl",
+                  '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG/systemctl.calls"\n[ "$2" != stop ] || exit 1\nexit 0\n')
         r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("could not stop cargo-lane-pool.service", r.stderr)
+        self.assertFalse(any("disable" in c for c in self.calls("systemctl")), self.calls("systemctl"))
         self.assertTrue((prefix / "bin" / "cargo-lane").exists())
         self.assertTrue((self.tmp / ".config" / "systemd" / "user" / "cargo-lane-pool.service").exists())
+
+    def test_installer_refuses_a_prefix_that_resolves_to_a_newline(self) -> None:
+        target = self.tmp / "lane\n"
+        target.mkdir()
+        (self.tmp / "alias").symlink_to(target)
+        (self.tmp / "lane").mkdir()
+        (self.tmp / "lane" / ".cargo-lane-install").write_text("")
+        r = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / "alias"), "--bin", str(self.tmp / "b")],
+            env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("systemd cannot run", r.stderr)
+        self.assertTrue((self.tmp / "lane" / ".cargo-lane-install").exists())
+
+    def test_uninstall_accepts_a_prefix_an_older_installer_allowed(self) -> None:
+        prefix = self.tmp / 'quo"te'
+        (prefix / "bin").mkdir(parents=True)
+        (prefix / ".cargo-lane-install").write_text("")
+        r = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b"), "--uninstall"],
+            env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(prefix.exists())
 
     def test_installer_refuses_to_replace_a_real_file(self) -> None:
         bindir = self.tmp / "install" / "bin"
@@ -1821,6 +1849,26 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.offloads()[-1]["sandbox"], self.offloads()[-1]["via"]), ("pool-cargo-drawbar-01", "running"))
         self.assertNotIn("reaped", json.loads(record.read_text()))
+
+    def test_a_reaped_slot_renamed_since_the_list_is_not_used(self) -> None:
+        box = self.seed("01", "idle", created=time.time() - 3600)
+        record = self.state / "pool" / "drawbar" / "01.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 5}))
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RENAMED=box)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
+        self.assertFalse(any(line.startswith(box) for line in (self.log / "boat.exec").read_text().splitlines()))
+
+    def test_the_reaper_rechecks_the_auto_stop_time_before_it_acts(self) -> None:
+        now = time.time()
+        idle = self.seed("01", "idle", created=now - 7200, last_use=now - 3600)
+        marked = self.seed("02", "idle", created=now - 7200, last_use=now - 3600)
+        record = self.state / "pool" / "drawbar" / "02.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "retire": True}))
+        r = self.cargo_lane("pool", "reap", FAKE_INFO_TOUCHED=f"{idle} {marked}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("stop") + self.boat_calls("delete"), [])
+        self.assertIn("extended after its last use", r.stderr)
 
     def test_a_replacement_without_a_last_use_is_left_alone(self) -> None:
         old = self.seed("01", "stopped", created=time.time() - 3600)

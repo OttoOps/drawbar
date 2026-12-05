@@ -15,11 +15,8 @@ while [ $# -gt 0 ]; do
     *) echo "install.sh: unknown arg $1" >&2; exit 2 ;;
   esac
 done
-case $prefix in
-  *[\"\\]*|*$'\n'*) echo "install.sh: systemd cannot run a unit from a prefix with a quote, backslash or newline in it; pick another --prefix" >&2; exit 1 ;;
-esac
-prefix=$(realpath -m -- "$prefix")
-bin=$(realpath -m -- "$bin")
+prefix=$(realpath -m -- "$prefix" && echo .) && prefix=${prefix%$'\n.'}
+bin=$(realpath -m -- "$bin" && echo .) && bin=${bin%$'\n.'}
 marker=.cargo-lane-install
 tools=(cargo cargo-lane mutants-remote boat-cargo)
 units=(cargo-lane-golden.service cargo-lane-golden.timer cargo-lane-pool.service cargo-lane-pool.timer cargo-lane.slice)
@@ -32,11 +29,14 @@ if [ -e "$prefix" ] && ! owned && [ -n "$(ls -A "$prefix" 2>/dev/null)" ]; then
 fi
 
 if [ $uninstall = 1 ]; then
-  sctl disable --now cargo-lane-golden.timer cargo-lane-pool.timer
-  if [ -z "${CARGO_LANE_UNIT_DIR:-}" ] && [ -e "$unit/cargo-lane-pool.service" ] && systemctl --user show-environment >/dev/null 2>&1 \
-      && ! systemctl --user stop cargo-lane-pool.service; then
-    echo "install.sh: could not stop cargo-lane-pool.service; stop it, then run --uninstall again" >&2; exit 1
+  if [ -z "${CARGO_LANE_UNIT_DIR:-}" ] && [ -e "$unit/cargo-lane-pool.service" ] && systemctl --user show-environment >/dev/null 2>&1; then
+    timer=$(systemctl --user is-active cargo-lane-pool.timer 2>/dev/null || true)
+    if ! systemctl --user stop cargo-lane-pool.timer cargo-lane-pool.service; then
+      [ "$timer" != active ] || systemctl --user start cargo-lane-pool.timer 2>/dev/null || true
+      echo "install.sh: could not stop cargo-lane-pool.service; stop it, then run --uninstall again" >&2; exit 1
+    fi
   fi
+  sctl disable --now cargo-lane-golden.timer cargo-lane-pool.timer
   for t in "${tools[@]}"; do
     if [ -L "$bin/$t" ] && [ "$(readlink "$bin/$t")" = "$prefix/bin/$t" ]; then rm -f "$bin/$t" && echo "removed $bin/$t"; fi
   done
