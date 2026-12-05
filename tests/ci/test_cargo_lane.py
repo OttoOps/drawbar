@@ -60,6 +60,7 @@ case $1 in
     fi ;;
   snapshots) echo '{"named":[],"saved":[]}' ;;
   new)
+    [ -z "${FAKE_LOCK_PROBE:-}" ] || { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.new"
     [ -n "${FAKE_BOAT_NEW_FAILS:-}" ] && { echo '{"error":"limit_reached"}'; exit 1; }
     echo '{"event":"ready","id":"bx_fake"}' ;;
   info) echo '{"sandbox":{"hydrated":true,"state":"running"}}' ;;
@@ -76,7 +77,9 @@ case $1 in
     printf '%s\n' "$*" >> "$FAKE_LOG/boat.exec"
     case " $* " in
       *" --detach "*) echo '{"pid":4242}' ;;
-      *" --status "*) echo '{"running":false,"exitCode":'"${FAKE_SHARD_EXIT:-2}"'}' ;;
+      *" --status "*)
+        [ -z "${FAKE_LOCK_PROBE:-}" ] || { sleep 3; flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.status"
+        echo '{"running":false,"exitCode":'"${FAKE_SHARD_EXIT:-2}"'}' ;;
       *) echo '{"type":"stdout","data":"ran on boat\n"}'; exit "${FAKE_REMOTE_EXIT:-0}" ;;
     esac ;;
   usage) echo '{"dollars":0.01}' ;;
@@ -751,12 +754,15 @@ class CargoLaneTest(LaneHarness):
         return sum(1 for c in self.calls("boat") if c.startswith("new "))
 
     def test_remote_grading_keeps_the_batch_start_reserve(self) -> None:
-        r = self.remote("--shards", "1", FAKE_STARTS_LEFT="250")
+        tmp = self.tmp / "tmpdir"
+        tmp.mkdir()
+        r = self.remote("--shards", "1", FAKE_STARTS_LEFT="250", TMPDIR=str(tmp))
         self.assertEqual(r.returncode, 75, r.stderr)
         self.assertEqual(self.starts_spent(), 0)
         self.assertIn("250 boat starts left today", r.stderr)
         self.assertIn("more than mutants_remote_start_reserve=250", r.stderr)
         self.assertFalse((self.repo / "mutants.out").exists())
+        self.assertEqual(list(tmp.iterdir()), [])
         r = self.remote("--shards", "1", FAKE_STARTS_LEFT="251")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.starts_spent(), 1)
@@ -786,6 +792,16 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 75, r.stderr)
         self.assertIn("needs a whole number", r.stderr)
         self.assertEqual(self.starts_spent(), spent)
+        self.set_config(mutants_remote_start_reserve="9999999999999999999")
+        r = self.remote()
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.starts_spent(), spent)
+
+    def test_shards_start_under_the_boat_start_lock_and_release_it_to_grade(self) -> None:
+        r = self.remote(FAKE_LOCK_PROBE="1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual((self.log / "lock.new").read_text().split(), ["held", "held"])
+        self.assertEqual((self.log / "lock.status").read_text().split(), ["free", "free"])
 
     def test_the_batch_reserve_holds_after_the_routers_boat_check(self) -> None:
         r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_STARTS_LEFT="100")

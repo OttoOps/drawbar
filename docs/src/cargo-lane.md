@@ -117,8 +117,11 @@ finished grading (exit 0, 2, 3 or 4, with an `outcomes.json`) are cached.
 sandbox per shard with `--no-env`, and merges the shards into
 `mutants.out/` as if cargo-mutants had run locally. It starts them only while
 more than `mutants_remote_start_reserve` (250) boat starts remain today,
-counting every shard, so 8 shards need at least 258 left. With fewer, or when
-`boat limits` fails, it exits 75 before it starts a sandbox, and cargo-lane
+counting every shard, so 8 shards need at least 258 left. It reads
+`boat limits` and creates the shard sandboxes under the pool's start lock,
+which it waits up to 60 s for, so a concurrent start cannot spend the reserve
+in between. With fewer starts left, or when `boat limits` fails or the lock
+stays held, it exits 75 before it starts a sandbox, and cargo-lane
 grades the run on the local lane, as it does whenever boat fails before
 grading. That leaves the day's last 250 starts to offloaded test runs, whose
 pool stops starting sandboxes at `pool_start_reserve` (60).
@@ -192,8 +195,8 @@ Steps 2 and 3 are budgeted as a boat start, so they run only while
 `pool_start_reserve` (60) starts left today, a free start this hour and this
 minute, and at least `min_plan_hours` included hours. A count that
 `boat limits` leaves out counts as none left. One lock under `~/.local/state/cargo-lane/pool/` covers that check and
-the start that follows, for every repository, so concurrent runs cannot spend
-the reserve between them. Before
+the start that follows, for every repository and for `mutants-remote`, so
+concurrent runs cannot spend the reserve between them. Before
 each run cargo-lane resets the slot's auto-stop to `offload_ttl` (3600)
 seconds, so an idle slot stops on its own within an hour of its last run.
 When the run ends the slot stays running for the next one.
