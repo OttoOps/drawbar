@@ -69,7 +69,7 @@ pool_run() {
   timeout 60 boat extend "$PL_ID" --ttl "$ttl" --json >/dev/null 2>&1 || pool_fail "could not extend pool sandbox $PL_ID"
   sync=$(base64 -w0 < "$here/../lib/pool-sync.sh")
   printf -v qslug '%q' "$slug"
-  out=$(timeout 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token" < "$work/src.tar.gz") \
+  out=$(timeout -k 30 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token" < "$work/src.tar.gz") \
     || pool_fail "could not sync the worktree into $PL_ID"
   digest=$(sed -n 's/^digest //p' <<<"$out" | tail -1)
   [ -n "$digest" ] || pool_fail "syncing into $PL_ID reported no tree digest"

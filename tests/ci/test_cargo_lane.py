@@ -1312,7 +1312,7 @@ class CargoLanePoolTest(LaneHarness):
             (home / ".cargo-lane" / "runs" / "5-6").write_text(f"{ours.pid}\n")
             r = self.cargo("test", CLAUDECODE="1")
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("is not part of run 5-6", r.stderr)
+            self.assertIn("cannot be confirmed as part of run 5-6", r.stderr)
             self.assertEqual(self.calls("cargo"), ["test"])
         finally:
             os.killpg(ours.pid, 9)
@@ -1474,6 +1474,42 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("cannot use the sandbox pool here", r.stderr)
         self.assertEqual([o["via"] for o in self.offloads()], ["created", "one-shot"])
         self.assertEqual(len(self.boat_calls("extend")), 1)
+        self.assertEqual(self.calls("cargo"), ["test"])
+
+    def test_a_member_that_cleared_its_token_stops_the_cleanup(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        ours = subprocess.Popen(
+            ["setsid", "bash", "-c", "env -i sleep 60 & wait"],
+            env={**os.environ, "CARGO_LANE_RUN": "7-8"},
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                kids = Path(f"/proc/{ours.pid}/task/{ours.pid}/children").read_text().split()
+                if kids and b"CARGO_LANE_RUN" not in Path(f"/proc/{kids[0]}/environ").read_bytes():
+                    break
+                time.sleep(0.05)
+            (home / ".cargo-lane" / "runs" / "7-8").write_text(f"{ours.pid}\n")
+            r = self.cargo("test", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("cannot be confirmed as part of run 7-8", r.stderr)
+            self.assertEqual(self.calls("cargo"), ["test"])
+            self.assertIsNone(ours.poll())
+        finally:
+            os.killpg(ours.pid, 9)
+            ours.wait()
+
+    def test_an_origin_off_github_is_not_an_owner(self) -> None:
+        golden = self.tmp / "golden"
+        (golden / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(golden)], check=True)
+        subprocess.run(["git", "-C", str(golden), "remote", "add", "origin",
+                        "https://notgithub.com/OttoOps/drawbar"], check=True)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_GOLDEN=str(golden))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("holds an unknown repository", r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
 
     def test_a_cargo_failure_keeps_the_slot(self) -> None:
