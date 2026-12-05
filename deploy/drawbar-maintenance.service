@@ -9,4 +9,4 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 LimitNOFILE=1048576
 Nice=10
 IOSchedulingClass=idle
-ExecStart=%h/.local/bin/drawbar maintenance
+ExecStart=%h/.local/bin/drawbar maintenance --check-updates

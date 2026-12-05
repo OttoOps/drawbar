@@ -2,9 +2,9 @@
 //!
 //! It serves the paths drawbar and `deploy/install.sh` read: `/latest` redirects to
 //! `/tag/<latest>`, `/tag/<tag>` answers for each published release, and
-//! `/download/<tag>/<file>` serves that release's files, and any path given a redirect answers
-//! `302` with that `Location`. Every request is logged as
-//! `<METHOD> <path>`.
+//! `/download/<tag>/<file>` serves that release's files, such as its archives and `SHA256SUMS`,
+//! any path given a redirect answers `302` with that `Location`, and a stalled path never answers.
+//! Every request is logged as `<METHOD> <path>`.
 
 #![allow(dead_code)]
 
@@ -23,6 +23,7 @@ struct State {
     tags: BTreeSet<String>,
     files: BTreeMap<(String, String), Vec<u8>>,
     redirects: BTreeMap<String, String>,
+    stalled: BTreeSet<String>,
     requests: Vec<String>,
 }
 
@@ -39,7 +40,8 @@ impl FakeReleases {
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                serve(stream, &shared);
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || serve(stream, &shared));
             }
         });
         Self { base, state }
@@ -70,6 +72,11 @@ impl FakeReleases {
     /// Makes `path` answer `302 Found` with `location`.
     pub fn redirect(&self, path: &str, location: &str) {
         self.state.lock().unwrap().redirects.insert(path.to_owned(), location.to_owned());
+    }
+
+    /// Makes `path` accept the request and never answer.
+    pub fn stall(&self, path: &str) {
+        self.state.lock().unwrap().stalled.insert(path.to_owned());
     }
 
     /// Publishes release `v<version>` holding a real archive of `binary` for each target, with a
@@ -109,6 +116,11 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
     let (head, body) = {
         let mut state = state.lock().unwrap();
         state.requests.push(format!("{method} {path}"));
+        if state.stalled.contains(path) {
+            drop(state);
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return;
+        }
         route(&state, path)
     };
     let reply = format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -168,6 +180,47 @@ pub fn archive(version: &str, target: &str, binary: &Path) -> (String, Vec<u8>) 
     let bytes = fs::read(stage.join(&name)).unwrap();
     let _ = fs::remove_dir_all(&stage);
     (name, bytes)
+}
+
+/// A release binary for `version` in `dir`: a script that prints `drawbar <version>` for
+/// `--version` and runs `real` for everything else, so the binary `install` copies is `real`.
+pub fn versioned(dir: &Path, version: &str, real: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(format!("drawbar-{version}"));
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'drawbar {version}'; exit 0; fi\nexec '{}' \"$@\"\n",
+        real.display()
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A copy of the drawbar binary `real` in `dir` that is `version` throughout, so its install copies
+/// itself and the installed copy reports `version` too. The copy is `real` with every embedded
+/// `CARGO_PKG_VERSION` string replaced, so `version` must be as long as it. Linux only: a patched
+/// macOS binary fails its code signature.
+pub fn rebuilt(dir: &Path, real: &Path, version: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let current = env!("CARGO_PKG_VERSION").as_bytes();
+    assert_eq!(version.len(), current.len(), "{version} must be as long as {}", env!("CARGO_PKG_VERSION"));
+    let mut bytes = fs::read(real).unwrap();
+    let part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_digit() || *b == b'.');
+    let hits: Vec<usize> = (1..bytes.len().saturating_sub(current.len()))
+        .filter(|&at| {
+            bytes[at..].starts_with(current) && !part(bytes.get(at - 1)) && !part(bytes.get(at + current.len()))
+        })
+        .collect();
+    assert!(!hits.is_empty(), "{} embeds no {}", real.display(), env!("CARGO_PKG_VERSION"));
+    for at in hits {
+        bytes[at..at + current.len()].copy_from_slice(version.as_bytes());
+    }
+    let path = dir.join(format!("drawbar-{version}-build"));
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(&path).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("drawbar {version}\n"));
+    path
 }
 
 /// A new, empty directory under the temp directory that this call created, so removing it never
