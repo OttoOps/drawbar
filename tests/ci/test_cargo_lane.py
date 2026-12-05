@@ -584,6 +584,25 @@ class CargoLaneTest(LaneHarness):
         self.assertIn("ran on boat", r.stdout)
         self.assertEqual(self.calls("cargo"), ["test"])
 
+    def test_the_example_config_offloads_every_inspan_agent_run(self) -> None:
+        r = subprocess.run(
+            ["bash", "-c", f'. "{self.lane}/lib/common.sh"; cl_load_config; echo "$offload_repos"; echo "$mutants_remote_start_reserve"'],
+            env=self.env(CARGO_LANE_CONFIG=str(self.lane / "config.example")), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.stderr, "")
+        repos, reserve = r.stdout.splitlines()
+        self.assertEqual(repos.split(), ["OttoOps/inspan:0:0", "OttoOps/drawbar:1.0:2"])
+        self.assertEqual(reserve, "250")
+        self.git("remote", "set-url", "origin", "https://github.com/OttoOps/inspan.git")
+        self.set_config(
+            offload="auto", offload_repos=repos, offload_min_rustc="100000",
+            offload_min_load="100000", offload_min_scopes="100000", offload_min_mem_avail_gib="0",
+        )
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+
     def test_offload_falls_back_when_boat_cannot_start(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar")
         r = self.cargo("clippy", FAKE_BOAT_NEW_FAILS="1")
