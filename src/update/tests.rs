@@ -426,3 +426,24 @@ fn peek_reads_only_a_private_cache_and_changes_nothing() {
     assert_eq!(peek(&open.join("drawbar"), host), None);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn the_cache_drops_records_status_and_claims_no_longer_read() {
+    let dir =
+        std::env::temp_dir().join(format!("drawbar-prune-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let file = dir.join(cache::FILE);
+    let (old, new, target) =
+        ("https://old.example/releases", "https://new.example/releases", "x86_64-unknown-linux-musl");
+    let start = 10 * HINT_MAX_AGE_SECS;
+    assert!(cache::claim(&file, old, target, start, 100).unwrap());
+    cache::write(&file, old, target, &cache::Entry { latest: v(1, 0, 0), checked: start }).unwrap();
+    let later = start + HINT_MAX_AGE_SECS;
+    cache::write(&file, new, target, &cache::Entry { latest: v(2, 0, 0), checked: later }).unwrap();
+    assert_eq!(cache::read(&file, old, target).map(|e| e.latest), Some(v(1, 0, 0)));
+    assert!(cache::claim(&file, new, target, later + 1, 0).unwrap());
+    assert_eq!(cache::read(&file, old, target), None);
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(!raw.contains(&cache::key(old, target)), "{raw}");
+    assert_eq!(cache::read(&file, new, target).map(|e| e.latest), Some(v(2, 0, 0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
