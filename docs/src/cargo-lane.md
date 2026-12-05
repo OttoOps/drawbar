@@ -425,8 +425,9 @@ estimate.
 `CARGO_LANE_CONFIG` points cargo-lane at another config file. In an agent
 session (`CLAUDECODE`, `T3CODE_THREAD_ID` or `CODEX_THREAD_ID` set) on a
 machine that has `~/.config/cargo-lane/config`, that file is read first and the
-other file can only tighten it: `offload=off`, `mutants_remote=off` and
-`scope=off` are refused unless the machine config already says so;
+other file can only tighten it: `offload` can only move up from `off` to
+`auto` to `always`, `scope` from `off` to `auto` to `on`, and `mutants_remote`
+only to `auto` (any other value keeps mutants local);
 `local_slots`, `offload_min_rustc`, `offload_min_scopes`, `offload_min_load`,
 the mutants job counts and `mutants_local_max`/`mutants_local_hard_max` can only
 go down; `offload_min_mem_avail_gib` can only go up; and `offload_repos`,
