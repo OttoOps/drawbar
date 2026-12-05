@@ -56,11 +56,21 @@ case $1 in
     if [ -n "${FAKE_BOAT_NO_STARTS:-}" ]; then
       echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":0}},"startWindowFull":{"freesAt":"2026-12-04T22:56:19Z"}}'
     else
-      echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":'"${FAKE_STARTS_LEFT:-500}"'}}}'
+      echo '{"canStart":'"${FAKE_CAN_START:-true}"',"planIncluded":{"vmHoursRemaining":'"${FAKE_PLAN_HOURS:-500}"'},"starts":{"day":{"remaining":'"${FAKE_STARTS_LEFT:-500}"'}}}'
     fi ;;
   snapshots) echo '{"named":[],"saved":[]}' ;;
   new)
     sleep "${FAKE_NEW_SLEEP:-0}"
+    if [ -n "${FAKE_NEW_KILL_SHARD:-}" ] && [[ "$*" == *"-$FAKE_NEW_KILL_SHARD --json"* ]]; then
+      p=$PPID chain=()
+      while [ "$p" -gt 1 ]; do
+        mapfile -d '' a < "/proc/$p/cmdline"
+        case "${a[1]:-}" in */bin/mutants-remote) chain+=("$p") ;; esac
+        p=$(awk '{print $4}' "/proc/$p/stat")
+      done
+      kill -9 "${chain[-2]}"
+      exit 1
+    fi
     [ -z "${FAKE_LOCK_PROBE:-}" ] || { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.new"
     [ -n "${FAKE_BOAT_NEW_FAILS:-}" ] && { echo '{"error":"limit_reached"}'; exit 1; }
     echo '{"event":"ready","id":"bx_fake"}' ;;
@@ -780,6 +790,19 @@ class CargoLaneTest(LaneHarness):
         r = self.remote(CARGO_LANE_BOAT_READY="1", FAKE_BOAT_DOWN="1")
         self.assertEqual(r.returncode, 75, r.stderr)
         self.assertEqual(self.starts_spent(), 0)
+        self.assertEqual([c for c in self.calls("boat") if c.startswith("list")], [])
+
+    def test_every_start_limit_is_checked_again_under_the_lock(self) -> None:
+        for extra in ({"FAKE_CAN_START": "false"}, {"FAKE_PLAN_HOURS": "10"}):
+            with self.subTest(**extra):
+                r = self.remote(CARGO_LANE_BOAT_READY="1", **extra)
+                self.assertEqual(r.returncode, 75, r.stderr)
+                self.assertEqual(self.starts_spent(), 0)
+
+    def test_a_shard_that_dies_while_creating_does_not_hold_the_start_lock(self) -> None:
+        r = self.remote("--shards", "2", FAKE_LOCK_PROBE="1", FAKE_NEW_KILL_SHARD="1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual((self.log / "lock.status").read_text().split(), ["free"])
 
     def test_the_batch_reserve_is_configurable(self) -> None:
         self.set_config(mutants_remote_start_reserve="10")

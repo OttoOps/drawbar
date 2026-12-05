@@ -199,10 +199,14 @@ cl_boat_ready() {
   command -v jq >/dev/null 2>&1 || { cl_say "jq not found"; return 1; }
   local lim
   lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed (signed out or API down)"; return 1; }
+  cl_limits_ready "$lim"
+}
+
+cl_limits_ready() {
+  local lim=$1 left
   jq -e '.canStart == true' >/dev/null <<<"$lim" || { cl_say "boat says no sandbox can start now: $(jq -r '.startBlockedReason // .blockedReason // "unknown"' <<<"$lim")"; return 1; }
   jq -e '.startWindowFull == null and (.starts.day.remaining // 1) > 0' >/dev/null <<<"$lim" || {
     cl_say "boat has no sandbox starts left until $(jq -r '.startWindowFull.freesAt // "later"' <<<"$lim")"; return 1; }
-  local left
   left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
   if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
     cl_say "only ${left} included boat hours left (min_plan_hours=$min_plan_hours); not starting sandboxes"
