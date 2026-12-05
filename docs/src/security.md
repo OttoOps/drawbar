@@ -252,8 +252,10 @@ changes, with no flag to turn them off
   `https`, and every error names only the host's scheme and authority, since a
   path or redirect can carry a token. `curl` reads each URL from a config on
   its stdin, so a token never shows in its command line, which other local
-  users can read. The status cache names each host by a SHA-256 of its URL.
-  Its directory, where downloads also unpack, is made private to the user, and
+  users can read. The release cache that `drawbar status` reads names each
+  host by a SHA-256 of its URL, and status ignores it unless only the user can
+  change it. Its directory, where downloads also unpack, is made private to the
+  user, and
   update refuses one that is a link or that another user owns, or one under a
   directory that another user owns or that its group or other users can write,
   unless that directory is sticky like `/tmp`.
