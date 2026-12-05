@@ -226,6 +226,19 @@ seconds it `waited`. `pool=off` turns the pool off. Slots are not stopped or
 retired by cargo-lane yet: until the pool reaper ships, an idle slot stops by
 its auto-stop.
 
+A slot trusts every branch of its repository, as the desktop does. It keeps
+`~/.cargo`, `target/` and anything else a build leaves in its home between
+runs, so a build script or test from one branch can change what a later run
+from another worktree builds or reports. The owner check keeps other
+repositories off the slot, but nothing resets it between branches of one
+repository. The sync finds what an earlier run left behind by its process
+group and its run token, so a process that starts its own session and clears
+its environment keeps running into the next run. A local `cargo test` has the
+same exposure, since a build script runs unconfined there and every worktree
+shares `~/.cargo/bin`. For a repository whose branches you do not trust, such
+as one that builds outside contributors' pull requests, set `pool=off`, which
+gives every offloaded run a fresh sandbox.
+
 `cargo-lane golden OWNER/REPO...` rebuilds the golden snapshots. The installer
 adds a daily `cargo-lane-golden.timer` for the repositories in
 `golden_repos`; enable it with
