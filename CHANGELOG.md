@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1](https://github.com/OttoOps/drawbar/compare/v0.11.0...v0.11.1) - 2026-12-05
+
+### Fixed
+
+- *(contrib)* free the start lock only after creates
+- *(contrib)* harden the cargo-lane installer
+- *(contrib)* default blank or bad pool numbers
+
 ## [0.11.0](https://github.com/OttoOps/drawbar/compare/v0.10.0...v0.11.0) - 2026-12-05
 
 ### Added
