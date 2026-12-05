@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
@@ -247,8 +247,33 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(err) = remove_tree(&self.0) {
+            eprintln!("drawbar: cannot remove {}: {err}; remove it by hand", self.0.display());
+        }
     }
+}
+
+/// Removes the directory tree at `dir`, first making each directory in it, never a link's target,
+/// writable by its owner, since a release archive can unpack read-only directories.
+///
+/// # Errors
+///
+/// When the tree cannot be removed.
+pub fn remove_tree(dir: &Path) -> io::Result<()> {
+    fn writable(dir: &Path) {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                writable(&entry.path());
+            }
+        }
+    }
+    match fs::symlink_metadata(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() => writable(dir),
+        _ => {}
+    }
+    fs::remove_dir_all(dir)
 }
 
 /// One update run: the install layout, the running binary, the children's runner and the lock.
