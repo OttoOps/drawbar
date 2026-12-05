@@ -127,6 +127,7 @@ case $1 in
     if [ -n "${FAKE_GOLDEN:-}" ]; then mkdir -p "$FAKE_LOG/home-$id"; cp -a "$FAKE_GOLDEN" "$FAKE_LOG/home-$id/drawbar"; fi
     echo "{\"event\":\"ready\",\"id\":\"$id\"}" ;;
   list)
+    [ -z "${FAKE_LIST_BAD:-}" ] || { echo '{"sandboxes":[{"name":"pool-cargo-drawbar-01","id":'; exit 0; }
     if compgen -G "$boxes/bx_*" >/dev/null; then cat "$boxes"/bx_* | jq -sc '{sandboxes:.}'; else echo '{"sandboxes":[]}'; fi ;;
   info)
     [ -z "${FAKE_INFO_FAILS:-}" ] || exit 1
@@ -1602,6 +1603,30 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertLess(time.monotonic() - began, 60)
         self.assertEqual(self.calls("cargo"), ["test"])
+
+    def test_an_unreadable_sandbox_list_is_not_an_empty_pool(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_LIST_BAD="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.boat_calls("new"), [])
+
+    def test_a_slot_above_a_lowered_pool_max_is_deleted(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_max="OttoOps/drawbar:2")
+        self.seed("01", "running")
+        extra = self.seed("03", "running")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [f"delete {extra} --yes --json"])
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-01")
+
+    def test_a_repository_named_like_the_state_directory_skips_the_pool(self) -> None:
+        self.git("remote", "set-url", "origin", "https://github.com/OttoOps/.cargo-lane.git")
+        self.set_config(offload="always", offload_repos="OttoOps/.cargo-lane", pool="auto", pool_wait="0")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_HOUR_LEFT="0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cannot use the sandbox pool here", r.stderr)
+        self.assertEqual(self.boxes(), {})
 
     def test_a_cargo_failure_keeps_the_slot(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
