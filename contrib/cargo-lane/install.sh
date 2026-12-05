@@ -19,7 +19,7 @@ prefix=$(realpath -m -- "$prefix")
 bin=$(realpath -m -- "$bin")
 marker=.cargo-lane-install
 tools=(cargo cargo-lane mutants-remote boat-cargo)
-units=(cargo-lane-golden.service cargo-lane-golden.timer cargo-lane.slice)
+units=(cargo-lane-golden.service cargo-lane-golden.timer cargo-lane-pool.service cargo-lane-pool.timer cargo-lane.slice)
 unit=${CARGO_LANE_UNIT_DIR:-$HOME/.config/systemd/user}
 sctl() { [ -n "${CARGO_LANE_UNIT_DIR:-}" ] || systemctl --user "$@" 2>/dev/null || true; }
 
@@ -32,7 +32,7 @@ if [ $uninstall = 1 ]; then
   for t in "${tools[@]}"; do
     if [ -L "$bin/$t" ] && [ "$(readlink "$bin/$t")" = "$prefix/bin/$t" ]; then rm -f "$bin/$t" && echo "removed $bin/$t"; fi
   done
-  sctl disable --now cargo-lane-golden.timer
+  sctl disable --now cargo-lane-golden.timer cargo-lane-pool.timer
   for u in "${units[@]}"; do rm -f "$unit/$u"; done
   rm -f "$unit/cargo-lane.slice.d/50-cargo-lane-cpu.conf"
   rmdir "$unit/cargo-lane.slice.d" 2>/dev/null || true
@@ -70,9 +70,11 @@ if [ ! -e "$cfg" ]; then
 fi
 
 mkdir -p "$unit"
-service=$(<"$src/systemd/cargo-lane-golden.service")
-printf '%s\n' "${service//@PREFIX@/"$prefix"}" > "$unit/cargo-lane-golden.service"
-cp "$src/systemd/cargo-lane-golden.timer" "$src/systemd/cargo-lane.slice" "$unit/"
+for u in cargo-lane-golden.service cargo-lane-pool.service; do
+  service=$(<"$src/systemd/$u")
+  printf '%s\n' "${service//@PREFIX@/"$prefix"}" > "$unit/$u"
+done
+cp "$src/systemd/cargo-lane-golden.timer" "$src/systemd/cargo-lane-pool.timer" "$src/systemd/cargo-lane.slice" "$unit/"
 mkdir -p "$unit/cargo-lane.slice.d"
 printf '[Slice]\nCPUQuota=%d%%\n' $(( $(nproc) * 50 )) > "$unit/cargo-lane.slice.d/50-cargo-lane-cpu.conf"
 sctl daemon-reload
@@ -85,3 +87,4 @@ first=$(type -P cargo || true)
 [ "$(readlink -f "$first")" = "$prefix/bin/cargo" ] || echo "warning: 'cargo' on PATH is $first, not the cargo-lane shim; put $bin before ~/.cargo/bin"
 echo "installed cargo-lane to $prefix; check it with: cargo-lane status"
 echo "enable the daily golden-snapshot refresh with: systemctl --user enable --now cargo-lane-golden.timer"
+echo "enable the pool reaper, which stops idle sandboxes every minute, with: systemctl --user enable --now cargo-lane-pool.timer"

@@ -794,6 +794,9 @@ class CargoLaneTest(LaneHarness):
         self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
         unit = (self.tmp / "units" / "cargo-lane-golden.service").read_text()
         self.assertIn(f"ExecStart={prefix}/bin/cargo-lane golden", unit)
+        reaper = (self.tmp / "units" / "cargo-lane-pool.service").read_text()
+        self.assertIn(f"ExecStart={prefix}/bin/cargo-lane pool reap", reaper)
+        self.assertIn("OnCalendar=minutely", (self.tmp / "units" / "cargo-lane-pool.timer").read_text())
         self.assertIn("MemorySwapMax=0", (self.tmp / "units" / "cargo-lane.slice").read_text())
         dropins = self.tmp / "units" / "cargo-lane.slice.d"
         self.assertIn(f"CPUQuota={len(os.sched_getaffinity(0)) * 50}%", (dropins / "50-cargo-lane-cpu.conf").read_text())
@@ -804,7 +807,8 @@ class CargoLaneTest(LaneHarness):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(prefix.exists())
-        self.assertFalse((self.tmp / "units" / "cargo-lane.slice").exists())
+        for u in ("cargo-lane.slice", "cargo-lane-pool.service", "cargo-lane-pool.timer"):
+            self.assertFalse((self.tmp / "units" / u).exists(), u)
         self.assertEqual([f.name for f in dropins.iterdir()], ["override.conf"])
         self.assertEqual(list(bindir.iterdir()), [])
         self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
