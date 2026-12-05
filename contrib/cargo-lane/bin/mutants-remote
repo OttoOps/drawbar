@@ -40,8 +40,26 @@ if ! flock -n 8; then
 fi
 if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || exit 75; fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/$run.XXXX")
-launched=""
-cleanup() { [ -z "$launched" ] || cl_delete_named "$run-"; rm -rf "$work"; }
+launched="" startfd=""
+release_starts() { [ -z "$startfd" ] || exec {startfd}>&-; startfd=""; }
+stop_workers() {
+  local k n=0
+  [ -n "$launched" ] || return 0
+  for k in $(seq 1 "$shards"); do kill -TERM "%$k" 2>/dev/null; done
+  while [ -n "$(jobs -pr)" ] && [ $n -lt 700 ]; do sleep 1; n=$((n+1)); done
+}
+creates_done() {
+  local fd
+  { exec {fd}>"$CL_STATE/pool/starts.lock"; } 2>/dev/null || return 0
+  flock -w 620 "$fd"
+  exec {fd}>&-
+}
+cleanup() {
+  release_starts
+  stop_workers
+  if [ -n "$launched" ]; then creates_done; cl_delete_named "$run-"; fi
+  rm -rf "$work"
+}
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
@@ -73,12 +91,12 @@ cl_say "grading $slug on $shards x $type from snapshot $from ($(du -h "$work/src
 t0=$(date +%s)
 
 shard() {
-  local k=$1 d=$work/shard-$1 id pid st i=0
+  local k=$1 d=$work/shard-$1 id="" pid st i=0
+  trap '[ -z "$id" ] || timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1; exit 143' TERM
   mkdir -p "$d"
-  trap ': > "$d/created"' EXIT
   id=$(cl_create_sandbox "$run-$k" "$type" "$mutants_remote_ttl" "$from")
   local rc=$?
-  : > "$d/created"
+  release_starts
   { [ "$rc" = 0 ] && cl_wait_hydrated "$id" >/dev/null; } || { echo infra > "$d/failed"; return; }
   if ! boat ssh "$id" -- "mkdir -p ~/src && tar xzf - -C ~/src" < "$work/src.tar.gz" >/dev/null; then echo infra > "$d/failed"; return; fi
   [ -n "$diff_local" ] && boat ssh "$id" -- "cat > ~/in.diff" < "$diff_local" >/dev/null
@@ -121,17 +139,9 @@ if ! awk -v l="$left" -v r="$mutants_remote_start_reserve" -v n="$shards" 'BEGIN
   exit 75
 fi
 
-launched=1 creators=()
-for k in $(seq 0 $((shards-1))); do shard "$k" {startfd}>&- & creators+=($!); sleep 1; done
-while :; do
-  creating=""
-  for k in "${!creators[@]}"; do
-    [ -e "$work/shard-$k/created" ] || ! kill -0 "${creators[$k]}" 2>/dev/null || creating=1
-  done
-  [ -n "$creating" ] || break
-  sleep 1 & wait $!
-done
-exec {startfd}>&-
+launched=1
+for k in $(seq 0 $((shards-1))); do shard "$k" & sleep 1; done
+release_starts
 wait
 
 if compgen -G "$work/shard-*/failed" >/dev/null && ! compgen -G "$work/shard-*/mutants.out/outcomes.json" >/dev/null; then

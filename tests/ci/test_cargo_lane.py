@@ -69,6 +69,11 @@ case $1 in
         p=$(awk '{print $4}' "/proc/$p/stat")
       done
       kill -9 "${chain[-2]}"
+      if [ -n "${FAKE_ORPHAN_SLEEP:-}" ]; then
+        sleep "$FAKE_ORPHAN_SLEEP"
+        { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.orphan"
+        prev=""; for a in "$@"; do [ "$prev" != --name ] || echo "$a" > "$FAKE_LOG/orphan.name"; prev=$a; done
+      fi
       exit 1
     fi
     [ -z "${FAKE_LOCK_PROBE:-}" ] || { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.new"
@@ -94,7 +99,15 @@ case $1 in
       *) echo '{"type":"stdout","data":"ran on boat\n"}'; exit "${FAKE_REMOTE_EXIT:-0}" ;;
     esac ;;
   usage) echo '{"dollars":0.01}' ;;
-  list) echo '{"sandboxes":[{"id":"bx_fake","name":"'"${FAKE_BOAT_NAME:-x}"'"}]}' ;;
+  list)
+    if [ -n "${FAKE_LIST_PROBE:-}" ]; then
+      sleep 1
+      { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.list"
+      sleep "$FAKE_LIST_PROBE"
+    fi
+    orphan=""
+    [ ! -f "$FAKE_LOG/orphan.name" ] || orphan=',{"id":"bx_orphan","name":"'"$(cat "$FAKE_LOG/orphan.name")"'"}'
+    echo '{"sandboxes":[{"id":"bx_fake","name":"'"${FAKE_BOAT_NAME:-x}"'"}'"$orphan"']}' ;;
   delete) ;;
 esac
 """
@@ -803,6 +816,52 @@ class CargoLaneTest(LaneHarness):
         r = self.remote("--shards", "2", FAKE_LOCK_PROBE="1", FAKE_NEW_KILL_SHARD="1")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual((self.log / "lock.status").read_text().split(), ["free"])
+
+    def test_an_orphaned_create_keeps_the_start_lock_until_it_ends(self) -> None:
+        r = self.remote("--shards", "2", FAKE_NEW_KILL_SHARD="1", FAKE_ORPHAN_SLEEP="4")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        orphan = self.log / "lock.orphan"
+        deadline = time.time() + 30
+        while not orphan.exists() and time.time() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(orphan.read_text().split(), ["held"])
+        self.assertIn("delete bx_orphan --yes --json", self.calls("boat"))
+        time.sleep(0.5)
+        fd = os.open(self.state / "pool" / "starts.lock", os.O_WRONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_cancelled_run_frees_the_start_lock_before_its_cleanup(self) -> None:
+        p = subprocess.Popen(
+            ["mutants-remote", "--shards", "3"], cwd=self.repo,
+            env=self.env(FAKE_GH_OK="1", FAKE_LIST_PROBE="2"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.time() + 30
+        while not any(c.startswith("new ") for c in self.calls("boat")) and time.time() < deadline:
+            time.sleep(0.05)
+        p.terminate()
+        _, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 130, err)
+        self.assertEqual(self.starts_spent(), 1)
+        self.assertEqual((self.log / "lock.list").read_text().split(), ["free"])
+        time.sleep(1)
+
+    def test_a_cancelled_run_deletes_a_sandbox_created_after_the_cancel(self) -> None:
+        p = subprocess.Popen(
+            ["mutants-remote", "--shards", "2"], cwd=self.repo,
+            env=self.env(FAKE_GH_OK="1", FAKE_NEW_SLEEP="3"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.time() + 30
+        while not any(c.startswith("new ") for c in self.calls("boat")) and time.time() < deadline:
+            time.sleep(0.05)
+        p.terminate()
+        _, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 130, err)
+        calls = self.calls("boat")
+        self.assertIn("delete bx_fake --yes --json", calls)
+        self.assertFalse([c for c in calls if c.split(" ", 1)[0] in ("ssh", "exec")], calls)
+        time.sleep(1)
+        self.assertEqual(self.calls("boat"), calls)
 
     def test_the_batch_reserve_is_configurable(self) -> None:
         self.set_config(mutants_remote_start_reserve="10")
