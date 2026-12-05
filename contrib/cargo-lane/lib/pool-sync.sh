@@ -9,7 +9,14 @@ repo=$1 slug=$2 token=$3 expect=${4:-}
 dir=$HOME/$repo
 meta=$HOME/.cargo-lane
 manifest=$meta/$repo.manifest
+for d in "$dir" "$meta"; do
+  [ ! -L "$d" ] || { echo "$d is a symlink" >&2; exit 1; }
+done
 mkdir -p "$dir" "$meta"
+put() {
+  local t
+  t=$(mktemp "$meta/.put.XXXXXX") && printf '%s\n' "$2" > "$t" && mv -fT -- "$t" "$1"
+}
 owner=$(cat "$meta/$repo.owner" 2>/dev/null || true)
 if [ -z "$owner" ] && [ -e "$dir/.git" ]; then
   owner=$(git -C "$dir" remote get-url origin 2>/dev/null || true)
@@ -26,7 +33,7 @@ if [ -n "$owner" ] && [ "$owner" != "$slug" ]; then
   echo "this sandbox holds $owner, not $slug" >&2
   exit 1
 fi
-printf '%s\n' "$slug" > "$meta/$repo.owner"
+put "$meta/$repo.owner" "$slug"
 work=$(mktemp -d "$meta/sync.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 stage=$work/stage
@@ -95,8 +102,10 @@ stop_strays() {
   done
 }
 
-printf '%s\n' "$token" > "$meta/current"
+put "$meta/current" "$token"
+for d in runs cancelled; do [ ! -L "$meta/$d" ] || rm -f -- "$meta/$d"; done
 mkdir -p "$meta/runs"
+rm -f -- "$meta"/result.*
 for f in "$meta"/runs/*; do
   [ -f "$f" ] || continue
   pg=$(cat "$f" 2>/dev/null || true)
@@ -105,6 +114,8 @@ for f in "$meta"/runs/*; do
 done
 stop_strays
 
+find "$dir" -mindepth 1 \( -path "$dir/target" -prune \) -o -type d ! -perm -u=rwx -exec chmod u+rwx {} +
+chmod u+rwx "$dir"
 tar xzpf - -C "$stage"
 if [ -d "$stage/target" ] && [ ! -L "$stage/target" ]; then rm -rf "$stage/target"; fi
 
@@ -192,14 +203,13 @@ done
 find "$dir" -mindepth 1 -maxdepth 1 ! -name target -type d -exec find {} -depth -type d -empty -delete \;
 
 tree_stat "$dir" "$work/after"
-tmp=$manifest.tmp
-: > "$tmp"
+tmp=$(mktemp "$meta/.manifest.XXXXXX")
 while IFS= read -r -d '' rec; do
   st=${rec%% *}; p=${rec#* }
   [ -n "${new[$p]+x}" ] || continue
   printf '%s %s %s\0' "${new[$p]}" "$st" "$p" >> "$tmp"
 done < "$work/after"
-mv -f "$tmp" "$manifest"
+mv -fT -- "$tmp" "$manifest"
 digest=$(for p in "${!new[@]}"; do printf '%s %s\0' "${new[$p]}" "$p"; done | sort -z | sha256sum)
 printf 'synced %d changed, %d removed\n' "$changed" "$removed" >&2
 printf 'digest %s\n' "${digest:0:64}"

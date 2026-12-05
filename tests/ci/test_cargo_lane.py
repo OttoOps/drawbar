@@ -128,7 +128,7 @@ case $1 in
     echo "{\"event\":\"ready\",\"id\":\"$id\"}" ;;
   list)
     if compgen -G "$boxes/bx_*" >/dev/null; then cat "$boxes"/bx_* | jq -sc '{sandboxes:.}'; else echo '{"sandboxes":[]}'; fi ;;
-  info) jq -c '{sandbox:.}' "$boxes/$2" ;;
+  info) [ -z "${FAKE_INFO_FAILS:-}" ] || exit 1; jq -c '{sandbox:.}' "$boxes/$2" ;;
   resume)
     [ -n "${FAKE_RESUME_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_RESUME_ERROR\"}"; exit 1; }
     box "$2" '.state = "running"' ;;
@@ -137,7 +137,7 @@ case $1 in
   ssh)
     id=$2; shift 3
     mkdir -p "$FAKE_LOG/home-$id"
-    if [ -n "${FAKE_PROBE_FAILS:-}" ] && [[ "$*" == *run.started* ]]; then exit 255; fi
+    if [ -n "${FAKE_PROBE_FAILS:-}" ] && [[ "$*" == *cargo-lane/result.* ]]; then exit 255; fi
     if [ -n "${FAKE_SHA_FAILS:-}" ]; then
       mkdir -p "$FAKE_LOG/badsha"
       printf '#!/usr/bin/env bash\nexit 1\n' > "$FAKE_LOG/badsha/sha256sum"; chmod +x "$FAKE_LOG/badsha/sha256sum"
@@ -168,6 +168,7 @@ case $1 in
     fi
     jq -Rsc '{type:"stdout",data:.}' < "$FAKE_LOG/exec.out.$$"
     rm -f "$FAKE_LOG/exec.out.$$" "$FAKE_LOG/exec.err.$$"
+    [ -z "${FAKE_EXEC_LOSES:-}" ] || code=255
     exit "$code" ;;
   usage) echo '{"dollars":0.01}' ;;
 esac
@@ -1097,7 +1098,7 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
-        self.assertIn("before cargo was seen to start", self.decisions()[-1]["reason"])
+        self.assertIn("result could not be read", self.decisions()[-1]["reason"])
 
     def test_a_failed_hash_leaves_the_tree_and_falls_back(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
@@ -1538,6 +1539,53 @@ class CargoLanePoolTest(LaneHarness):
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(lib.read_text(), (self.repo / "src" / "lib.rs").read_text())
+
+    def test_a_lost_exec_result_is_read_from_the_slot(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_EXEC_LOSES="1", FAKE_REMOTE_EXIT="101")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.boat_calls("delete"), [])
+
+    def test_a_lost_exec_result_that_cannot_be_read_falls_back(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_EXEC_LOSES="1", FAKE_PROBE_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(len(self.boat_calls("delete")), 1)
+
+    def test_a_manifest_tmp_symlink_is_not_followed(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        lib = home / "drawbar" / "src" / "lib.rs"
+        (home / ".cargo-lane" / "drawbar.manifest.tmp").symlink_to(lib)
+        (home / ".cargo-lane" / "current").unlink()
+        (home / ".cargo-lane" / "current").symlink_to(lib)
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(lib.read_text(), (self.repo / "src" / "lib.rs").read_text())
+        self.assertFalse((home / ".cargo-lane" / "drawbar.manifest").is_symlink())
+
+    def test_a_locked_source_directory_is_reopened(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        src = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"]) / "src"
+        src.chmod(0o555)
+        try:
+            r = self.cargo("test", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(src.stat().st_mode & 0o200)
+        finally:
+            src.chmod(0o755)
+
+    def test_a_sandbox_whose_info_fails_is_not_waited_on(self) -> None:
+        seeded = self.seed("01", "running")
+        box = self.log / "boxes" / seeded
+        box.write_text(json.dumps({**json.loads(box.read_text()), "hydrated": False}))
+        began = time.monotonic()
+        r = self.cargo("test", CLAUDECODE="1", FAKE_INFO_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.monotonic() - began, 60)
+        self.assertEqual(self.calls("cargo"), ["test"])
 
     def test_a_cargo_failure_keeps_the_slot(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")

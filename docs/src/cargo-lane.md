@@ -205,8 +205,10 @@ When boat fails:
   sandbox; if boat allocated one without reporting its id, it is left under
   the slot's name, and a later run that finds it running or stopped in
   `boat list` uses it as that slot;
-- any other failure before cargo starts, such as a failed extend or sync, or
-  a `boat exec` that never started cargo, deletes the slot and runs locally;
+- any other failure before cargo starts, such as a failed hydrate, extend or
+  sync, a slot with no runnable cargo, or a `boat exec` that never started
+  cargo, deletes the slot and runs locally, as does an exec that fails without
+  a cargo exit code cargo-lane can read back from the slot;
 - a cargo failure is the run's result, and the slot stays;
 - an interrupted run marks itself cancelled on the slot, so a cargo it
   already dispatched never starts, and stops its process group; the next sync
