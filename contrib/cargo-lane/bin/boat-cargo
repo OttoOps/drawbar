@@ -36,13 +36,13 @@ stop_child() {
 pool_run() {
   # shellcheck source=../lib/pool.sh
   . "$here/../lib/pool.sh"
-  local code t0 out digest sync quoted inner token qslug
+  local code t0 out digest sync quoted inner token qslug qseen seen
   started=0 child=""
   work=$(mktemp -d "${TMPDIR:-/tmp}/cargo-lane-pool-$repo.XXXX")
   pool_init "$repo" "$slug" || { rm -rf "$work"; infra "cannot use the pool state directory $CL_STATE/pool/$repo"; }
   pool_done() {
     if [ -n "$PL_NN" ] && [ "$started" = 1 ] && [ -n "${1:-}" ]; then
-      timeout 30 boat exec "$PL_ID" --timeout 20 -- "mkdir -p ~/.cargo-lane/cancelled && : > ~/.cargo-lane/cancelled/$token; pg=\$(cat ~/.cargo-lane/runs/$token 2>/dev/null) && for p in \$(ps -e -o pid=,pgid= | awk -v g=\"\$pg\" '\$2 == g {print \$1}'); do grep -qzx CARGO_LANE_RUN=$token /proc/\$p/environ && { kill -TERM -- \"-\$pg\"; break; }; done; true" >/dev/null 2>&1
+      timeout -k 10 30 boat exec "$PL_ID" --timeout 20 -- "mkdir -p ~/.cargo-lane/cancelled && : > ~/.cargo-lane/cancelled/$token; pg=\$(cat ~/.cargo-lane/runs/$token 2>/dev/null) && for p in \$(ps -e -o pid=,pgid= | awk -v g=\"\$pg\" '\$2 == g {print \$1}'); do grep -qzx CARGO_LANE_RUN=$token /proc/\$p/environ && { kill -TERM -- \"-\$pg\"; break; }; done; true" >/dev/null 2>&1
     fi
     pool_release
     rm -rf "$work"
@@ -66,14 +66,17 @@ pool_run() {
     infra "no pool sandbox for $slug: $PL_WHY"
   fi
   pool_wait_hydrated || pool_fail "pool sandbox $PL_ID did not finish hydrating in 10 min"
-  timeout 60 boat extend "$PL_ID" --ttl "$ttl" --json >/dev/null 2>&1 || pool_fail "could not extend pool sandbox $PL_ID"
+  timeout -k 10 60 boat extend "$PL_ID" --ttl "$ttl" --json >/dev/null 2>&1 || pool_fail "could not extend pool sandbox $PL_ID"
   sync=$(base64 -w0 < "$here/../lib/pool-sync.sh")
   printf -v qslug '%q' "$slug"
-  out=$(timeout -k 30 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token" < "$work/src.tar.gz") \
+  printf -v qseen '%q' "$(pool_json_get "$PL_NN" .manifest)"
+  out=$(timeout -k 30 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token $qseen" < "$work/src.tar.gz") \
     || pool_fail "could not sync the worktree into $PL_ID"
   digest=$(sed -n 's/^digest //p' <<<"$out" | tail -1)
-  [ -n "$digest" ] || pool_fail "syncing into $PL_ID reported no tree digest"
-  pool_json_set "$PL_NN" --arg d "$digest" '.digest = $d' || true
+  seen=$(sed -n 's/^manifest //p' <<<"$out" | tail -1)
+  { [ -n "$digest" ] && [ -n "$seen" ]; } || pool_fail "syncing into $PL_ID reported no tree digest"
+  pool_json_set "$PL_NN" --arg d "$digest" --arg m "$seen" '.digest = $d | .manifest = $m' \
+    || pool_fail "could not record the manifest of $PL_ID"
   cl_log "\"cmd\":$(cl_json "${CARGO_LANE_SUB:-${1:-cargo}}"),\"decision\":\"offload\",\"reason\":$(cl_json "${CARGO_LANE_REASON:-}"),\"repo\":\"$slug\",\"sandbox\":$(cl_json "$(pool_name "$PL_NN")"),\"via\":\"$PL_VIA\",\"start\":$PL_START,\"waited\":$PL_WAITED"
   cl_say "pool sandbox $(pool_name "$PL_NN") ($PL_ID, $PL_VIA) ready in $(( $(date +%s)-t0 )) s; running cargo $*"
   quoted=$(printf '%q ' "$@")
@@ -106,7 +109,7 @@ pool_run() {
   jq -j 'select(.type == "stderr") | .data' "$work/exec.jsonl" > "$work/exec.stderr" 2>/dev/null
   jq -j 'select(.type == "stdout") | .data' "$work/exec.jsonl" > "$work/exec.stdout" 2>/dev/null
   if [ "$code" != 0 ] && ! grep -qsF "cargo-lane-started $token" "$work/exec.stderr" "$work/exec.stdout"; then
-    out=$(timeout 30 boat ssh "$PL_ID" -- 'cat ~/.cargo-lane/run.started 2>/dev/null; true') || out=""
+    out=$(timeout -k 10 30 boat ssh "$PL_ID" -- 'cat ~/.cargo-lane/run.started 2>/dev/null; true') || out=""
     [ "$out" = "$token" ] || pool_fail "boat exec failed before cargo was seen to start on $PL_ID (exit $code)"
   fi
   started=0
@@ -144,7 +147,7 @@ if [ -n "${CARGO_LANE_SUB:-}" ]; then
     infra "cannot open the boat start lock in $CL_STATE/pool"
   fi
   flock -w 60 "$startfd" || infra "another run held the boat start lock for 60 s"
-  lim=$(timeout 20 boat limits --json 2>/dev/null) || infra "boat limits failed"
+  lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || infra "boat limits failed"
   cl_start_allowed "$lim" || infra "$CL_WHY"
   CARGO_LANE_BOAT_READY=1
 fi
