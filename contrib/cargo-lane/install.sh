@@ -15,8 +15,10 @@ while [ $# -gt 0 ]; do
     *) echo "install.sh: unknown arg $1" >&2; exit 2 ;;
   esac
 done
-prefix=$(realpath -m -- "$prefix" && echo .) && prefix=${prefix%$'\n.'}
-bin=$(realpath -m -- "$bin" && echo .) && bin=${bin%$'\n.'}
+prefix=$(realpath -m -- "$prefix" && echo .)
+prefix=${prefix%$'\n.'}
+bin=$(realpath -m -- "$bin" && echo .)
+bin=${bin%$'\n.'}
 marker=.cargo-lane-install
 tools=(cargo cargo-lane mutants-remote boat-cargo)
 units=(cargo-lane-golden.service cargo-lane-golden.timer cargo-lane-pool.service cargo-lane-pool.timer cargo-lane.slice)
@@ -31,7 +33,9 @@ fi
 if [ $uninstall = 1 ]; then
   if [ -z "${CARGO_LANE_UNIT_DIR:-}" ] && [ -e "$unit/cargo-lane-pool.service" ] && systemctl --user show-environment >/dev/null 2>&1; then
     timer=$(systemctl --user is-active cargo-lane-pool.timer 2>/dev/null || true)
-    if ! systemctl --user stop cargo-lane-pool.timer cargo-lane-pool.service; then
+    quiesce=(cargo-lane-pool.service)
+    [ ! -e "$unit/cargo-lane-pool.timer" ] || quiesce=(cargo-lane-pool.timer cargo-lane-pool.service)
+    if ! systemctl --user stop "${quiesce[@]}"; then
       [ "$timer" != active ] || systemctl --user start cargo-lane-pool.timer 2>/dev/null || true
       echo "install.sh: could not stop cargo-lane-pool.service; stop it, then run --uninstall again" >&2; exit 1
     fi
