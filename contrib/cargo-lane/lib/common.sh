@@ -321,6 +321,6 @@ cl_wait_hydrated() {
 
 cl_delete_named() {
   local prefix=$1
-  boat list --all --json 2>/dev/null | jq -r --arg p "$prefix" '.sandboxes[] | select(.name | startswith($p)) | .id' \
-    | while read -r i; do boat delete "$i" --yes --json >/dev/null 2>&1 && cl_say "deleted sandbox $i"; done
+  timeout -k 10 60 boat list --all --json 2>/dev/null | jq -r --arg p "$prefix" '.sandboxes[] | select(.name | startswith($p)) | .id' \
+    | while read -r i; do timeout -k 10 60 boat delete "$i" --yes --json >/dev/null 2>&1 && cl_say "deleted sandbox $i"; done
 }
