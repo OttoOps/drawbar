@@ -950,6 +950,29 @@ class CargoLaneTest(LaneHarness):
         refused = [d["reason"] for d in self.decisions() if d["decision"] == "override-refused"]
         self.assertEqual(len(refused), 8)
 
+    def test_an_agent_override_cannot_downgrade_a_mode(self) -> None:
+        for key, machine, override in [
+            ("offload", "always", "auto"), ("offload", "always", "sometimes"), ("offload", "auto", "off"),
+            ("mutants_remote", "auto", "never"), ("mutants_remote", "auto", ""), ("mutants_remote", "auto", "off"),
+            ("scope", "on", "auto"), ("scope", "1", "auto"), ("scope", "auto", "0"),
+        ]:
+            with self.subTest(key=key, machine=machine, override=override):
+                self.machine_config(**{key: machine})
+                self.set_config(**{key: override})
+                r = self.loaded(key, CLAUDECODE="1")
+                self.assertEqual(r.stdout.strip(), machine, r.stderr)
+
+    def test_an_agent_override_can_raise_a_mode(self) -> None:
+        for key, machine, override in [
+            ("offload", "auto", "always"), ("offload", "off", "auto"), ("mutants_remote", "off", "auto"),
+            ("scope", "auto", "on"), ("scope", "off", "auto"),
+        ]:
+            with self.subTest(key=key, machine=machine, override=override):
+                self.machine_config(**{key: machine})
+                self.set_config(**{key: override})
+                r = self.loaded(key, CLAUDECODE="1")
+                self.assertEqual(r.stdout.strip(), override, r.stderr)
+
     def test_an_agent_override_can_tighten_the_machine_config(self) -> None:
         self.machine_config(offload="auto", offload_min_rustc="8", offload_min_load="1.25", offload_min_mem_avail_gib="6", local_slots="2")
         self.set_config(offload="always", offload_min_rustc="0", offload_min_load="0.5", offload_min_mem_avail_gib="12", local_slots="1")

@@ -96,12 +96,21 @@ cl_read_config() {
   return 0
 }
 
+cl_mode_rank() {
+  case $1:$2 in
+    offload:off|scope:off|scope:0) echo 0 ;;
+    offload:always|scope:on|scope:1) echo 2 ;;
+    mutants_remote:auto) echo 1 ;;
+    mutants_remote:*) echo 0 ;;
+    *) echo 1 ;;
+  esac
+}
+
 cl_config_tightens() {
   local key=$1 new=$2 old=${!1}
   [ "$new" = "$old" ] && return 0
   case $key in
-    offload|mutants_remote) [ "$new" != off ] || [ "$old" = off ] ;;
-    scope) case $new in off|0) case $old in off|0) ;; *) return 1 ;; esac ;; esac ;;
+    offload|mutants_remote|scope) [ "$(cl_mode_rank "$key" "$new")" -ge "$(cl_mode_rank "$key" "$old")" ] ;;
     local_slots|offload_min_rustc|offload_min_scopes|mutants_lane_build_jobs|mutants_lane_max_jobs|\
     mutants_local_max|mutants_local_hard_max)
       [[ $new =~ ^[0-9]{1,9}$ && $old =~ ^[0-9]{1,9}$ ]] && [ "$((10#$new))" -le "$((10#$old))" ] ;;
