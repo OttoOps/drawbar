@@ -345,3 +345,84 @@ fn an_installed_copy_reporting_another_version_is_not_still_installed() {
     assert!(err.contains("another install replaced"), "{err}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn status_names_only_a_newer_release_from_the_last_week() {
+    let entry = |latest, checked| cache::Entry { latest, checked };
+    let now = 10 * HINT_MAX_AGE_SECS;
+    let running = v(1, 2, 3);
+    assert_eq!(newer(&entry(v(1, 3, 0), now), running, now), Some(v(1, 3, 0)));
+    assert_eq!(newer(&entry(v(2, 0, 0), now - HINT_MAX_AGE_SECS + 1), running, now), Some(v(2, 0, 0)));
+    assert_eq!(newer(&entry(v(2, 0, 0), now - HINT_MAX_AGE_SECS), running, now), None);
+    assert_eq!(newer(&entry(v(2, 0, 0), now + 1), running, now), None);
+    assert_eq!(newer(&entry(v(1, 2, 3), now), running, now), None);
+    assert_eq!(newer(&entry(v(1, 2, 2), now), running, now), None);
+}
+
+#[test]
+fn peek_reads_only_a_private_cache_and_changes_nothing() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mode = |path: &std::path::Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    let listing = |dir: &std::path::Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let base = std::env::temp_dir().join(format!("drawbar-peek-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("drawbar");
+    let file = dir.join(cache::FILE);
+    let (host, target) = ("https://example.com/releases", "x86_64-unknown-linux-musl");
+    let peek = |dir: &std::path::Path, host| cache::peek(dir).and_then(|doc| cache::entry(&doc, host, target));
+
+    assert_eq!(peek(&dir, host), None);
+    assert!(!dir.exists(), "peek created the cache directory");
+
+    let entry = cache::Entry { latest: v(2, 0, 0), checked: 5 };
+    cache::write(&file, host, target, &entry).unwrap();
+    let before = (listing(&dir), std::fs::read(&file).unwrap());
+    assert_eq!(peek(&dir, host), Some(entry.clone()));
+    assert_eq!(peek(&dir, "https://acme.example/releases"), None);
+    assert_eq!(cache::peek(&dir).map(|doc| cache::entries(&doc).collect::<Vec<_>>()), Some(vec![entry.clone()]));
+
+    mode(&file, 0o620).unwrap();
+    assert_eq!(peek(&dir, host), None);
+    mode(&file, 0o600).unwrap();
+    mode(&dir, 0o770).unwrap();
+    assert_eq!(peek(&dir, host), None);
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o770, "peek fixed the directory");
+    mode(&dir, 0o700).unwrap();
+    assert_eq!((listing(&dir), std::fs::read(&file).unwrap()), before, "peek changed the cache");
+
+    let real = dir.join("real.json");
+    std::fs::rename(&file, &real).unwrap();
+    symlink(&real, &file).unwrap();
+    assert_eq!(peek(&dir, host), None);
+    std::fs::remove_file(&file).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+    assert_eq!(peek(&dir, host), None);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::rename(&real, &file).unwrap();
+    let valid = std::fs::read(&file).unwrap();
+    let mut padded = valid.clone();
+    padded.resize(1 << 20, b' ');
+    std::fs::write(&file, &padded).unwrap();
+    assert_eq!(peek(&dir, host), Some(entry.clone()));
+    padded.push(b'x');
+    std::fs::write(&file, &padded).unwrap();
+    assert_eq!(peek(&dir, host), None);
+    std::fs::write(&file, &valid).unwrap();
+
+    let linked = base.join("linked");
+    symlink(&dir, &linked).unwrap();
+    assert_eq!(peek(&linked, host), None);
+
+    let open = base.join("open");
+    std::fs::create_dir_all(&open).unwrap();
+    std::fs::rename(&dir, open.join("drawbar")).unwrap();
+    assert_eq!(peek(&open.join("drawbar"), host), Some(entry));
+    mode(&open, 0o777).unwrap();
+    assert_eq!(peek(&open.join("drawbar"), host), None);
+    let _ = std::fs::remove_dir_all(&base);
+}

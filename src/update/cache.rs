@@ -2,12 +2,12 @@
 //! target, in `$XDG_CACHE_HOME/drawbar/releases.json`.
 //!
 //! Only a plain `drawbar update` that looks up the latest release and the maintenance timer job write
-//! it. A release host can carry a token in its path, so entries name each host by the SHA-256 of
+//! it; `drawbar status` only reads it, through [`peek`]. A release host can carry a token in its path, so entries name each host by the SHA-256 of
 //! its URL, never the URL itself.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,8 +55,56 @@ pub fn now() -> u64 {
 /// The entry for `base` and `target` in the cache file at `path`, when it holds a valid one.
 #[must_use]
 pub fn read(path: &Path, base: &str, target: &str) -> Option<Entry> {
-    let doc: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    let entry = doc.get("entries")?.get(key(base, target))?;
+    entry(&serde_json::from_slice(&fs::read(path).ok()?).ok()?, base, target)
+}
+
+/// The most of the cache file [`peek`] reads.
+const PEEK_LIMIT: u64 = 1 << 20;
+
+/// The cache file in `dir`, for a reader that must change nothing and never wait. It creates,
+/// fixes and locks nothing. `None` when the file is larger than [`PEEK_LIMIT`] or not JSON, and
+/// unless `dir` is a directory,
+/// not a link, that this user owns and only this user can write, every directory above it passes
+/// the checks [`private`] makes, and the file is a regular file, not a link, that this user owns and
+/// only this user can write, so no other user can plant an entry.
+#[must_use]
+pub fn peek(dir: &Path) -> Option<Value> {
+    let me = geteuid().as_raw();
+    let unshared = |meta: &fs::Metadata| meta.uid() == me && meta.mode() & 0o022 == 0;
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if !meta.is_dir() || !unshared(&meta) {
+        return None;
+    }
+    let resolved = fs::canonicalize(dir).ok()?;
+    for above in [dir, resolved.as_path()].into_iter().filter_map(Path::parent) {
+        guarded(above).ok()?;
+    }
+    let file =
+        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(dir.join(FILE)).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !unshared(&meta) {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(PEEK_LIMIT + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > PEEK_LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
+/// The entry for `base` and `target` in a cache document, when it holds a valid one.
+#[must_use]
+pub fn entry(doc: &Value, base: &str, target: &str) -> Option<Entry> {
+    record(doc.get("entries")?.get(key(base, target))?)
+}
+
+/// Every valid entry in a cache document, whatever its release host and target.
+pub fn entries(doc: &Value) -> impl Iterator<Item = Entry> + '_ {
+    doc.get("entries").and_then(Value::as_object).into_iter().flat_map(|map| map.values()).filter_map(record)
+}
+
+fn record(entry: &Value) -> Option<Entry> {
     Some(Entry { latest: Version::parse(entry.get("latest")?.as_str()?)?, checked: entry.get("checked")?.as_u64()? })
 }
 

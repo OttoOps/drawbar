@@ -434,7 +434,7 @@ fn host_target() -> Result<String, String> {
     let (arch, os) = (std::env::consts::ARCH, std::env::consts::OS);
     let translated = os == "macos"
         && arch == "x86_64"
-        && Command::new("sysctl")
+        && Command::new("/usr/sbin/sysctl")
             .args(["-n", "sysctl.proc_translated"])
             .stderr(Stdio::null())
             .output()
@@ -481,6 +481,33 @@ fn env(name: &str) -> Option<OsString> {
 pub fn release_host(env: impl Fn(&str) -> Option<OsString>) -> Result<(String, String), String> {
     let configured = env(RELEASES_ENV).map(|v| v.to_string_lossy().into_owned());
     Ok((releases_base(configured.as_deref().unwrap_or(DEFAULT_RELEASES))?, host_target()?))
+}
+
+/// How long `drawbar status` trusts a cached latest release.
+pub const HINT_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// For `drawbar status`: the release newer than `running` that the release cache holds for this
+/// release host and target, read with [`cache::peek`], so nothing is written and the network is
+/// never reached. The release target is worked out only once some entry in the cache, for any
+/// host and target, would give a hint, so on x86_64 macOS `sysctl` runs only then. `None` when there is no such entry, the cache cannot be read or is refused, or
+/// its entry is not from the last [`HINT_MAX_AGE_SECS`].
+#[must_use]
+pub fn cached_update(env: impl Fn(&str) -> Option<OsString>, running: Version, now: u64) -> Option<Version> {
+    let doc = cache::peek(&cache::dir(&env)?)?;
+    if !cache::entries(&doc).any(|entry| newer(&entry, running, now).is_some()) {
+        return None;
+    }
+    let (base, target) = release_host(&env).ok()?;
+    newer(&cache::entry(&doc, &base, &target)?, running, now)
+}
+
+/// The cached release when it is newer than `running` and was looked up in the
+/// [`HINT_MAX_AGE_SECS`] before `now`. A lookup time later than `now`, left by a clock that was
+/// ahead, counts as stale, as it does in [`cache::claim`].
+#[must_use]
+pub fn newer(entry: &cache::Entry, running: Version, now: u64) -> Option<Version> {
+    let fresh = entry.checked <= now && now - entry.checked < HINT_MAX_AGE_SECS;
+    (fresh && entry.latest > running).then_some(entry.latest)
 }
 
 /// How long the maintenance timer job keeps a cached latest release before it looks again.

@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod fake_releases;
+
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -406,4 +408,103 @@ fn drawbard_is_reported_with_its_socket_and_unit() {
     assert_eq!(report["drawbard"]["unit"]["state"], "foreign");
     assert_eq!(report["drawbard"]["unit"]["installed"], false);
     assert!(sb.text().contains("drawbard.service: not drawbar's"), "{}", sb.text());
+}
+
+fn release_cache(sb: &Sandbox) -> PathBuf {
+    sb.at("cache/drawbar").join(drawbar::update::cache::FILE)
+}
+
+fn cache_release(sb: &Sandbox, releases: &fake_releases::FakeReleases, latest: &str, checked: u64) {
+    let base = drawbar::update::releases_base(releases.base()).unwrap();
+    let entry = drawbar::update::cache::Entry { latest: drawbar::update::Version::parse(latest).unwrap(), checked };
+    drawbar::update::cache::write(&release_cache(sb), &base, &fake_releases::host_target(), &entry).unwrap();
+}
+
+fn status_against(sb: &Sandbox, releases: &fake_releases::FakeReleases, args: &[&str]) -> Output {
+    let out = sb
+        .command(DRAWBAR, &sb.at("work"))
+        .env("DRAWBAR_RELEASES_URL", releases.base())
+        .arg("status")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "status failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+fn cache_snapshot(sb: &Sandbox) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
+    let Ok(dir) = fs::read_dir(sb.at("cache/drawbar")) else { return Vec::new() };
+    let mut files: Vec<_> = dir
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            (s(&path), fs::read(&path).unwrap_or_default(), meta.modified().unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn names_a_newer_cached_release_without_reaching_the_network() {
+    let sb = Sandbox::new();
+    let releases = fake_releases::FakeReleases::start();
+    releases.stall("/latest");
+    cache_release(&sb, &releases, "99.0.0", drawbar::update::cache::now());
+    let before = cache_snapshot(&sb);
+
+    let text = String::from_utf8(status_against(&sb, &releases, &[]).stdout).unwrap();
+    let header = format!(
+        "drawbar {}\n  drawbar 99.0.0 is available: run `drawbar update`\n\ninstall\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(text.starts_with(&header), "{text}");
+    let report: Value = serde_json::from_slice(&status_against(&sb, &releases, &["--json"]).stdout).unwrap();
+    assert_eq!(report["update_available"], "99.0.0");
+
+    assert_eq!(releases.requests(), Vec::<String>::new());
+    assert_eq!(cache_snapshot(&sb), before, "status changed the release cache");
+}
+
+#[test]
+fn says_nothing_about_updates_without_a_fresh_newer_cached_release() {
+    let now = drawbar::update::cache::now();
+    let week = drawbar::update::HINT_MAX_AGE_SECS;
+    type Setup = fn(&Sandbox, &fake_releases::FakeReleases, u64, u64);
+    let cases: [(&str, Setup); 7] = [
+        ("missing", |_, _, _, _| {}),
+        ("current", |sb, r, now, _| cache_release(sb, r, env!("CARGO_PKG_VERSION"), now)),
+        ("older", |sb, r, now, _| cache_release(sb, r, "0.0.1", now)),
+        ("stale", |sb, r, now, week| cache_release(sb, r, "99.0.0", now - week)),
+        ("malformed", |sb, r, now, _| {
+            cache_release(sb, r, "99.0.0", now);
+            fs::write(release_cache(sb), "{\"entries\": not json").unwrap();
+        }),
+        ("unreadable", |sb, r, now, _| {
+            cache_release(sb, r, "99.0.0", now);
+            fs::remove_file(release_cache(sb)).unwrap();
+            fs::create_dir(release_cache(sb)).unwrap();
+        }),
+        ("shared", |sb, r, now, _| {
+            cache_release(sb, r, "99.0.0", now);
+            fs::set_permissions(sb.at("cache/drawbar"), fs::Permissions::from_mode(0o777)).unwrap();
+        }),
+    ];
+    for (name, setup) in cases {
+        let sb = Sandbox::new();
+        let releases = fake_releases::FakeReleases::start();
+        releases.stall("/latest");
+        setup(&sb, &releases, now, week);
+        let before = cache_snapshot(&sb);
+
+        let text = String::from_utf8(status_against(&sb, &releases, &[]).stdout).unwrap();
+        assert!(!text.contains("is available"), "{name}: {text}");
+        let report: Value = serde_json::from_slice(&status_against(&sb, &releases, &["--json"]).stdout).unwrap();
+        assert_eq!(report["update_available"], Value::Null, "{name}");
+
+        assert_eq!(releases.requests(), Vec::<String>::new(), "{name}");
+        assert_eq!(cache_snapshot(&sb), before, "{name}: status changed the release cache");
+        assert!(name != "missing" || !release_cache(&sb).exists(), "status wrote the release cache");
+    }
 }
