@@ -283,7 +283,7 @@ pool_wait_hydrated() {
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || return 1
     if out=$(timeout -k 10 "$((left < 20 ? left : 20))" boat info "$PL_ID" --json 2>/dev/null) \
-        && hyd=$(jq -er --arg id "$PL_ID" 'select(.sandbox.id == $id) | .sandbox.hydrated | booleans' <<<"$out" 2>/dev/null); then
+        && hyd=$(jq -er --arg id "$PL_ID" 'select(.sandbox.id == $id) | .sandbox.hydrated | booleans | tostring' <<<"$out" 2>/dev/null); then
       fails=0
       [ "$hyd" = true ] && return 0
     else
