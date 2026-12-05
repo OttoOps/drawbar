@@ -16,6 +16,9 @@ mutants_remote_type=large
 mutants_remote_shards=8
 mutants_remote_per_shard=40
 mutants_remote_max_dollars=0.50
+# mutants-remote starts a sandbox only while more than this many boat starts remain today, counting every
+# shard it would start; otherwise the run goes to the local lane, keeping the day's starts for interactive runs.
+mutants_remote_start_reserve=250
 # Measured shard-seconds per mutant on boat large, per repository name.
 mutants_seconds_per_mutant=default=10 drawbar=6.5 inspan=45 t3-codemode=45
 
