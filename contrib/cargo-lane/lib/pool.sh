@@ -57,11 +57,18 @@ pool_is_held() {
   return $held
 }
 
+pool_boat_list() {
+  PL_OUT=$(timeout -k 10 20 boat list --all --json 2>/dev/null) || { PL_WHY="boat list failed"; return 1; }
+  jq -se 'length == 1 and (.[0].sandboxes | type) == "array"' >/dev/null 2>&1 <<<"$PL_OUT" \
+    || { PL_WHY="boat list returned JSON cargo-lane cannot read"; return 1; }
+}
+
 pool_list() {
   local out rows nn id state hyd created cached
   B_ID=() B_STATE=() B_HYD=() B_CREATED=()
   PL_LISTED=$(date +%s)
-  out=$(timeout -k 10 20 boat list --all --json 2>/dev/null) || { PL_WHY="boat list failed"; return 1; }
+  pool_boat_list || return 1
+  out=$PL_OUT
   rows=$(jq -r --arg p "pool-cargo-$PL_REPO-" '
       if (.sandboxes | type) != "array" then error("no sandbox list") else .sandboxes[] end
       | select((.name // "") | startswith($p))
@@ -143,6 +150,11 @@ pool_foreign() {
   pool_retire "$1" "${B_ID[$1]}" || true
 }
 
+pool_stale() {
+  [ "$(pool_json_get "$1" .reaped)" -ge "$PL_LISTED" ] 2>/dev/null && return 0
+  [ "$(pool_json_get "$1" .lastUse)" -ge "$PL_LISTED" ] 2>/dev/null && [ "$(pool_json_get "$1" .id)" != "$2" ]
+}
+
 pool_soft_error() {
   case $1 in *rate_limited*|*limit_reached*|*no_ready_machine*) return 0 ;; esac
   return 1
@@ -184,7 +196,7 @@ pool_try() {
   for nn in $(pool_by_last_use "${running[@]}"); do
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
     if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
-    if [ "$(pool_json_get "$nn" .reaped)" -ge "$PL_LISTED" ] 2>/dev/null; then pool_unlock; PL_HELD+=("$nn"); continue; fi
+    if pool_stale "$nn" "${B_ID[$nn]}"; then pool_unlock; PL_HELD+=("$nn"); continue; fi
     PL_HYDRATED=${B_HYD[$nn]}
     pool_take "$nn" "${B_ID[$nn]}" running
     return 0
@@ -194,6 +206,7 @@ pool_try() {
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
     id=${B_ID[$nn]}
     if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
+    if pool_stale "$nn" "$id"; then pool_unlock; PL_HELD+=("$nn"); continue; fi
     if [ "$(pool_json_get "$nn" .lastUse || echo 0)" -ge "$PL_LISTED" ] 2>/dev/null; then
       state=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.state // empty')
       if [ "$(pool_state_kind "$state")" = running ]; then
