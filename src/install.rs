@@ -51,8 +51,8 @@ pub const SYSTEMCTL_ENV: &str = "DRAWBAR_SYSTEMCTL";
 pub const UNIT_HEADER: &str = "# drawbar unit:";
 /// The lock file in the install directory that `drawbar update` holds while it runs.
 pub const UPDATE_LOCK: &str = "update.lock";
-/// The environment variable `drawbar update` sets for the install it runs, which inherits the update
-/// lock it holds.
+/// The environment variable `drawbar update` sets, to its process ID, for the install it runs, which
+/// inherits the update lock it holds.
 pub const UPDATE_LOCK_ENV: &str = "DRAWBAR_UPDATE_HOLDS_LOCK";
 /// The marker in the install directory that `drawbar update` writes before its swap.
 pub const UPDATE_PENDING: &str = "update.pending";
@@ -405,7 +405,7 @@ enum ConfigStep {
 ///
 /// A message naming the refusal or the step that failed.
 pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
-    let _update = hold_update_lock(layout, "install", std::env::var_os(UPDATE_LOCK_ENV).is_some())?;
+    let _update = hold_update_lock(layout, "install", std::env::var_os(UPDATE_LOCK_ENV))?;
     let exe = std::env::current_exe().map_err(|err| format!("cannot find the running drawbar: {err}"))?;
     let mut slots = Vec::new();
     for name in LINKS {
@@ -935,7 +935,7 @@ const ENABLED: [&str; 3] = [TIMERS[0], TIMERS[1], DRAWBARD];
 /// binary stay while one of drawbar's timers or drawbard's unit is still installed, because its
 /// service runs them.
 pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
-    let _update = match hold_update_lock(layout, "uninstall", false) {
+    let _update = match hold_update_lock(layout, "uninstall", None) {
         Ok(lock) => lock,
         Err(message) => return vec![Err(message)],
     };
@@ -1120,9 +1120,10 @@ fn unset_edited(config: &Path) -> Result<(), String> {
 
 /// Takes `drawbar update`'s lock without waiting, so install and uninstall never run beside an
 /// update, and holds it until dropped. `None` when the install directory does not exist, or when
-/// `inherited` and the lock is held: [`UPDATE_LOCK_ENV`] says the update that runs this install
-/// holds it. `what` names the command in the refusal.
-fn hold_update_lock(layout: &Layout, what: &str, inherited: bool) -> Result<Option<fs::File>, String> {
+/// the update that runs this install holds it: `holder`, from [`UPDATE_LOCK_ENV`], names that
+/// update's process ID, which must be this process's parent and the ID the update wrote into the
+/// lock file. `what` names the command in the refusal.
+fn hold_update_lock(layout: &Layout, what: &str, holder: Option<OsString>) -> Result<Option<fs::File>, String> {
     if !layout.opt.is_dir() {
         return Ok(None);
     }
@@ -1136,12 +1137,19 @@ fn hold_update_lock(layout: &Layout, what: &str, inherited: bool) -> Result<Opti
         .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Some(file)),
-        Err(rustix::io::Errno::WOULDBLOCK) if inherited => Ok(None),
+        Err(rustix::io::Errno::WOULDBLOCK) if holder.is_some_and(|holder| held_by_parent(&path, &holder)) => Ok(None),
         Err(_) => Err(format!(
             "a drawbar update holds {}; run {what} once it has finished, nothing was changed",
             path.display()
         )),
     }
+}
+
+fn held_by_parent(lock: &Path, holder: &std::ffi::OsStr) -> bool {
+    let Some(parent) = rustix::process::getppid().map(|pid| pid.as_raw_nonzero().get().to_string()) else {
+        return false;
+    };
+    holder == parent.as_str() && fs::read_to_string(lock).is_ok_and(|held| held.trim_end() == parent)
 }
 
 /// Removes the installed copy, then the update marker and lock, then the install directory. The lock
