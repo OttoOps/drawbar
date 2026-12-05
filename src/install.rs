@@ -22,7 +22,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -49,6 +49,13 @@ const MARKER_HEADER: &[u8] = b"drawbar-gitconfig 1";
 pub const SYSTEMCTL_ENV: &str = "DRAWBAR_SYSTEMCTL";
 /// The line every drawbar unit file starts with, which marks the file as drawbar's.
 pub const UNIT_HEADER: &str = "# drawbar unit:";
+/// The lock file in the install directory that `drawbar update` holds while it runs.
+pub const UPDATE_LOCK: &str = "update.lock";
+/// The environment variable `drawbar update` sets for the install it runs, which inherits the update
+/// lock it holds.
+pub const UPDATE_LOCK_ENV: &str = "DRAWBAR_UPDATE_HOLDS_LOCK";
+/// The marker in the install directory that `drawbar update` writes before its swap.
+pub const UPDATE_PENDING: &str = "update.pending";
 /// The systemd user units `install --timers` writes, by file name, from `deploy/`.
 pub const UNITS: [(&str, &str); 4] = [
     ("drawbar-maintenance.service", include_str!("../deploy/drawbar-maintenance.service")),
@@ -68,6 +75,7 @@ pub const ALL_UNITS: [(&str, &str); 5] = [UNITS[0], UNITS[1], UNITS[2], UNITS[3]
 /// `drawbar install`'s help text.
 pub const INSTALL_USAGE: &str = "\
 Usage: drawbar install [--force] [--adopt-legacy] [--timers] [--drawbard]
+                       [--refresh-units]
 
 Copies this drawbar binary to ~/.local/opt/drawbar/drawbar, links
 ~/.local/bin/drawbar and ~/.local/bin/git to it, and sets
@@ -82,6 +90,9 @@ Options:
                   systemd user units and enable their timers
   --drawbard      Also install the drawbard.service systemd user unit, which
                   runs drawbar daemon, then enable and restart it
+  --refresh-units Rewrite each installed drawbar unit from this binary, reload
+                  systemd, and restart drawbard.service if it is running; adds,
+                  enables and disables no unit
   -h, --help      Print this help message
 
 Without --drawbard, an installed drawbard.service is restarted, so drawbard
@@ -118,6 +129,8 @@ pub struct Options {
     pub timers: bool,
     /// `--drawbard`.
     pub drawbard: bool,
+    /// `--refresh-units`.
+    pub refresh_units: bool,
     /// `--help`.
     pub help: bool,
 }
@@ -136,6 +149,7 @@ impl Options {
                 Some("--adopt-legacy") => out.adopt_legacy = true,
                 Some("--timers") => out.timers = true,
                 Some("--drawbard") => out.drawbard = true,
+                Some("--refresh-units") => out.refresh_units = true,
                 Some("-h" | "--help") => out.help = true,
                 _ => return Err(format!("unknown argument '{}'", arg.to_string_lossy())),
             }
@@ -391,6 +405,7 @@ enum ConfigStep {
 ///
 /// A message naming the refusal or the step that failed.
 pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
+    let _update = hold_update_lock(layout, "install", std::env::var_os(UPDATE_LOCK_ENV).is_some())?;
     let exe = std::env::current_exe().map_err(|err| format!("cannot find the running drawbar: {err}"))?;
     let mut slots = Vec::new();
     for name in LINKS {
@@ -400,9 +415,10 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
         slots.push((name, slot));
     }
     let config = plan_config(layout)?;
-    let units = requested_units(options);
+    let units = planned_units(layout, options)?;
     if !units.is_empty() {
-        check_units(layout, &units)?;
+        let asked: Vec<(&str, &str)> = requested_units(options);
+        check_units(layout, &units, &asked)?;
     }
 
     for dir in [&layout.opt, &layout.bin] {
@@ -437,7 +453,18 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
     if !units.is_empty() {
         install_units(layout, options, &units)?;
     }
-    if !options.drawbard && unit_is_ours(&layout.units.join(DRAWBARD)).ok().flatten() == Some(true) {
+    let drawbard_ours = unit_is_ours(&layout.units.join(DRAWBARD)).ok().flatten() == Some(true);
+    if options.refresh_units && !options.drawbard && drawbard_ours {
+        match restart_hazard(layout) {
+            None => {
+                systemctl(layout, &["try-restart", DRAWBARD], Stdio::inherit()).map_err(|err| {
+                    format!("{err}; drawbard may still run the old copy: run `systemctl --user restart {DRAWBARD}`")
+                })?;
+                println!("drawbar: restarted {DRAWBARD} if it was running");
+            }
+            Some(fix) => println!("drawbar: left {DRAWBARD} running as it is; {fix}"),
+        }
+    } else if !options.drawbard && drawbard_ours {
         match systemctl(layout, &["try-restart", DRAWBARD], Stdio::inherit()) {
             Ok(()) => println!("drawbar: restarted {DRAWBARD} if it was running"),
             Err(err) => println!(
@@ -449,11 +476,81 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// The units the options ask install to write.
+/// The units `--timers` and `--drawbard` ask for.
 fn requested_units(options: &Options) -> Vec<(&'static str, &'static str)> {
-    let timers = UNITS.iter().filter(|_| options.timers);
-    let drawbard = std::iter::once(&(DRAWBARD, DRAWBARD_UNIT)).filter(|_| options.drawbard);
-    timers.chain(drawbard).copied().collect()
+    ALL_UNITS
+        .into_iter()
+        .filter(|(name, _)| if *name == DRAWBARD { options.drawbard } else { options.timers })
+        .collect()
+}
+
+/// The units install writes: those `--timers` and `--drawbard` ask for, and with `--refresh-units`
+/// every unit in [`ALL_UNITS`] that is installed and is drawbar's, in [`ALL_UNITS`] order.
+fn planned_units(layout: &Layout, options: &Options) -> Result<Vec<(&'static str, &'static str)>, String> {
+    let mut units = Vec::new();
+    for (name, contents) in ALL_UNITS {
+        let asked = if name == DRAWBARD { options.drawbard } else { options.timers };
+        let refresh = options.refresh_units && {
+            let path = layout.units.join(name);
+            unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? == Some(true)
+        };
+        if asked || refresh {
+            units.push((name, contents));
+        }
+    }
+    Ok(units)
+}
+
+/// The drawbar units that are installed and differ from this binary's copies, which
+/// `install --refresh-units` would rewrite.
+///
+/// # Errors
+///
+/// The error from reading a unit file.
+pub fn stale_units(layout: &Layout) -> Result<Vec<&'static str>, String> {
+    let mut stale = Vec::new();
+    for (name, contents) in ALL_UNITS {
+        let path = layout.units.join(name);
+        let read = |err: io::Error| format!("cannot read {}: {err}", path.display());
+        if unit_is_ours(&path).map_err(read)? == Some(true) && fs::read(&path).map_err(read)? != contents.as_bytes() {
+            stale.push(name);
+        }
+    }
+    Ok(stale)
+}
+
+/// Why restarting [`DRAWBARD`] might not run drawbar's own unit file, as the fix to apply first:
+/// `None` once systemd confirms it loads that file with no drop-ins. A unit file systemd searches
+/// first, such as one in `user.control`, or a drop-in that replaces `ExecStart` or `KillMode`, would
+/// make the restart start another program or kill drawbard's fetches. A unit systemd has no file
+/// for, or loads from another file, may only need a reload, so the fix asks for one first.
+#[must_use]
+pub fn restart_hazard(layout: &Layout) -> Option<String> {
+    let unit = layout.units.join(DRAWBARD);
+    let inspect = format!(
+        "check that `systemctl --user cat {DRAWBARD}` shows {} running `drawbar daemon`, then run \
+         `systemctl --user restart {DRAWBARD}`",
+        unit.display()
+    );
+    let Ok(loaded) = fragments(layout, &[DRAWBARD]).map(|mut found| found.remove(0)) else {
+        return Some(inspect);
+    };
+    let Some(fragment) = loaded.fragment else {
+        return Some(format!(
+            "systemd has not loaded {}; run `systemctl --user daemon-reload` and run `drawbar doctor` again",
+            unit.display()
+        ));
+    };
+    if !loads_ours(layout, DRAWBARD, Some(&fragment)) {
+        return Some(format!(
+            "systemd loads {DRAWBARD} from {}, not {}; run `systemctl --user daemon-reload` and run \
+             `drawbar doctor` again, and if that file still wins, move it away and reload before you restart \
+             drawbard",
+            fragment.display(),
+            unit.display()
+        ));
+    }
+    loaded.drop_ins.then_some(inspect)
 }
 
 /// Whether the unit file at `path` is one drawbar wrote: a regular file that starts with
@@ -471,7 +568,10 @@ pub fn unit_is_ours(path: &Path) -> io::Result<Option<bool>> {
     }
 }
 
-fn check_units(layout: &Layout, units: &[(&str, &str)]) -> Result<(), String> {
+/// Checks that every unit in `units` is drawbar's or absent and that the user manager answers. For
+/// the units in `asked` it also checks that systemd loads them from drawbar's directory; a unit
+/// only refreshed may be shadowed, since rewriting drawbar's own file changes nothing systemd runs.
+fn check_units(layout: &Layout, units: &[(&str, &str)], asked: &[(&str, &str)]) -> Result<(), String> {
     for (name, _) in units {
         let path = layout.units.join(name);
         if unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? == Some(false) {
@@ -481,7 +581,10 @@ fn check_units(layout: &Layout, units: &[(&str, &str)]) -> Result<(), String> {
     systemctl(layout, &["show-environment"], Stdio::null()).map_err(|err| {
         format!("the systemd user manager is not reachable ({err}); its units need it, nothing was changed")
     })?;
-    let names: Vec<&str> = units.iter().map(|(name, _)| *name).collect();
+    let names: Vec<&str> = asked.iter().map(|(name, _)| *name).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
     for Loaded { name, fragment, .. } in fragments(layout, &names)? {
         if !loads_ours(layout, &name, fragment.as_deref()) {
             return Err(format!(
@@ -621,7 +724,21 @@ fn check_slot(layout: &Layout, name: &str, slot: Slot, options: &Options) -> Res
 fn plan_config(layout: &Layout) -> Result<ConfigStep, String> {
     let config = &layout.global_config;
     if layout.marker.symlink_metadata().is_ok() {
-        return Ok(ConfigStep::Leave(format!("init.defaultRefFormat is already drawbar's in {}", config.display())));
+        if !uncommitted_marker(layout)? {
+            return Ok(ConfigStep::Leave(format!(
+                "init.defaultRefFormat is already drawbar's in {}",
+                config.display()
+            )));
+        }
+        let (_, lock) = lock_paths(config).map_err(|err| format!("cannot resolve {}: {err}", config.display()))?;
+        if lock.symlink_metadata().is_ok() {
+            return Err(format!(
+                "{} is left from an install that stopped while it wrote {}; delete it once no git is running, \
+                 then run drawbar update (or drawbar install) again; nothing was changed",
+                lock.display(),
+                config.display()
+            ));
+        }
     }
     let git = real_git()?;
     Ok(match ref_format(&git, config)? {
@@ -634,6 +751,36 @@ fn plan_config(layout: &Layout) -> Result<ConfigStep, String> {
             config.display()
         )),
     })
+}
+
+/// Whether the marker records a block that never reached the config file: install writes the
+/// marker before it commits the block, so a crash between the two leaves a marker for a config that
+/// neither holds the block nor sets `init.defaultRefFormat`. A config the user edited after install
+/// still sets the value, so its marker stays drawbar's.
+fn uncommitted_marker(layout: &Layout) -> Result<bool, String> {
+    let raw = fs::read(&layout.marker).map_err(|err| format!("cannot read {}: {err}", layout.marker.display()))?;
+    let Some(marker) = Marker::parse(&raw) else { return Ok(false) };
+    let contents = match fs::read(&marker.config) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(format!("cannot read {}: {err}", marker.config.display())),
+    };
+    if contents.windows(REF_FORMAT_BLOCK.len()).any(|window| window == REF_FORMAT_BLOCK) {
+        return Ok(false);
+    }
+    Ok(marker.config == layout.global_config && ref_format(&real_git()?, &marker.config)?.is_none())
+}
+
+/// The file git writes for `config`, which is the file a symlinked config resolves to, and the
+/// `<file>.lock` git takes to write it.
+fn lock_paths(config: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let target = match config.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(config)?,
+        _ => config.to_owned(),
+    };
+    let mut lock = target.clone().into_os_string();
+    lock.push(".lock");
+    Ok((target, PathBuf::from(lock)))
 }
 
 fn real_git() -> Result<PathBuf, String> {
@@ -692,6 +839,10 @@ fn append_block(layout: &Layout) -> Result<String, String> {
     let config = &layout.global_config;
     let fail = |err: io::Error| format!("cannot add init.defaultRefFormat to {}: {err}", config.display());
     let lock = ConfigLock::acquire(config).map_err(fail)?;
+    if layout.marker.symlink_metadata().is_ok() && uncommitted_marker(layout)? {
+        fs::remove_file(&layout.marker).map_err(|err| format!("cannot remove {}: {err}", layout.marker.display()))?;
+        println!("drawbar: removed {}, whose block never reached the config", layout.marker.display());
+    }
     if let ConfigStep::Leave(why) = plan_config(layout)? {
         return Ok(why);
     }
@@ -721,13 +872,7 @@ struct ConfigLock {
 
 impl ConfigLock {
     fn acquire(path: &Path) -> io::Result<Self> {
-        let target = match path.symlink_metadata() {
-            Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)?,
-            _ => path.to_owned(),
-        };
-        let mut lock = target.clone().into_os_string();
-        lock.push(".lock");
-        let lock = PathBuf::from(lock);
+        let (target, lock) = lock_paths(path)?;
         let file = OpenOptions::new().write(true).create_new(true).open(&lock).map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
                 io::Error::new(err.kind(), format!("{} exists; another git is writing the file", lock.display()))
@@ -790,6 +935,10 @@ const ENABLED: [&str; 3] = [TIMERS[0], TIMERS[1], DRAWBARD];
 /// binary stay while one of drawbar's timers or drawbard's unit is still installed, because its
 /// service runs them.
 pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
+    let _update = match hold_update_lock(layout, "uninstall", false) {
+        Ok(lock) => lock,
+        Err(message) => return vec![Err(message)],
+    };
     let mut results = vec![remove_units(layout), remove_socket_dir(layout)];
     let units_left = ENABLED.iter().any(|name| unit_is_ours(&layout.units.join(name)).ok().flatten() == Some(true));
     if units_left {
@@ -969,11 +1118,48 @@ fn unset_edited(config: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes `drawbar update`'s lock without waiting, so install and uninstall never run beside an
+/// update, and holds it until dropped. `None` when the install directory does not exist, or when
+/// `inherited` and the lock is held: [`UPDATE_LOCK_ENV`] says the update that runs this install
+/// holds it. `what` names the command in the refusal.
+fn hold_update_lock(layout: &Layout, what: &str, inherited: bool) -> Result<Option<fs::File>, String> {
+    if !layout.opt.is_dir() {
+        return Ok(None);
+    }
+    let path = layout.opt.join(UPDATE_LOCK);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) if inherited => Ok(None),
+        Err(_) => Err(format!(
+            "a drawbar update holds {}; run {what} once it has finished, nothing was changed",
+            path.display()
+        )),
+    }
+}
+
+/// Removes the installed copy, then the update marker and lock, then the install directory. The lock
+/// goes after the copy, so an update that starts once the lock file is gone finds no installed copy
+/// and refuses.
 fn remove_install_dir(layout: &Layout) -> Result<(), String> {
     match fs::remove_file(&layout.binary) {
         Ok(()) => println!("drawbar: removed {}", layout.binary.display()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(format!("cannot remove {}: {err}", layout.binary.display())),
+    }
+    for file in [UPDATE_PENDING, UPDATE_LOCK] {
+        let path = layout.opt.join(file);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("cannot remove {}: {err}", path.display())),
+        }
     }
     for dir in [&layout.displaced, &layout.opt] {
         match fs::remove_dir(dir) {

@@ -853,3 +853,134 @@ fn install_timers_reports_a_failed_enable() {
     sandbox.ok(&["uninstall"]);
     assert_eq!(sandbox.unit_files(), Vec::<String>::new());
 }
+
+#[test]
+fn refresh_units_rewrites_only_the_installed_drawbar_units() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["install", "--timers"]);
+    let units = sandbox.home(UNIT_DIR);
+    let maintenance = units.join("drawbar-maintenance.service");
+    fs::write(&maintenance, "# drawbar unit: an older release wrote this\n[Service]\nExecStart=/bin/true\n").unwrap();
+    fs::remove_file(units.join("drawbar-gc-daemons.timer")).unwrap();
+    let foreign = "[Service]\nExecStart=/bin/true\n";
+    fs::write(units.join("drawbard.service"), foreign).unwrap();
+    let calls = sandbox.systemctl_calls().len();
+
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(out.contains(&format!("wrote {}", maintenance.display())), "{out}");
+    assert_eq!(fs::read_to_string(&maintenance).unwrap(), drawbar::install::UNITS[0].1);
+    assert!(!units.join("drawbar-gc-daemons.timer").exists());
+    assert_eq!(fs::read_to_string(units.join("drawbard.service")).unwrap(), foreign);
+    assert_eq!(sandbox.systemctl_calls()[calls..], ["--user show-environment", "--user daemon-reload"]);
+}
+
+#[test]
+fn refresh_units_restarts_drawbard_only_when_systemd_loads_drawbars_file_alone() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["install", "--drawbard"]);
+    let unit = sandbox.home(UNIT_DIR).join("drawbard.service");
+    let calls = sandbox.systemctl_calls().len();
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(out.contains("left drawbard.service running as it is; systemd has not loaded"), "{out}");
+    assert_eq!(sandbox.systemctl_calls()[calls..], ["--user show-environment", "--user daemon-reload"]);
+
+    sandbox.shadow("drawbard.service", unit.to_str().unwrap());
+    let calls = sandbox.systemctl_calls().len();
+    sandbox.ok(&["install", "--refresh-units"]);
+    assert_eq!(
+        sandbox.systemctl_calls()[calls..],
+        ["--user show-environment", "--user daemon-reload", "--user try-restart drawbard.service"]
+    );
+
+    sandbox.shadow("drawbard.service", "/etc/xdg/systemd/user/drawbard.service");
+    let calls = sandbox.systemctl_calls().len();
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(
+        out.contains("left drawbard.service running as it is; systemd loads drawbard.service from /etc/xdg"),
+        "{out}"
+    );
+    assert_eq!(sandbox.systemctl_calls()[calls..], ["--user show-environment", "--user daemon-reload"]);
+    let out = sandbox.refused(&["install", "--drawbard"]);
+    assert!(out.contains("systemd loads drawbard.service from /etc/xdg/systemd/user/drawbard.service"), "{out}");
+}
+
+#[test]
+fn uninstall_waits_for_nothing_and_changes_nothing_while_an_update_runs() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install"]);
+    let lock = fs::File::create(sandbox.home(".local/opt/drawbar/update.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["uninstall"]);
+    assert!(err.contains("a drawbar update holds"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+    drop(lock);
+    fs::write(sandbox.home(".local/opt/drawbar/update.pending"), "drawbar-update 1\n").unwrap();
+    sandbox.ok(&["uninstall"]);
+    assert!(!sandbox.home(".local/opt/drawbar").exists());
+}
+
+#[test]
+fn refresh_units_with_no_units_installed_never_runs_systemctl() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install", "--refresh-units"]);
+    assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+}
+
+#[test]
+fn a_marker_whose_block_never_reached_the_config_is_replaced() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::write(sandbox.home(".gitconfig"), "[user]\n\tname = Acme\n").unwrap();
+    let before = sandbox.snapshot();
+    sandbox.ok(&["install"]);
+    fs::write(sandbox.home(".gitconfig"), "[user]\n\tname = Acme\n").unwrap();
+
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("whose block never reached the config"), "{out}");
+    assert_eq!(fs::read_to_string(sandbox.home(".gitconfig")).unwrap(), format!("[user]\n\tname = Acme\n{BLOCK}"));
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn a_marker_left_with_gits_config_lock_stops_install() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install"]);
+    fs::write(sandbox.home(".gitconfig"), "").unwrap();
+    fs::write(sandbox.home(".gitconfig.lock"), BLOCK).unwrap();
+    fs::write(sandbox.home(".local/opt/drawbar/update.lock"), "").unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install"]);
+    assert!(err.contains(&format!("{} is left from an install", sandbox.home(".gitconfig.lock").display())), "{err}");
+    assert!(err.contains("delete it once no git is running"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn a_marker_for_an_edited_config_stays_drawbars() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install"]);
+    fs::write(sandbox.home(".gitconfig"), "[init]\n\tdefaultRefFormat = files\n\tdefaultBranch = main\n").unwrap();
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("init.defaultRefFormat is already drawbar's"), "{out}");
+    assert!(sandbox.home(".local/opt/drawbar/gitconfig.marker").exists());
+}
+
+#[test]
+fn install_refuses_while_an_update_runs_unless_that_update_runs_it() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install"]);
+    let lock = fs::File::create(sandbox.home(".local/opt/drawbar/update.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install"]);
+    assert!(err.contains("a drawbar update holds") && err.contains("run install once it has finished"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+
+    let out = sandbox.command(DRAWBAR).env("DRAWBAR_UPDATE_HOLDS_LOCK", "1").arg("install").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    drop(lock);
+    let out = sandbox.command(DRAWBAR).env("DRAWBAR_UPDATE_HOLDS_LOCK", "1").arg("install").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
