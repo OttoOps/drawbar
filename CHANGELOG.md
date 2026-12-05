@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/OttoOps/drawbar/compare/v0.10.0...v0.11.0) - 2026-12-05
+
+### Added
+
+- *(contrib)* offload every Inspan agent run
+- *(contrib)* keep a batch start reserve for mutants
+
+### Fixed
+
+- *(contrib)* recheck limits and free the lock
+- *(contrib)* keep the start lock until creates end
+- *(contrib)* hold the start lock for mutant shards
+
+### Other
+
+- *(contrib)* finish the cargo-lane pool docs
+
 ## [0.10.0](https://github.com/OttoOps/drawbar/compare/v0.9.0...v0.10.0) - 2026-12-05
 
 ### Added
