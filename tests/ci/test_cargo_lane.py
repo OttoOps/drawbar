@@ -962,7 +962,7 @@ class CargoLaneTest(LaneHarness):
         self.assertIn(f'ExecStart="{escaped}/bin/cargo-lane" pool reap', (self.tmp / "units" / "cargo-lane-pool.service").read_text())
 
     def test_installer_refuses_a_prefix_systemd_cannot_run(self) -> None:
-        for prefix in ('quo"te', "back\\slash", "trailing\n"):
+        for prefix in ('quo"te', "back\\slash", "trailing\n", "tab\there", "carriage\rreturn", "bell\a"):
             r = subprocess.run(
                 ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / prefix), "--bin", str(self.tmp / "b")],
                 env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
@@ -970,6 +970,60 @@ class CargoLaneTest(LaneHarness):
             self.assertEqual(r.returncode, 1, r.stdout)
             self.assertIn("systemd cannot run", r.stderr)
             self.assertFalse((self.tmp / prefix).exists())
+
+    def test_a_systemd_variable_in_the_prefix_stays_literal(self) -> None:
+        prefix = self.tmp / "${HOME}" / "$USER"
+        r = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")],
+            env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units"), XDG_CONFIG_HOME=str(self.tmp / "xdg")),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((prefix / "bin" / "cargo-lane").exists())
+        literal = f"{self.tmp}/${{HOME}}/$USER"
+        for u, cmd in (("cargo-lane-golden.service", "golden"), ("cargo-lane-pool.service", "pool reap")):
+            self.assertIn(f'ExecStart="{literal}/bin/cargo-lane" {cmd}', (self.tmp / "units" / u).read_text())
+
+    def test_the_services_find_boat_where_the_installer_found_it(self) -> None:
+        bindir = self.tmp / "my bin%"
+        r = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / "p"), "--bin", str(bindir)],
+            env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units"), XDG_CONFIG_HOME=str(self.tmp / "xdg")),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        want = (f'Environment="PATH={self.tmp}/my bin%%:{self.fake}:'
+                '%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"')
+        for u in ("cargo-lane-golden.service", "cargo-lane-pool.service"):
+            self.assertIn(want, (self.tmp / "units" / u).read_text().splitlines(), u)
+
+    def test_installer_refuses_a_bin_the_services_path_cannot_hold(self) -> None:
+        for name in ("co:lon", "tab\tbin", 'quo"te'):
+            r = subprocess.run(
+                ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / "p"), "--bin", str(self.tmp / name)],
+                env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("pick another --bin", r.stderr)
+            self.assertFalse((self.tmp / "p").exists())
+            self.assertFalse((self.tmp / name).exists())
+
+    def test_uninstall_changes_nothing_when_the_user_manager_is_unreachable(self) -> None:
+        prefix = self.tmp / "p"
+        env = self.env(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "xdg"))
+        args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
+        r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        write_exe(self.fake / "systemctl", '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG/systemctl.calls"\n'
+                  '[ "$2" != show-environment ] || exit 1\nexit 0\n')
+        r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cannot reach the systemd user manager", r.stderr)
+        self.assertEqual(self.calls("systemctl"), ["--user show-environment"])
+        self.assertTrue((prefix / "bin" / "cargo-lane").exists())
+        self.assertTrue((self.tmp / "b" / "cargo-lane").is_symlink())
+        for u in ("cargo-lane-pool.service", "cargo-lane-pool.timer", "cargo-lane.slice"):
+            self.assertTrue((self.tmp / ".config" / "systemd" / "user" / u).exists(), u)
 
     def test_uninstall_keeps_everything_when_the_reaper_cannot_be_stopped(self) -> None:
         prefix = self.tmp / "p"

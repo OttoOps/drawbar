@@ -367,20 +367,29 @@ The installer copies the scripts to `~/.local/opt/cargo-lane`, links `cargo`,
 `~/.config/cargo-lane/config` from `config.example` if there is none.
 `~/.local/bin` has to come before `~/.cargo/bin` on `PATH`. It refuses to
 replace a file it did not install, and it refuses a prefix with a quote,
-backslash or newline in it, which a systemd unit cannot run. When `boat` on
+backslash or control character in it, such as a newline, tab or carriage
+return, which a systemd unit cannot run. A `$` in the prefix is kept as it is,
+because systemd does not expand variables in the program a unit runs. When `boat` on
 `PATH` is a wrapper that lets only trusted callers stop or delete
 `pool-cargo-` sandboxes, it has to trust the installed `bin/cargo-lane`,
 which runs the reaper, and `bin/boat-cargo`, which deletes a slot that
 failed; with the default prefix both paths contain `/cargo-lane/bin/`. The
-reaper's service runs with `PATH` set to `~/.local/bin`, `~/.cargo/bin`,
-`/usr/local/bin`, `/usr/bin` and `/bin`, so `boat` has to be in one of them.
+reaper and golden services run with `PATH` set to the `--bin` directory, the
+directory `boat` was found in when you installed, then `~/.local/bin`,
+`~/.cargo/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`; run the installer
+again if you move `boat`. It refuses a `--bin` with a quote, backslash, colon
+or control character in it, which that `PATH` cannot hold, and warns when
+`boat` is not on `PATH` or sits in such a directory.
 Enable the reaper with `systemctl --user enable --now cargo-lane-pool.timer`;
 without it an idle slot keeps running until its auto-stop.
 `install.sh --uninstall` first stops the reaper's timer and any reap in
 progress. If a stop fails, it starts the timer again when it was running and
-exits without changing anything else; when the user manager cannot be reached
-at all, it skips this step. Then it disables both timers and removes the
-links, the copy and the units, and leaves the config and state.
+exits without changing anything else. When the pool service is installed but
+the user manager cannot be reached, it cannot tell whether a reap is running,
+so it exits 1 and changes nothing; on a machine with no user manager, run it
+with `CARGO_LANE_UNIT_DIR=~/.config/systemd/user`, which skips `systemctl`.
+Then it disables both timers and removes the links, the copy and the units,
+and leaves the config and state.
 
 The shim finds the real `cargo` further down `PATH`, skipping any copy of
 itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` passes every call straight

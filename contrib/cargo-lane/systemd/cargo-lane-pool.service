@@ -4,6 +4,6 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment="PATH=@PATH@"
 ExecStart="@PREFIX@/bin/cargo-lane" pool reap
 TimeoutStartSec=15min
