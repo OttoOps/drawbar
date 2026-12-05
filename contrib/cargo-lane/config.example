@@ -15,6 +15,8 @@ mutants_remote=auto
 mutants_remote_type=large
 mutants_remote_shards=8
 mutants_remote_per_shard=40
+# Auto-stop of each mutants shard sandbox, and how long mutants-remote waits for a shard, in seconds.
+mutants_remote_ttl=14400
 mutants_remote_max_dollars=0.50
 # mutants-remote starts a sandbox only while more than this many boat starts remain today, counting every
 # shard it would start; otherwise the run goes to the local lane, keeping the day's starts for interactive runs.
