@@ -40,7 +40,8 @@ if ! flock -n 8; then
 fi
 if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || exit 75; fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/$run.XXXX")
-cleanup() { cl_delete_named "$run-"; rm -rf "$work"; }
+launched=""
+cleanup() { [ -z "$launched" ] || cl_delete_named "$run-"; rm -rf "$work"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
@@ -74,6 +75,7 @@ t0=$(date +%s)
 shard() {
   local k=$1 d=$work/shard-$1 id pid st i=0
   mkdir -p "$d"
+  trap ': > "$d/created"' EXIT
   id=$(cl_create_sandbox "$run-$k" "$type" "$mutants_remote_ttl" "$from")
   local rc=$?
   : > "$d/created"
@@ -111,6 +113,7 @@ mkdir -p "$CL_STATE/pool"
 { exec {startfd}>"$CL_STATE/pool/starts.lock"; } 2>/dev/null || { cl_say "cannot open the boat start lock in $CL_STATE/pool"; exit 75; }
 flock -w 60 "$startfd" || { cl_say "another run held the boat start lock for 60 s; not starting sandboxes"; exit 75; }
 lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed; not starting sandboxes"; exit 75; }
+cl_limits_ready "$lim" || exit 75
 left=$(jq -r '.starts.day.remaining // 0' <<<"$lim" 2>/dev/null)
 [[ $left =~ ^[0-9]+$ ]] || left=0
 if ! awk -v l="$left" -v r="$mutants_remote_start_reserve" -v n="$shards" 'BEGIN{exit !(l + 0 >= r + n)}'; then
@@ -118,12 +121,14 @@ if ! awk -v l="$left" -v r="$mutants_remote_start_reserve" -v n="$shards" 'BEGIN
   exit 75
 fi
 
-creators=()
+launched=1 creators=()
 for k in $(seq 0 $((shards-1))); do shard "$k" {startfd}>&- & creators+=($!); sleep 1; done
-while [ "$(compgen -G "$work/shard-*/created" | wc -l)" -lt "$shards" ]; do
-  alive=""
-  for p in "${creators[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
-  [ -n "$alive" ] || break
+while :; do
+  creating=""
+  for k in "${!creators[@]}"; do
+    [ -e "$work/shard-$k/created" ] || ! kill -0 "${creators[$k]}" 2>/dev/null || creating=1
+  done
+  [ -n "$creating" ] || break
   sleep 1 & wait $!
 done
 exec {startfd}>&-

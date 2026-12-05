@@ -120,8 +120,9 @@ more than `mutants_remote_start_reserve` (250) boat starts remain today,
 counting every shard, so 8 shards need at least 258 left. It reads
 `boat limits` and creates the shard sandboxes under the pool's start lock,
 which it waits up to 60 s for, so a concurrent start cannot spend the reserve
-in between. With fewer starts left, or when `boat limits` fails or the lock
-stays held, it exits 75 before it starts a sandbox, and cargo-lane
+in between. With fewer starts left, or when `boat limits` fails, says no
+sandbox can start, shows a full start window or fewer than `min_plan_hours`,
+or the lock stays held, it exits 75 before it starts a sandbox, and cargo-lane
 grades the run on the local lane, as it does whenever boat fails before
 grading. That leaves the day's last 250 starts to offloaded test runs, whose
 pool stops starting sandboxes at `pool_start_reserve` (60).
