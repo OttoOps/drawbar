@@ -69,6 +69,20 @@ cl_load_config() {
       *) cl_say "ignoring unknown config key '$key' in $CL_CONFIG" ;;
     esac
   done < "$CL_CONFIG"
+  cl_pool_numbers
+}
+
+cl_pool_numbers() {
+  local key min value
+  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_days:1 pool_start_reserve:0 pool_wait:0; do
+    min=${key#*:} key=${key%:*} value=${!key}
+    if [[ $value =~ ^[0-9]{1,9}$ ]] && [ "$((10#$value))" -ge "$min" ]; then
+      printf -v "$key" '%d' "$((10#$value))"
+    else
+      printf -v "$key" '%s' "$(cl_defaults; printf '%s' "${!key}")"
+      cl_say "$key needs a whole number of at least $min, not '$value'; using the default ${!key}"
+    fi
+  done
 }
 
 cl_scope_ok() {

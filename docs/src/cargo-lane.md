@@ -394,7 +394,13 @@ last ten with the current lane holder and load.
 ignored with a warning. See `contrib/cargo-lane/config.example` for every key
 and its default. Its `offload_repos` and `golden_repos` are the suggested
 values; without them in the config both are empty, so nothing offloads and no
-golden snapshot is rebuilt. `mutants_seconds_per_mutant` holds measured
+golden snapshot is rebuilt. When `pool_hot_idle`, `pool_ttl`,
+`pool_retire_days`, `pool_start_reserve` or `pool_wait` is empty or not a
+whole number, or `pool_ttl` or `pool_retire_days` is 0, cargo-lane warns and
+uses that key's default, so a blank `pool_retire_days=` keeps the 7 days
+instead of retiring every stopped slot. A `pool_max` entry whose size is not a
+whole number is ignored with a warning, and its repository keeps its default
+size (12 for Inspan, 8 for drawbar), so a typo never deletes slots. `mutants_seconds_per_mutant` holds measured
 shard-seconds per mutant on boat `large`, per repository, and drives the cost
 estimate.
 
