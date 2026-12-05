@@ -2092,6 +2092,51 @@ class CargoLanePoolTest(LaneHarness):
         self.assertRegex(lines["pool-cargo-drawbar-02"], r"stopped +held +idle - +last use -")
         self.assertIn("not in boat list", lines["pool-cargo-drawbar-03"])
 
+    def test_a_blank_or_bad_retirement_period_keeps_the_default(self) -> None:
+        now = time.time()
+        self.seed("01", "stopped", created=now - 86400, stopped=now - 86400)
+        for value in ("", "soon", "-1", "0", "9999999999999999999"):
+            with self.subTest(pool_retire_days=value):
+                self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto",
+                                pool_retire_days=value, pool_hot_idle="", pool_ttl="x", pool_wait="1e3",
+                                pool_start_reserve=" ")
+                r = self.cargo_lane("pool", "status")
+                self.assertIn("hot idle 180 s  retire after 7 days", r.stdout)
+                self.assertIn("pool_start_reserve=60", r.stdout)
+                self.assertIn(f"pool_retire_days needs a whole number of at least 1, not '{value}'", r.stderr)
+                self.assertIn("pool_ttl needs a whole number", r.stderr)
+                r = self.cargo_lane("pool", "reap")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.boat_calls("delete"), [])
+                self.assertIn("pool-cargo-drawbar-01", self.boxes())
+
+    def test_a_retirement_period_with_a_leading_zero_is_decimal(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_retire_days="09")
+        now = time.time()
+        self.seed("01", "stopped", created=now - 8 * 86400, stopped=now - 86400)
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [])
+        self.assertIn("pool-cargo-drawbar-01", self.boxes())
+
+    def test_a_bad_pool_max_entry_keeps_the_default_size(self) -> None:
+        for value in ("OttoOps/drawbar:", "OttoOps/drawbar:-1", "OttoOps/drawbar:x 1"):
+            with self.subTest(pool_max=value):
+                self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                                pool_max=value)
+                (self.log / "boxes").mkdir(exist_ok=True)
+                for f in (self.log / "boxes").glob("bx_*"):
+                    f.unlink()
+                shutil.rmtree(self.state / "pool", ignore_errors=True)
+                for nn in range(1, 9):
+                    self.seed(f"{nn:02d}", "running")
+                r = self.cargo("test", CLAUDECODE="1")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("ignoring pool_max entry", r.stderr)
+                self.assertEqual(self.boat_calls("delete"), [])
+                self.assertEqual(len(self.boxes()), 8)
+                self.assertEqual(self.offloads()[-1]["via"], "running")
+
     def test_pool_status_reports_an_unreadable_list(self) -> None:
         r = self.cargo_lane("pool", "status", FAKE_LIST_BAD="1")
         self.assertEqual(r.returncode, 1)
