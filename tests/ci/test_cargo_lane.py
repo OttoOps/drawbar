@@ -110,7 +110,7 @@ after() { local a; for a in "$@"; do [ -n "$found" ] && { printf '%s\n' "$a"; re
 case $1 in
   limits)
     used=$(cat "$FAKE_LOG/starts.used" 2>/dev/null || echo 0)
-    echo '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":'"$(( ${FAKE_STARTS_LEFT:-500} - used ))"'},"hour":{"remaining":'"${FAKE_HOUR_LEFT:-100}"'},"minute":{"remaining":10}}}' ;;
+    echo '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"used":'"$used"',"remaining":'"$(( ${FAKE_STARTS_LEFT:-500} - used ))"'},"hour":{"remaining":'"${FAKE_HOUR_LEFT:-100}"'},"minute":{"remaining":10}}}' ;;
   snapshots) echo '{"named":[{"name":"golden-drawbar"}],"saved":[]}' ;;
   new)
     [ -n "${FAKE_NEW_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_NEW_ERROR\"}"; exit 1; }
@@ -140,6 +140,9 @@ case $1 in
     [ -n "${FAKE_RESUME_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_RESUME_ERROR\"}"; exit 1; }
     box "$2" '.state = "running"' ;;
   extend) [ -z "${FAKE_EXTEND_FAILS:-}" ] ;;
+  stop)
+    [ -z "${FAKE_STOP_FAILS:-}" ] || exit 1
+    box "$2" '.state = "stopped" | .stoppedAt = (now | todate)' ;;
   delete) rm -f "$boxes/$2" ;;
   ssh)
     id=$2; shift 3
@@ -853,17 +856,27 @@ class CargoLanePoolTest(LaneHarness):
         d = self.log / "boxes"
         return {b["name"]: b for b in (json.loads(f.read_text()) for f in d.glob("bx_*"))} if d.exists() else {}
 
-    def seed(self, nn: str, state: str) -> str:
+    def seed(self, nn: str, state: str, *, created: float | None = None, stopped: float | None = None,
+             last_use: float | None = None, name: str | None = None) -> str:
         d = self.log / "boxes"
         d.mkdir(exist_ok=True)
-        box = f"bx_seed{nn}"
+        box = f"bx_seed{nn}" if name is None else f"bx_other{len(list(d.glob('bx_*')))}"
+
+        def stamp(t: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%S.123Z", time.gmtime(t))
+
         (d / box).write_text(json.dumps({
-            "id": box, "name": f"pool-cargo-drawbar-{nn}", "state": state, "hydrated": True,
-            "createdAt": "2026-12-04T09:00:00Z",
+            "id": box, "name": name or f"pool-cargo-drawbar-{nn}", "state": state, "hydrated": True,
+            "createdAt": stamp(created) if created is not None else "2026-12-04T09:00:00Z",
+            "stoppedAt": stamp(stopped) if stopped is not None else None,
         }))
-        slot = self.state / "pool" / "drawbar"
-        slot.mkdir(parents=True, exist_ok=True)
-        (slot / f"{nn}.json").write_text(json.dumps({"id": box, "slug": "OttoOps/drawbar"}))
+        if name is None:
+            slot = self.state / "pool" / "drawbar"
+            slot.mkdir(parents=True, exist_ok=True)
+            record: dict[str, object] = {"id": box, "slug": "OttoOps/drawbar"}
+            if last_use is not None:
+                record["lastUse"] = int(last_use)
+            (slot / f"{nn}.json").write_text(json.dumps(record))
         return box
 
     def sandbox_tree(self, box: str) -> Path:
@@ -1633,6 +1646,142 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 101, r.stderr)
         self.assertEqual(self.boat_calls("delete"), [])
         self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
+
+    def cargo_lane(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["cargo-lane", *args], cwd=self.tmp, env=self.env(**extra), capture_output=True, text=True, timeout=60
+        )
+
+    def hold(self, nn: str) -> None:
+        slot = self.state / "pool" / "drawbar"
+        slot.mkdir(parents=True, exist_ok=True)
+        fd = os.open(slot / f"{nn}.lock", os.O_WRONLY | os.O_CREAT)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def test_the_reaper_stops_free_idle_slots_only(self) -> None:
+        now = time.time()
+        idle = self.seed("01", "idle", created=now - 3600, last_use=now - 200)
+        self.seed("02", "running", created=now - 3600, last_use=now - 200)
+        self.hold("02")
+        self.seed("03", "running", created=now - 3600, last_use=now - 60)
+        self.seed("04", "running", created=now - 60)
+        self.seed("", "running", created=now - 86400, name="pool-any-c900edac-01")
+        self.seed("", "running", created=now - 86400, name="cargo-lane-run-drawbar-1-2")
+        self.seed("", "running", created=now - 86400, name="pool-cargo-drawbar-x1")
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("stop"), [f"stop {idle} --json"])
+        self.assertEqual(self.boat_calls("delete"), [])
+        boxes = self.boxes()
+        self.assertEqual(boxes["pool-cargo-drawbar-01"]["state"], "stopped")
+        for name in ("pool-cargo-drawbar-02", "pool-cargo-drawbar-03", "pool-cargo-drawbar-04",
+                     "pool-any-c900edac-01", "cargo-lane-run-drawbar-1-2", "pool-cargo-drawbar-x1"):
+            self.assertEqual(boxes[name]["state"], "running", name)
+        record = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
+        self.assertGreaterEqual(record["reaped"], int(now))
+        self.assertEqual([(d["decision"], d["sandbox"]) for d in self.decisions()], [("stop", "pool-cargo-drawbar-01")])
+
+    def test_the_reaper_retires_slots_by_age_and_by_stopped_time(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_retire_days="20")
+        now = time.time()
+        day = 86400.0
+        old = self.seed("01", "stopped", created=now - 21 * day, stopped=now - day)
+        long_stopped = self.seed("02", "stopped", created=now - 15 * day, stopped=now - 14 * day)
+        self.seed("03", "stopped", created=now - 19 * day, stopped=now - 12 * day)
+        self.seed("04", "running", created=now - 30 * day, last_use=now - 10)
+        self.seed("05", "stopped", created=now - 30 * day, stopped=now - 20 * day)
+        self.hold("05")
+        orphan = self.seed("", "stopped", created=now - 25 * day, stopped=now - day, name="pool-cargo-drawbar-06")
+        self.seed("", "stopped", created=now - 30 * day, stopped=now - 20 * day, name="pool-any-98e2d014-01")
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.boat_calls("delete")),
+                         sorted(f"delete {b} --yes --json" for b in (old, long_stopped, orphan)))
+        self.assertEqual(sorted(self.boxes()), ["pool-any-98e2d014-01", "pool-cargo-drawbar-03",
+                                                "pool-cargo-drawbar-04", "pool-cargo-drawbar-05"])
+        slot = self.state / "pool" / "drawbar"
+        self.assertFalse((slot / "01.json").exists())
+        self.assertFalse((slot / "02.json").exists())
+        self.assertTrue((slot / "03.json").exists())
+
+    def test_the_reaper_drops_state_boat_no_longer_lists(self) -> None:
+        now = time.time()
+        self.seed("01", "running", created=now - 60)
+        slot = self.state / "pool" / "drawbar"
+        (slot / "02.json").write_text(json.dumps({"id": "bx_gone", "slug": "OttoOps/drawbar"}))
+        (slot / "03.json").write_text(json.dumps({"id": "bx_held", "slug": "OttoOps/drawbar"}))
+        self.hold("03")
+        (slot / "04.json").write_text(json.dumps({"name": "pool-cargo-drawbar-04", "slug": "OttoOps/drawbar"}))
+        (slot / "05.json").write_text(json.dumps({"id": "bx_new", "lastUse": int(now) + 600}))
+        other = self.state / "pool" / "inspan"
+        other.mkdir()
+        (other / "01.json").write_text(json.dumps({"id": "bx_inspan_gone"}))
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(f.name for f in slot.glob("*.json")), ["01.json", "03.json", "05.json"])
+        self.assertEqual(list(other.glob("*.json")), [])
+        self.assertEqual(self.boat_calls("stop") + self.boat_calls("delete"), [])
+
+    def test_the_reaper_touches_nothing_when_the_list_is_unreadable(self) -> None:
+        now = time.time()
+        self.seed("01", "running", created=now - 3600, last_use=now - 3600)
+        (self.state / "pool" / "drawbar" / "02.json").write_text(json.dumps({"id": "bx_gone"}))
+        r = self.cargo_lane("pool", "reap", FAKE_LIST_BAD="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("leaving every slot alone", r.stderr)
+        self.assertEqual(self.boat_calls("stop"), [])
+        self.assertTrue((self.state / "pool" / "drawbar" / "02.json").exists())
+
+    def test_a_failed_stop_fails_the_reap(self) -> None:
+        now = time.time()
+        self.seed("01", "running", created=now - 3600, last_use=now - 3600)
+        r = self.cargo_lane("pool", "reap", FAKE_STOP_FAILS="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("could not stop", r.stderr)
+
+    def test_a_slot_the_reaper_stopped_after_the_list_is_not_used_as_running(self) -> None:
+        box = self.seed("01", "running", created=time.time() - 3600)
+        record = self.state / "pool" / "drawbar" / "01.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) + 600}))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.offloads()[-1]["sandbox"], self.offloads()[-1]["via"]), ("pool-cargo-drawbar-02", "created"))
+        self.assertFalse(any(line.startswith(box) for line in (self.log / "boat.exec").read_text().splitlines()))
+        self.assertEqual(self.boat_calls("resume"), [])
+        self.assertIn("reaped", json.loads(record.read_text()))
+
+    def test_taking_a_slot_clears_the_reaper_mark(self) -> None:
+        self.seed("01", "stopped", created=time.time() - 3600)
+        record = self.state / "pool" / "drawbar" / "01.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 60}))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.offloads()[-1]["via"], "resumed")
+        self.assertNotIn("reaped", json.loads(record.read_text()))
+
+    def test_pool_status_lists_slots_and_todays_starts(self) -> None:
+        now = time.time()
+        self.seed("01", "idle", created=now - 3600, last_use=now - 125)
+        self.seed("02", "stopped", created=now - 7200, stopped=now - 600)
+        self.hold("02")
+        self.seed("", "running", name="pool-any-c900edac-01")
+        (self.state / "pool" / "drawbar" / "03.json").write_text(json.dumps({"id": "bx_gone"}))
+        (self.log / "starts.used").write_text("7\n")
+        r = self.cargo_lane("pool", "status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("boat starts today: 7 used, 493 left (pool_start_reserve=60)", r.stdout)
+        lines = {line.split()[0]: line for line in r.stdout.splitlines() if line.startswith("pool-")}
+        self.assertEqual(sorted(lines), ["pool-cargo-drawbar-01", "pool-cargo-drawbar-02", "pool-cargo-drawbar-03"])
+        self.assertRegex(lines["pool-cargo-drawbar-01"], r"bx_seed01 +idle +free +idle 2m0[5-9]s +last use \d{4}-")
+        self.assertRegex(lines["pool-cargo-drawbar-02"], r"stopped +held +idle - +last use -")
+        self.assertIn("not in boat list", lines["pool-cargo-drawbar-03"])
+
+    def test_pool_status_reports_an_unreadable_list(self) -> None:
+        r = self.cargo_lane("pool", "status", FAKE_LIST_BAD="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("slots: unknown", r.stdout)
 
 
 def group_alive(pgid: int) -> bool:
