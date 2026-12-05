@@ -222,9 +222,40 @@ When boat fails:
 Each offload in `decisions.jsonl` names its `sandbox`, how it got it (`via`:
 `running`, `resumed` or `created`), whether it was budgeted as a `start` (a
 resume boat serves on the same machine may not be charged), and how many
-seconds it `waited`. `pool=off` turns the pool off. Slots are not stopped or
-retired by cargo-lane yet: until the pool reaper ships, an idle slot stops by
-its auto-stop.
+seconds it `waited`. `pool=off` turns the pool off.
+
+#### The reaper and pool status
+
+`cargo-lane pool reap` runs every minute from `cargo-lane-pool.timer`. It
+reads `boat list` once and acts only on sandboxes named
+`pool-cargo-<repo>-NN`; every other sandbox on the account is left alone. It
+skips a slot whose lock a run holds, and one a run took after the list was
+read. Otherwise:
+
+- a running slot idle for more than `pool_hot_idle` (180) seconds since its
+  last use, or since boat created it when the desktop has no record of it, is
+  stopped with `boat stop`;
+- a stopped slot created more than `pool_retire_days` (7) days ago, or
+  stopped for more than 13 days (boat keeps a stopped sandbox's data for 14),
+  is deleted, as is any slot an earlier run marked for deletion but could not
+  delete;
+- a slot file under `~/.local/state/cargo-lane/pool/<repo>/` whose sandbox
+  `boat list` no longer shows is removed.
+
+A reaper that cannot read `boat list` changes nothing and exits 1, as it does
+when a stop or delete fails, so `systemctl --user status cargo-lane-pool`
+shows the failure. Each stop, delete and forgotten slot is logged to
+`decisions.jsonl` with `"cmd":"pool-reap"`. `boat stop` returns while the
+sandbox is still `stopping`. A run treats a slot in that state as busy, as it
+does one a run holds: it takes another slot or waits, and can resume this one
+once boat lists it as stopped. A run that listed the slot as running just
+before the reaper stopped it treats it the same way. If the timer is off or the reaper dies, each slot still stops on
+its auto-stop, at most `offload_ttl` (3600) seconds after its last run.
+
+`cargo-lane pool status` prints today's boat starts, used and left, and one
+line per slot: its sandbox id, boat state, whether a run holds it, how long
+it has been idle, and its last use. A slot file whose sandbox boat no longer
+lists is shown too, until the next reap removes it.
 
 A slot trusts every branch of its repository, as the desktop does. It keeps
 `~/.cargo`, `target/` and anything else a build leaves in its home between
@@ -266,11 +297,14 @@ cargo-lane status
 
 The installer copies the scripts to `~/.local/opt/cargo-lane`, links `cargo`,
 `cargo-lane`, `mutants-remote` and `boat-cargo` into `~/.local/bin`, installs
-`cargo-lane.slice` and the golden timer in `~/.config/systemd/user`, and writes
+`cargo-lane.slice`, the golden timer and the pool reaper's timer in
+`~/.config/systemd/user`, and writes
 `~/.config/cargo-lane/config` from `config.example` if there is none.
 `~/.local/bin` has to come before `~/.cargo/bin` on `PATH`. It refuses to
-replace a file it did not install. `install.sh --uninstall` removes the links,
-the copy and the timer, and leaves the config and state.
+replace a file it did not install. Enable the reaper with
+`systemctl --user enable --now cargo-lane-pool.timer`; without it an idle slot
+keeps running until its auto-stop. `install.sh --uninstall` removes the links,
+the copy and both timers, and leaves the config and state.
 
 The shim finds the real `cargo` further down `PATH`, skipping any copy of
 itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` passes every call straight
