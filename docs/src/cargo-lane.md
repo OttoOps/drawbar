@@ -138,10 +138,12 @@ Each repository in `offload_repos` has up to `pool_max` slots (12 for Inspan,
 8 for drawbar, 4 for any other). Two entries with the same repository name
 under different owners would share sandbox names, so those repositories, and
 any `boat-cargo` call for a repository not in `offload_repos`, keep the
-one-sandbox-per-run path. Each slot also records on the sandbox which
-`OWNER/REPO` it holds, as does a golden snapshot `cargo-lane golden` builds
-(an older snapshot is checked by its clone's `origin`), and a run for any
-other repository deletes the slot instead of reusing it. A slot is one `large` sandbox named
+one-sandbox-per-run path. The desktop records which `OWNER/REPO` each slot
+was created for, and a run for any other repository, or for a slot with no
+record, deletes the slot instead of reusing it. The sandbox keeps a second
+record, as does a golden snapshot `cargo-lane golden` builds (an older
+snapshot is checked by its clone's `origin`), and the sync refuses a slot
+whose record names another repository. A slot is one `large` sandbox named
 `pool-cargo-<repo>-NN`, created on demand from `golden-<repo>` with
 `--no-env` and an auto-stop of `pool_ttl` (7200) seconds. Each slot has a lock
 and a small JSON file under `~/.local/state/cargo-lane/pool/<repo>/`; the lock
@@ -172,13 +174,14 @@ When the run ends the slot stays running for the next one.
 
 A reused slot must never build stale code, whichever worktree or branch the
 run comes from, so the upload is synced, not touched. On the sandbox,
-cargo-lane first stops whatever is left of an earlier run on the slot (cargo
-runs in its own process group), then unpacks the worktree into a staging
+cargo-lane first stops whatever is left of an earlier run on the slot: its
+process group, and any process that still carries an earlier run's token after
+leaving that group. Then it unpacks the worktree into a staging
 directory and hashes every file, and compares the hashes with the manifest of
 the tree already in `~/<repo>`. A slot with no manifest, such as one fresh
 from the snapshot, hashes its tree first, and a file whose size, mtime, ctime
 or mode no longer matches the manifest, such as a `Cargo.lock` a build
-rewrote, is hashed again. Files whose content or executable bit changed, and
+rewrote, is hashed again. Files whose content or permissions changed, and
 new files, are copied in with the current time as their mtime, as are the
 files a changed symlink now points at; files the worktree no longer has are
 deleted, as is any socket, FIFO or other special file a run left; `target/`
