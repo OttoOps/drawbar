@@ -284,7 +284,7 @@ route_offload() {
   }
   [ "$offload" = off ] && local_run "offload=off" "$@"
   if [ "$offload" != always ]; then
-    [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || local_run "not an agent session" "$@"
+    cl_agent_session || local_run "not an agent session" "$@"
   fi
   for a in "$@"; do
     case $a in

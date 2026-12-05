@@ -3,7 +3,8 @@
 # Sourced by the cargo-lane scripts. Nothing here runs on its own.
 
 CL_STATE=${CARGO_LANE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/cargo-lane}
-CL_CONFIG=${CARGO_LANE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/cargo-lane/config}
+CL_MACHINE_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/cargo-lane/config
+CL_CONFIG=${CARGO_LANE_CONFIG:-$CL_MACHINE_CONFIG}
 
 cl_defaults() {
   mutants_lane_memory_max=12G
@@ -46,10 +47,25 @@ cl_defaults() {
   status_post=auto
 }
 
+cl_agent_session() {
+  [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ]
+}
+
 cl_load_config() {
   cl_defaults
-  [ -r "$CL_CONFIG" ] || return 0
-  local key value
+  if cl_agent_session && [ -r "$CL_MACHINE_CONFIG" ] \
+     && [ "$(readlink -f -- "$CL_CONFIG")" != "$(readlink -f -- "$CL_MACHINE_CONFIG")" ]; then
+    cl_read_config "$CL_MACHINE_CONFIG"
+    cl_read_config "$CL_CONFIG" tighten
+  else
+    cl_read_config "$CL_CONFIG"
+  fi
+  cl_pool_numbers
+}
+
+cl_read_config() {
+  local file=$1 mode=${2:-} key value
+  [ -r "$file" ] || return 0
   while IFS='=' read -r key value; do
     key=${key//[[:space:]]/}
     case $key in ''|\#*) continue ;; esac
@@ -65,11 +81,34 @@ cl_load_config() {
       offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
       local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_days|\
       pool_start_reserve|pool_wait)
+        if [ "$mode" = tighten ] && ! cl_config_tightens "$key" "$value"; then
+          if [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ]; then
+            cl_say "ignoring $key=$value from $file: an agent session's config can only tighten $CL_MACHINE_CONFIG ($key=${!key})"
+            cl_log "\"cmd\":\"config\",\"decision\":\"override-refused\",\"reason\":$(cl_json "$key=$value from $file")"
+          fi
+          continue
+        fi
         printf -v "$key" '%s' "$value" ;;
-      *) cl_say "ignoring unknown config key '$key' in $CL_CONFIG" ;;
+      *) cl_say "ignoring unknown config key '$key' in $file" ;;
     esac
-  done < "$CL_CONFIG"
-  cl_pool_numbers
+  done < "$file"
+  [ "$mode" = tighten ] && export CARGO_LANE_OVERRIDE_REPORTED=1
+  return 0
+}
+
+cl_config_tightens() {
+  local key=$1 new=$2 old=${!1}
+  [ "$new" = "$old" ] && return 0
+  case $key in
+    offload|mutants_remote) [ "$new" != off ] || [ "$old" = off ] ;;
+    scope) case $new in off|0) case $old in off|0) ;; *) return 1 ;; esac ;; esac ;;
+    local_slots|offload_min_rustc|offload_min_scopes|mutants_lane_build_jobs|mutants_lane_max_jobs|\
+    mutants_local_max|mutants_local_hard_max)
+      [[ $new =~ ^[0-9]{1,9}$ && $old =~ ^[0-9]{1,9}$ ]] && [ "$((10#$new))" -le "$((10#$old))" ] ;;
+    offload_min_load) awk -v n="$new" -v o="$old" 'BEGIN{exit !(n ~ /^[0-9]+(\.[0-9]+)?$/ && n + 0 <= o + 0)}' ;;
+    offload_min_mem_avail_gib) awk -v n="$new" -v o="$old" 'BEGIN{exit !(n ~ /^[0-9]+(\.[0-9]+)?$/ && n + 0 >= o + 0)}' ;;
+    scope_slice|offload_repos|mutants_lane_memory_max) return 1 ;;
+  esac
 }
 
 cl_pool_numbers() {
