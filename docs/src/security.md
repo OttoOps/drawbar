@@ -254,7 +254,9 @@ changes, with no flag to turn them off
   its stdin, so a token never shows in its command line, which other local
   users can read. The status cache names each host by a SHA-256 of its URL.
   Its directory, where downloads also unpack, is made private to the user, and
-  update refuses one that is a link or that another user owns.
+  update refuses one that is a link or that another user owns, or one under a
+  directory that another user owns or that its group or other users can write,
+  unless that directory is sticky like `/tmp`.
 - **The new binary.** It must be the archive's `drawbar`, report the release's
   version and run here before it is installed, through its own
   `drawbar install`, so the swap is install's check-then-change rename.

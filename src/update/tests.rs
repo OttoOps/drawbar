@@ -226,6 +226,15 @@ fn the_cache_directory_is_private_to_this_user() {
     symlink(&target, base.join("shared").join("drawbar")).unwrap();
     let linked = base.join("shared").join("drawbar");
     assert!(cache::private(&linked).unwrap_err().contains("not a directory this user owns"));
+
+    let open = base.join("unsticky");
+    std::fs::create_dir_all(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(cache::private(&open.join("drawbar")).unwrap_err().contains("another user can change"));
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(cache::private(&open.join("drawbar")).unwrap_err().contains("another user can change"));
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    cache::private(&open.join("drawbar")).unwrap();
     let entry = cache::Entry { latest: v(1, 0, 0), checked: 1 };
     assert!(cache::write(&linked.join(cache::FILE), "https://example.com", "t", &entry).is_err());
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
