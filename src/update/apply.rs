@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -179,7 +179,13 @@ pub fn lock(layout: &Layout) -> Result<File, String> {
         .open(&path)
         .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
+        Ok(()) => {
+            let mut held = &file;
+            held.set_len(0)
+                .and_then(|()| held.write_all(format!("{}\n", std::process::id()).as_bytes()))
+                .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+            Ok(file)
+        }
         Err(Errno::WOULDBLOCK) => {
             Err(format!("another drawbar update is running (it holds {}); let it finish", path.display()))
         }
@@ -415,7 +421,9 @@ impl Update<'_> {
         rustix::io::fcntl_setfd(fd, FdFlags::empty())
             .map_err(|err| format!("cannot pass the update lock to install: {}", io::Error::from(err)))?;
         let mut cmd = Command::new(binary);
-        cmd.args(["install", "--refresh-units"]).env(install::UPDATE_LOCK_ENV, "1").stdin(Stdio::null());
+        cmd.args(["install", "--refresh-units"])
+            .env(install::UPDATE_LOCK_ENV, std::process::id().to_string())
+            .stdin(Stdio::null());
         let status = self.runner.install(&mut cmd);
         let _ = rustix::io::fcntl_setfd(fd, FdFlags::CLOEXEC);
         status.map_err(|failed| match failed {

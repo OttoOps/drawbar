@@ -978,7 +978,15 @@ fn install_refuses_while_an_update_runs_unless_that_update_runs_it() {
     assert!(err.contains("a drawbar update holds") && err.contains("run install once it has finished"), "{err}");
     assert_eq!(sandbox.snapshot(), before);
 
-    let out = sandbox.command(DRAWBAR).env("DRAWBAR_UPDATE_HOLDS_LOCK", "1").arg("install").output().unwrap();
+    let me = std::process::id().to_string();
+    for (holder, held) in [("1", me.as_str()), (me.as_str(), "1"), (me.as_str(), "")] {
+        fs::write(sandbox.home(".local/opt/drawbar/update.lock"), held).unwrap();
+        let out = sandbox.command(DRAWBAR).env("DRAWBAR_UPDATE_HOLDS_LOCK", holder).arg("install").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "holder {holder}, lock names {held:?}");
+    }
+    assert_eq!(sandbox.snapshot(), before);
+    fs::write(sandbox.home(".local/opt/drawbar/update.lock"), format!("{me}\n")).unwrap();
+    let out = sandbox.command(DRAWBAR).env("DRAWBAR_UPDATE_HOLDS_LOCK", &me).arg("install").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     drop(lock);
     let out = sandbox.command(DRAWBAR).env("DRAWBAR_UPDATE_HOLDS_LOCK", "1").arg("install").output().unwrap();
