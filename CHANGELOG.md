@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/OttoOps/drawbar/compare/v0.6.0...v0.7.0) - 2026-12-05
+
+### Added
+
+- install releases with drawbar update
+- add drawbar install --refresh-units
+
+### Other
+
+- describe updating with drawbar update
+- *(adr)* reuse warm boat sandboxes for cargo
+
 ## [0.6.0](https://github.com/OttoOps/drawbar/compare/v0.5.1...v0.6.0) - 2026-12-04
 
 ### Added
