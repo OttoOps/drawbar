@@ -32,6 +32,21 @@ offload_min_rustc=8
 offload_min_mem_avail_gib=6
 offload_type=large
 offload_ttl=3600
+# Offloaded runs reuse warm sandboxes from a pool per repository (ADR 0019); pool=off starts a fresh
+# sandbox per run and deletes it afterwards. pool_max is OWNER/REPO:N per repository; a bare number
+# sets the size for repositories not listed (default 4). A run takes a running slot first, then
+# resumes a stopped one, then creates one, and resumes or creates only while boat has more than
+# pool_start_reserve starts left today. With every usable slot busy it waits up to pool_wait seconds.
+# Slots are created with an auto-stop of pool_ttl seconds, and each run resets it to offload_ttl.
+# pool_hot_idle and pool_retire_days are read by the pool reaper, which is not shipped yet.
+pool=auto
+pool_max=OttoOps/inspan:12 OttoOps/drawbar:8
+pool_ttl=7200
+pool_start_reserve=60
+pool_wait=600
+pool_hot_idle=180
+pool_retire_days=7
+
 # Agent runs that stay local (below the thresholds, or boat cannot start a sandbox) run at most
 # local_slots at a time; the rest wait up to local_slot_wait seconds, then exit 75.
 local_slots=2

@@ -1,0 +1,302 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034,SC2154
+# Sourced by boat-cargo: the warm sandbox pool (ADR 0019).
+
+pool_slots_for() {
+  local slug=$1 item def=4
+  for item in $pool_max; do
+    case $item in
+      *:*) [ "${item%:*}" = "$slug" ] && { printf '%s\n' "${item##*:}"; return; } ;;
+      *) def=$item ;;
+    esac
+  done
+  printf '%s\n' "$def"
+}
+
+pool_init() {
+  PL_REPO=$1 PL_SLUG=$2
+  PL_DIR=$CL_STATE/pool/$PL_REPO
+  PL_MAX=$(pool_slots_for "$PL_SLUG")
+  PL_FD="" PL_SFD="" PL_NN="" PL_ID="" PL_VIA="" PL_START=false PL_WAITED=0 PL_WHY="" PL_HYDRATED=false PL_HELD=()
+  declare -gA B_ID=() B_STATE=() B_HYD=() B_CREATED=()
+  mkdir -p "$PL_DIR"
+}
+
+pool_name() { printf 'pool-cargo-%s-%s\n' "$PL_REPO" "$1"; }
+
+pool_json_get() {
+  jq -r "$2 // empty" "$PL_DIR/$1.json" 2>/dev/null
+}
+
+pool_json_set() {
+  local nn=$1 f=$PL_DIR/$1.json tmp
+  shift
+  tmp=$(mktemp "$PL_DIR/.$nn.json.XXXXXX") || return 1
+  { [ -s "$f" ] && cat "$f" || echo '{}'; } | jq "$@" > "$tmp" 2>/dev/null && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+}
+
+pool_lock() {
+  local fd
+  exec {fd}>"$PL_DIR/$1.lock" || return 1
+  if flock -n "$fd"; then PL_FD=$fd; return 0; fi
+  exec {fd}>&-
+  return 1
+}
+
+pool_unlock() {
+  [ -n "$PL_FD" ] || return 0
+  exec {PL_FD}>&-
+  PL_FD=""
+}
+
+pool_is_held() {
+  local fd held=0
+  exec {fd}>"$PL_DIR/$1.lock" || return 0
+  flock -n "$fd" && held=1
+  exec {fd}>&-
+  return $held
+}
+
+pool_list() {
+  local out nn id state hyd created cached
+  B_ID=() B_STATE=() B_HYD=() B_CREATED=()
+  PL_LISTED=$(date +%s)
+  out=$(timeout 20 boat list --all --json 2>/dev/null) || { PL_WHY="boat list failed"; return 1; }
+  while IFS=$'\t' read -r nn id state hyd created; do
+    [ -n "$nn" ] || continue
+    cached=$(pool_json_get "$nn" .id)
+    if [ -n "${B_ID[$nn]:-}" ] && [ "${B_ID[$nn]}" = "$cached" ]; then continue; fi
+    B_ID[$nn]=$id B_STATE[$nn]=$state B_HYD[$nn]=$hyd
+    B_CREATED[$nn]=$(date -d "$created" +%s 2>/dev/null || date +%s)
+  done < <(jq -r --arg p "pool-cargo-$PL_REPO-" '.sandboxes[]? | select((.name // "") | startswith($p))
+      | (.name | ltrimstr($p)) as $n | select($n | test("^[0-9][0-9]$"))
+      | [$n, .id, .state, (.hydrated | tostring), (.createdAt // "")] | @tsv' <<<"$out" 2>/dev/null | sort -t $'\t' -k5,5)
+}
+
+pool_state_kind() {
+  case $1 in
+    ready|idle|running) echo running ;;
+    stopped|archived) echo stopped ;;
+    *) echo busy ;;
+  esac
+}
+
+pool_by_last_use() {
+  local nn t
+  for nn in "$@"; do
+    t=$(pool_json_get "$nn" .lastUse)
+    [[ $t =~ ^[0-9]+$ ]] || t=0
+    printf '%s %s\n' "$t" "$nn"
+  done | sort -k1,1nr -k2,2 | cut -d' ' -f2
+}
+
+pool_can_start() {
+  local fd lim left
+  exec {fd}>"$CL_STATE/pool/starts.lock" || { PL_WHY="cannot open the start lock"; return 1; }
+  if ! flock -n "$fd"; then
+    exec {fd}>&-
+    PL_STARTING=1 PL_WHY="another run is starting a sandbox"
+    return 1
+  fi
+  PL_SFD=$fd
+  lim=$(timeout 20 boat limits --json 2>/dev/null) || { pool_start_done; PL_WHY="boat limits failed"; return 1; }
+  left=$(jq -r '.starts.day.remaining // 0' <<<"$lim" 2>/dev/null)
+  if ! jq -e --argjson r "$pool_start_reserve" '.canStart == true and .startWindowFull == null
+      and (.starts.day.remaining // 0) > $r and (.starts.hour.remaining // 0) > 0
+      and (.starts.minute.remaining // 0) > 0' >/dev/null 2>&1 <<<"$lim"; then
+    pool_start_done
+    PL_WHY="no free boat start (${left:-0} left today, pool_start_reserve=$pool_start_reserve)"
+    return 1
+  fi
+  left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
+  if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
+    pool_start_done
+    PL_WHY="only ${left} included boat hours left (min_plan_hours=$min_plan_hours)"
+    return 1
+  fi
+}
+
+pool_start_done() {
+  [ -n "$PL_SFD" ] || return 0
+  exec {PL_SFD}>&-
+  PL_SFD=""
+}
+
+pool_retire() {
+  local nn=$1 id=$2
+  pool_json_set "$nn" --arg id "$id" '.id = $id | .retire = true' || true
+  if timeout 60 boat delete "$id" --yes --json >/dev/null 2>&1; then
+    rm -f "$PL_DIR/$nn.json"
+    unset 'B_ID[$nn]'
+    cl_say "deleted pool sandbox $(pool_name "$nn") ($id)"
+    return 0
+  fi
+  return 1
+}
+
+pool_retired() {
+  local nn=$1
+  [ "$(pool_json_get "$nn" .retire)" = true ] || return 1
+  if [ "$(pool_json_get "$nn" .id)" != "${B_ID[$nn]}" ]; then
+    rm -f "$PL_DIR/$nn.json"
+    return 1
+  fi
+  pool_retire "$nn" "${B_ID[$nn]}" || true
+  return 0
+}
+
+pool_soft_error() {
+  case $1 in *rate_limited*|*limit_reached*|*no_ready_machine*) return 0 ;; esac
+  return 1
+}
+
+pool_take() {
+  local now
+  now=$(date +%s)
+  PL_NN=$1 PL_ID=$2 PL_VIA=$3
+  case $3 in running) PL_START=false ;; *) PL_START=true ;; esac
+  pool_json_set "$1" --arg id "$2" --arg name "$(pool_name "$1")" --argjson now "$now" \
+    --argjson created "${B_CREATED[$1]:-$now}" \
+    '.id = $id | .name = $name | .created = (.created // $created) | .lastUse = $now | del(.retire)' || true
+}
+
+# Steps 1 to 3 of acquire. 0: got a slot; 1: nothing now; 2: a failure that ends the offload.
+pool_try() {
+  local nn id state out kind i rc
+  local -a running=() stopped=()
+  PL_LIMITS="" PL_HELD=() PL_STARTING=""
+  pool_list || return 2
+  for nn in "${!B_ID[@]}"; do
+    [ "$((10#$nn))" -le "$PL_MAX" ] || continue
+    kind=$(pool_state_kind "${B_STATE[$nn]}")
+    case $kind in
+      running) running+=("$nn") ;;
+      stopped) stopped+=("$nn") ;;
+      *) if pool_is_held "$nn"; then PL_HELD+=("$nn"); fi ;;
+    esac
+  done
+
+  for nn in $(pool_by_last_use "${running[@]}"); do
+    pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
+    if pool_retired "$nn"; then pool_unlock; continue; fi
+    PL_HYDRATED=${B_HYD[$nn]}
+    pool_take "$nn" "${B_ID[$nn]}" running
+    return 0
+  done
+
+  for nn in $(pool_by_last_use "${stopped[@]}"); do
+    pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
+    id=${B_ID[$nn]}
+    if pool_retired "$nn"; then pool_unlock; continue; fi
+    if [ "$(pool_json_get "$nn" .lastUse || echo 0)" -ge "$PL_LISTED" ] 2>/dev/null; then
+      state=$(timeout 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.state // empty')
+      if [ "$(pool_state_kind "$state")" = running ]; then
+        pool_take "$nn" "$id" running
+        return 0
+      fi
+    fi
+    pool_can_start || { pool_unlock; break; }
+    if out=$(timeout 600 boat resume "$id" --ttl "$pool_ttl" --json 2>&1); then
+      pool_start_done
+      pool_take "$nn" "$id" resumed
+      return 0
+    fi
+    pool_start_done
+    case $out in
+      *snapshot_data_expired*)
+        cl_say "pool sandbox $(pool_name "$nn") lost its snapshot; deleting it"
+        pool_retire "$nn" "$id"; pool_unlock; continue ;;
+    esac
+    if pool_soft_error "$out"; then
+      PL_WHY="boat resume: $(tail -1 <<<"$out")"; pool_unlock; break
+    fi
+    PL_WHY="boat resume of $id failed: $(tail -1 <<<"$out")"
+    pool_retire "$nn" "$id"; pool_unlock
+    return 2
+  done
+
+  for ((i = 1; i <= PL_MAX; i++)); do
+    printf -v nn '%02d' "$i"
+    [ -z "${B_ID[$nn]:-}" ] || continue
+    pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
+    id=$(pool_json_get "$nn" .id)
+    if [ -n "$id" ] && [ "$(pool_json_get "$nn" .retire)" != true ] \
+        && [ -n "$(timeout 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.id // empty' 2>/dev/null)" ]; then
+      pool_unlock; continue
+    fi
+    rm -f "$PL_DIR/$nn.json"
+    pool_can_start || { pool_unlock; break; }
+    pool_create "$nn"
+    rc=$?
+    pool_start_done
+    case $rc in 0) return 0 ;; 1) pool_unlock; break ;; esac
+    return 2
+  done
+  return 1
+}
+
+pool_create() {
+  local nn=$1 name out err id rc
+  name=$(pool_name "$nn")
+  err=$(mktemp "$PL_DIR/.new.XXXXXX")
+  out=$(timeout 600 boat new --from "$(cl_snapshot_for "$PL_SLUG")" --type large --ttl "$pool_ttl" --no-env --name "$name" --json 2>"$err")
+  rc=$?
+  out=$out$'\n'$(cat "$err"); rm -f "$err"
+  id=$(jq -Rr 'fromjson? | select(type == "object" and (.id | type) == "string") | .id' <<<"$out" 2>/dev/null | head -1)
+  if [ "$rc" != 0 ] || ! jq -Re 'fromjson? | select(type == "object" and .event == "ready")' >/dev/null 2>&1 <<<"$out"; then
+    [ -z "$id" ] || pool_retire "$nn" "$id" || true
+    if pool_soft_error "$out"; then PL_WHY="boat new: $(grep -v '^$' <<<"$out" | tail -1)"; return 1; fi
+    PL_WHY="boat new failed: $(grep -v '^$' <<<"$out" | tail -1)"
+    pool_unlock
+    return 2
+  fi
+  pool_take "$nn" "$id" created
+  PL_HYDRATED=false
+  return 0
+}
+
+pool_acquire() {
+  local rc nn freed said="" start=$SECONDS left nap
+  while :; do
+    PL_WHY=""
+    pool_try
+    rc=$?
+    [ "$rc" = 1 ] || return "$rc"
+    [ -n "$PL_WHY" ] || PL_WHY="no pool sandbox for $PL_SLUG is usable now"
+    { [ ${#PL_HELD[@]} -gt 0 ] || [ -n "$PL_STARTING" ]; } && [ "$PL_WAITED" -lt "$pool_wait" ] || return 1
+    [ -n "$said" ] || cl_say "every usable pool sandbox for $PL_SLUG is busy; waiting up to ${pool_wait} s for one"
+    said=1 freed=""
+    while [ -z "$freed" ]; do
+      left=$((pool_wait - (SECONDS - start)))
+      [ "$left" -gt 0 ] || break
+      nap=5
+      [ -z "$PL_STARTING" ] || nap=1
+      [ "$left" -ge "$nap" ] || nap=$left
+      sleep "$nap"
+      PL_WAITED=$((PL_WAITED + nap))
+      [ -z "$PL_STARTING" ] || { freed=1; break; }
+      for nn in "${PL_HELD[@]}"; do pool_is_held "$nn" || { freed=1; break; }; done
+    done
+    [ -n "$freed" ] || { PL_WHY="every pool sandbox stayed busy for ${pool_wait} s"; return 1; }
+  done
+}
+
+pool_wait_hydrated() {
+  local deadline=$((SECONDS + 600)) left
+  [ "$PL_HYDRATED" = true ] && return 0
+  while :; do
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || return 1
+    [ "$(timeout "$((left < 20 ? left : 20))" boat info "$PL_ID" --json 2>/dev/null | jq -r .sandbox.hydrated)" = true ] && return 0
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || return 1
+    sleep $((left < 2 ? left : 2))
+  done
+}
+
+pool_release() {
+  [ -n "$PL_NN" ] || return 0
+  pool_json_set "$PL_NN" --argjson now "$(date +%s)" '.lastUse = $now' || true
+  pool_unlock
+  PL_NN=""
+}

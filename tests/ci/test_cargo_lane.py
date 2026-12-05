@@ -100,14 +100,85 @@ printf '{"total_mutants":100,"caught":99,"missed":1,"timeout":0,"unviable":0,"su
 exit "${FAKE_REMOTE_EXIT:-2}"
 """
 
+POOL_BOAT = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG/boat.calls"
+boxes=$FAKE_LOG/boxes
+mkdir -p "$boxes"
+box() { jq -c "$2" "$boxes/$1" > "$boxes/$1.tmp" && mv "$boxes/$1.tmp" "$boxes/$1"; }
+remote() { ( for fd in /proc/$BASHPID/fd/*; do fd=${fd##*/}; [ "$fd" -gt 2 ] && eval "exec $fd>&-"; done; exec "$@" ); }
+after() { local a; for a in "$@"; do [ -n "$found" ] && { printf '%s\n' "$a"; return; }; [ "$a" = "$want" ] && found=1; done; }
+case $1 in
+  limits)
+    used=$(cat "$FAKE_LOG/starts.used" 2>/dev/null || echo 0)
+    echo '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":'"$(( ${FAKE_STARTS_LEFT:-500} - used ))"'},"hour":{"remaining":100},"minute":{"remaining":10}}}' ;;
+  snapshots) echo '{"named":[{"name":"golden-drawbar"}],"saved":[]}' ;;
+  new)
+    [ -n "${FAKE_NEW_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_NEW_ERROR\"}"; exit 1; }
+    want=--name found=""; name=$(after "$@")
+    id=bx_$(date +%s%N | tail -c 9)$RANDOM
+    sleep "${FAKE_NEW_DELAY:-0}"
+    [ -n "${FAKE_NEW_WARN:-}" ] && echo "warning: a newer boat CLI is available" >&2
+    echo $(( $(cat "$FAKE_LOG/starts.used" 2>/dev/null || echo 0) + 1 )) > "$FAKE_LOG/starts.used"
+    if [ -n "${FAKE_NEW_NOT_READY:-}" ]; then
+      jq -nc --arg id "$id" --arg n "$name" '{id:$id,name:$n,state:"pending",hydrated:false,createdAt:"2026-12-04T10:00:00Z"}' > "$boxes/$id"
+      echo "{\"event\":\"created\",\"id\":\"$id\"}"; echo '{"error":"timeout"}'; exit 1
+    fi
+    jq -nc --arg id "$id" --arg n "$name" '{id:$id,name:$n,state:"running",hydrated:true,createdAt:"2026-12-04T10:00:00Z"}' > "$boxes/$id"
+    if [ -n "${FAKE_GOLDEN:-}" ]; then mkdir -p "$FAKE_LOG/home-$id"; cp -a "$FAKE_GOLDEN" "$FAKE_LOG/home-$id/drawbar"; fi
+    echo "{\"event\":\"ready\",\"id\":\"$id\"}" ;;
+  list)
+    if compgen -G "$boxes/bx_*" >/dev/null; then cat "$boxes"/bx_* | jq -sc '{sandboxes:.}'; else echo '{"sandboxes":[]}'; fi ;;
+  info) jq -c '{sandbox:.}' "$boxes/$2" ;;
+  resume)
+    [ -n "${FAKE_RESUME_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_RESUME_ERROR\"}"; exit 1; }
+    box "$2" '.state = "running"' ;;
+  extend) [ -z "${FAKE_EXTEND_FAILS:-}" ] ;;
+  delete) rm -f "$boxes/$2" ;;
+  ssh)
+    id=$2; shift 3
+    mkdir -p "$FAKE_LOG/home-$id"
+    if [ -n "${FAKE_PROBE_FAILS:-}" ] && [[ "$*" == *run.started* ]]; then exit 255; fi
+    if [ -n "${FAKE_SHA_FAILS:-}" ]; then
+      mkdir -p "$FAKE_LOG/badsha"
+      printf '#!/usr/bin/env bash\nexit 1\n' > "$FAKE_LOG/badsha/sha256sum"; chmod +x "$FAKE_LOG/badsha/sha256sum"
+      PATH=$FAKE_LOG/badsha:$PATH HOME=$FAKE_LOG/home-$id bash -c "$*"
+    else
+      HOME=$FAKE_LOG/home-$id bash -c "$*"
+    fi ;;
+  exec)
+    id=$2
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+    shift
+    case "$*" in *setsid*) ;; *) HOME=$FAKE_LOG/home-$id bash -c "$*" >/dev/null 2>&1; exit 0 ;; esac
+    printf '%s %s\n' "$id" "$*" >> "$FAKE_LOG/boat.exec"
+    [ -n "${FAKE_EXEC_REJECT:-}" ] && { echo '{"error":"sandbox_unavailable"}' >&2; exit 1; }
+    mkdir "$FAKE_LOG/busy-$id" 2>/dev/null || echo "$id" >> "$FAKE_LOG/shared"
+    bin=$FAKE_LOG/sandbox-bin
+    mkdir -p "$bin"
+    printf '#!/usr/bin/env bash\necho "ran on boat"\n[ -z "${FAKE_SPAWN:-}" ] || { sleep 60 & echo $! > "$FAKE_LOG/spawned.pid"; }\nsleep "${FAKE_HOLD:-0}"\nexit "${FAKE_REMOTE_EXIT:-0}"\n' > "$bin/cargo"
+    chmod +x "$bin/cargo"
+    HOME=$FAKE_LOG/home-$id PATH=$bin:/usr/bin:/bin remote bash -c "$*" > "$FAKE_LOG/exec.out.$$" 2> "$FAKE_LOG/exec.err.$$"
+    code=$?
+    rmdir "$FAKE_LOG/busy-$id"
+    if [ -n "${FAKE_SPLIT:-}" ]; then
+      jq -Rsc '{type:"stderr",data:"warning: slow network\n"}, {type:"stderr",data:.[0:20]}, {type:"stdout",data:"out\n"}, {type:"stderr",data:.[20:]}' < "$FAKE_LOG/exec.err.$$"
+    else
+      jq -Rsc 'select(length > 0) | {type:"stderr",data:.}' < "$FAKE_LOG/exec.err.$$"
+    fi
+    jq -Rsc '{type:"stdout",data:.}' < "$FAKE_LOG/exec.out.$$"
+    rm -f "$FAKE_LOG/exec.out.$$" "$FAKE_LOG/exec.err.$$"
+    exit "$code" ;;
+  usage) echo '{"dollars":0.01}' ;;
+esac
+"""
+
 
 def write_exe(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
-class CargoLaneTest(unittest.TestCase):
+class LaneHarness(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
@@ -150,6 +221,7 @@ class CargoLaneTest(unittest.TestCase):
         ).stdout.strip()
 
     def set_config(self, **values: str) -> None:
+        values.setdefault("pool", "off")
         lines = [f"{k}={v}" for k, v in values.items()]
         self.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -183,6 +255,10 @@ class CargoLaneTest(unittest.TestCase):
         path = self.state / "decisions.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
+class CargoLaneTest(LaneHarness):
     def test_light_subcommands_pass_straight_through(self) -> None:
         r = self.cargo("metadata", "--format-version", "1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -755,6 +831,494 @@ class CargoLaneTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("not a link", r.stderr)
         self.assertFalse((self.tmp / "p").exists())
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
+class CargoLanePoolTest(LaneHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        write_exe(self.fake / "boat", POOL_BOAT)
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0")
+
+    def boxes(self) -> dict[str, dict[str, object]]:
+        d = self.log / "boxes"
+        return {b["name"]: b for b in (json.loads(f.read_text()) for f in d.glob("bx_*"))} if d.exists() else {}
+
+    def seed(self, nn: str, state: str) -> str:
+        d = self.log / "boxes"
+        d.mkdir(exist_ok=True)
+        box = f"bx_seed{nn}"
+        (d / box).write_text(json.dumps({
+            "id": box, "name": f"pool-cargo-drawbar-{nn}", "state": state, "hydrated": True,
+            "createdAt": "2026-12-04T09:00:00Z",
+        }))
+        return box
+
+    def sandbox_tree(self, box: str) -> Path:
+        return self.log / f"home-{box}" / "drawbar"
+
+    def offloads(self) -> list[dict[str, object]]:
+        return [d for d in self.decisions() if d.get("decision") == "offload"]
+
+    def boat_calls(self, verb: str) -> list[str]:
+        return [c for c in self.calls("boat") if c.split(" ", 1)[0] == verb]
+
+    def test_a_running_slot_is_reused_without_a_start(self) -> None:
+        for _ in range(2):
+            r = self.cargo("test", "--locked", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("ran on boat", r.stdout)
+        first, second = self.offloads()
+        self.assertEqual((first["sandbox"], first["via"], first["start"]), ("pool-cargo-drawbar-01", "created", True))
+        self.assertEqual((second["sandbox"], second["via"], second["start"], second["waited"]), ("pool-cargo-drawbar-01", "running", False, 0))
+        new = self.boat_calls("new")
+        self.assertEqual(len(new), 1)
+        for flag in ("--no-env", "--ttl 7200", "--name pool-cargo-drawbar-01", "--from golden-drawbar", "--type large"):
+            self.assertIn(flag, new[0])
+        self.assertEqual(len([c for c in self.boat_calls("extend") if "--ttl 3600" in c]), 2)
+        self.assertEqual(self.boat_calls("delete"), [])
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
+        state = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
+        self.assertEqual(state["id"], self.boxes()["pool-cargo-drawbar-01"]["id"])
+        self.assertRegex(state["digest"], r"^[0-9a-f]{64}$")
+        self.assertGreater(state["lastUse"], 0)
+
+    def run_concurrently(self, n: int, **extra: str) -> list[subprocess.CompletedProcess[str]]:
+        runs = [
+            subprocess.Popen(["cargo", "test"], cwd=self.repo, env=self.env(CLAUDECODE="1", **extra),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(n)
+        ]
+        out = []
+        for run in runs:
+            stdout, stderr = run.communicate(timeout=120)
+            out.append(subprocess.CompletedProcess(run.args, run.returncode, stdout, stderr))
+        return out
+
+    def test_concurrent_runs_never_share_a_slot(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="60", pool_max="OttoOps/drawbar:3")
+        for r in self.run_concurrently(3, FAKE_HOLD="2"):
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.log / "shared").exists())
+        self.assertEqual(sorted(d["sandbox"] for d in self.offloads()),
+                         [f"pool-cargo-drawbar-0{i}" for i in (1, 2, 3)])
+
+    def test_a_full_pool_waits_for_a_slot_instead_of_sharing(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="60", pool_max="OttoOps/drawbar:1")
+        self.seed("01", "running")
+        for r in self.run_concurrently(2, FAKE_HOLD="3"):
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.log / "shared").exists())
+        offloads = self.offloads()
+        self.assertEqual([d["sandbox"] for d in offloads], ["pool-cargo-drawbar-01"] * 2)
+        self.assertEqual(sorted(d["waited"] > 0 for d in offloads), [False, True])
+        self.assertEqual(self.boat_calls("new"), [])
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_a_run_from_another_worktree_rebuilds_every_changed_file(self) -> None:
+        (self.repo / "src" / "same.rs").write_text("pub fn same() {}\n")
+        (self.repo / "src" / "a_only.rs").write_text("pub fn a() {}\n")
+        (self.repo / "gen.sh").write_text("echo gen\n")
+        self.git("add", "gen.sh")
+        self.git("commit", "-q", "-m", "gen")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        box = self.boxes()["pool-cargo-drawbar-01"]["id"]
+        tree = self.sandbox_tree(box)
+        (tree / "target" / "debug").mkdir(parents=True)
+        (tree / "target" / "debug" / "keep").write_text("build\n")
+        os.utime(tree / "src" / "same.rs", (1_000_000_000, 1_000_000_000))
+        os.utime(tree / "src" / "lib.rs", (1_000_000_000, 1_000_000_000))
+        same_mtime = (tree / "src" / "same.rs").stat().st_mtime
+        built = time.time()
+
+        other = self.tmp / "worktree-b"
+        self.git("worktree", "add", "-q", str(other))
+        (other / "src" / "same.rs").write_text("pub fn same() {}\n")
+        (other / "src" / "lib.rs").write_text("pub fn f() -> bool { true }\n")
+        os.utime(other / "src" / "lib.rs", (946_684_800, 946_684_800))
+        (other / "src" / "new.rs").write_text("pub fn n() {}\n")
+        (other / "gen.sh").chmod(0o755)
+        self.assertFalse(os.access(tree / "gen.sh", os.X_OK))
+        r = subprocess.run(["cargo", "test"], cwd=other, env=self.env(CLAUDECODE="1"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.offloads()[-1]["via"], "running")
+        self.assertEqual((tree / "src" / "lib.rs").read_text(), "pub fn f() -> bool { true }\n")
+        self.assertGreaterEqual((tree / "src" / "lib.rs").stat().st_mtime, built)
+        self.assertGreaterEqual((tree / "src" / "new.rs").stat().st_mtime, built)
+        self.assertEqual((tree / "src" / "same.rs").stat().st_mtime, same_mtime)
+        self.assertFalse((tree / "src" / "a_only.rs").exists())
+        self.assertTrue(os.access(tree / "gen.sh", os.X_OK))
+        self.assertEqual((tree / "target" / "debug" / "keep").read_text(), "build\n")
+
+    def test_sync_restores_files_changed_on_the_sandbox(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        (tree / "src" / "lib.rs").write_text("rewritten by a build script\n")
+        (tree / "stray.txt").write_text("left by a test\n")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((tree / "src" / "lib.rs").read_text(), "pub fn f() -> bool { false }\n")
+        self.assertFalse((tree / "stray.txt").exists())
+
+    def test_a_slot_without_a_manifest_hashes_its_tree_first(self) -> None:
+        golden = self.tmp / "golden"
+        (golden / "src").mkdir(parents=True)
+        (golden / "src" / "lib.rs").write_text("pub fn f() -> bool { false }\n")
+        (golden / "src" / "old.rs").write_text("pub fn gone() {}\n")
+        (golden / ".gitignore").write_text("stale\n")
+        (golden / "target").mkdir()
+        (golden / "target" / "keep").write_text("built\n")
+        for f in ("src/lib.rs", "src/old.rs", ".gitignore"):
+            os.utime(golden / f, (1_000_000_000, 1_000_000_000))
+        built = time.time()
+        r = self.cargo("test", CLAUDECODE="1", FAKE_GOLDEN=str(golden))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        self.assertEqual((tree / "src" / "lib.rs").stat().st_mtime, 1_000_000_000)
+        self.assertEqual((tree / ".gitignore").read_text(), "/target\n")
+        self.assertGreaterEqual((tree / ".gitignore").stat().st_mtime, built)
+        self.assertFalse((tree / "src" / "old.rs").exists())
+        self.assertEqual((tree / "target" / "keep").read_text(), "built\n")
+
+    def test_the_start_reserve_blocks_resume_and_create(self) -> None:
+        self.seed("01", "stopped")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="60")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.boat_calls("resume") + self.boat_calls("new"), [])
+        self.assertIn("no free boat start (60 left today, pool_start_reserve=60)", self.decisions()[-1]["reason"])
+        r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="61")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.boat_calls("resume")), 1)
+        self.assertIn("--ttl 7200", self.boat_calls("resume")[0])
+        self.assertEqual((self.offloads()[-1]["via"], self.offloads()[-1]["start"]), ("resumed", True))
+
+    def test_the_start_reserve_waits_on_a_busy_slot_then_falls_back(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="5")
+        self.seed("01", "running")
+        lock = self.state / "pool" / "drawbar" / "01.lock"
+        lock.parent.mkdir(parents=True)
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("waiting up to 5 s", r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.boat_calls("new"), [])
+        self.assertIn("stayed busy for 5 s", self.decisions()[-1]["reason"])
+
+    def test_an_expired_snapshot_is_deleted_and_its_slot_recreated(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0", pool_max="OttoOps/drawbar:1")
+        seeded = self.seed("01", "stopped")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RESUME_ERROR="snapshot_data_expired")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
+        self.assertEqual((self.offloads()[-1]["via"], self.offloads()[-1]["sandbox"]), ("created", "pool-cargo-drawbar-01"))
+
+    def test_a_rate_limit_moves_on_to_the_local_queue(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_NEW_ERROR="rate_limited")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.boat_calls("delete"), [])
+        self.assertIn("rate_limited", self.decisions()[-1]["reason"])
+
+    def test_a_failure_before_cargo_retires_the_slot(self) -> None:
+        seeded = self.seed("01", "running")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_EXTEND_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
+        self.assertFalse((self.state / "pool" / "drawbar" / "01.json").exists())
+        self.assertIn("could not extend", self.decisions()[-1]["reason"])
+
+    def test_concurrent_starts_keep_the_reserve(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0", pool_max="OttoOps/drawbar:2")
+        for r in self.run_concurrently(2, FAKE_STARTS_LEFT="61", FAKE_NEW_DELAY="1"):
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.boat_calls("new")), 1)
+        self.assertEqual(self.calls("cargo"), ["test"])
+
+    def test_a_short_pool_wait_is_an_upper_bound(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="1")
+        self.seed("01", "running")
+        lock = self.state / "pool" / "drawbar" / "01.lock"
+        lock.parent.mkdir(parents=True)
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            began = time.monotonic()
+            r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="10")
+            took = time.monotonic() - began
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(took, 4)
+
+    def test_repositories_sharing_a_name_skip_the_pool(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar acme/drawbar", pool="auto", pool_wait="0")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([n for n in self.boxes() if n.startswith("pool-cargo-")], [])
+        self.assertTrue(any("--name cargo-lane-run-drawbar-" in c for c in self.boat_calls("new")))
+        self.assertNotIn("pool sandbox", r.stderr)
+        self.assertEqual(self.offloads()[-1]["via"], "one-shot")
+
+    def test_direct_boat_cargo_outside_offload_repos_skips_the_pool(self) -> None:
+        self.set_config(offload_repos="", pool="auto")
+        r = subprocess.run(["boat-cargo", "--", "test"], cwd=self.repo, env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([n for n in self.boxes() if n.startswith("pool-cargo-")], [])
+
+    def test_a_stale_retire_mark_spares_the_replacement(self) -> None:
+        current = self.seed("01", "running")
+        slot = self.state / "pool" / "drawbar"
+        slot.mkdir(parents=True)
+        (slot / "01.json").write_text(json.dumps({"id": "bx_gone", "retire": True}))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [])
+        self.assertEqual(self.offloads()[-1]["via"], "running")
+        self.assertEqual(json.loads((slot / "01.json").read_text())["id"], current)
+
+    def test_a_create_that_never_gets_ready_is_deleted(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_NEW_NOT_READY="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(len(self.boat_calls("delete")), 1)
+        self.assertEqual(self.boxes(), {})
+
+    def test_an_exec_rejected_before_cargo_runs_locally(self) -> None:
+        seeded = self.seed("01", "running")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_EXEC_REJECT="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
+        self.assertIn("before cargo was seen to start", self.decisions()[-1]["reason"])
+
+    def test_a_failed_hash_leaves_the_tree_and_falls_back(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        (self.repo / "src" / "lib.rs").write_text("pub fn f() -> bool { true }\n")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_SHA_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual((tree / "src" / "lib.rs").read_text(), "pub fn f() -> bool { false }\n")
+
+    def test_sync_stops_a_leftover_run_first(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        left = subprocess.Popen(["setsid", "sleep", "60"], env={**os.environ, "CARGO_LANE_RUN": "1-2"})
+        stranger = subprocess.Popen(["setsid", "sleep", "60"])
+        try:
+            (home / ".cargo-lane" / "runs" / "1-2").write_text(f"{left.pid}\n")
+            r = self.cargo("test", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIsNotNone(left.wait(timeout=5))
+            self.assertEqual(self.offloads()[-1]["via"], "running", r.stderr + str(self.offloads()))
+            (home / ".cargo-lane" / "runs" / "3-4").write_text(f"{stranger.pid}\n")
+            r = self.cargo("test", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIsNone(stranger.poll())
+            self.assertEqual(self.calls("cargo"), ["test"])
+            self.assertIn("cannot be confirmed", r.stderr)
+        finally:
+            for p in (left, stranger):
+                p.kill()
+                p.wait()
+
+    def test_a_rewrite_that_keeps_size_and_mtime_is_restored(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lib = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"]) / "src" / "lib.rs"
+        before = lib.stat()
+        lib.write_text("pub fn f() -> bool { fals_ }\n")
+        os.utime(lib, ns=(before.st_atime_ns, before.st_mtime_ns))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(lib.read_text(), "pub fn f() -> bool { false }\n")
+
+    def test_a_retargeted_symlink_touches_its_new_target(self) -> None:
+        (self.repo / "src" / "a.rs").write_text("pub fn a() {}\n")
+        (self.repo / "src" / "b.rs").write_text("pub fn b() {}\n")
+        (self.repo / "src" / "m.rs").symlink_to("a.rs")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        os.utime(tree / "src" / "b.rs", (1_000_000_000, 1_000_000_000))
+        (self.repo / "src" / "m.rs").unlink()
+        (self.repo / "src" / "m.rs").symlink_to("b.rs")
+        built = time.time()
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.readlink(tree / "src" / "m.rs"), "b.rs")
+        self.assertGreaterEqual((tree / "src" / "b.rs").stat().st_mtime, built)
+
+    def test_a_slot_of_another_owner_is_never_reused(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first = self.boxes()["pool-cargo-drawbar-01"]["id"]
+        self.git("remote", "set-url", "origin", "https://github.com/acme/drawbar.git")
+        self.set_config(offload="always", offload_repos="acme/drawbar", pool="auto", pool_wait="0")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"delete {first} --yes --json", self.calls("boat"))
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertIn("holds OttoOps/drawbar, not acme/drawbar", r.stderr)
+
+    def test_the_next_sync_stops_what_a_run_left_behind(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_SPAWN="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        spawned = int((self.log / "spawned.pid").read_text())
+        try:
+            self.assertTrue(Path(f"/proc/{spawned}").exists())
+            r = self.cargo("test", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            deadline = time.monotonic() + 5
+            while Path(f"/proc/{spawned}").exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            state = Path(f"/proc/{spawned}/stat")
+            self.assertTrue(not state.exists() or state.read_text().split()[2] == "Z")
+        finally:
+            try:
+                os.kill(spawned, 9)
+            except ProcessLookupError:
+                pass
+
+    def test_terminating_boat_cargo_stops_the_remote_run(self) -> None:
+        run = subprocess.Popen(["boat-cargo", "--", "test"], cwd=self.repo, env=self.env(FAKE_HOLD="30"),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            pgid = None
+            while time.monotonic() < deadline:
+                homes = list(self.log.glob("home-*/.cargo-lane/runs/*"))
+                if homes and homes[0].read_text().strip():
+                    pgid = int(homes[0].read_text().split()[0])
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(pgid)
+            began = time.monotonic()
+            run.terminate()
+            run.wait(timeout=15)
+            self.assertEqual(run.returncode, 130)
+            self.assertLess(time.monotonic() - began, 10)
+            time.sleep(0.5)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(pgid, 0)
+        finally:
+            run.kill()
+            run.communicate()
+
+    def test_a_rejected_exec_falls_back_even_when_the_probe_fails(self) -> None:
+        seeded = self.seed("01", "running")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_EXEC_REJECT="1", FAKE_PROBE_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
+
+    def test_a_stderr_warning_does_not_hide_a_failed_create(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_NEW_NOT_READY="1", FAKE_NEW_WARN="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.boxes(), {})
+
+    def test_provisioning_is_not_counted_as_waiting(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_NEW_DELAY="2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.offloads()[-1]["waited"], 0)
+
+    def test_a_symlink_to_a_name_ending_in_a_newline_touches_it(self) -> None:
+        (self.repo / "src" / "b").write_text("pub fn b() {}\n")
+        (self.repo / "src" / "b\n").write_text("pub fn bn() {}\n")
+        (self.repo / "src" / "m.rs").symlink_to("b")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        for name in ("b", "b\n"):
+            os.utime(tree / "src" / name, (1_000_000_000, 1_000_000_000))
+        (self.repo / "src" / "m.rs").unlink()
+        (self.repo / "src" / "m.rs").symlink_to("b\n")
+        built = time.time()
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual((tree / "src" / "b\n").stat().st_mtime, built)
+        self.assertEqual((tree / "src" / "b").stat().st_mtime, 1_000_000_000)
+
+    def test_a_cargo_failure_stands_even_when_the_probe_fails(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101", FAKE_PROBE_FAILS="1")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.boat_calls("delete"), [])
+        self.assertNotIn("cargo-lane-started", r.stdout + r.stderr)
+
+    def test_a_split_start_marker_is_found_and_hidden(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101", FAKE_PROBE_FAILS="1", FAKE_SPLIT="1")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertIn("ran on boat", r.stdout)
+        self.assertIn("warning: slow network\n", r.stdout)
+        self.assertNotIn("cargo-lane-", r.stdout)
+
+    def test_an_unknown_process_joining_the_group_stops_the_cleanup(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        ours = subprocess.Popen(
+            ["setsid", "bash", "-c", "trap '' TERM; sleep 0.7; env -i sleep 60 & wait"],
+            env={**os.environ, "CARGO_LANE_RUN": "5-6"},
+        )
+        try:
+            (home / ".cargo-lane" / "runs" / "5-6").write_text(f"{ours.pid}\n")
+            r = self.cargo("test", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("is not part of run 5-6", r.stderr)
+            self.assertEqual(self.calls("cargo"), ["test"])
+        finally:
+            os.killpg(ours.pid, 9)
+            ours.wait()
+
+    def test_the_one_shot_fallback_keeps_the_start_reserve(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar acme/drawbar", pool="auto", pool_wait="0")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="60")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.boat_calls("new"), [])
+
+    def test_an_unmarked_golden_clone_of_another_owner_is_not_adopted(self) -> None:
+        golden = self.tmp / "golden"
+        (golden / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(golden)], check=True)
+        subprocess.run(["git", "-C", str(golden), "remote", "add", "origin", "https://github.com/acme/drawbar"], check=True)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_GOLDEN=str(golden))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("holds acme/drawbar, not OttoOps/drawbar", r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+
+    def test_an_unmarked_clone_without_an_origin_is_not_adopted(self) -> None:
+        golden = self.tmp / "golden"
+        (golden / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(golden)], check=True)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_GOLDEN=str(golden))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("holds an unknown repository", r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+
+    def test_an_unwritable_start_lock_falls_back_on_the_one_shot_path(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar acme/drawbar", pool="auto", pool_wait="0")
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "pool").write_text("not a directory\n")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.boat_calls("new"), [])
+
+    def test_a_cargo_failure_keeps_the_slot(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [])
+        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
 
 
 if __name__ == "__main__":

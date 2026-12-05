@@ -307,15 +307,24 @@ route_offload() {
   # shellcheck disable=SC2086
   if [ "$offload" != always ] && ! contention $th; then queued_run "below the offload thresholds" "$@"; fi
   [ "$offload" = always ] && reason="offload=always"
-  cl_boat_ready || queued_run "boat cannot start a sandbox" "$@"
-  cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
-  cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
-  CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
-  local code=$?
-  if [ "$code" = 75 ] && [ -f "${CL_STATE}/boat-cargo.infra.$$" ]; then
-    rm -f "${CL_STATE}/boat-cargo.infra.$$"
+  local code why infra=${CL_STATE}/boat-cargo.infra.$$
+  if [ "$pool" = off ]; then
+    cl_boat_ready || queued_run "boat cannot start a sandbox" "$@"
+    cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
+    cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
+    CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
+    code=$?
+  else
+    cl_say "this machine is busy ($reason): running 'cargo $sub' on boat instead"
+    CARGO_LANE_SUB=$sub CARGO_LANE_REASON=$reason "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
+    code=$?
+  fi
+  if [ "$code" = 75 ] && [ -f "$infra" ]; then
+    why="boat run failed before cargo started"
+    [ "$pool" = off ] || why=$(cat "$infra" 2>/dev/null)
+    rm -f "$infra"
     cl_say "boat run failed before cargo started; running locally"
-    queued_run "boat run failed before cargo started" "$@"
+    queued_run "${why:-boat run failed before cargo started}" "$@"
   fi
   exit "$code"
 }
@@ -330,6 +339,7 @@ golden() {
   id=$(cl_new_sandbox "$name" large 7200 "$snapshot_base") || return 75
   cl_say "building golden-$repo from $slug@$branch on $id"
   boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH; set -e; rm -rf ~/$repo; \
+    mkdir -p ~/.cargo-lane; echo $slug > ~/.cargo-lane/$repo.owner; \
     git clone -q --depth 50 --branch $branch https://github.com/$slug ~/$repo; cd ~/$repo; \
     cargo test --locked --no-run -q; cargo clippy --locked --all-targets -q; \
     if [ -f .config/nextest.toml ] || grep -q nextest .cargo/mutants.toml 2>/dev/null; then cargo nextest list --locked >/dev/null; fi; \
@@ -347,7 +357,7 @@ status() {
   echo "state:  $CL_STATE"
   echo "real cargo: $(cl_find_real_cargo "$(readlink -f "$here/cargo")" || echo 'NOT FOUND')"
   echo "lane: $( [ -s "$CL_STATE/mutants.holder" ] && cat "$CL_STATE/mutants.holder" || echo idle)"
-  echo "offload: $offload repos=[$offload_repos] type=$offload_type"
+  echo "offload: $offload repos=[$offload_repos] type=$offload_type pool=$pool"
   if cl_scope_ok; then
     echo "slice: $scope_slice $(systemctl --user show "$scope_slice" -p MemoryCurrent -p MemoryHigh -p MemoryMax -p CPUWeight 2>/dev/null | tr '\n' ' ')"
     echo "running: $(systemctl --user list-units --type=scope --state=active --no-legend --plain 'cargo-lane-*' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"

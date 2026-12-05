@@ -1,0 +1,178 @@
+# shellcheck shell=bash disable=SC2034
+# Runs inside a pool sandbox as: bash -c SCRIPT pool-sync REPO OWNER/REPO RUN-TOKEN < worktree.tar.gz
+# Stops what is left of an earlier run, then brings ~/REPO to exactly the tarball's tree. Files whose
+# content or mode changed, and the files a changed symlink points at, get the current time as their
+# mtime; unchanged files keep theirs; target/ is never touched. Prints "digest <sha256>".
+set -euo pipefail
+repo=$1 slug=$2 token=$3
+dir=$HOME/$repo
+meta=$HOME/.cargo-lane
+manifest=$meta/$repo.manifest
+mkdir -p "$dir" "$meta"
+owner=$(cat "$meta/$repo.owner" 2>/dev/null || true)
+if [ -z "$owner" ] && [ -e "$dir/.git" ]; then
+  owner=$(git -C "$dir" remote get-url origin 2>/dev/null || true)
+  owner=${owner%.git}
+  owner=${owner#*github.com[:/]}
+  [ -n "$owner" ] || owner="an unknown repository"
+fi
+if [ -n "$owner" ] && [ "$owner" != "$slug" ]; then
+  echo "this sandbox holds $owner, not $slug" >&2
+  exit 1
+fi
+printf '%s\n' "$slug" > "$meta/$repo.owner"
+work=$(mktemp -d "$meta/sync.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+stage=$work/stage
+mkdir "$stage"
+
+group_members() {
+  ps -e -o pid=,pgid=,stat= | awk -v g="$1" '$2 == g && $3 !~ /^Z/ {print $1; n++} END {exit !n}'
+}
+
+process_id() {
+  local stat
+  local -a fields
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  read -r -a fields <<<"${stat##*) }"
+  [ "${fields[2]}" = "$2" ] || return 1
+  printf '%s:%s\n' "$1" "${fields[19]}"
+}
+
+has_token() {
+  grep -qzx "CARGO_LANE_RUN=$2" "/proc/$1/environ" 2>/dev/null
+}
+
+stop_run() {
+  local pg=$1 tok=$2 pid id members ours first=1 n=0 sig=TERM
+  local -A seen=()
+  while members=$(group_members "$pg"); do
+    ours=""
+    for pid in $members; do
+      id=$(process_id "$pid" "$pg") || continue
+      [ -z "${seen[$id]+x}" ] || continue
+      if has_token "$pid" "$tok"; then
+        ours=1
+      elif [ -z "$first" ]; then
+        echo "process $pid joined group $pg but is not part of run $tok" >&2
+        exit 1
+      fi
+      seen[$id]=1
+    done
+    if [ -n "$first" ]; then
+      [ -n "$ours" ] || { echo "process group $pg is still alive and cannot be confirmed as run $tok" >&2; exit 1; }
+      first=""
+    fi
+    [ "$n" -lt 20 ] || sig=KILL
+    for id in "${!seen[@]}"; do
+      [ "$(process_id "${id%%:*}" "$pg")" != "$id" ] || kill "-$sig" "${id%%:*}" 2>/dev/null || true
+    done
+    n=$((n + 1))
+    [ "$n" -gt 60 ] && { echo "an earlier cargo run on this sandbox did not stop" >&2; exit 1; }
+    sleep 0.5
+  done
+}
+
+printf '%s\n' "$token" > "$meta/current"
+mkdir -p "$meta/runs"
+for f in "$meta"/runs/*; do
+  [ -f "$f" ] || continue
+  pg=$(cat "$f" 2>/dev/null || true)
+  [[ $pg =~ ^[0-9]+$ ]] && stop_run "$pg" "${f##*/}"
+  rm -f "$f"
+done
+
+tar xzf - -C "$stage"
+rm -rf "$stage/target"
+
+declare -A old_hash=() old_stat=() cur=() new=()
+
+if [ -f "$manifest" ]; then
+  while IFS= read -r -d '' rec; do
+    h=${rec%% *}; rest=${rec#* }
+    st=${rest%% *}; p=${rest#* }
+    old_hash[$p]=$h; old_stat[$p]=$st
+  done < "$manifest"
+fi
+
+tree_stat() {
+  (cd "$1" && find . -mindepth 1 \( -path ./target -prune \) -o \( -type f -o -type l \) -printf '%s:%T@:%C@:%m %P\0') > "$2"
+}
+
+hash_into() {
+  local root=$1 p h line m n=0
+  local -n into=$2
+  local -a files=() links=()
+  shift 2
+  for p in "$@"; do
+    if [ -L "$root/$p" ]; then links+=("$p"); else files+=("$p"); fi
+  done
+  if [ ${#files[@]} -gt 0 ]; then
+    printf '%s\0' "${files[@]}" > "$work/list"
+    (cd "$root" && xargs -0 sha256sum -z -- < "$work/list") > "$work/sums"
+    while IFS= read -r -d '' line; do
+      p=${line:66}
+      if [ -x "$root/$p" ]; then m=x; else m=-; fi
+      into[$p]=${line:0:64}$m
+      n=$((n + 1))
+    done < "$work/sums"
+    [ "$n" = ${#files[@]} ] || { echo "hashed $n of ${#files[@]} files under $root" >&2; exit 1; }
+  fi
+  for p in "${links[@]}"; do
+    h=$( { printf 'symlink:'; readlink -- "$root/$p"; } | sha256sum)
+    into[$p]=${h:0:64}l
+  done
+}
+
+tree_stat "$dir" "$work/live"
+stale=()
+while IFS= read -r -d '' rec; do
+  st=${rec%% *}; p=${rec#* }
+  if [ "${old_stat[$p]-}" = "$st" ]; then cur[$p]=${old_hash[$p]}; else stale+=("$p"); fi
+done < "$work/live"
+hash_into "$dir" cur "${stale[@]}"
+
+tree_stat "$stage" "$work/staged"
+all=()
+while IFS= read -r -d '' rec; do all+=("${rec#* }"); done < "$work/staged"
+hash_into "$stage" new "${all[@]}"
+
+removed=0 changed=0 links=()
+for p in "${!cur[@]}"; do
+  [ -n "${new[$p]+x}" ] && continue
+  rm -f -- "${dir:?}/$p"
+  removed=$((removed + 1))
+done
+for p in "${!new[@]}"; do
+  [ "${cur[$p]-}" = "${new[$p]}" ] && continue
+  case $p in */*) d=${p%/*} ;; *) d=. ;; esac
+  [ "$d" = . ] || { [ -d "$dir/$d" ] && [ ! -L "$dir/$d" ]; } || { rm -rf -- "${dir:?}/$d"; mkdir -p -- "$dir/$d"; }
+  if [ -d "$dir/$p" ] && [ ! -L "$dir/$p" ]; then rm -rf -- "${dir:?}/$p"; fi
+  cp -P --remove-destination -- "$stage/$p" "$dir/$p"
+  touch -h -- "$dir/$p"
+  [ ! -L "$dir/$p" ] || links+=("$p")
+  changed=$((changed + 1))
+done
+real=$(realpath -- "$dir")
+for p in "${links[@]}"; do
+  t=""
+  IFS= read -r -d '' t < <(realpath -ez -- "$dir/$p" 2>/dev/null) || continue
+  case $t in
+    "$real"/target|"$real"/target/*) ;;
+    "$real"/*) find "$t" -type f -exec touch -- {} + ;;
+  esac
+done
+find "$dir" -mindepth 1 -maxdepth 1 ! -name target -type d -exec find {} -depth -type d -empty -delete \;
+
+tree_stat "$dir" "$work/after"
+tmp=$manifest.tmp
+: > "$tmp"
+while IFS= read -r -d '' rec; do
+  st=${rec%% *}; p=${rec#* }
+  [ -n "${new[$p]+x}" ] || continue
+  printf '%s %s %s\0' "${new[$p]}" "$st" "$p" >> "$tmp"
+done < "$work/after"
+mv -f "$tmp" "$manifest"
+digest=$(for p in "${!new[@]}"; do printf '%s %s\0' "${new[$p]}" "$p"; done | sort -z | sha256sum)
+printf 'synced %d changed, %d removed\n' "$changed" "$removed" >&2
+printf 'digest %s\n' "${digest:0:64}"
