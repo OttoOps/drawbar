@@ -86,7 +86,8 @@ pub fn claim(path: &Path, base: &str, target: &str, now: u64, max_age: u64) -> R
     edit(path, |doc| {
         let checked = doc["entries"].get(&key).and_then(|entry| entry.get("checked")).and_then(Value::as_u64);
         let attempted = doc["attempts"].get(&key).and_then(Value::as_u64);
-        if checked.max(attempted).is_some_and(|last| last <= now && now - last < max_age) {
+        let last = [checked, attempted].into_iter().flatten().filter(|&last| last <= now).max();
+        if last.is_some_and(|last| now - last < max_age) {
             return false;
         }
         doc["attempts"][key.as_str()] = json!(now);

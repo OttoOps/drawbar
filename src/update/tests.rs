@@ -292,6 +292,7 @@ fn only_one_lookup_a_day_claims_the_cache() {
     assert_eq!(cache::read(&file, base, target).map(|e| e.latest), Some(v(1, 0, 0)));
     cache::write(&file, base, target, &cache::Entry { latest: v(1, 0, 0), checked: 9_000_000 }).unwrap();
     assert!(cache::claim(&file, base, target, 1_260, 100).unwrap());
+    assert!(!cache::claim(&file, base, target, 1_270, 100).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
