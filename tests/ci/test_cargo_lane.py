@@ -1204,9 +1204,10 @@ class CargoLanePoolTest(LaneHarness):
             run.wait(timeout=15)
             self.assertEqual(run.returncode, 130)
             self.assertLess(time.monotonic() - began, 10)
-            time.sleep(0.5)
-            with self.assertRaises(ProcessLookupError):
-                os.killpg(pgid, 0)
+            deadline = time.monotonic() + 5
+            while group_alive(pgid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(group_alive(pgid))
         finally:
             run.kill()
             run.communicate()
@@ -1314,11 +1315,79 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertEqual(self.boat_calls("new"), [])
 
+    def test_an_unusable_pool_directory_falls_back_without_waiting(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="600")
+        (self.state / "pool").mkdir(parents=True)
+        (self.state / "pool" / "drawbar").write_text("not a directory\n")
+        began = time.monotonic()
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.monotonic() - began, 30)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(self.boat_calls("new"), [])
+
+    def test_a_foreign_origin_is_not_echoed(self) -> None:
+        golden = self.tmp / "golden"
+        (golden / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(golden)], check=True)
+        subprocess.run(["git", "-C", str(golden), "remote", "add", "origin",
+                        "https://user:s3cret@git.example.com/acme/drawbar.git"], check=True)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_GOLDEN=str(golden))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("holds an unknown repository", r.stderr)
+        self.assertNotIn("s3cret", r.stdout + r.stderr)
+
+    def test_a_slot_numbered_above_99_is_reused(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_max="OttoOps/drawbar:100")
+        self.seed("100", "running")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("new"), [])
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-100")
+
+    def test_a_tracked_file_named_target_is_synced(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        (tree / "target").mkdir(exist_ok=True)
+        (tree / "target" / "old").write_text("build output\n")
+        (self.repo / ".gitignore").write_text("")
+        (self.repo / "target").write_text("tracked\n")
+        self.git("add", ".")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((tree / "target").read_text(), "tracked\n")
+
+    def test_a_leftover_special_file_is_removed(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        (tree / "src" / "sock").mkdir()
+        os.mkfifo(tree / "src" / "sock" / "fifo")
+        (tree / "target").mkdir(exist_ok=True)
+        os.mkfifo(tree / "target" / "kept")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((tree / "src" / "sock").exists())
+        self.assertTrue((tree / "target" / "kept").exists())
+
     def test_a_cargo_failure_keeps_the_slot(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
         self.assertEqual(r.returncode, 101, r.stderr)
         self.assertEqual(self.boat_calls("delete"), [])
         self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
+
+
+def group_alive(pgid: int) -> bool:
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(") ", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if int(fields[2]) == pgid and fields[0] != "Z":
+            return True
+    return False
 
 
 if __name__ == "__main__":
