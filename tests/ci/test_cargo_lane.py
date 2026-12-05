@@ -157,6 +157,7 @@ case $1 in
     mkdir -p "$bin"
     printf '#!/usr/bin/env bash\necho "ran on boat"\n[ -z "${FAKE_SPAWN:-}" ] || { ${FAKE_SPAWN_WITH:-} sleep 60 & echo $! > "$FAKE_LOG/spawned.pid"; }\nsleep "${FAKE_HOLD:-0}"\nexit "${FAKE_REMOTE_EXIT:-0}"\n' > "$bin/cargo"
     chmod +x "$bin/cargo"
+    [ -z "${FAKE_NO_CARGO:-}" ] || rm -f "$bin/cargo"
     HOME=$FAKE_LOG/home-$id PATH=$bin:/usr/bin:/bin remote bash -c "$*" > "$FAKE_LOG/exec.out.$$" 2> "$FAKE_LOG/exec.err.$$"
     code=$?
     rmdir "$FAKE_LOG/busy-$id"
@@ -1425,6 +1426,35 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertEqual(self.boat_calls("new"), [])
+
+    def test_a_slot_without_cargo_falls_back(self) -> None:
+        seeded = self.seed("01", "running")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_NO_CARGO="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
+
+    def test_an_unheld_provisioning_slot_is_waited_for(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="2",
+                        pool_max="OttoOps/drawbar:1")
+        self.seed("01", "pending")
+        began = time.monotonic()
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(time.monotonic() - began, 2)
+        self.assertIn("waiting up to 2 s", r.stderr)
+        self.assertEqual(self.boat_calls("new"), [])
+
+    def test_a_cached_id_renamed_away_is_not_a_slot(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_max="OttoOps/drawbar:1")
+        moved = self.seed("01", "running")
+        box = self.log / "boxes" / moved
+        box.write_text(json.dumps({**json.loads(box.read_text()), "name": "renamed"}))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.boat_calls("new")), 1)
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-01")
 
     def test_a_cargo_failure_keeps_the_slot(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")

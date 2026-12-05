@@ -165,7 +165,7 @@ pool_try() {
     case $kind in
       running) running+=("$nn") ;;
       stopped) stopped+=("$nn") ;;
-      *) if pool_is_held "$nn"; then PL_HELD+=("$nn"); fi ;;
+      *) PL_HELD+=("$nn") ;;
     esac
   done
 
@@ -214,7 +214,8 @@ pool_try() {
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
     id=$(pool_json_get "$nn" .id)
     if [ -n "$id" ] && [ "$(pool_json_get "$nn" .retire)" != true ] \
-        && [ -n "$(timeout 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.id // empty' 2>/dev/null)" ]; then
+        && [ -n "$(timeout 20 boat info "$id" --json 2>/dev/null \
+          | jq -r --arg n "$(pool_name "$nn")" 'select(.sandbox.name == $n) | .sandbox.id // empty' 2>/dev/null)" ]; then
       pool_unlock; continue
     fi
     rm -f "$PL_DIR/$nn.json"
