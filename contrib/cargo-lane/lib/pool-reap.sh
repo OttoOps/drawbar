@@ -18,7 +18,8 @@ pool_rows() {
       | select($m.repo != "." and $m.repo != "..")
       | if (.id | type) != "string" or (.id | length) == 0 or (.state | type) != "string" or (.state | length) == 0
         then error("incomplete entry") else . end
-      | [$m.repo, $m.nn, .id, .state, (.createdAt | stamp), (.stoppedAt | stamp)] | @tsv' <<<"$PL_OUT" 2>/dev/null) \
+      | [$m.repo, $m.nn, .id, .state, (.createdAt | stamp), (.stoppedAt | stamp), (.archiveAfter | stamp),
+         (if (.ttlSeconds | type) == "number" then .ttlSeconds | floor | tostring else "-" end)] | @tsv' <<<"$PL_OUT" 2>/dev/null) \
     || { PL_WHY="boat list returned JSON cargo-lane cannot read"; return 1; }
 }
 
@@ -57,12 +58,8 @@ pool_reap_log() {
 }
 
 pool_still() {
-  local nn=$1 id=$2 kind=$3 out row="" name state
-  if out=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null); then
-    row=$(jq -r --arg id "$id" '.sandbox | select(.id == $id) | [(.name // ""), (.state // "")] | @tsv' <<<"$out" 2>/dev/null) || row=""
-  fi
-  IFS=$'\t' read -r name state <<<"$row"
-  [ "$name" = "$(pool_name "$nn")" ] && [ "$(pool_state_kind "$state")" = "$kind" ] && return 0
+  local nn=$1 id=$2 kind=$3
+  pool_info "$id" && [ "$PI_NAME" = "$(pool_name "$nn")" ] && [ "$(pool_state_kind "$PI_STATE")" = "$kind" ] && return 0
   cl_say "pool sandbox $(pool_name "$nn") ($id) changed since the list; leaving it for the next reap"
   return 1
 }
@@ -81,8 +78,9 @@ pool_reap_stop() {
 }
 
 pool_reap_one() {
-  local nn=$2 id=$3 state=$4 created stopped last="" mine="" now why="" kind rc=0
+  local nn=$2 id=$3 state=$4 created stopped touched="" last="" mine="" now why="" kind rc=0
   created=$(pool_epoch "$5") stopped=$(pool_epoch "$6")
+  if [[ $8 =~ ^[0-9]+$ ]] && touched=$(pool_epoch "$7"); then touched=$((touched - $8)); else touched=""; fi
   pool_use_repo "$1"
   mkdir -p "$PL_DIR" 2>/dev/null || { cl_say "cannot use $PL_DIR; leaving $(pool_name "$nn") alone"; return 1; }
   pool_lock "$nn" || return 0
@@ -95,7 +93,13 @@ pool_reap_one() {
   elif [ "$kind" = running ] && [ -n "$mine" ]; then
     last=$(pool_since "$last" "$created")
     if [ "$last" != 0 ] && [ $((now - last)) -gt "$pool_hot_idle" ]; then
-      if pool_still "$nn" "$id" running; then pool_reap_stop "$nn" "$id" $((now - last)) || rc=1; fi
+      if [ -z "$touched" ]; then
+        cl_say "boat reports no auto-stop time for $(pool_name "$nn") ($id); leaving it to its auto-stop"
+      elif [ "$touched" -gt $((last + 60)) ]; then
+        cl_say "$(pool_name "$nn") ($id) was extended after its last use here, so a run this reaper cannot see may hold it; leaving it to its auto-stop"
+      elif pool_still "$nn" "$id" running; then
+        pool_reap_stop "$nn" "$id" $((now - last)) || rc=1
+      fi
     fi
   elif [ "$kind" = stopped ]; then
     if [ -n "$created" ] && [ $((now - created)) -gt $((pool_retire_days * 86400)) ]; then
@@ -148,9 +152,9 @@ pool_reap() {
   flock -n "$fd" || { cl_say "another pool reap is running"; return 0; }
   PR_LISTED=$(date +%s)
   pool_rows || { cl_say "pool reap: $PL_WHY; leaving every slot alone"; return 1; }
-  while IFS=$'\t' read -r -u 3 repo nn id state created stopped; do
+  while IFS=$'\t' read -r -u 3 repo nn id state created stopped archive ttl; do
     [ -n "$id" ] || continue
-    pool_reap_one "$repo" "$nn" "$id" "$state" "$created" "$stopped" </dev/null || rc=1
+    pool_reap_one "$repo" "$nn" "$id" "$state" "$created" "$stopped" "$archive" "$ttl" </dev/null || rc=1
   done 3<<<"$PR_ROWS"
   for d in "$CL_STATE"/pool/*/; do
     [ -d "$d" ] || continue

@@ -150,9 +150,26 @@ pool_foreign() {
   pool_retire "$1" "${B_ID[$1]}" || true
 }
 
+pool_info() {
+  local out row=""
+  PI_NAME="" PI_STATE=""
+  out=$(timeout -k 10 20 boat info "$1" --json 2>/dev/null) || return 1
+  row=$(jq -r --arg id "$1" '.sandbox | select(.id == $id) | [(.name // ""), (.state // "")] | @tsv' <<<"$out" 2>/dev/null) || return 1
+  [ -n "$row" ] || return 1
+  IFS=$'\t' read -r PI_NAME PI_STATE <<<"$row"
+}
+
 pool_stale() {
-  [ "$(pool_json_get "$1" .reaped)" -ge $((PL_LISTED - ${3:-0})) ] 2>/dev/null && return 0
-  [ "$(pool_json_get "$1" .lastUse)" -ge "$PL_LISTED" ] 2>/dev/null && [ "$(pool_json_get "$1" .id)" != "$2" ]
+  local rec
+  rec=$(pool_json_get "$1" .id)
+  { [ -n "$rec" ] && [ "$rec" != "$2" ]; } || return 1
+  [ "$(pool_json_get "$1" .lastUse)" -ge "$PL_LISTED" ] 2>/dev/null && return 0
+  ! { pool_info "$2" && [ "$PI_NAME" = "$(pool_name "$1")" ]; }
+}
+
+pool_reaped() {
+  [ -n "$(pool_json_get "$1" .reaped)" ] || return 1
+  ! { pool_info "$2" && [ "$(pool_state_kind "$PI_STATE")" = running ]; }
 }
 
 pool_soft_error() {
@@ -195,7 +212,7 @@ pool_try() {
 
   for nn in $(pool_by_last_use "${running[@]}"); do
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
-    if pool_stale "$nn" "${B_ID[$nn]}" 120; then pool_unlock; PL_HELD+=("$nn"); continue; fi
+    if pool_stale "$nn" "${B_ID[$nn]}" || pool_reaped "$nn" "${B_ID[$nn]}"; then pool_unlock; PL_HELD+=("$nn"); continue; fi
     if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
     PL_HYDRATED=${B_HYD[$nn]}
     pool_take "$nn" "${B_ID[$nn]}" running

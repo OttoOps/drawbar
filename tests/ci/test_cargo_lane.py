@@ -123,7 +123,7 @@ case $1 in
       jq -nc --arg id "$id" --arg n "$name" '{id:$id,name:$n,state:"pending",hydrated:false,createdAt:"2026-12-04T10:00:00Z"}' > "$boxes/$id"
       echo "{\"event\":\"created\",\"id\":\"$id\"}"; echo '{"error":"timeout"}'; exit 1
     fi
-    jq -nc --arg id "$id" --arg n "$name" '{id:$id,name:$n,state:"running",hydrated:true,createdAt:"2026-12-04T10:00:00Z"}' > "$boxes/$id"
+    jq -nc --arg id "$id" --arg n "$name" '{id:$id,name:$n,state:"running",hydrated:true,createdAt:"2026-12-04T10:00:00Z",archiveAfter:(now + 7200 | todate),ttlSeconds:7200}' > "$boxes/$id"
     if [ -n "${FAKE_GOLDEN:-}" ]; then mkdir -p "$FAKE_LOG/home-$id"; cp -a "$FAKE_GOLDEN" "$FAKE_LOG/home-$id/drawbar"; fi
     echo "{\"event\":\"ready\",\"id\":\"$id\"}" ;;
   list)
@@ -133,6 +133,8 @@ case $1 in
   info)
     [ -z "${FAKE_INFO_FAILS:-}" ] || exit 1
     [ -z "${FAKE_INFO_ERRS:-}" ] || { jq -c '{sandbox:.}' "$boxes/$2"; exit 1; }
+    [[ " ${FAKE_INFO_GONE:-} " != *" $2 "* ]] || { echo '{"error":"not_found"}'; exit 1; }
+    [[ " ${FAKE_INFO_STOPPING:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.state = "stopping")}' "$boxes/$2"; exit 0; }
     if [ -n "${FAKE_SLOW_HYDRATE:-}" ] && [ "$(jq -r .hydrated "$boxes/$2")" = false ]; then
       echo >> "$FAKE_LOG/hydrating-$2"
       [ "$(wc -l < "$FAKE_LOG/hydrating-$2")" -le 4 ] || box "$2" '.hydrated = true' >/dev/null
@@ -140,8 +142,10 @@ case $1 in
     if [[ " ${FAKE_RENAMED:-} " == *" $2 "* ]]; then jq -c '{sandbox:(.name = "renamed")}' "$boxes/$2"; else jq -c '{sandbox:.}' "$boxes/$2"; fi ;;
   resume)
     [ -n "${FAKE_RESUME_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_RESUME_ERROR\"}"; exit 1; }
-    box "$2" '.state = "running"' ;;
-  extend) [ -z "${FAKE_EXTEND_FAILS:-}" ] ;;
+    box "$2" '.state = "running" | .archiveAfter = (now + 7200 | todate) | .ttlSeconds = 7200' ;;
+  extend)
+    [ -z "${FAKE_EXTEND_FAILS:-}" ] || exit 1
+    [ ! -f "$boxes/$2" ] || box "$2" ".archiveAfter = (now + $4 | todate) | .ttlSeconds = $4" ;;
   stop)
     [ -z "${FAKE_STOP_FAILS:-}" ] || exit 1
     if [ -n "${FAKE_TRUST:-}" ]; then
@@ -851,7 +855,7 @@ class CargoLaneTest(LaneHarness):
         self.assertIn(f'ExecStart="{escaped}/bin/cargo-lane" pool reap', (self.tmp / "units" / "cargo-lane-pool.service").read_text())
 
     def test_installer_refuses_a_prefix_systemd_cannot_run(self) -> None:
-        for prefix in ('quo"te', "back\\slash"):
+        for prefix in ('quo"te', "back\\slash", "trailing\n"):
             r = subprocess.run(
                 ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / prefix), "--bin", str(self.tmp / "b")],
                 env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
@@ -859,6 +863,19 @@ class CargoLaneTest(LaneHarness):
             self.assertEqual(r.returncode, 1, r.stdout)
             self.assertIn("systemd cannot run", r.stderr)
             self.assertFalse((self.tmp / prefix).exists())
+
+    def test_uninstall_keeps_everything_when_the_reaper_cannot_be_stopped(self) -> None:
+        prefix = self.tmp / "p"
+        env = self.env(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "xdg"))
+        args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
+        r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        write_exe(self.fake / "systemctl", '#!/usr/bin/env bash\n[ "$2" != stop ] || exit 1\nexit 0\n')
+        r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("could not stop cargo-lane-pool.service", r.stderr)
+        self.assertTrue((prefix / "bin" / "cargo-lane").exists())
+        self.assertTrue((self.tmp / ".config" / "systemd" / "user" / "cargo-lane-pool.service").exists())
 
     def test_installer_refuses_to_replace_a_real_file(self) -> None:
         bindir = self.tmp / "install" / "bin"
@@ -897,6 +914,8 @@ class CargoLanePoolTest(LaneHarness):
             "id": box, "name": name or f"pool-cargo-drawbar-{nn}", "state": state, "hydrated": True,
             "createdAt": stamp(created) if created is not None else "2026-12-04T09:00:00Z",
             "stoppedAt": stamp(stopped) if stopped is not None else None,
+            **({"archiveAfter": stamp(min(t for t in (created, last_use, time.time() - 7200) if t is not None) + 3600),
+                "ttlSeconds": 3600} if state in ("running", "idle") else {}),
             **(raw or {}),
         }))
         if name is None:
@@ -1778,21 +1797,51 @@ class CargoLanePoolTest(LaneHarness):
         box = self.seed("01", "running", created=time.time() - 3600)
         record = self.state / "pool" / "drawbar" / "01.json"
         record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) + 600}))
-        r = self.cargo("test", CLAUDECODE="1")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_INFO_STOPPING=box)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.offloads()[-1]["sandbox"], self.offloads()[-1]["via"]), ("pool-cargo-drawbar-02", "created"))
         self.assertFalse(any(line.startswith(box) for line in (self.log / "boat.exec").read_text().splitlines()))
         self.assertEqual(self.boat_calls("resume"), [])
         self.assertIn("reaped", json.loads(record.read_text()))
 
-    def test_a_slot_still_listed_running_just_after_a_reap_is_busy(self) -> None:
+    def test_a_reaped_slot_boat_reports_stopping_is_busy(self) -> None:
         box = self.seed("01", "idle", created=time.time() - 3600)
         record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 60}))
-        r = self.cargo("test", CLAUDECODE="1")
+        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 600}))
+        r = self.cargo("test", CLAUDECODE="1", FAKE_INFO_STOPPING=box)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
         self.assertFalse(any(line.startswith(box) for line in (self.log / "boat.exec").read_text().splitlines()))
+
+    def test_a_reaped_slot_boat_still_runs_is_reused(self) -> None:
+        self.seed("01", "idle", created=time.time() - 3600)
+        record = self.state / "pool" / "drawbar" / "01.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 5}))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.offloads()[-1]["sandbox"], self.offloads()[-1]["via"]), ("pool-cargo-drawbar-01", "running"))
+        self.assertNotIn("reaped", json.loads(record.read_text()))
+
+    def test_a_replacement_without_a_last_use_is_left_alone(self) -> None:
+        old = self.seed("01", "stopped", created=time.time() - 3600)
+        record = self.state / "pool" / "drawbar" / "01.json"
+        record.write_text(json.dumps({"id": "bx_replacement", "slug": "OttoOps/drawbar", "retire": True}))
+        r = self.cargo("test", CLAUDECODE="1", FAKE_INFO_GONE=old)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("resume"), [])
+        self.assertEqual(json.loads(record.read_text()), {"id": "bx_replacement", "slug": "OttoOps/drawbar", "retire": True})
+
+    def test_the_reaper_leaves_a_slot_extended_after_its_recorded_use(self) -> None:
+        now = time.time()
+        extended = self.seed("01", "idle", created=now - 7200, last_use=now - 3600,
+                             raw={"archiveAfter": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 30 + 3600))})
+        unknown = self.seed("02", "idle", created=now - 7200, last_use=now - 3600, raw={"archiveAfter": None})
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("stop"), [])
+        self.assertIn("extended after its last use", r.stderr)
+        self.assertIn("no auto-stop time", r.stderr)
+        self.assertTrue(extended and unknown)
 
     def test_a_failed_recheck_never_authorizes_a_delete(self) -> None:
         now = time.time()

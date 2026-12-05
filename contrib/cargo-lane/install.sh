@@ -15,6 +15,9 @@ while [ $# -gt 0 ]; do
     *) echo "install.sh: unknown arg $1" >&2; exit 2 ;;
   esac
 done
+case $prefix in
+  *[\"\\]*|*$'\n'*) echo "install.sh: systemd cannot run a unit from a prefix with a quote, backslash or newline in it; pick another --prefix" >&2; exit 1 ;;
+esac
 prefix=$(realpath -m -- "$prefix")
 bin=$(realpath -m -- "$bin")
 marker=.cargo-lane-install
@@ -29,11 +32,14 @@ if [ -e "$prefix" ] && ! owned && [ -n "$(ls -A "$prefix" 2>/dev/null)" ]; then
 fi
 
 if [ $uninstall = 1 ]; then
+  sctl disable --now cargo-lane-golden.timer cargo-lane-pool.timer
+  if [ -z "${CARGO_LANE_UNIT_DIR:-}" ] && [ -e "$unit/cargo-lane-pool.service" ] && systemctl --user show-environment >/dev/null 2>&1 \
+      && ! systemctl --user stop cargo-lane-pool.service; then
+    echo "install.sh: could not stop cargo-lane-pool.service; stop it, then run --uninstall again" >&2; exit 1
+  fi
   for t in "${tools[@]}"; do
     if [ -L "$bin/$t" ] && [ "$(readlink "$bin/$t")" = "$prefix/bin/$t" ]; then rm -f "$bin/$t" && echo "removed $bin/$t"; fi
   done
-  sctl disable --now cargo-lane-golden.timer cargo-lane-pool.timer
-  sctl stop cargo-lane-pool.service
   for u in "${units[@]}"; do rm -f "$unit/$u"; done
   rm -f "$unit/cargo-lane.slice.d/50-cargo-lane-cpu.conf"
   rmdir "$unit/cargo-lane.slice.d" 2>/dev/null || true
