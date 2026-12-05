@@ -151,6 +151,19 @@ stops after the swap, the new version already runs as `git`, and running
 restarts drawbard if it was running before, and runs doctor. A plain update
 that finds drawbar up to date still refreshes any installed unit that differs
 from the binary's copy. It also records the latest release in
-`$XDG_CACHE_HOME/drawbar/releases.json`, as the
-maintenance timer does once a day. See
+`$XDG_CACHE_HOME/drawbar/releases.json` (`~/.cache/drawbar/releases.json` when
+`XDG_CACHE_HOME` is unset or not an absolute path), as the maintenance timer does once a day, and
+`drawbar status` reads that cache to say when a newer release is available:
+
+```console
+$ drawbar status
+drawbar 0.7.0
+  drawbar 0.8.0 is available: run `drawbar update`
+...
+```
+
+Status only reads the cache. It never looks up a release itself, so it adds no
+network wait, and it says nothing about updates when the cache is missing,
+unreadable, a week old or more, or in a directory another user could change.
+See
 [ADR 0018](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0018-update-in-place-from-a-verified-release.md).

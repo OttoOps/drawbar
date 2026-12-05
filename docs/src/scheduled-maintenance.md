@@ -37,7 +37,7 @@ Both services set `LimitNOFILE=1048576` and put `%h/.local/bin` first on
 happens at the next boot. The templates are in [`deploy/`](https://github.com/OttoOps/drawbar/tree/main/deploy/) and are
 built into the binary, and `drawbar update` rewrites the installed ones to
 match the new release. `--check-updates` also looks up the latest drawbar
-release at most once a day and caches it; a failed lookup
+release at most once a day and caches it for `drawbar status`; a failed lookup
 is reported and does not fail the run. Change them with `systemctl --user edit <unit>`
 drop-ins, which install leaves alone.
 

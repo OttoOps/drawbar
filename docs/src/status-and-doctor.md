@@ -39,6 +39,18 @@ drawbard
   /home/acme/.config/systemd/user/drawbard.service: installed
 ```
 
+When the release cache names a newer drawbar, a line under the version says
+so, as in ``drawbar 0.8.0 is available: run `drawbar update` ``. Status finds
+it only in `$XDG_CACHE_HOME/drawbar/releases.json`, or
+`~/.cache/drawbar/releases.json` when `XDG_CACHE_HOME` is unset or not an
+absolute path, which a plain `drawbar update`
+and the maintenance timer write, and never looks a release up itself. It
+leaves the line out when that cache is missing, unreadable, larger than 1 MiB,
+or a week old or more, when the cached release is not newer than the running
+one, when the cache directory or the file is a link, and when another user
+could change either of them or a directory above them. See
+[Updating](installing.md#updating).
+
 Each section of the report answers one question:
 
 - `install` says whether `~/.local/bin/git` and `~/.local/bin/drawbar` run
@@ -62,9 +74,10 @@ Each section of the report answers one question:
   [Running drawbard](drawbard.md).
 
 `drawbar status --json` prints the same report as one JSON object, for scripts
-and monitoring. Status takes the real git from a fresh resolve cache, the way
+and monitoring, with the newer release in `update_available`, or `null`. Status takes the real git from a fresh resolve cache, the way
 the shim does, and otherwise runs each candidate git with `--version`. It never
-writes the resolve cache or any other file. It asks a listening drawbard only
+writes the resolve cache, the release cache, or any other file, and never
+reaches the network. It asks a listening drawbard only
 for its protocol, with a request every daemon refuses before it runs anything,
 and waits at most 2 seconds for the answer. It exits `0` once the report is
 printed and `2` for a bad argument.
