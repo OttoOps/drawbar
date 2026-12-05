@@ -9,6 +9,7 @@ repo=$1 slug=$2 token=$3 expect=${4:-}
 dir=$HOME/$repo
 meta=$HOME/.cargo-lane
 manifest=$meta/$repo.manifest
+[ "$dir" != "$meta" ] || { echo "a repository named .cargo-lane cannot use a pool slot" >&2; exit 1; }
 for d in "$dir" "$meta"; do
   [ ! -L "$d" ] || { echo "$d is a symlink" >&2; exit 1; }
 done

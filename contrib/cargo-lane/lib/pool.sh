@@ -58,19 +58,24 @@ pool_is_held() {
 }
 
 pool_list() {
-  local out nn id state hyd created cached
+  local out rows nn id state hyd created cached
   B_ID=() B_STATE=() B_HYD=() B_CREATED=()
   PL_LISTED=$(date +%s)
   out=$(timeout -k 10 20 boat list --all --json 2>/dev/null) || { PL_WHY="boat list failed"; return 1; }
+  rows=$(jq -r --arg p "pool-cargo-$PL_REPO-" '
+      if (.sandboxes | type) != "array" then error("no sandbox list") else .sandboxes[] end
+      | select((.name // "") | startswith($p))
+      | (.name | ltrimstr($p)) as $n | select($n | test("^[0-9]{2,}$"))
+      | if (.id | type) != "string" or (.state | type) != "string" then error("incomplete entry") else . end
+      | [$n, .id, .state, (.hydrated | tostring), (.createdAt // "")] | @tsv' <<<"$out" 2>/dev/null) \
+    || { PL_WHY="boat list returned JSON cargo-lane cannot read"; return 1; }
   while IFS=$'\t' read -r nn id state hyd created; do
     [ -n "$nn" ] || continue
     cached=$(pool_json_get "$nn" .id)
     if [ -n "${B_ID[$nn]:-}" ] && [ "${B_ID[$nn]}" = "$cached" ]; then continue; fi
     B_ID[$nn]=$id B_STATE[$nn]=$state B_HYD[$nn]=$hyd
     B_CREATED[$nn]=$(date -d "$created" +%s 2>/dev/null || date +%s)
-  done < <(jq -r --arg p "pool-cargo-$PL_REPO-" '.sandboxes[]? | select((.name // "") | startswith($p))
-      | (.name | ltrimstr($p)) as $n | select($n | test("^[0-9]{2,}$"))
-      | [$n, .id, .state, (.hydrated | tostring), (.createdAt // "")] | @tsv' <<<"$out" 2>/dev/null | sort -t $'\t' -k5,5)
+  done < <(sort -t $'\t' -k5,5 <<<"$rows")
 }
 
 pool_state_kind() {
@@ -159,6 +164,13 @@ pool_try() {
   local -a running=() stopped=()
   PL_LIMITS="" PL_HELD=() PL_STARTING=""
   pool_list || return 2
+  for nn in "${!B_ID[@]}"; do
+    [ "$((10#$nn))" -gt "$PL_MAX" ] || continue
+    pool_lock "$nn" || continue
+    cl_say "pool sandbox $(pool_name "$nn") is above pool_max=$PL_MAX; deleting it"
+    pool_retire "$nn" "${B_ID[$nn]}" || true
+    pool_unlock
+  done
   for nn in "${!B_ID[@]}"; do
     [ "$((10#$nn))" -le "$PL_MAX" ] || continue
     kind=$(pool_state_kind "${B_STATE[$nn]}")

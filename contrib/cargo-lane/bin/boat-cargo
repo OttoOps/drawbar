@@ -135,7 +135,7 @@ printf -v qrel '%q' "$rel"
 printf -v qrepo '%q' "$repo"
 pool_allowed() {
   local item r found=""
-  [ -z "$gitless" ] || return 1
+  [ -z "$gitless" ] && [ "$repo" != .cargo-lane ] || return 1
   for item in $offload_repos; do
     r=${item%%:*}
     if [ "$r" = "$slug" ]; then found=1; elif [ "${r##*/}" = "$repo" ]; then return 1; fi
