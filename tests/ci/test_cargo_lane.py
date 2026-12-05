@@ -60,6 +60,7 @@ case $1 in
     fi ;;
   snapshots) echo '{"named":[],"saved":[]}' ;;
   new)
+    sleep "${FAKE_NEW_SLEEP:-0}"
     [ -z "${FAKE_LOCK_PROBE:-}" ] || { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.new"
     [ -n "${FAKE_BOAT_NEW_FAILS:-}" ] && { echo '{"error":"limit_reached"}'; exit 1; }
     echo '{"event":"ready","id":"bx_fake"}' ;;
@@ -798,7 +799,7 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(self.starts_spent(), spent)
 
     def test_shards_start_under_the_boat_start_lock_and_release_it_to_grade(self) -> None:
-        r = self.remote(FAKE_LOCK_PROBE="1")
+        r = self.remote(FAKE_LOCK_PROBE="1", FAKE_NEW_SLEEP="2")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual((self.log / "lock.new").read_text().split(), ["held", "held"])
         self.assertEqual((self.log / "lock.status").read_text().split(), ["free", "free"])
