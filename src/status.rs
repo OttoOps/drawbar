@@ -5,6 +5,8 @@
 //! otherwise probes the candidates with `--version` without writing the cache or any other file. A config file the shim would ignore
 //! is reported with its reason instead of the shim's stderr warning. It asks a listening
 //! `drawbard` which protocol it speaks with a request every daemon refuses without running anything.
+//! It names a newer release only from the release cache that `drawbar update` and the maintenance
+//! timer write, and never looks one up.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -22,6 +24,7 @@ use crate::output;
 use crate::protocol::{self, VERSION};
 use crate::resolve::{self, CacheState, LEGACY_REAL_GIT_ENV, REAL_GIT_ENV, RealGit, ResolveError, Resolver};
 use crate::shim::GC_AUTO_GUARD_ENV;
+use crate::update::{self, Version, cache as releases};
 
 /// Exit status for a bad argument.
 pub const USAGE_ERROR: u8 = 2;
@@ -36,7 +39,9 @@ Reports the ~/.local/bin/git and ~/.local/bin/drawbar entries and whether each
 is drawbar, the real git the shim runs and its version, the real-git resolve
 cache, the config file and the settings in force, whether drawbard listens
 and which protocol it speaks, and whether the repository in the current
-directory gets core.fsmonitor. Status changes nothing.
+directory gets core.fsmonitor. When the release cache that drawbar update and
+the maintenance timer keep names a newer release, it says so. Status changes
+nothing and never reaches the network.
 
 Options:
   --json      Print one JSON object instead of text
@@ -58,7 +63,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let cwd = std::env::current_dir().ok();
-    let status = Status::gather(|name| std::env::var_os(name).filter(|v| !v.is_empty()), cwd.as_deref());
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let mut status = Status::gather(var, cwd.as_deref());
+    status.update =
+        Version::parse(status.version).and_then(|running| update::cached_update(var, running, releases::now()));
     if options.json {
         output::print_json(&status.to_json());
     } else {
@@ -72,6 +80,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 pub struct Status {
     /// This drawbar's version.
     pub version: &'static str,
+    /// A newer release the release cache names, from [`update::cached_update`]. Only `drawbar
+    /// status` looks it up; [`Status::gather`] leaves it `None`, so doctor never reads the cache.
+    pub update: Option<Version>,
     /// The install layout, or why it could not be worked out.
     pub install: Result<Install, String>,
     /// The resolved real git, or why none resolves.
@@ -340,6 +351,7 @@ impl Status {
         let layout = Layout::from_lookup(&var);
         Self {
             version: crate::version(),
+            update: None,
             drawbard: DrawbardReport::gather(&var, layout.as_ref().ok()),
             install: layout.map(|layout| Install::gather(&layout)),
             real_git,
@@ -356,6 +368,7 @@ impl Status {
     pub fn to_json(&self) -> Value {
         json!({
             "version": self.version,
+            "update_available": self.update.map(|v| v.to_string()),
             "install": match &self.install {
                 Ok(install) => install.to_json(),
                 Err(err) => json!({ "error": err }),
@@ -387,6 +400,9 @@ impl Status {
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = format!("drawbar {}\n", self.version);
+        if let Some(newer) = self.update {
+            line(&mut out, &format!("drawbar {newer} is available: run `drawbar update`"));
+        }
         out.push_str("\ninstall\n");
         match &self.install {
             Ok(install) => install.render(&mut out),

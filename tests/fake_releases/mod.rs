@@ -156,7 +156,7 @@ fn route(state: &State, path: &str) -> (String, Vec<u8>) {
 pub fn host_target() -> String {
     let (arch, os) = (std::env::consts::ARCH, std::env::consts::OS);
     let translated = os == "macos"
-        && Command::new("sysctl")
+        && Command::new("/usr/sbin/sysctl")
             .args(["-n", "sysctl.proc_translated"])
             .output()
             .is_ok_and(|out| out.stdout.trim_ascii() == b"1");
