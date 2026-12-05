@@ -209,7 +209,8 @@ When boat fails:
   already dispatched never starts, and stops its process group; the next sync
   stops anything still left in an earlier run's group, such as a process a
   test started in the background, before it changes a file, and deletes the
-  slot when a recorded group is alive but cannot be confirmed as that run.
+  slot when any live member of a recorded group cannot be confirmed as part
+  of that run, such as one that cleared its environment.
 
 Each offload in `decisions.jsonl` names its `sandbox`, how it got it (`via`:
 `running`, `resumed` or `created`), whether it was budgeted as a `start` (a

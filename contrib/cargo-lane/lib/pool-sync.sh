@@ -13,7 +13,12 @@ owner=$(cat "$meta/$repo.owner" 2>/dev/null || true)
 if [ -z "$owner" ] && [ -e "$dir/.git" ]; then
   owner=$(git -C "$dir" remote get-url origin 2>/dev/null || true)
   owner=${owner%.git}
-  owner=${owner#*github.com[:/]}
+  case $owner in
+    git@github.com:*) owner=${owner#git@github.com:} ;;
+    https://github.com/*) owner=${owner#https://github.com/} ;;
+    ssh://git@github.com/*) owner=${owner#ssh://git@github.com/} ;;
+    *) owner="" ;;
+  esac
   [[ $owner =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || owner="an unknown repository"
 fi
 if [ -n "$owner" ] && [ "$owner" != "$slug" ]; then
@@ -45,25 +50,15 @@ has_token() {
 }
 
 stop_run() {
-  local pg=$1 tok=$2 pid id members ours first=1 n=0 sig=TERM
-  local -A known=() live=()
+  local pg=$1 tok=$2 pid id members n=0 sig=TERM
+  local -A live=()
   while members=$(group_members "$pg"); do
-    ours="" live=()
+    live=()
     for pid in $members; do
       id=$(process_id "$pid" "$pg") || continue
-      if has_token "$pid" "$tok"; then
-        ours=1
-      elif [ -z "$first" ] && [ -z "${known[$id]+x}" ]; then
-        echo "process $pid joined group $pg but is not part of run $tok" >&2
-        exit 1
-      fi
-      [ -z "$first" ] || known[$id]=1
+      has_token "$pid" "$tok" || { echo "process $pid in group $pg cannot be confirmed as part of run $tok" >&2; exit 1; }
       live[$id]=1
     done
-    if [ -n "$first" ]; then
-      [ -n "$ours" ] || { echo "process group $pg is still alive and cannot be confirmed as run $tok" >&2; exit 1; }
-      first=""
-    fi
     [ "$n" -lt 20 ] || sig=KILL
     for id in "${!live[@]}"; do
       [ "$(process_id "${id%%:*}" "$pg")" != "$id" ] || kill "-$sig" "${id%%:*}" 2>/dev/null || true
