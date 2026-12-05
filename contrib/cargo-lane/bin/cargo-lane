@@ -379,6 +379,7 @@ case ${1:-} in
     fi ;;
   status) status ;;
   pool)
+    [ "$0" = "$self" ] || exec "$self" "$@"
     # shellcheck source=../lib/pool-reap.sh
     . "$here/../lib/pool-reap.sh"
     case ${2:-} in

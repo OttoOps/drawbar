@@ -33,6 +33,7 @@ if [ $uninstall = 1 ]; then
     if [ -L "$bin/$t" ] && [ "$(readlink "$bin/$t")" = "$prefix/bin/$t" ]; then rm -f "$bin/$t" && echo "removed $bin/$t"; fi
   done
   sctl disable --now cargo-lane-golden.timer cargo-lane-pool.timer
+  sctl stop cargo-lane-pool.service
   for u in "${units[@]}"; do rm -f "$unit/$u"; done
   rm -f "$unit/cargo-lane.slice.d/50-cargo-lane-cpu.conf"
   rmdir "$unit/cargo-lane.slice.d" 2>/dev/null || true
@@ -42,6 +43,9 @@ if [ $uninstall = 1 ]; then
   exit 0
 fi
 
+case $prefix in
+  *[\"\\]*|*$'\n'*) echo "install.sh: systemd cannot run a unit from a prefix with a quote, backslash or newline in it; pick another --prefix" >&2; exit 1 ;;
+esac
 for t in "${tools[@]}"; do
   if [ -e "$bin/$t" ] && [ ! -L "$bin/$t" ]; then
     echo "install.sh: $bin/$t exists and is not a link; move it away first" >&2; exit 1
@@ -70,9 +74,10 @@ if [ ! -e "$cfg" ]; then
 fi
 
 mkdir -p "$unit"
+exec_prefix=${prefix//%/%%}
 for u in cargo-lane-golden.service cargo-lane-pool.service; do
   service=$(<"$src/systemd/$u")
-  printf '%s\n' "${service//@PREFIX@/"$prefix"}" > "$unit/$u"
+  printf '%s\n' "${service//@PREFIX@/"$exec_prefix"}" > "$unit/$u"
 done
 cp "$src/systemd/cargo-lane-golden.timer" "$src/systemd/cargo-lane-pool.timer" "$src/systemd/cargo-lane.slice" "$unit/"
 mkdir -p "$unit/cargo-lane.slice.d"

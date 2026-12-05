@@ -128,6 +128,7 @@ case $1 in
     echo "{\"event\":\"ready\",\"id\":\"$id\"}" ;;
   list)
     [ -z "${FAKE_LIST_BAD:-}" ] || { echo '{"sandboxes":[{"name":"pool-cargo-drawbar-01","id":'; exit 0; }
+    [ -z "${FAKE_LIST_EMPTY:-}" ] || exit 0
     if compgen -G "$boxes/bx_*" >/dev/null; then cat "$boxes"/bx_* | jq -sc '{sandboxes:.}'; else echo '{"sandboxes":[]}'; fi ;;
   info)
     [ -z "${FAKE_INFO_FAILS:-}" ] || exit 1
@@ -135,13 +136,23 @@ case $1 in
       echo >> "$FAKE_LOG/hydrating-$2"
       [ "$(wc -l < "$FAKE_LOG/hydrating-$2")" -le 4 ] || box "$2" '.hydrated = true' >/dev/null
     fi
-    jq -c '{sandbox:.}' "$boxes/$2" ;;
+    if [[ " ${FAKE_RENAMED:-} " == *" $2 "* ]]; then jq -c '{sandbox:(.name = "renamed")}' "$boxes/$2"; else jq -c '{sandbox:.}' "$boxes/$2"; fi ;;
   resume)
     [ -n "${FAKE_RESUME_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_RESUME_ERROR\"}"; exit 1; }
     box "$2" '.state = "running"' ;;
   extend) [ -z "${FAKE_EXTEND_FAILS:-}" ] ;;
   stop)
     [ -z "${FAKE_STOP_FAILS:-}" ] || exit 1
+    if [ -n "${FAKE_TRUST:-}" ]; then
+      p=$PPID ok=""
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ "$p" -gt 1 ] || break
+        mapfile -d '' a < "/proc/$p/cmdline"
+        case "${a[0]:-} ${a[1]:-}" in *"$FAKE_TRUST"*) ok=1; break ;; esac
+        p=$(awk '{print $4}' "/proc/$p/stat")
+      done
+      [ -n "$ok" ] || { echo "refused: untrusted caller" >&2; exit 77; }
+    fi
     box "$2" '.state = "stopped" | .stoppedAt = (now | todate)' ;;
   delete) rm -f "$boxes/$2" ;;
   ssh)
@@ -793,9 +804,9 @@ class CargoLaneTest(LaneHarness):
             self.assertEqual(os.readlink(bindir / tool), str(prefix / "bin" / tool))
         self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
         unit = (self.tmp / "units" / "cargo-lane-golden.service").read_text()
-        self.assertIn(f"ExecStart={prefix}/bin/cargo-lane golden", unit)
+        self.assertIn(f'ExecStart="{prefix}/bin/cargo-lane" golden', unit)
         reaper = (self.tmp / "units" / "cargo-lane-pool.service").read_text()
-        self.assertIn(f"ExecStart={prefix}/bin/cargo-lane pool reap", reaper)
+        self.assertIn(f'ExecStart="{prefix}/bin/cargo-lane" pool reap', reaper)
         self.assertIn("OnCalendar=minutely", (self.tmp / "units" / "cargo-lane-pool.timer").read_text())
         self.assertIn("MemorySwapMax=0", (self.tmp / "units" / "cargo-lane.slice").read_text())
         dropins = self.tmp / "units" / "cargo-lane.slice.d"
@@ -827,14 +838,26 @@ class CargoLaneTest(LaneHarness):
 
     def test_installer_normalizes_a_relative_prefix_with_odd_characters(self) -> None:
         r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", "odd|&dir/lane/", "--bin", "b"],
+            ["bash", str(SRC / "install.sh"), "--prefix", "odd |&%$dir/lane/", "--bin", "b"],
             cwd=self.tmp, env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units"), XDG_CONFIG_HOME=str(self.tmp / "xdg")),
             capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        prefix = self.tmp / "odd|&dir" / "lane"
+        prefix = self.tmp / "odd |&%$dir" / "lane"
         self.assertEqual(os.readlink(self.tmp / "b" / "cargo-lane"), str(prefix / "bin" / "cargo-lane"))
-        self.assertIn(f"ExecStart={prefix}/bin/cargo-lane golden", (self.tmp / "units" / "cargo-lane-golden.service").read_text())
+        escaped = str(prefix).replace("%", "%%")
+        self.assertIn(f'ExecStart="{escaped}/bin/cargo-lane" golden', (self.tmp / "units" / "cargo-lane-golden.service").read_text())
+        self.assertIn(f'ExecStart="{escaped}/bin/cargo-lane" pool reap', (self.tmp / "units" / "cargo-lane-pool.service").read_text())
+
+    def test_installer_refuses_a_prefix_systemd_cannot_run(self) -> None:
+        for prefix in ('quo"te', "back\\slash"):
+            r = subprocess.run(
+                ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / prefix), "--bin", str(self.tmp / "b")],
+                env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("systemd cannot run", r.stderr)
+            self.assertFalse((self.tmp / prefix).exists())
 
     def test_installer_refuses_to_replace_a_real_file(self) -> None:
         bindir = self.tmp / "install" / "bin"
@@ -861,7 +884,7 @@ class CargoLanePoolTest(LaneHarness):
         return {b["name"]: b for b in (json.loads(f.read_text()) for f in d.glob("bx_*"))} if d.exists() else {}
 
     def seed(self, nn: str, state: str, *, created: float | None = None, stopped: float | None = None,
-             last_use: float | None = None, name: str | None = None) -> str:
+             last_use: float | None = None, name: str | None = None, raw: dict[str, object] | None = None) -> str:
         d = self.log / "boxes"
         d.mkdir(exist_ok=True)
         box = f"bx_seed{nn}" if name is None else f"bx_other{len(list(d.glob('bx_*')))}"
@@ -873,6 +896,7 @@ class CargoLanePoolTest(LaneHarness):
             "id": box, "name": name or f"pool-cargo-drawbar-{nn}", "state": state, "hydrated": True,
             "createdAt": stamp(created) if created is not None else "2026-12-04T09:00:00Z",
             "stoppedAt": stamp(stopped) if stopped is not None else None,
+            **(raw or {}),
         }))
         if name is None:
             slot = self.state / "pool" / "drawbar"
@@ -1673,14 +1697,16 @@ class CargoLanePoolTest(LaneHarness):
         self.seed("", "running", created=now - 86400, name="pool-any-c900edac-01")
         self.seed("", "running", created=now - 86400, name="cargo-lane-run-drawbar-1-2")
         self.seed("", "running", created=now - 86400, name="pool-cargo-drawbar-x1")
-        r = self.cargo_lane("pool", "reap")
+        self.seed("", "running", created=now - 86400, name="pool-cargo-drawbar-07")
+        r = self.cargo_lane("pool", "reap", FAKE_TRUST="/opt/bin/cargo-lane")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.boat_calls("stop"), [f"stop {idle} --json"])
         self.assertEqual(self.boat_calls("delete"), [])
         boxes = self.boxes()
         self.assertEqual(boxes["pool-cargo-drawbar-01"]["state"], "stopped")
         for name in ("pool-cargo-drawbar-02", "pool-cargo-drawbar-03", "pool-cargo-drawbar-04",
-                     "pool-any-c900edac-01", "cargo-lane-run-drawbar-1-2", "pool-cargo-drawbar-x1"):
+                     "pool-any-c900edac-01", "cargo-lane-run-drawbar-1-2", "pool-cargo-drawbar-x1",
+                     "pool-cargo-drawbar-07"):
             self.assertEqual(boxes[name]["state"], "running", name)
         record = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
         self.assertGreaterEqual(record["reaped"], int(now))
@@ -1744,6 +1770,8 @@ class CargoLanePoolTest(LaneHarness):
         r = self.cargo_lane("pool", "reap", FAKE_STOP_FAILS="1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("could not stop", r.stderr)
+        record = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
+        self.assertGreaterEqual(record["reaped"], int(now))
 
     def test_a_slot_the_reaper_stopped_after_the_list_is_not_used_as_running(self) -> None:
         box = self.seed("01", "running", created=time.time() - 3600)
@@ -1764,6 +1792,43 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.offloads()[-1]["via"], "resumed")
         self.assertNotIn("reaped", json.loads(record.read_text()))
+
+    def test_the_reaper_acts_only_on_known_timestamps(self) -> None:
+        now = time.time()
+        day = 86400.0
+        self.seed("01", "stopped", stopped=now - 8 * day, raw={"createdAt": None})
+        offset = self.seed("02", "stopped", stopped=now - day, raw={
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 8 * day))})
+        self.seed("03", "running", raw={"createdAt": None})
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [f"delete {offset} --yes --json"])
+        self.assertEqual(self.boat_calls("stop"), [])
+
+    def test_the_reaper_treats_a_blank_list_as_unreadable(self) -> None:
+        self.seed("01", "running", created=time.time() - 60)
+        r = self.cargo_lane("pool", "reap", FAKE_LIST_EMPTY="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue((self.state / "pool" / "drawbar" / "01.json").exists())
+
+    def test_the_reaper_rechecks_a_slot_before_it_acts(self) -> None:
+        now = time.time()
+        idle = self.seed("01", "running", created=now - 3600, last_use=now - 3600)
+        old = self.seed("02", "stopped", created=now - 30 * 86400, stopped=now - 86400)
+        r = self.cargo_lane("pool", "reap", FAKE_RENAMED=f"{idle} {old}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("stop") + self.boat_calls("delete"), [])
+        self.assertIn("changed since the list", r.stderr)
+
+    def test_a_slot_replaced_after_the_list_is_left_to_its_new_owner(self) -> None:
+        old = self.seed("01", "stopped", created=time.time() - 3600)
+        record = self.state / "pool" / "drawbar" / "01.json"
+        record.write_text(json.dumps({"id": "bx_replacement", "slug": "OttoOps/drawbar", "lastUse": int(time.time()) + 600}))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(f"resume {old} --ttl 7200 --json", self.boat_calls("resume"))
+        self.assertEqual(json.loads(record.read_text())["id"], "bx_replacement")
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
 
     def test_pool_status_lists_slots_and_todays_starts(self) -> None:
         now = time.time()

@@ -8,18 +8,22 @@
 PR_STOPPED_DAYS=13
 
 pool_rows() {
-  local out
   PR_ROWS=""
-  out=$(timeout -k 10 20 boat list --all --json 2>/dev/null) || { PL_WHY="boat list failed"; return 1; }
+  pool_boat_list || return 1
   PR_ROWS=$(jq -r '
-      def epoch: if type == "string" then (sub("\\.[0-9]+"; "") | try fromdateiso8601 catch "") else "" end;
-      if (.sandboxes | type) != "array" then error("no sandbox list") else .sandboxes[] end
+      def stamp: if type == "string" and length > 0 then . else "-" end;
+      .sandboxes[]
       | select((.name | type) == "string" and (.name | startswith("pool-cargo-")))
       | (.name | capture("^pool-cargo-(?<repo>[A-Za-z0-9._-]+)-(?<nn>[0-9]{2,})$")) as $m
       | select($m.repo != "." and $m.repo != "..")
-      | if (.id | type) != "string" or (.state | type) != "string" then error("incomplete entry") else . end
-      | [$m.repo, $m.nn, .id, .state, (.createdAt | epoch), (.stoppedAt | epoch)] | @tsv' <<<"$out" 2>/dev/null) \
+      | if (.id | type) != "string" or (.id | length) == 0 or (.state | type) != "string" or (.state | length) == 0
+        then error("incomplete entry") else . end
+      | [$m.repo, $m.nn, .id, .state, (.createdAt | stamp), (.stoppedAt | stamp)] | @tsv' <<<"$PL_OUT" 2>/dev/null) \
     || { PL_WHY="boat list returned JSON cargo-lane cannot read"; return 1; }
+}
+
+pool_epoch() {
+  [ "$1" != - ] && date -d "$1" +%s 2>/dev/null
 }
 
 pool_use_repo() {
@@ -52,54 +56,65 @@ pool_reap_log() {
   cl_log "\"cmd\":\"pool-reap\",\"decision\":\"$1\",\"sandbox\":$(cl_json "$(pool_name "$2")"),\"id\":$(cl_json "$3"),\"reason\":$(cl_json "$4")"
 }
 
+pool_still() {
+  local nn=$1 id=$2 kind=$3 row name state
+  row=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null \
+    | jq -r --arg id "$id" '.sandbox | select(.id == $id) | [(.name // ""), (.state // "")] | @tsv' 2>/dev/null) || row=""
+  IFS=$'\t' read -r name state <<<"$row"
+  [ "$name" = "$(pool_name "$nn")" ] && [ "$(pool_state_kind "$state")" = "$kind" ] && return 0
+  cl_say "pool sandbox $(pool_name "$nn") ($id) changed since the list; leaving it for the next reap"
+  return 1
+}
+
+pool_reap_stop() {
+  local nn=$1 id=$2 idle=$3 ok=0
+  pool_json_set "$nn" --argjson now "$(date +%s)" '.reaped = $now' || { cl_say "cannot mark $(pool_name "$nn") as reaped"; return 1; }
+  timeout -k 10 300 boat stop "$id" --json >/dev/null 2>&1 || ok=1
+  pool_json_set "$nn" --argjson now "$(date +%s)" '.reaped = $now' || true
+  if [ "$ok" != 0 ]; then
+    cl_say "could not stop pool sandbox $(pool_name "$nn") ($id)"
+    return 1
+  fi
+  cl_say "stopped pool sandbox $(pool_name "$nn") ($id), idle $(pool_dur "$idle")"
+  pool_reap_log stop "$nn" "$id" "idle $idle s"
+}
+
 pool_reap_one() {
-  local nn=$2 id=$3 state=$4 created=$5 stopped=$6 last mine="" now why=""
+  local nn=$2 id=$3 state=$4 created stopped last="" mine="" now why="" kind rc=0
+  created=$(pool_epoch "$5") stopped=$(pool_epoch "$6")
   pool_use_repo "$1"
   mkdir -p "$PL_DIR" 2>/dev/null || { cl_say "cannot use $PL_DIR; leaving $(pool_name "$nn") alone"; return 1; }
   pool_lock "$nn" || return 0
-  [ "$(pool_json_get "$nn" .id)" = "$id" ] && mine=1
-  last=$(pool_last_use "$nn" "$id")
+  if [ "$(pool_json_get "$nn" .id)" = "$id" ]; then mine=1 last=$(pool_last_use "$nn" "$id"); fi
   if [ -n "$last" ] && [ "$last" -ge "$PR_LISTED" ]; then pool_unlock; return 0; fi
   now=$(date +%s)
-  case $(pool_state_kind "$state") in
-    running)
-      if [ -n "$mine" ] && [ "$(pool_json_get "$nn" .retire)" = true ]; then
-        why="marked for deletion"
-      else
-        last=$(pool_since "$last" "$created")
-        if [ $((now - last)) -gt "$pool_hot_idle" ]; then
-          if timeout -k 10 300 boat stop "$id" --json >/dev/null 2>&1; then
-            [ -z "$mine" ] || pool_json_set "$nn" --argjson now "$(date +%s)" '.reaped = $now' || true
-            cl_say "stopped pool sandbox $(pool_name "$nn") ($id), idle $(pool_dur $((now - last)))"
-            pool_reap_log stop "$nn" "$id" "idle $((now - last)) s"
-          else
-            cl_say "could not stop pool sandbox $(pool_name "$nn") ($id)"
-            pool_unlock
-            return 1
-          fi
-        fi
-      fi ;;
-    stopped)
-      if [ -n "$mine" ] && [ "$(pool_json_get "$nn" .retire)" = true ]; then
-        why="marked for deletion"
-      elif [ -n "$created" ] && [ $((now - created)) -gt $((pool_retire_days * 86400)) ]; then
-        why="created $(pool_dur $((now - created))) ago"
-      elif [ -n "$stopped" ] && [ $((now - stopped)) -gt $((PR_STOPPED_DAYS * 86400)) ]; then
-        why="stopped $(pool_dur $((now - stopped))) ago"
-      fi ;;
-  esac
-  if [ -n "$why" ]; then
+  kind=$(pool_state_kind "$state")
+  if [ -n "$mine" ] && [ "$kind" != busy ] && [ "$(pool_json_get "$nn" .retire)" = true ]; then
+    why="marked for deletion"
+  elif [ "$kind" = running ] && [ -n "$mine" ]; then
+    last=$(pool_since "$last" "$created")
+    if [ "$last" != 0 ] && [ $((now - last)) -gt "$pool_hot_idle" ]; then
+      if pool_still "$nn" "$id" running; then pool_reap_stop "$nn" "$id" $((now - last)) || rc=1; fi
+    fi
+  elif [ "$kind" = stopped ]; then
+    if [ -n "$created" ] && [ $((now - created)) -gt $((pool_retire_days * 86400)) ]; then
+      why="created $(pool_dur $((now - created))) ago"
+    elif [ -n "$stopped" ] && [ $((now - stopped)) -gt $((PR_STOPPED_DAYS * 86400)) ]; then
+      why="stopped $(pool_dur $((now - stopped))) ago"
+    fi
+  fi
+  if [ -n "$why" ] && pool_still "$nn" "$id" "$kind"; then
     if { [ -n "$mine" ] && pool_retire "$nn" "$id"; } \
         || { [ -z "$mine" ] && timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1; }; then
       [ -n "$mine" ] || cl_say "deleted pool sandbox $(pool_name "$nn") ($id)"
       pool_reap_log delete "$nn" "$id" "$why"
     else
       cl_say "could not delete pool sandbox $(pool_name "$nn") ($id, $why)"
-      pool_unlock
-      return 1
+      rc=1
     fi
   fi
   pool_unlock
+  return $rc
 }
 
 pool_forget() {
@@ -125,8 +140,8 @@ pool_forget() {
 
 pool_reap() {
   local fd rc=0 repo nn id state created stopped d
-  if ! { mkdir -p "$CL_STATE/pool" && exec {fd}>"$CL_STATE/pool/reap.lock"; }; then
-    cl_say "cannot open the reaper lock in $CL_STATE/pool"
+  if ! { mkdir -p "$CL_STATE/pool" && exec {fd}>"$CL_STATE/pool-reap.lock"; }; then
+    cl_say "cannot open the reaper lock $CL_STATE/pool-reap.lock"
     return 1
   fi
   flock -n "$fd" || { cl_say "another pool reap is running"; return 0; }
@@ -172,7 +187,7 @@ pool_status() {
     [ -z "$last" ] || use=$(date -u -d "@$last" +%FT%TZ)
     idle=-
     if [ "$held" = free ]; then
-      last=$(pool_since "$last" "$created")
+      last=$(pool_since "$last" "$(pool_epoch "$created")")
       [ "$last" = 0 ] || idle=$(pool_dur $((now - last)))
     fi
     printf '%-28s %-12s %-9s %-5s idle %-8s last use %s\n' "$(pool_name "$nn")" "$id" "$state" "$held" "$idle" "$use"
