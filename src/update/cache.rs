@@ -96,12 +96,14 @@ pub fn claim(path: &Path, base: &str, target: &str, now: u64, max_age: u64) -> R
 }
 
 /// Creates `dir` for drawbar's cache, or checks the one there: it must be a directory, not a link,
-/// that this user owns, and it is made private to this user, so no other user can plant a link in
-/// it or swap a download inside it, even when `XDG_CACHE_HOME` names a shared directory.
+/// that this user owns, and it is made private to this user. Every directory above it, as named and
+/// as resolved, must belong to this user or root and be writable by neither group nor others unless
+/// sticky, since a group can hold other users, so
+/// no other user can rename it away and put a link or another directory in its place.
 ///
 /// # Errors
 ///
-/// When it cannot be created, or another user owns it.
+/// When it cannot be created, another user owns it, or another user can change a directory above it.
 pub fn private(dir: &Path) -> Result<(), String> {
     let fail = |err: io::Error| format!("cannot create {}: {err}", dir.display());
     if let Some(parent) = dir.parent() {
@@ -110,6 +112,10 @@ pub fn private(dir: &Path) -> Result<(), String> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(fail(err)),
         _ => {}
+    }
+    let resolved = fs::canonicalize(dir).map_err(fail)?;
+    for above in [dir, resolved.as_path()].into_iter().filter_map(Path::parent) {
+        guarded(above)?;
     }
     let meta = fs::symlink_metadata(dir).map_err(fail)?;
     if !meta.is_dir() || meta.uid() != geteuid().as_raw() {
@@ -120,6 +126,24 @@ pub fn private(dir: &Path) -> Result<(), String> {
     }
     if meta.mode() & 0o077 != 0 {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(fail)?;
+    }
+    Ok(())
+}
+
+fn guarded(path: &Path) -> Result<(), String> {
+    let me = geteuid().as_raw();
+    for dir in path.ancestors().filter(|dir| !dir.as_os_str().is_empty()) {
+        let meta = fs::symlink_metadata(dir).map_err(|err| format!("cannot check {}: {err}", dir.display()))?;
+        let mode = meta.mode();
+        let shared = mode & 0o022 != 0;
+        if (meta.uid() != 0 && meta.uid() != me) || (meta.is_dir() && shared && mode & 0o1000 == 0) {
+            return Err(format!(
+                "another user can change {}, through its owner, group or other write access, so drawbar will not \
+                 keep its cache under it; remove that access with chmod, or set XDG_CACHE_HOME to a directory only \
+                 you and root can change",
+                dir.display()
+            ));
+        }
     }
     Ok(())
 }
