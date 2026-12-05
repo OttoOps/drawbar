@@ -905,6 +905,29 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(prefix.exists())
 
+    def test_uninstall_without_the_pool_timer_still_stops_the_reaper(self) -> None:
+        prefix = self.tmp / "p"
+        env = self.env(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "xdg"))
+        args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
+        self.assertEqual(subprocess.run(args, env=env, capture_output=True, text=True, timeout=60).returncode, 0)
+        (self.tmp / ".config" / "systemd" / "user" / "cargo-lane-pool.timer").unlink()
+        write_exe(self.fake / "systemctl", '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG/systemctl.calls"\n'
+                  '[ "$2" != stop ] || [[ "$*" != *.timer* ]] || exit 5\nexit 0\n')
+        r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--user stop cargo-lane-pool.service", self.calls("systemctl"))
+        self.assertFalse(prefix.exists())
+
+    def test_uninstall_with_an_empty_path_changes_nothing(self) -> None:
+        units = self.tmp / "units"
+        units.mkdir()
+        (units / "cargo-lane-pool.service").write_text("[Service]\n")
+        for flag in ("--prefix", "--bin"):
+            r = subprocess.run(["bash", str(SRC / "install.sh"), flag, "", "--uninstall"],
+                               env=self.env(CARGO_LANE_UNIT_DIR=str(units)), capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertTrue((units / "cargo-lane-pool.service").exists())
+
     def test_installer_refuses_to_replace_a_real_file(self) -> None:
         bindir = self.tmp / "install" / "bin"
         bindir.mkdir(parents=True)
