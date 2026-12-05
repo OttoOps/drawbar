@@ -46,7 +46,8 @@ Reports about these components belong here:
   that `drawbar install --timers` writes.
 - The `drawbard` user daemon (`drawbar daemon`), its Unix socket and protocol,
   and the `drawbard.service` unit that `drawbar install --drawbard` writes.
-- `deploy/install.sh`: its checksum and attestation checks and what it unpacks.
+- `deploy/install.sh` and `drawbar update`: their checksum and attestation
+  checks and what they unpack and install.
 
 In scope, for example:
 
@@ -59,8 +60,8 @@ In scope, for example:
 - A drawbard request, which carries the caller's environment, or its answer
   reaching another user, or drawbard running a fetch in a directory or with a
   git another user chose.
-- A release archive that `deploy/install.sh` installs after its checksum or
-  attestation check should have failed.
+- A release archive that `deploy/install.sh` or `drawbar update` installs after
+  its checksum or attestation check should have failed.
 
 Planned, so not yet in scope: the `drawbar worktree audit` and `prune` cleanup
 commands (Phase 3). They do not exist in a release. Once they ship, this policy

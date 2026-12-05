@@ -236,6 +236,32 @@ checks the download before it runs anything from it:
   hold a `drawbar` binary that runs on this machine. It is unpacked into a
   temporary directory that the script removes on exit.
 
+## Updating in place
+
+`drawbar update` makes the same checks as the install script before anything
+changes, with no flag to turn them off
+([ADR 0018](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0018-update-in-place-from-a-verified-release.md)):
+
+- **Checksum and attestation.** The archive's SHA-256 must match `SHA256SUMS`.
+  When `gh` holds github.com credentials, `gh attestation verify` against
+  `OttoOps/drawbar` must pass. A `gh` too old for `gh attestation`, or one with
+  a configured account whose token it cannot read, stops the update rather than
+  skip the check, so verification never drops silently for a signed-in user.
+- **Transport.** The release host follows the install script's rule. `curl`
+  runs without `~/.curlrc` or `SSLKEYLOGFILE`, follows redirects only to
+  `https`, and every error names only the host's scheme and authority, since a
+  path or redirect can carry a token. `curl` reads each URL from a config on
+  its stdin, so a token never shows in its command line, which other local
+  users can read. The status cache names each host by a SHA-256 of its URL.
+  Its directory, where downloads also unpack, is made private to the user, and
+  update refuses one that is a link or that another user owns.
+- **The new binary.** It must be the archive's `drawbar`, report the release's
+  version and run here before it is installed, through its own
+  `drawbar install`, so the swap is install's check-then-change rename.
+- **Who runs it.** Only the installed copy updates, one update at a time under
+  `~/.local/opt/drawbar/update.lock`, and only into directories the user can
+  write.
+
 ## The systemd units
 
 `drawbar install --timers` writes four units to the systemd user directory

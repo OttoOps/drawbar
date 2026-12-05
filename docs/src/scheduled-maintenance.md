@@ -29,14 +29,16 @@ skips the shim.
 
 | Service | Runs | Timer | Schedule |
 |---|---|---|---|
-| `drawbar-maintenance.service` | `drawbar maintenance` | `drawbar-maintenance.timer` | Hourly, up to 10 minutes late |
+| `drawbar-maintenance.service` | `drawbar maintenance --check-updates` | `drawbar-maintenance.timer` | Hourly, up to 10 minutes late |
 | `drawbar-gc-daemons.service` | `drawbar gc-daemons` | `drawbar-gc-daemons.timer` | Daily, up to 30 minutes late |
 
 Both services set `LimitNOFILE=1048576` and put `%h/.local/bin` first on
 `PATH`. Both timers are persistent, so a run missed while the machine was off
 happens at the next boot. The templates are in [`deploy/`](https://github.com/OttoOps/drawbar/tree/main/deploy/) and are
-built into the binary, so running `install --timers` again after an upgrade
-rewrites them to match. Change them with `systemctl --user edit <unit>`
+built into the binary, and `drawbar update` rewrites the installed ones to
+match the new release. `--check-updates` also looks up the latest drawbar
+release at most once a day and caches it; a failed lookup
+is reported and does not fail the run. Change them with `systemctl --user edit <unit>`
 drop-ins, which install leaves alone.
 
 Install refuses, and changes nothing, when a file at one of those names was

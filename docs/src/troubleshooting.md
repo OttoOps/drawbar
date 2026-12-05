@@ -93,7 +93,8 @@ Every fetch still works without drawbard: it takes the lease instead.
 
 - **Another protocol.** The daemon is from an older or newer drawbar, so it
   refuses every fetch. This happens after an upgrade when drawbard was not
-  restarted. Run `systemctl --user restart drawbard.service`.
+  restarted, such as when `drawbar update` left a drawbard with drop-ins
+  running. Run `systemctl --user restart drawbard.service`.
 - **Nothing listens.** A `drawbard.service` is there, but no socket is.
   `journalctl --user -u drawbard.service` says why the daemon stopped or did not
   start: another daemon holds `drawbard.lock`, another user could replace
