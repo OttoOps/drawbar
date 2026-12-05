@@ -128,7 +128,13 @@ case $1 in
     echo "{\"event\":\"ready\",\"id\":\"$id\"}" ;;
   list)
     if compgen -G "$boxes/bx_*" >/dev/null; then cat "$boxes"/bx_* | jq -sc '{sandboxes:.}'; else echo '{"sandboxes":[]}'; fi ;;
-  info) [ -z "${FAKE_INFO_FAILS:-}" ] || exit 1; jq -c '{sandbox:.}' "$boxes/$2" ;;
+  info)
+    [ -z "${FAKE_INFO_FAILS:-}" ] || exit 1
+    if [ -n "${FAKE_SLOW_HYDRATE:-}" ] && [ "$(jq -r .hydrated "$boxes/$2")" = false ]; then
+      echo >> "$FAKE_LOG/hydrating-$2"
+      [ "$(wc -l < "$FAKE_LOG/hydrating-$2")" -le 4 ] || box "$2" '.hydrated = true' >/dev/null
+    fi
+    jq -c '{sandbox:.}' "$boxes/$2" ;;
   resume)
     [ -n "${FAKE_RESUME_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_RESUME_ERROR\"}"; exit 1; }
     box "$2" '.state = "running"' ;;
@@ -1576,6 +1582,16 @@ class CargoLanePoolTest(LaneHarness):
             self.assertTrue(src.stat().st_mode & 0o200)
         finally:
             src.chmod(0o755)
+
+    def test_a_slot_that_is_still_hydrating_is_waited_for(self) -> None:
+        seeded = self.seed("01", "running")
+        box = self.log / "boxes" / seeded
+        box.write_text(json.dumps({**json.loads(box.read_text()), "hydrated": False}))
+        r = self.cargo("test", CLAUDECODE="1", FAKE_SLOW_HYDRATE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.boat_calls("delete"), [])
 
     def test_a_sandbox_whose_info_fails_is_not_waited_on(self) -> None:
         seeded = self.seed("01", "running")
