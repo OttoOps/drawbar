@@ -19,7 +19,7 @@ pool_init() {
   PL_MAX=$(pool_slots_for "$PL_SLUG")
   PL_FD="" PL_SFD="" PL_NN="" PL_ID="" PL_VIA="" PL_START=false PL_WAITED=0 PL_WHY="" PL_HYDRATED=false PL_HELD=()
   declare -gA B_ID=() B_STATE=() B_HYD=() B_CREATED=()
-  mkdir -p "$PL_DIR"
+  mkdir -p "$PL_DIR" 2>/dev/null && [ -w "$PL_DIR" ]
 }
 
 pool_name() { printf 'pool-cargo-%s-%s\n' "$PL_REPO" "$1"; }
@@ -69,7 +69,7 @@ pool_list() {
     B_ID[$nn]=$id B_STATE[$nn]=$state B_HYD[$nn]=$hyd
     B_CREATED[$nn]=$(date -d "$created" +%s 2>/dev/null || date +%s)
   done < <(jq -r --arg p "pool-cargo-$PL_REPO-" '.sandboxes[]? | select((.name // "") | startswith($p))
-      | (.name | ltrimstr($p)) as $n | select($n | test("^[0-9][0-9]$"))
+      | (.name | ltrimstr($p)) as $n | select($n | test("^[0-9]{2,}$"))
       | [$n, .id, .state, (.hydrated | tostring), (.createdAt // "")] | @tsv' <<<"$out" 2>/dev/null | sort -t $'\t' -k5,5)
 }
 

@@ -39,7 +39,7 @@ pool_run() {
   local code t0 out digest sync quoted inner token qslug
   started=0 child=""
   work=$(mktemp -d "${TMPDIR:-/tmp}/cargo-lane-pool-$repo.XXXX")
-  pool_init "$repo" "$slug"
+  pool_init "$repo" "$slug" || { rm -rf "$work"; infra "cannot use the pool state directory $CL_STATE/pool/$repo"; }
   pool_done() {
     if [ -n "$PL_NN" ] && [ "$started" = 1 ] && [ -n "${1:-}" ]; then
       timeout 30 boat exec "$PL_ID" --timeout 20 -- "mkdir -p ~/.cargo-lane/cancelled && : > ~/.cargo-lane/cancelled/$token; pg=\$(cat ~/.cargo-lane/runs/$token 2>/dev/null) && for p in \$(ps -e -o pid=,pgid= | awk -v g=\"\$pg\" '\$2 == g {print \$1}'); do grep -qzx CARGO_LANE_RUN=$token /proc/\$p/environ && { kill -TERM -- \"-\$pg\"; break; }; done; true" >/dev/null 2>&1

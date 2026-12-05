@@ -181,7 +181,8 @@ or mode no longer matches the manifest, such as a `Cargo.lock` a build
 rewrote, is hashed again. Files whose content or executable bit changed, and
 new files, are copied in with the current time as their mtime, as are the
 files a changed symlink now points at; files the worktree no longer has are
-deleted; `target/` is never touched; the new manifest is written. A hash or
+deleted, as is any socket, FIFO or other special file a run left; `target/`
+is never touched; the new manifest is written. A hash or
 listing that fails stops the sync before it changes anything. Unchanged files
 keep their old mtimes, so cargo rebuilds exactly what changed, and a changed
 file is rebuilt even when its mtime on the desktop is older than the slot's

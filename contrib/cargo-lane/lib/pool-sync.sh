@@ -14,7 +14,7 @@ if [ -z "$owner" ] && [ -e "$dir/.git" ]; then
   owner=$(git -C "$dir" remote get-url origin 2>/dev/null || true)
   owner=${owner%.git}
   owner=${owner#*github.com[:/]}
-  [ -n "$owner" ] || owner="an unknown repository"
+  [[ $owner =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || owner="an unknown repository"
 fi
 if [ -n "$owner" ] && [ "$owner" != "$slug" ]; then
   echo "this sandbox holds $owner, not $slug" >&2
@@ -45,26 +45,26 @@ has_token() {
 
 stop_run() {
   local pg=$1 tok=$2 pid id members ours first=1 n=0 sig=TERM
-  local -A seen=()
+  local -A known=() live=()
   while members=$(group_members "$pg"); do
-    ours=""
+    ours="" live=()
     for pid in $members; do
       id=$(process_id "$pid" "$pg") || continue
-      [ -z "${seen[$id]+x}" ] || continue
       if has_token "$pid" "$tok"; then
         ours=1
-      elif [ -z "$first" ]; then
+      elif [ -z "$first" ] && [ -z "${known[$id]+x}" ]; then
         echo "process $pid joined group $pg but is not part of run $tok" >&2
         exit 1
       fi
-      seen[$id]=1
+      [ -z "$first" ] || known[$id]=1
+      live[$id]=1
     done
     if [ -n "$first" ]; then
       [ -n "$ours" ] || { echo "process group $pg is still alive and cannot be confirmed as run $tok" >&2; exit 1; }
       first=""
     fi
     [ "$n" -lt 20 ] || sig=KILL
-    for id in "${!seen[@]}"; do
+    for id in "${!live[@]}"; do
       [ "$(process_id "${id%%:*}" "$pg")" != "$id" ] || kill "-$sig" "${id%%:*}" 2>/dev/null || true
     done
     n=$((n + 1))
@@ -83,7 +83,7 @@ for f in "$meta"/runs/*; do
 done
 
 tar xzf - -C "$stage"
-rm -rf "$stage/target"
+if [ -d "$stage/target" ] && [ ! -L "$stage/target" ]; then rm -rf "$stage/target"; fi
 
 declare -A old_hash=() old_stat=() cur=() new=()
 
@@ -96,7 +96,7 @@ if [ -f "$manifest" ]; then
 fi
 
 tree_stat() {
-  (cd "$1" && find . -mindepth 1 \( -path ./target -prune \) -o \( -type f -o -type l \) -printf '%s:%T@:%C@:%m %P\0') > "$2"
+  (cd "$1" && find . -mindepth 1 \( -path ./target -type d -prune \) -o \( -type f -o -type l \) -printf '%s:%T@:%C@:%m %P\0') > "$2"
 }
 
 hash_into() {
@@ -162,6 +162,7 @@ for p in "${links[@]}"; do
     "$real"/*) find "$t" -type f -exec touch -- {} + ;;
   esac
 done
+(cd "$dir" && find . -mindepth 1 \( -path ./target -type d -prune \) -o \( ! -type d ! -type f ! -type l -exec rm -f -- {} + \))
 find "$dir" -mindepth 1 -maxdepth 1 ! -name target -type d -exec find {} -depth -type d -empty -delete \;
 
 tree_stat "$dir" "$work/after"
