@@ -14,7 +14,7 @@ bash, not part of the `drawbar` binary, and is installed on its own.
 | `cargo build`, `check`, `doc`, `bench`, `install` and friends | local, in the slice | An editor or agent is waiting on them, and their output is needed here. |
 | `cargo metadata`, `fmt`, `run` and every other subcommand | local, untouched | Light, or the program itself. |
 | `cargo test`, `nextest`, `clippy`, the machine is quiet | local, in the slice | Fastest when nothing else is building. |
-| The same, from an agent session, while the machine is busy | one boat sandbox | Moves the load off the desktop for about a cent a run. |
+| The same, from an agent session, while the machine is busy | a warm boat sandbox from the repository's pool | Moves the load off the desktop for about a cent a run. |
 | `cargo mutants` with up to `mutants_local_max` (40) mutants | the local lane | One run at a time, in a cgroup with no swap. |
 | `cargo mutants` with more, under `mutants_remote_max_dollars` ($0.50) | boat, sharded | A whole-crate drawbar run takes 17 minutes for about $0.11. |
 | `cargo mutants` over the cap and over `mutants_local_hard_max` (200) | refused, exit 75 | Grade it on GitHub Actions, which is free for public repositories. |
@@ -51,7 +51,7 @@ tree that is packed) and packed by its `.gitignore`, plus any ignored
 `Cargo.lock`. A copy with neither `.git` nor `.gitignore` runs locally. IDE-style calls
 pass straight through: `--message-format`, `--no-run`, `--manifest-path`,
 `--list` and `--fix`. An offloaded run drops `--target-dir`, since its build
-stays on the sandbox. A run that boat cannot start runs locally instead.
+stays on the sandbox. A run that boat cannot serve runs locally instead.
 
 Agent runs that stay local share `local_slots` slots (default 2). That covers runs
 below the thresholds, repositories not in `offload_repos`, and runs boat cannot
@@ -113,8 +113,11 @@ finished grading (exit 0, 2, 3 or 4, with an `outcomes.json`) are cached.
 
 `mutants-remote` packs the worktree, uncommitted changes included, starts one
 sandbox per shard with `--no-env`, and merges the shards into
-`mutants.out/` as if cargo-mutants had run locally. `boat-cargo` does the same
-for one `cargo test` or `clippy` and streams its output. Both:
+`mutants.out/` as if cargo-mutants had run locally. `boat-cargo` runs one
+`cargo test`, `nextest` or `clippy` on a warm sandbox from the repository's
+pool and streams its output (see [The sandbox pool](#the-sandbox-pool)). With
+`pool=off` it starts a fresh sandbox for the run instead, as `mutants-remote`
+does. Both:
 
 - pack only what `git ls-files --cached --others --exclude-standard` lists,
   leaving out `.env*`, `*.pem`, `credentials*`, nested repositories and
@@ -124,9 +127,91 @@ for one `cargo test` or `clippy` and streams its output. Both:
 - wait for the sandbox to finish hydrating before they copy files in, since
   files restored from a snapshot carry whole-second mtimes until then and
   cargo misses rebuilds;
-- delete every sandbox they started, on success, failure or interrupt;
+- delete every sandbox they started for one run, on success, failure or
+  interrupt;
 - refuse to start a sandbox when fewer than `min_plan_hours` (40) of the plan's
   included hours are left.
+
+### The sandbox pool
+
+Each repository in `offload_repos` has up to `pool_max` slots (12 for Inspan,
+8 for drawbar, 4 for any other). Two entries with the same repository name
+under different owners would share sandbox names, so those repositories, and
+any `boat-cargo` call for a repository not in `offload_repos`, keep the
+one-sandbox-per-run path. Each slot also records on the sandbox which
+`OWNER/REPO` it holds, as does a golden snapshot `cargo-lane golden` builds
+(an older snapshot is checked by its clone's `origin`), and a run for any
+other repository deletes the slot instead of reusing it. A slot is one `large` sandbox named
+`pool-cargo-<repo>-NN`, created on demand from `golden-<repo>` with
+`--no-env` and an auto-stop of `pool_ttl` (7200) seconds. Each slot has a lock
+and a small JSON file under `~/.local/state/cargo-lane/pool/<repo>/`; the lock
+is held for the whole run, so two runs never share a slot. `boat list` is the
+truth for whether a slot exists and whether it is running; the JSON caches its
+id, creation time, last use, and the digest of the tree it last received.
+
+An offloaded run takes a slot in this order, the most recently used first
+within each step:
+
+1. a running slot nobody holds, which spends no start;
+2. a stopped slot, resumed with `boat resume --ttl 7200`;
+3. a new slot, while the repository has fewer than `pool_max`;
+4. if every usable slot is busy, including one another run is still starting,
+   it waits up to `pool_wait` (600) seconds for one to free up, checking every
+   5 seconds;
+5. otherwise it runs locally, through the local slots.
+
+Steps 2 and 3 are budgeted as a boat start, so they run only while
+`boat limits` shows more than `pool_start_reserve` (60) starts left today and
+a free start this hour and this minute, and at least `min_plan_hours` included
+hours. One lock under `~/.local/state/cargo-lane/pool/` covers that check and
+the start that follows, for every repository, so concurrent runs cannot spend
+the reserve between them. Before
+each run cargo-lane resets the slot's auto-stop to `offload_ttl` (3600)
+seconds, so an idle slot stops on its own within an hour of its last run.
+When the run ends the slot stays running for the next one.
+
+A reused slot must never build stale code, whichever worktree or branch the
+run comes from, so the upload is synced, not touched. On the sandbox,
+cargo-lane first stops whatever is left of an earlier run on the slot (cargo
+runs in its own process group), then unpacks the worktree into a staging
+directory and hashes every file, and compares the hashes with the manifest of
+the tree already in `~/<repo>`. A slot with no manifest, such as one fresh
+from the snapshot, hashes its tree first, and a file whose size, mtime, ctime
+or mode no longer matches the manifest, such as a `Cargo.lock` a build
+rewrote, is hashed again. Files whose content or executable bit changed, and
+new files, are copied in with the current time as their mtime, as are the
+files a changed symlink now points at; files the worktree no longer has are
+deleted; `target/` is never touched; the new manifest is written. A hash or
+listing that fails stops the sync before it changes anything. Unchanged files
+keep their old mtimes, so cargo rebuilds exactly what changed, and a changed
+file is rebuilt even when its mtime on the desktop is older than the slot's
+last build.
+
+When boat fails:
+
+- a resume that fails with `snapshot_data_expired` deletes that slot and tries
+  the next;
+- `rate_limited`, `limit_reached` and `no_ready_machine` move on to the next
+  step;
+- a create that fails after boat reported the new sandbox's id deletes that
+  sandbox; if boat allocated one without reporting its id, it is left under
+  the slot's name, and a later run that finds it running or stopped in
+  `boat list` uses it as that slot;
+- any other failure before cargo starts, such as a failed extend or sync, or
+  a `boat exec` that never started cargo, deletes the slot and runs locally;
+- a cargo failure is the run's result, and the slot stays;
+- an interrupted run marks itself cancelled on the slot, so a cargo it
+  already dispatched never starts, and stops its process group; the next sync
+  stops anything still left in an earlier run's group, such as a process a
+  test started in the background, before it changes a file, and deletes the
+  slot when a recorded group is alive but cannot be confirmed as that run.
+
+Each offload in `decisions.jsonl` names its `sandbox`, how it got it (`via`:
+`running`, `resumed` or `created`), whether it was budgeted as a `start` (a
+resume boat serves on the same machine may not be charged), and how many
+seconds it `waited`. `pool=off` turns the pool off. Slots are not stopped or
+retired by cargo-lane yet: until the pool reaper ships, an idle slot stops by
+its auto-stop.
 
 `cargo-lane golden OWNER/REPO...` rebuilds the golden snapshots. The installer
 adds a daily `cargo-lane-golden.timer` for the repositories in
@@ -174,4 +259,5 @@ ignored with a warning. See `contrib/cargo-lane/config.example` for every key
 and its default. `mutants_seconds_per_mutant` holds measured shard-seconds per
 mutant on boat `large`, per repository, and drives the cost estimate.
 
-See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md).
+See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md)
+and [ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md).

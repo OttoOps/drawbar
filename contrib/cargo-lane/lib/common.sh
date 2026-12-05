@@ -30,6 +30,13 @@ cl_defaults() {
   offload_ttl=3600
   local_slots=2
   local_slot_wait=1800
+  pool=auto
+  pool_max="OttoOps/inspan:12 OttoOps/drawbar:8"
+  pool_hot_idle=180
+  pool_ttl=7200
+  pool_retire_days=7
+  pool_start_reserve=60
+  pool_wait=600
   snapshot_base=rust-base
   golden_repos=""
   scope=auto
@@ -55,7 +62,8 @@ cl_load_config() {
       mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_seconds_per_mutant|\
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
       offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
-      local_slots|local_slot_wait|scope|scope_slice)
+      local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_days|\
+      pool_start_reserve|pool_wait)
         printf -v "$key" '%s' "$value" ;;
       *) cl_say "ignoring unknown config key '$key' in $CL_CONFIG" ;;
     esac
