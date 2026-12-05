@@ -422,5 +422,18 @@ size (12 for Inspan, 8 for drawbar), so a typo never deletes slots. `mutants_sec
 shard-seconds per mutant on boat `large`, per repository, and drives the cost
 estimate.
 
+`CARGO_LANE_CONFIG` points cargo-lane at another config file. In an agent
+session (`CLAUDECODE`, `T3CODE_THREAD_ID` or `CODEX_THREAD_ID` set) on a
+machine that has `~/.config/cargo-lane/config`, that file is read first and the
+other file can only tighten it: `offload=off`, `mutants_remote=off` and
+`scope=off` are refused unless the machine config already says so;
+`local_slots`, `offload_min_rustc`, `offload_min_scopes`, `offload_min_load`,
+the mutants job counts and `mutants_local_max`/`mutants_local_hard_max` can only
+go down; `offload_min_mem_avail_gib` can only go up; and `offload_repos`,
+`scope_slice` and `mutants_lane_memory_max` cannot change. Each refused key is
+reported once per run on stderr and in `decisions.jsonl` as
+`override-refused`. Other keys apply as written. Outside an agent session the
+other file replaces the machine config, as before.
+
 See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md)
 and [ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md).

@@ -285,11 +285,12 @@ class LaneHarness(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL")
+            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_OVERRIDE_REPORTED")
         }
         env.update(
             PATH=f"{self.shim_bin}:{self.fake}:/usr/bin:/bin",
             HOME=str(self.tmp),
+            XDG_CONFIG_HOME=str(self.tmp / ".config"),
             CARGO_LANE_STATE=str(self.state),
             CARGO_LANE_CONFIG=str(self.config),
             FAKE_LOG=str(self.log),
@@ -923,6 +924,52 @@ class CargoLaneTest(LaneHarness):
         before_diff = key(self.repo)
         diff.write_text("two\n")
         self.assertNotEqual(key(self.repo), before_diff)
+
+    def machine_config(self, **values: str) -> None:
+        path = self.tmp / ".config" / "cargo-lane" / "config"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
+
+    def loaded(self, keys: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        script = f'. "{self.lane}/lib/common.sh"; cl_load_config; echo ' + " ".join(f'"${k}"' for k in keys.split())
+        return subprocess.run(["bash", "-c", script], env=self.env(**extra), capture_output=True, text=True, timeout=30)
+
+    def test_an_agent_override_cannot_loosen_the_machine_config(self) -> None:
+        self.machine_config(
+            offload="auto", offload_repos="OttoOps/inspan:0:0", offload_min_rustc="8", offload_min_load="1.25",
+            offload_min_mem_avail_gib="6", local_slots="2", scope="auto", scope_slice="cargo-lane.slice",
+        )
+        self.set_config(
+            offload="off", offload_repos="OttoOps/inspan:9:9", offload_min_rustc="100", offload_min_load="9",
+            offload_min_mem_avail_gib="0", local_slots="8", scope="off", scope_slice="other.slice", pool_wait="5",
+        )
+        keys = "offload offload_repos offload_min_rustc offload_min_load offload_min_mem_avail_gib local_slots scope scope_slice pool_wait"
+        r = self.loaded(keys, CODEX_THREAD_ID="t")
+        self.assertEqual(r.stdout.split(), ["auto", "OttoOps/inspan:0:0", "8", "1.25", "6", "2", "auto", "cargo-lane.slice", "5"])
+        self.assertIn("ignoring offload=off", r.stderr)
+        refused = [d["reason"] for d in self.decisions() if d["decision"] == "override-refused"]
+        self.assertEqual(len(refused), 8)
+
+    def test_an_agent_override_can_tighten_the_machine_config(self) -> None:
+        self.machine_config(offload="auto", offload_min_rustc="8", offload_min_load="1.25", offload_min_mem_avail_gib="6", local_slots="2")
+        self.set_config(offload="always", offload_min_rustc="0", offload_min_load="0.5", offload_min_mem_avail_gib="12", local_slots="1")
+        r = self.loaded("offload offload_min_rustc offload_min_load offload_min_mem_avail_gib local_slots", T3CODE_THREAD_ID="t")
+        self.assertEqual(r.stdout.split(), ["always", "0", "0.5", "12", "1"])
+        self.assertNotIn("ignoring", r.stderr)
+
+    def test_an_override_outside_an_agent_session_is_honoured(self) -> None:
+        self.machine_config(offload="auto", scope="auto")
+        self.set_config(offload="off", scope="off")
+        r = self.loaded("offload scope")
+        self.assertEqual(r.stdout.split(), ["off", "off"])
+
+    def test_an_agent_override_of_offload_off_still_offloads(self) -> None:
+        self.machine_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0", pool="off")
+        self.set_config(offload="off")
+        r = self.cargo("test", "--locked", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual([d["decision"] for d in self.decisions()], ["override-refused", "offload"])
 
     def test_unknown_config_keys_are_ignored(self) -> None:
         self.config.write_text("offload=sometimes\nrm_rf=/\n# note\n\nmutants_lane_max_jobs = 3 # three\n")
