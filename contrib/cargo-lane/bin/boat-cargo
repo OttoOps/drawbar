@@ -69,7 +69,7 @@ pool_run() {
   timeout 60 boat extend "$PL_ID" --ttl "$ttl" --json >/dev/null 2>&1 || pool_fail "could not extend pool sandbox $PL_ID"
   sync=$(base64 -w0 < "$here/../lib/pool-sync.sh")
   printf -v qslug '%q' "$slug"
-  out=$(boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token" < "$work/src.tar.gz") \
+  out=$(timeout 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token" < "$work/src.tar.gz") \
     || pool_fail "could not sync the worktree into $PL_ID"
   digest=$(sed -n 's/^digest //p' <<<"$out" | tail -1)
   [ -n "$digest" ] || pool_fail "syncing into $PL_ID reported no tree digest"
@@ -77,7 +77,7 @@ pool_run() {
   cl_log "\"cmd\":$(cl_json "${CARGO_LANE_SUB:-${1:-cargo}}"),\"decision\":\"offload\",\"reason\":$(cl_json "${CARGO_LANE_REASON:-}"),\"repo\":\"$slug\",\"sandbox\":$(cl_json "$(pool_name "$PL_NN")"),\"via\":\"$PL_VIA\",\"start\":$PL_START,\"waited\":$PL_WAITED"
   cl_say "pool sandbox $(pool_name "$PL_NN") ($PL_ID, $PL_VIA) ready in $(( $(date +%s)-t0 )) s; running cargo $*"
   quoted=$(printf '%q ' "$@")
-  inner='c=~/.cargo-lane; t='"$token"'; ok() { [ "$(cat $c/current 2>/dev/null)" = $t ] && [ ! -e $c/cancelled/$t ]; }; ok || exit 75; echo "$$" > $c/runs/$t; ok || { rm -f $c/runs/$t; exit 75; }; echo $t > $c/run.started; echo "cargo-lane-started $t" >&2; exec "$@"'
+  inner='c=~/.cargo-lane; t='"$token"'; ok() { [ "$(cat $c/current 2>/dev/null)" = $t ] && [ ! -e $c/cancelled/$t ]; }; ok || exit 75; echo "$$" > $c/runs/$t; ok || { rm -f $c/runs/$t; exit 75; }; p=$(command -v "$1") && [ -x "$p" ] || { rm -f $c/runs/$t; exit 127; }; echo $t > $c/run.started; echo "cargo-lane-started $t" >&2; exec "$@"'
   started=1
   (
     boat exec "$PL_ID" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$qrepo/$qrel && exec env CARGO_LANE_RUN=$token setsid -w sh -c $(printf '%q' "$inner") sh cargo $quoted" \
