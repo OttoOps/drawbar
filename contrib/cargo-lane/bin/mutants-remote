@@ -118,9 +118,12 @@ if ! awk -v l="$left" -v r="$mutants_remote_start_reserve" -v n="$shards" 'BEGIN
   exit 75
 fi
 
-for k in $(seq 0 $((shards-1))); do shard "$k" {startfd}>&- & sleep 1; done
-for ((i = 0; i < 600; i++)); do
-  [ "$(compgen -G "$work/shard-*/created" | wc -l)" -lt "$shards" ] || break
+creators=()
+for k in $(seq 0 $((shards-1))); do shard "$k" {startfd}>&- & creators+=($!); sleep 1; done
+while [ "$(compgen -G "$work/shard-*/created" | wc -l)" -lt "$shards" ]; do
+  alive=""
+  for p in "${creators[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+  [ -n "$alive" ] || break
   sleep 1 & wait $!
 done
 exec {startfd}>&-
