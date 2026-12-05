@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/OttoOps/drawbar/compare/v0.9.0...v0.10.0) - 2026-12-05
+
+### Added
+
+- *(contrib)* run the pool reaper from a timer
+- *(contrib)* reap idle cargo-lane pool slots
+
+### Fixed
+
+- *(contrib)* abort uninstall on a bad path
+- *(contrib)* recheck auto-stop before reaping
+- *(contrib)* confirm slot state with boat info
+- *(contrib)* close reaper races with acquire
+- *(contrib)* recheck pool slots before reaping
+
+### Other
+
+- *(contrib)* document reaper safeguards
+- *(contrib)* document the pool reaper and status
+
 ## [0.9.0](https://github.com/OttoOps/drawbar/compare/v0.8.1...v0.9.0) - 2026-12-05
 
 ### Added
