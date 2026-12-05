@@ -84,3 +84,4 @@ the code.
 | [0016](0016-serve-only-working-directories-no-other-user-can-change.md) | drawbard serves only working directories no other user can change | Accepted | 2026-12-03 |
 | [0017](0017-run-drawbard-as-a-user-service-that-stops-without-killing-fetches.md) | Run drawbard as a systemd user service that stops without killing its fetches | Accepted | 2026-12-03 |
 | [0018](0018-update-in-place-from-a-verified-release.md) | Update in place from a verified release, reusing install and the installed units | Accepted | 2026-12-04 |
+| [0019](0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md) | Reuse warm boat sandboxes for offloaded cargo runs | Accepted | 2026-12-04 |
