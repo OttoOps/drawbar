@@ -137,7 +137,8 @@ does. Both:
 Each repository in `offload_repos` has up to `pool_max` slots (12 for Inspan,
 8 for drawbar, 4 for any other). Two entries with the same repository name
 under different owners would share sandbox names, so those repositories, and
-any `boat-cargo` call for a repository not in `offload_repos`, keep the
+any `boat-cargo` call for a repository not in `offload_repos` or from a tree
+without git, whose repository comes from an unverified `Cargo.toml`, keep the
 one-sandbox-per-run path. The desktop records which `OWNER/REPO` each slot
 was created for, and a run for any other repository, or for a slot with no
 record, deletes the slot instead of reusing it. The sandbox keeps a second

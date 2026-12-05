@@ -1456,6 +1456,26 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(len(self.boat_calls("new")), 1)
         self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-01")
 
+    def test_a_copy_without_git_never_enters_a_slot(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        copy = self.tmp / "claims-drawbar"
+        (copy / "src").mkdir(parents=True)
+        (copy / "Cargo.toml").write_text(
+            "[package]\nname = 'drawbar'\nrepository = 'https://github.com/OttoOps/drawbar'\n"
+        )
+        (copy / "src" / "lib.rs").write_text("pub fn f() {}\n")
+        (copy / ".gitignore").write_text("/target\n")
+        r = subprocess.run(
+            ["cargo", "test"], cwd=copy, env=self.env(CLAUDECODE="1", FAKE_HOUR_LEFT="0"),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cannot use the sandbox pool here", r.stderr)
+        self.assertEqual([o["via"] for o in self.offloads()], ["created", "one-shot"])
+        self.assertEqual(len(self.boat_calls("extend")), 1)
+        self.assertEqual(self.calls("cargo"), ["test"])
+
     def test_a_cargo_failure_keeps_the_slot(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
         self.assertEqual(r.returncode, 101, r.stderr)
