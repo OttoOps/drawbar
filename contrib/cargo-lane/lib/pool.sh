@@ -277,12 +277,19 @@ pool_acquire() {
 }
 
 pool_wait_hydrated() {
-  local deadline=$((SECONDS + 600)) left
+  local deadline=$((SECONDS + 600)) left out hyd fails=0
   [ "$PL_HYDRATED" = true ] && return 0
   while :; do
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || return 1
-    [ "$(timeout -k 10 "$((left < 20 ? left : 20))" boat info "$PL_ID" --json 2>/dev/null | jq -r .sandbox.hydrated)" = true ] && return 0
+    if out=$(timeout -k 10 "$((left < 20 ? left : 20))" boat info "$PL_ID" --json 2>/dev/null) \
+        && hyd=$(jq -er --arg id "$PL_ID" 'select(.sandbox.id == $id) | .sandbox.hydrated | booleans' <<<"$out" 2>/dev/null); then
+      fails=0
+      [ "$hyd" = true ] && return 0
+    else
+      fails=$((fails + 1))
+      [ "$fails" -lt 3 ] || return 1
+    fi
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || return 1
     sleep $((left < 2 ? left : 2))

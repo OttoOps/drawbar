@@ -197,7 +197,7 @@ cl_boat_ready() {
   command -v boat >/dev/null 2>&1 || { cl_say "boat CLI not found"; return 1; }
   command -v jq >/dev/null 2>&1 || { cl_say "jq not found"; return 1; }
   local lim
-  lim=$(timeout 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed (signed out or API down)"; return 1; }
+  lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed (signed out or API down)"; return 1; }
   jq -e '.canStart == true' >/dev/null <<<"$lim" || { cl_say "boat says no sandbox can start now: $(jq -r '.startBlockedReason // .blockedReason // "unknown"' <<<"$lim")"; return 1; }
   jq -e '.startWindowFull == null and (.starts.day.remaining // 1) > 0' >/dev/null <<<"$lim" || {
     cl_say "boat has no sandbox starts left until $(jq -r '.startWindowFull.freesAt // "later"' <<<"$lim")"; return 1; }
@@ -248,7 +248,7 @@ cl_local_slot() {
 cl_snapshot_for() {
   local slug=$1 name list
   name=golden-${slug##*/}
-  list=$(timeout 20 boat snapshots --json 2>/dev/null) || { printf '%s\n' "$snapshot_base"; return; }
+  list=$(timeout -k 10 20 boat snapshots --json 2>/dev/null) || { printf '%s\n' "$snapshot_base"; return; }
   if jq -e --arg n "$name" '[.named[]?, .saved[]?] | map(.name) | index($n)' >/dev/null 2>&1 <<<"$list"; then
     printf '%s\n' "$name"
   else
@@ -277,12 +277,21 @@ cl_tar_worktree() {
 }
 
 cl_new_sandbox() {
+  local id
+  id=$(cl_create_sandbox "$@") && cl_wait_hydrated "$id"
+}
+
+cl_create_sandbox() {
   local name=$1 type=$2 ttl=$3 from=$4 out id
   out=$(boat new --from "$from" --type "$type" --ttl "$ttl" --no-env --name "$name" --json 2>&1) || {
     cl_say "boat new failed: $(tail -1 <<<"$out")"; return 1; }
   id=$(jq -r 'select(.event=="ready") | .id' <<<"$out" 2>/dev/null | head -1)
   [ -n "$id" ] || { cl_say "boat new gave no ready event: $(tail -1 <<<"$out")"; return 1; }
-  local n=0
+  printf '%s\n' "$id"
+}
+
+cl_wait_hydrated() {
+  local id=$1 n=0
   until [ "$(boat info "$id" --json 2>/dev/null | jq -r .sandbox.hydrated)" = true ]; do
     n=$((n+1))
     if [ $n -gt 300 ]; then cl_say "sandbox $id did not finish hydrating in 10 min"; return 1; fi
