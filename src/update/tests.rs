@@ -279,6 +279,21 @@ fn a_named_downgrade_is_refused_only_below_the_first_updatable_release() {
 }
 
 #[test]
+fn a_scratch_tree_with_read_only_directories_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("drawbar-scratch-{}", std::process::id()));
+    let locked = dir.join("release").join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("drawbar"), "x").unwrap();
+    std::os::unix::fs::symlink("/", locked.join("root")).unwrap();
+    for path in [&locked, &locked.parent().unwrap().to_owned()] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    apply::remove_tree(&dir).unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
 fn only_one_lookup_a_day_claims_the_cache() {
     let dir = std::env::temp_dir().join(format!("drawbar-claim-{}", std::process::id()));
     let file = dir.join(cache::FILE);
