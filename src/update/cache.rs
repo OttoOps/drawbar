@@ -17,7 +17,7 @@ use rustix::process::geteuid;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::Version;
+use super::{HINT_MAX_AGE_SECS, Version};
 
 /// The cache file's name in drawbar's cache directory.
 pub const FILE: &str = "releases.json";
@@ -108,13 +108,14 @@ fn record(entry: &Value) -> Option<Entry> {
     Some(Entry { latest: Version::parse(entry.get("latest")?.as_str()?)?, checked: entry.get("checked")?.as_u64()? })
 }
 
-/// Records `latest` for `base` and `target` in the cache file at `path`, keeping other entries.
+/// Records `latest` for `base` and `target` in the cache file at `path`, keeping other entries
+/// that are not stale, as [`edit`] says.
 ///
 /// # Errors
 ///
 /// A message naming the file that could not be written.
 pub fn write(path: &Path, base: &str, target: &str, entry: &Entry) -> Result<(), String> {
-    edit(path, |doc| {
+    edit(path, entry.checked, |doc| {
         doc["entries"][key(base, target)] = json!({ "latest": entry.latest.to_string(), "checked": entry.checked });
         true
     })
@@ -131,7 +132,7 @@ pub fn write(path: &Path, base: &str, target: &str, entry: &Entry) -> Result<(),
 /// A message naming the file that could not be written.
 pub fn claim(path: &Path, base: &str, target: &str, now: u64, max_age: u64) -> Result<bool, String> {
     let key = key(base, target);
-    edit(path, |doc| {
+    edit(path, now, |doc| {
         let checked = doc["entries"].get(&key).and_then(|entry| entry.get("checked")).and_then(Value::as_u64);
         let attempted = doc["attempts"].get(&key).and_then(Value::as_u64);
         let last = [checked, attempted].into_iter().flatten().filter(|&last| last <= now).max();
@@ -198,8 +199,10 @@ fn guarded(path: &Path) -> Result<(), String> {
 
 /// Applies `change` to the cache file at `path` under an exclusive lock on `<path>.lock`, so two
 /// writers never drop each other's entries, and replaces the file through a rename when `change`
-/// returns `true`. Returns what `change` returned.
-fn edit(path: &Path, change: impl FnOnce(&mut Value) -> bool) -> Result<bool, String> {
+/// returns `true`. Returns what `change` returned. A replaced file drops every entry and attempt
+/// from more than [`HINT_MAX_AGE_SECS`] before `now`, which neither status nor a claim reads, so a
+/// release host that is no longer used does not keep its records and the file stays small.
+fn edit(path: &Path, now: u64, change: impl FnOnce(&mut Value) -> bool) -> Result<bool, String> {
     let fail = |err: io::Error| format!("cannot write {}: {err}", path.display());
     if let Some(parent) = path.parent() {
         private(parent)?;
@@ -219,6 +222,14 @@ fn edit(path: &Path, change: impl FnOnce(&mut Value) -> bool) -> Result<bool, St
     }
     if !change(&mut doc) {
         return Ok(false);
+    }
+    let horizon = now.saturating_sub(HINT_MAX_AGE_SECS);
+    for section in ["entries", "attempts"] {
+        if let Some(records) = doc[section].as_object_mut() {
+            records.retain(|_, record| {
+                record.get("checked").unwrap_or(record).as_u64().is_some_and(|time| time >= horizon)
+            });
+        }
     }
     let mut tmp = path.to_owned().into_os_string();
     tmp.push(format!(".tmp-{}", std::process::id()));
