@@ -57,11 +57,23 @@ pool_reap_log() {
   cl_log "\"cmd\":\"pool-reap\",\"decision\":\"$1\",\"sandbox\":$(cl_json "$(pool_name "$2")"),\"id\":$(cl_json "$3"),\"reason\":$(cl_json "$4")"
 }
 
+pool_unseen() {
+  if [ -z "$2" ]; then
+    cl_say "boat reports no auto-stop time for $(pool_name "$1"); leaving it to its auto-stop"
+  elif [ "$2" -gt $(($3 + 60)) ]; then
+    cl_say "$(pool_name "$1") was extended after its last use here, so a run this reaper cannot see may hold it; leaving it to its auto-stop"
+  else
+    return 1
+  fi
+}
+
 pool_still() {
-  local nn=$1 id=$2 kind=$3
-  pool_info "$id" && [ "$PI_NAME" = "$(pool_name "$nn")" ] && [ "$(pool_state_kind "$PI_STATE")" = "$kind" ] && return 0
-  cl_say "pool sandbox $(pool_name "$nn") ($id) changed since the list; leaving it for the next reap"
-  return 1
+  local nn=$1 id=$2 kind=$3 since=${4:-}
+  if ! { pool_info "$id" && [ "$PI_NAME" = "$(pool_name "$nn")" ] && [ "$(pool_state_kind "$PI_STATE")" = "$kind" ]; }; then
+    cl_say "pool sandbox $(pool_name "$nn") ($id) changed since the list; leaving it for the next reap"
+    return 1
+  fi
+  [ -z "$since" ] || ! pool_unseen "$nn" "$PI_TOUCHED" "$since"
 }
 
 pool_reap_stop() {
@@ -88,18 +100,13 @@ pool_reap_one() {
   if [ -n "$last" ] && [ "$last" -ge "$PR_LISTED" ]; then pool_unlock; return 0; fi
   now=$(date +%s)
   kind=$(pool_state_kind "$state")
+  last=$(pool_since "$last" "$created")
   if [ -n "$mine" ] && [ "$kind" != busy ] && [ "$(pool_json_get "$nn" .retire)" = true ]; then
     why="marked for deletion"
   elif [ "$kind" = running ] && [ -n "$mine" ]; then
-    last=$(pool_since "$last" "$created")
-    if [ "$last" != 0 ] && [ $((now - last)) -gt "$pool_hot_idle" ]; then
-      if [ -z "$touched" ]; then
-        cl_say "boat reports no auto-stop time for $(pool_name "$nn") ($id); leaving it to its auto-stop"
-      elif [ "$touched" -gt $((last + 60)) ]; then
-        cl_say "$(pool_name "$nn") ($id) was extended after its last use here, so a run this reaper cannot see may hold it; leaving it to its auto-stop"
-      elif pool_still "$nn" "$id" running; then
-        pool_reap_stop "$nn" "$id" $((now - last)) || rc=1
-      fi
+    if [ "$last" != 0 ] && [ $((now - last)) -gt "$pool_hot_idle" ] && ! pool_unseen "$nn" "$touched" "$last" \
+        && pool_still "$nn" "$id" running "$last"; then
+      pool_reap_stop "$nn" "$id" $((now - last)) || rc=1
     fi
   elif [ "$kind" = stopped ]; then
     if [ -n "$created" ] && [ $((now - created)) -gt $((pool_retire_days * 86400)) ]; then
@@ -108,7 +115,9 @@ pool_reap_one() {
       why="stopped $(pool_dur $((now - stopped))) ago"
     fi
   fi
-  if [ -n "$why" ] && pool_still "$nn" "$id" "$kind"; then
+  local since=""
+  [ "$kind" != running ] || since=$last
+  if [ -n "$why" ] && { [ "$kind" != running ] || ! pool_unseen "$nn" "$touched" "$last"; } && pool_still "$nn" "$id" "$kind" "$since"; then
     if { [ -n "$mine" ] && pool_retire "$nn" "$id"; } \
         || { [ -z "$mine" ] && timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1; }; then
       [ -n "$mine" ] || cl_say "deleted pool sandbox $(pool_name "$nn") ($id)"

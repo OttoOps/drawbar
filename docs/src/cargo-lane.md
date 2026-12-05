@@ -250,7 +250,9 @@ read. Otherwise:
 
 Before each stop or delete the reaper reads the sandbox again with
 `boat info`, and leaves it for the next pass if its name or state changed
-since the list. A reaper that cannot read `boat list`, including one that
+since the list. Before it stops or deletes a running slot it also checks the
+auto-stop time in that fresh reply, so a run that extended the slot after the
+list still keeps it. A reaper that cannot read `boat list`, including one that
 gets no output at all, changes nothing and exits 1, as it does when a stop or
 delete fails, so `systemctl --user status cargo-lane-pool` shows the failure.
 Each stop, delete and forgotten slot is logged to `decisions.jsonl` with
@@ -261,7 +263,7 @@ slot in that state as busy, as it does one a run holds: it takes another
 slot or waits, and can resume this one once boat lists it as stopped. The
 reaper marks a slot in its JSON before and after it calls `boat stop`. A run
 that finds the mark on a slot listed as running asks `boat info` again, and
-uses the slot only if boat still reports it running, so a stop that boat
+uses the slot only if boat still reports it running under the slot's name, so a stop that boat
 accepted is never raced, whether the stop call failed or the reaper died. A
 run whose slot record names another sandbox than its list, and that cannot
 confirm the listed one with `boat info`, leaves the slot alone too. If the
@@ -332,9 +334,10 @@ backslash or newline in it, which a systemd unit cannot run. When `boat` on
 with the default prefix that path contains `/cargo-lane/bin/`. Enable the
 reaper with `systemctl --user enable --now cargo-lane-pool.timer`; without it
 an idle slot keeps running until its auto-stop. `install.sh --uninstall`
-stops a reap in progress, and stops without removing anything if the user
-manager cannot stop it; then it removes the links, the copy and both timers,
-and leaves the config and state.
+first stops the reaper's timer and any reap in progress. If the user manager
+cannot stop them, it restarts the timer and exits without changing anything
+else. Then it disables both timers and removes the links, the copy and the
+units, and leaves the config and state.
 
 The shim finds the real `cargo` further down `PATH`, skipping any copy of
 itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` passes every call straight
