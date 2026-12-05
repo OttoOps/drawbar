@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/OttoOps/drawbar/compare/v0.7.0...v0.8.0) - 2026-12-05
+
+### Added
+
+- *(contrib)* reuse warm boat sandboxes in pool
+
+### Fixed
+
+- refuse a cache under a shared directory
+- remove read-only trees from scratch
+- skip future times in the cache claim
+- check the update lock install inherits
+- *(contrib)* wait while a slot hydrates
+- *(contrib)* read cargo's result from the slot
+- *(contrib)* anchor pool manifest on desktop
+- *(contrib)* verify every group member's token
+- *(contrib)* keep gitless trees out of the pool
+- *(contrib)* bound pool sync, check cargo first
+- *(contrib)* bind pool slots to owner on desktop
+- *(contrib)* close pool sync review gaps
+
 ## [0.7.0](https://github.com/OttoOps/drawbar/compare/v0.6.0...v0.7.0) - 2026-12-05
 
 ### Added
