@@ -234,8 +234,12 @@ read. Otherwise:
 
 - a running slot the desktop has a record of, idle for more than
   `pool_hot_idle` (180) seconds since its last use, is stopped with
-  `boat stop`. A running slot with no record, such as one boat created
-  without reporting its id, is left to its auto-stop;
+  `boat stop`. Each run resets the slot's auto-stop, so boat's auto-stop
+  time shows when a run last touched it; when that is more than a minute
+  after the recorded last use, or boat reports no auto-stop time, a run the
+  reaper cannot see may hold the slot, and it is left to its auto-stop. So is
+  a running slot with no record, such as one boat created without reporting
+  its id;
 - a stopped slot created more than `pool_retire_days` (7) days ago, or
   stopped for more than 13 days (boat keeps a stopped sandbox's data for 14),
   is deleted, as is any slot an earlier run marked for deletion but could not
@@ -255,11 +259,12 @@ Each stop, delete and forgotten slot is logged to `decisions.jsonl` with
 `boat stop` returns while the sandbox is still `stopping`. A run treats a
 slot in that state as busy, as it does one a run holds: it takes another
 slot or waits, and can resume this one once boat lists it as stopped. The
-reaper marks a slot in its JSON before and after it calls `boat stop`, and a
-run treats a slot boat still lists as running within 2 minutes of that mark
-the same way, even when the stop call fails or the reaper dies before boat
-reports the stop. A run that finds
-a slot replaced by another run since its list also leaves it alone. If the
+reaper marks a slot in its JSON before and after it calls `boat stop`. A run
+that finds the mark on a slot listed as running asks `boat info` again, and
+uses the slot only if boat still reports it running, so a stop that boat
+accepted is never raced, whether the stop call failed or the reaper died. A
+run whose slot record names another sandbox than its list, and that cannot
+confirm the listed one with `boat info`, leaves the slot alone too. If the
 timer is off or the reaper dies, each slot still stops on its auto-stop, at
 most `offload_ttl` (3600) seconds after its last run.
 
@@ -267,8 +272,9 @@ The reaper sees which slots runs hold through the locks under
 `~/.local/state/cargo-lane/pool/`. When you move cargo-lane's state with
 `XDG_STATE_HOME` or `CARGO_LANE_STATE`, set the same value for the systemd
 user manager (`systemctl --user set-environment` or `environment.d`).
-Otherwise the reaper reads another directory, finds no record of the slots,
-and stops none of them.
+Otherwise the reaper reads another directory and stops only slots that
+directory still has a record of, and only when boat shows no run has touched
+them since.
 
 `cargo-lane pool status` prints today's boat starts, used and left, and one
 line per slot: its sandbox id, boat state, whether a run holds it, how long
@@ -320,10 +326,14 @@ The installer copies the scripts to `~/.local/opt/cargo-lane`, links `cargo`,
 `~/.config/cargo-lane/config` from `config.example` if there is none.
 `~/.local/bin` has to come before `~/.cargo/bin` on `PATH`. It refuses to
 replace a file it did not install, and it refuses a prefix with a quote,
-backslash or newline in it, which a systemd unit cannot run. Enable the
+backslash or newline in it, which a systemd unit cannot run. When `boat` on
+`PATH` is a wrapper that lets only trusted callers stop or delete
+`pool-cargo-` sandboxes, it has to trust the installed `bin/cargo-lane`;
+with the default prefix that path contains `/cargo-lane/bin/`. Enable the
 reaper with `systemctl --user enable --now cargo-lane-pool.timer`; without it
 an idle slot keeps running until its auto-stop. `install.sh --uninstall`
-stops a reap in progress and removes the links, the copy and both timers,
+stops a reap in progress, and stops without removing anything if the user
+manager cannot stop it; then it removes the links, the copy and both timers,
 and leaves the config and state.
 
 The shim finds the real `cargo` further down `PATH`, skipping any copy of
