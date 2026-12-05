@@ -71,8 +71,6 @@ fn an_older_latest_release_is_up_to_date() {
     let releases = host(&[OLDER], OLDER);
     let (stdout, _) = expect(&drawbar(&["update", "--check"], releases.base()), 0);
     assert_eq!(stdout, format!("drawbar: up to date ({VERSION})\n"));
-    let (stdout, _) = expect(&drawbar(&["update"], releases.base()), 0);
-    assert_eq!(stdout, format!("drawbar: up to date ({VERSION})\n"));
 }
 
 #[test]
@@ -93,17 +91,15 @@ fn version_resolves_the_named_release_not_the_latest() {
 }
 
 #[test]
-fn plain_update_reports_up_to_date_or_stops_before_installing() {
-    let releases = host(&[VERSION, NEWER], VERSION);
-    let (stdout, _) = expect(&drawbar(&["update"], releases.base()), 0);
-    assert_eq!(stdout, format!("drawbar: up to date ({VERSION})\n"));
-
-    releases.set_latest(&format!("v{NEWER}"));
-    let (stdout, stderr) = expect(&drawbar(&["update"], releases.base()), 1);
+fn plain_update_from_a_binary_that_is_not_installed_looks_nothing_up() {
+    let releases = host(&[VERSION, NEWER], NEWER);
+    let home = scratch("not-installed");
+    let (stdout, stderr) = expect(&drawbar_in(&home, &["update"], releases.base()), 1);
     assert_eq!(stdout, "");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
-    assert!(stderr.starts_with(&format!("drawbar: {VERSION} -> {NEWER}: installing a release is not implemented yet")));
-    assert!(!releases.requests().iter().any(|r| r.ends_with(".tar.gz")), "{:?}", releases.requests());
+    assert!(stderr.contains("not the installed copy"), "{stderr}");
+    assert!(releases.requests().is_empty(), "{:?}", releases.requests());
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]

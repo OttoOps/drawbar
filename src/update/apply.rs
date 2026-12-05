@@ -1,0 +1,616 @@
+//! A plain `drawbar update`: refuse what cannot be done safely, take the update lock, finish an
+//! interrupted update, then download, verify and install the release through the new binary's own
+//! `drawbar install --refresh-units`, and end with `drawbar doctor`. ADR 0018, items 3 to 11.
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+
+use rustix::fs::{Access, FlockOperation, flock};
+use rustix::io::{Errno, FdFlags};
+use sha2::{Digest, Sha256};
+
+use super::child::{Failed, Runner};
+use super::{FAILED, REPO, Release, Stop, Version, cache, resolve};
+use crate::install::{self, DRAWBARD, Layout};
+
+/// The lock file in the install directory that one update at a time holds.
+pub const LOCK: &str = install::UPDATE_LOCK;
+/// The marker in the install directory that an update writes before its swap and removes once its
+/// units are reloaded.
+pub const PENDING: &str = install::UPDATE_PENDING;
+/// The environment variable naming the `gh` program, `gh` when unset or empty.
+pub const GH_ENV: &str = "DRAWBAR_GH";
+/// The first release whose `drawbar install` has `--refresh-units`, so the oldest `--version`
+/// update can install.
+pub const REFRESH_FLOOR: Version = Version { major: 0, minor: 7, patch: 0 };
+/// The first gh with `gh attestation`.
+pub const GH_MINIMUM: (u64, u64) = (2, 49);
+const PENDING_HEADER: &str = "drawbar-update 1";
+
+/// What an update in progress records before its swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pending {
+    /// The version being installed.
+    pub version: Version,
+    /// Whether `drawbard.service` was active before the swap.
+    pub drawbard_active: bool,
+}
+
+impl Pending {
+    /// The marker file's contents.
+    #[must_use]
+    pub fn render(self) -> String {
+        let state = if self.drawbard_active { "active" } else { "inactive" };
+        format!("{PENDING_HEADER}\nversion {}\ndrawbard {state}\n", self.version)
+    }
+
+    /// Parses a marker file's contents.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        (lines.next()? == PENDING_HEADER).then_some(())?;
+        let version = Version::parse(lines.next()?.strip_prefix("version ")?)?;
+        let drawbard_active = match lines.next()?.strip_prefix("drawbard ")? {
+            "active" => true,
+            "inactive" => false,
+            _ => return None,
+        };
+        lines.next().is_none().then_some(Self { version, drawbard_active })
+    }
+}
+
+/// The checks before anything is locked or downloaded: the running binary is the installed copy,
+/// the install directories are writable, and a `--version` release is one update can install.
+///
+/// # Errors
+///
+/// The one line that says why update cannot run, and what to run instead.
+pub fn preflight(layout: &Layout, exe: &Path, version: Option<Version>, running: Version) -> Result<(), String> {
+    installed_check(layout, exe, running_image(exe).ok())?;
+    writable_and_floor(layout, version, running)
+}
+
+fn installed_check(layout: &Layout, exe: &Path, image: Option<fs::Metadata>) -> Result<(), String> {
+    let installed =
+        image.zip(fs::metadata(&layout.binary).ok()).is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
+    if !installed {
+        return Err(format!(
+            "this drawbar is {}, not the installed copy {}; run `drawbar install` from this build, or \
+             deploy/install.sh, instead",
+            exe.display(),
+            layout.binary.display()
+        ));
+    }
+    Ok(())
+}
+
+/// [`preflight`] for a running image given as `image`, the file at that path.
+///
+/// # Errors
+///
+/// As [`preflight`].
+pub fn preflight_as(layout: &Layout, image: &Path, version: Option<Version>, running: Version) -> Result<(), String> {
+    installed_check(layout, image, fs::metadata(image).ok())?;
+    writable_and_floor(layout, version, running)
+}
+
+fn writable_and_floor(layout: &Layout, version: Option<Version>, running: Version) -> Result<(), String> {
+    for dir in [&layout.opt, &layout.bin] {
+        if rustix::fs::access(dir, Access::WRITE_OK).is_err() {
+            return Err(format!("{} is not writable, so drawbar update cannot install there", dir.display()));
+        }
+    }
+    if let Some(version) = version.filter(|&v| v < REFRESH_FLOOR && v != running) {
+        return Err(format!(
+            "drawbar update installs {} or later; run deploy/install.sh --version {} for {}",
+            REFRESH_FLOOR.tag(),
+            version.tag(),
+            version.tag()
+        ));
+    }
+    Ok(())
+}
+
+/// The file this process executes: on Linux `/proc/self/exe`, which stays that file even after
+/// another install renames a new copy over its path, so a stale copy never passes for the installed
+/// one; elsewhere the file at `exe`.
+fn running_image(exe: &Path) -> io::Result<fs::Metadata> {
+    if cfg!(target_os = "linux") { fs::metadata("/proc/self/exe") } else { fs::metadata(exe) }
+}
+
+/// Checks, under the update lock, that the installed copy is still the file `seen` identified
+/// before the lock and still reports the running version, so an update whose copy another install
+/// replaced never acts on its old version. This holds where the running image cannot be told apart
+/// from the file at its path, as on macOS.
+///
+/// # Errors
+///
+/// When the copy was replaced or reports another version, or a signal stopped the check.
+pub fn still_installed(
+    layout: &Layout,
+    runner: &Runner,
+    seen: Option<(u64, u64)>,
+    running: Version,
+) -> Result<(), Stop> {
+    let replaced = || {
+        Stop::Error(format!(
+            "another install replaced {} while this drawbar {running} waited; run drawbar update again",
+            layout.binary.display()
+        ))
+    };
+    if seen.is_none() || file_id(&layout.binary) != seen {
+        return Err(replaced());
+    }
+    let mut cmd = Command::new(&layout.binary);
+    cmd.arg("--version").stdin(Stdio::null());
+    let out = runner.output(&mut cmd).map_err(|failed| match failed {
+        Failed::Signal(signo) => Stop::Signal(signo),
+        Failed::Spawn(err) => Stop::Error(format!("cannot run {}: {err}", layout.binary.display())),
+    })?;
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim_end() != format!("drawbar {running}") {
+        return Err(replaced());
+    }
+    Ok(())
+}
+
+/// The device and inode of the file at `path`.
+#[must_use]
+pub fn file_id(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Takes the update lock without waiting.
+///
+/// # Errors
+///
+/// When another update holds it, or it cannot be opened.
+pub fn lock(layout: &Layout) -> Result<File, String> {
+    let path = layout.opt.join(LOCK);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(Errno::WOULDBLOCK) => {
+            Err(format!("another drawbar update is running (it holds {}); let it finish", path.display()))
+        }
+        Err(err) => Err(format!("cannot lock {}: {}", path.display(), io::Error::from(err))),
+    }
+}
+
+/// Reads the pending marker.
+///
+/// # Errors
+///
+/// When it exists but cannot be read or parsed.
+pub fn read_pending(layout: &Layout) -> Result<Option<Pending>, String> {
+    let path = layout.opt.join(PENDING);
+    match fs::read_to_string(&path) {
+        Ok(text) => Pending::parse(&text)
+            .map(Some)
+            .ok_or_else(|| format!("{} is not a drawbar update marker; remove it and run again", path.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("cannot read {}: {err}", path.display())),
+    }
+}
+
+fn remove_pending(layout: &Layout) -> Result<(), String> {
+    let path = layout.opt.join(PENDING);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot remove {}: {err}", path.display())),
+    }
+}
+
+fn write_pending(layout: &Layout, pending: Pending) -> Result<(), String> {
+    let path = layout.opt.join(PENDING);
+    let tmp = layout.opt.join(format!(".{PENDING}.tmp-{}", std::process::id()));
+    let result = fs::write(&tmp, pending.render()).and_then(|()| fs::rename(&tmp, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|err| format!("cannot write {}: {err}", path.display()))
+}
+
+/// A scratch directory under drawbar's cache directory, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn create(env: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+        let parent = cache::dir(env).ok_or("neither XDG_CACHE_HOME nor HOME is an absolute path")?;
+        cache::private(&parent)?;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let dir = parent.join(format!("update-{}-{nanos}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One update run: the install layout, the running binary, the children's runner and the lock.
+pub struct Update<'a> {
+    pub layout: Layout,
+    pub exe: PathBuf,
+    pub runner: Runner,
+    pub lock: File,
+    pub env: &'a dyn Fn(&str) -> Option<OsString>,
+}
+
+impl Update<'_> {
+    fn checkpoint(&self) -> Result<(), Stop> {
+        self.runner.signal().map_or(Ok(()), |signo| Err(Stop::Signal(signo)))
+    }
+
+    fn output(&self, cmd: &mut Command, what: &str) -> Result<std::process::Output, Stop> {
+        self.runner.output(cmd.stdin(Stdio::null())).map_err(|failed| match failed {
+            Failed::Signal(signo) => Stop::Signal(signo),
+            Failed::Spawn(err) => Stop::Error(format!("cannot run {what}: {err}")),
+        })
+    }
+
+    /// Runs a plain update after [`preflight`] and [`lock`]: finish an interrupted update, or
+    /// install the release when it is an update, else refresh units that differ and report.
+    ///
+    /// # Errors
+    ///
+    /// Why the update stopped.
+    pub fn run(&self, version: Option<Version>, running: Version) -> Result<ExitCode, Stop> {
+        if let Some(pending) = read_pending(&self.layout)? {
+            if pending.version == running {
+                return self.resume(pending);
+            }
+            remove_pending(&self.layout)?;
+            println!("drawbar: removed the marker of an update to {} that never swapped", pending.version);
+        }
+        self.checkpoint()?;
+        let (base, target) = super::release_host(self.env)?;
+        let release = resolve(&self.runner, &base, version, &target)?;
+        if version.is_none() {
+            if let Some(dir) = cache::dir(self.env) {
+                let entry = cache::Entry { latest: release.version, checked: cache::now() };
+                if let Err(err) = cache::write(&dir.join(cache::FILE), &base, &target, &entry) {
+                    eprintln!("drawbar: {err}");
+                }
+            }
+        }
+        let wanted = match version {
+            Some(_) => release.version != running,
+            None => release.version > running,
+        };
+        if wanted {
+            return self.install(&base, &release, running);
+        }
+        let stale = install::stale_units(&self.layout)?;
+        if !stale.is_empty() {
+            println!("drawbar: {} differ from this drawbar's; refreshing them", stale.join(" and "));
+            write_pending(&self.layout, Pending { version: running, drawbard_active: self.drawbard_active()? })?;
+            let status = self.swap(&self.exe).inspect_err(|_| {
+                let _ = remove_pending(&self.layout);
+            })?;
+            if !status.success() {
+                return Err(Stop::Error(format!(
+                    "drawbar install --refresh-units failed ({status}); run `drawbar update` again to finish it"
+                )));
+            }
+            remove_pending(&self.layout)?;
+            self.checkpoint()?;
+        }
+        println!("drawbar: up to date ({running})");
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn install(&self, base: &str, release: &Release, running: Version) -> Result<ExitCode, Stop> {
+        let scratch = Scratch::create(self.env)?;
+        let archive = scratch.0.join(&release.archive);
+        println!("drawbar: downloading {}", release.archive);
+        super::download(&self.runner, base, &release.url(&release.archive), &archive).map_err(|err| match err {
+            Stop::Error(message) => {
+                Stop::Error(format!("cannot download {} from {}: {message}", release.archive, super::origin(base)))
+            }
+            stop @ Stop::Signal(_) => stop,
+        })?;
+        verify_sum(&archive, &release.sha256)?;
+        println!("drawbar: {} matches SHA256SUMS", release.archive);
+        self.provenance(&archive)?;
+        let binary = self.unpack(&archive, &scratch.0, release)?;
+        self.checkpoint()?;
+
+        let before = file_id(&self.layout.binary);
+        let pending = Pending { version: release.version, drawbard_active: self.drawbard_active()? };
+        write_pending(&self.layout, pending)?;
+        println!("drawbar: installing {}", release.version);
+        let status = self.swap(&binary).inspect_err(|_| {
+            if file_id(&self.layout.binary) == before {
+                let _ = remove_pending(&self.layout);
+            }
+        })?;
+        drop(scratch);
+        if !status.success() {
+            if file_id(&self.layout.binary) == before {
+                remove_pending(&self.layout)?;
+                return Err(Stop::Error(format!(
+                    "drawbar install from {} failed ({status}) before it replaced anything; nothing was changed",
+                    release.version
+                )));
+            }
+            return Err(Stop::Error(format!(
+                "drawbar {} is installed, but its install stopped before it finished ({status}); run `drawbar \
+                 update` to finish it",
+                release.version
+            )));
+        }
+        remove_pending(&self.layout)?;
+        println!("drawbar: updated {running} -> {}", release.version);
+        self.checkpoint()?;
+        self.health(release.version)
+    }
+
+    /// Finishes an update whose marker names the running version: reruns this binary's install,
+    /// restarts drawbard when it was active and is not now, and checks health, all offline.
+    fn resume(&self, pending: Pending) -> Result<ExitCode, Stop> {
+        println!("drawbar: finishing the update to {} that stopped before it was done", pending.version);
+        let status = self.swap(&self.exe)?;
+        if !status.success() {
+            return Err(Stop::Error(format!(
+                "drawbar install --refresh-units failed ({status}); run `drawbar update` again once it is fixed"
+            )));
+        }
+        let drawbard_ours = install::unit_is_ours(&self.layout.units.join(DRAWBARD)).ok().flatten() == Some(true);
+        let stopped = pending.drawbard_active && drawbard_ours && {
+            let state = self.drawbard_state()?.ok_or_else(|| {
+                Stop::Error(format!(
+                    "the units are refreshed, but `systemctl --user is-active {DRAWBARD}` failed, so drawbard may \
+                     still be stopped; run `drawbar update` again to finish"
+                ))
+            })?;
+            !state
+        };
+        if stopped {
+            match install::restart_hazard(&self.layout) {
+                None => {
+                    let out = self.output(
+                        Command::new(&self.layout.systemctl).args(["--user", "restart", DRAWBARD]),
+                        "systemctl",
+                    )?;
+                    if !out.status.success() {
+                        return Err(Stop::Error(format!(
+                            "`systemctl --user restart {DRAWBARD}` failed ({}); run `drawbar update` again once \
+                             it is fixed",
+                            out.status
+                        )));
+                    }
+                    println!("drawbar: restarted {DRAWBARD}, which was running before the update");
+                }
+                Some(fix) => println!("drawbar: left {DRAWBARD} stopped; {fix}"),
+            }
+        }
+        remove_pending(&self.layout)?;
+        println!("drawbar: finished the update to {}", pending.version);
+        self.checkpoint()?;
+        self.health(pending.version)
+    }
+
+    /// Runs `binary install --refresh-units` in its own process group, holding the update lock for
+    /// it and holding stopping signals until it exits.
+    fn swap(&self, binary: &Path) -> Result<ExitStatus, Stop> {
+        let fd = self.lock.as_fd();
+        rustix::io::fcntl_setfd(fd, FdFlags::empty())
+            .map_err(|err| format!("cannot pass the update lock to install: {}", io::Error::from(err)))?;
+        let mut cmd = Command::new(binary);
+        cmd.args(["install", "--refresh-units"]).env(install::UPDATE_LOCK_ENV, "1").stdin(Stdio::null());
+        let status = self.runner.install(&mut cmd);
+        let _ = rustix::io::fcntl_setfd(fd, FdFlags::CLOEXEC);
+        status.map_err(|failed| match failed {
+            Failed::Signal(signo) => Stop::Signal(signo),
+            Failed::Spawn(err) => Stop::Error(format!("cannot run {}: {err}", binary.display())),
+        })
+    }
+
+    /// Whether drawbar's `drawbard.service` is active, `None` when `systemctl` cannot tell.
+    fn drawbard_state(&self) -> Result<Option<bool>, Stop> {
+        if install::unit_is_ours(&self.layout.units.join(DRAWBARD)).ok().flatten() != Some(true) {
+            return Ok(Some(false));
+        }
+        let mut cmd = Command::new(&self.layout.systemctl);
+        cmd.args(["--user", "is-active", "--quiet", DRAWBARD]);
+        Ok(match self.output(&mut cmd, "systemctl")?.status.code() {
+            Some(0) => Some(true),
+            Some(3) => Some(false),
+            _ => None,
+        })
+    }
+
+    /// [`Update::drawbard_state`] before anything changes: an unknown state stops the update.
+    fn drawbard_active(&self) -> Result<bool, Stop> {
+        self.drawbard_state()?.ok_or_else(|| {
+            Stop::Error(format!(
+                "cannot tell whether {DRAWBARD} is running (`systemctl --user is-active` failed); nothing was changed"
+            ))
+        })
+    }
+
+    /// Checks the archive's build attestation with gh when gh holds github.com credentials, as
+    /// ADR 0018 item 4 defines signed in and signed out.
+    fn provenance(&self, archive: &Path) -> Result<(), Stop> {
+        let gh = (self.env)(GH_ENV).unwrap_or_else(|| OsString::from("gh"));
+        let gh_cmd = || {
+            let mut cmd = Command::new(&gh);
+            cmd.env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1");
+            cmd
+        };
+        let version = match self.runner.output(gh_cmd().arg("--version").stdin(Stdio::null())) {
+            Err(Failed::Spawn(err)) if err.kind() == io::ErrorKind::NotFound => {
+                println!("drawbar: gh is not installed, so the build attestation was not checked");
+                return Ok(());
+            }
+            Err(Failed::Spawn(err)) => return Err(Stop::Error(format!("cannot run gh: {err}"))),
+            Err(Failed::Signal(signo)) => return Err(Stop::Signal(signo)),
+            Ok(out) => gh_version(&String::from_utf8_lossy(&out.stdout)),
+        };
+        if version.is_none_or(|v| v < GH_MINIMUM) {
+            return Err(Stop::Error(format!(
+                "gh is older than {}.{}, the first with `gh attestation`; upgrade gh, or take it off PATH, then run \
+                 drawbar update again; nothing was changed",
+                GH_MINIMUM.0, GH_MINIMUM.1
+            )));
+        }
+        let token = self.output(gh_cmd().args(["auth", "token", "--hostname", "github.com"]), "gh")?;
+        if !token.status.success() {
+            let env_token = ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|name| (self.env)(name).is_some());
+            let config = self.output(gh_cmd().args(["config", "get", "-h", "github.com", "user"]), "gh")?;
+            let no_account = config.status.code() == Some(1)
+                && String::from_utf8_lossy(&config.stderr).contains("could not find key");
+            if env_token || !no_account {
+                return Err(Stop::Error(
+                    "gh has a github.com account but cannot give its token; fix gh, or run `gh auth logout \
+                     --hostname github.com`, then run drawbar update again; nothing was changed"
+                        .to_owned(),
+                ));
+            }
+            println!("drawbar: gh is not signed in to github.com, so the build attestation was not checked");
+            return Ok(());
+        }
+        let mut verify = gh_cmd();
+        verify.env("GH_HOST", "github.com").args(["attestation", "verify"]).arg(archive).args(["-R", REPO]);
+        let out = self.output(&mut verify, "gh")?;
+        if !out.status.success() {
+            return Err(Stop::Error(format!(
+                "`gh attestation verify` rejected {} ({}); nothing was changed",
+                archive.file_name().unwrap_or_default().to_string_lossy(),
+                out.status
+            )));
+        }
+        println!("drawbar: verified the build attestation with gh");
+        Ok(())
+    }
+
+    /// Unpacks the archive and checks that its binary runs here, reports the release's version, and
+    /// has `install --refresh-units`. Returns the binary's path.
+    fn unpack(&self, archive: &Path, scratch: &Path, release: &Release) -> Result<PathBuf, Stop> {
+        let dest = scratch.join("unpacked");
+        fs::create_dir(&dest).map_err(|err| format!("cannot create {}: {err}", dest.display()))?;
+        let mut tar = Command::new("tar");
+        tar.arg("-xzf").arg(archive).arg("-C").arg(&dest);
+        let out = self.output(&mut tar, "tar")?;
+        if !out.status.success() {
+            return Err(Stop::Error(format!(
+                "tar cannot unpack {} ({}); nothing was changed",
+                release.archive, out.status
+            )));
+        }
+        let stem = release.archive.strip_suffix(".tar.gz").unwrap_or(&release.archive);
+        let binary = dest.join(stem).join("drawbar");
+        if !binary.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(Stop::Error(format!("{} holds no {stem}/drawbar; nothing was changed", release.archive)));
+        }
+        let want = format!("drawbar {}", release.version);
+        let out = self.output(Command::new(&binary).arg("--version"), "the new drawbar")?;
+        let got = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || got.trim_end() != want {
+            return Err(Stop::Error(format!(
+                "the new binary does not run here as {want} (it printed {:?}, {}); nothing was changed",
+                printable(got.lines().next().unwrap_or("")),
+                out.status
+            )));
+        }
+        let out = self.output(Command::new(&binary).args(["install", "--help"]), "the new drawbar")?;
+        if !String::from_utf8_lossy(&out.stdout).contains("--refresh-units") {
+            return Err(Stop::Error(format!(
+                "drawbar {} cannot refresh units during an update; run deploy/install.sh --version {} for it",
+                release.version,
+                release.version.tag()
+            )));
+        }
+        Ok(binary)
+    }
+
+    /// Runs the installed binary's `drawbar doctor` and prints its report. A failed check makes the
+    /// update exit [`FAILED`] with a line naming doctor's fix; a warning does not.
+    fn health(&self, version: Version) -> Result<ExitCode, Stop> {
+        let out = self.output(Command::new(&self.layout.binary).arg("doctor"), "drawbar doctor")?;
+        let report = String::from_utf8_lossy(&out.stdout);
+        print!("{report}");
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        let finished = report.lines().any(|line| line.starts_with("healthy: ") || line.starts_with("unhealthy: "));
+        if !finished || !matches!(out.status.code(), Some(0 | 1)) {
+            eprintln!(
+                "drawbar: drawbar {version} is installed, but drawbar doctor did not finish ({}); run `drawbar doctor`",
+                out.status
+            );
+            return Ok(ExitCode::from(FAILED));
+        }
+        let failures = doctor_failures(&report);
+        if failures.is_empty() {
+            return Ok(ExitCode::SUCCESS);
+        }
+        for (message, fix) in failures {
+            eprintln!("drawbar: drawbar {version} is installed, but doctor reports: {message}; fix: {fix}");
+        }
+        Ok(ExitCode::from(FAILED))
+    }
+}
+
+/// The `fail` checks in a `drawbar doctor` text report, each with its fix line.
+#[must_use]
+pub fn doctor_failures(report: &str) -> Vec<(String, String)> {
+    let mut lines = report.lines().peekable();
+    let mut out = Vec::new();
+    while let Some(line) = lines.next() {
+        let Some(message) = line.strip_prefix("fail ") else { continue };
+        let fix = lines.peek().and_then(|next| next.trim_start().strip_prefix("fix: ")).unwrap_or("see the report");
+        out.push((message.trim_start().to_owned(), fix.to_owned()));
+    }
+    out
+}
+
+/// The `major.minor` of `gh --version` output.
+#[must_use]
+pub fn gh_version(text: &str) -> Option<(u64, u64)> {
+    let version = text.lines().next()?.strip_prefix("gh version ")?.split_whitespace().next()?;
+    let mut parts = version.split(['.', '-']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn verify_sum(archive: &Path, want: &str) -> Result<(), String> {
+    let fail = |err: io::Error| format!("cannot read {}: {err}", archive.display());
+    let mut file = File::open(archive).map_err(fail)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let n = file.read(&mut buf).map_err(fail)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got != want {
+        return Err(format!(
+            "{} does not match its SHA-256 in SHA256SUMS; nothing was changed",
+            archive.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+
+fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(80).collect()
+}

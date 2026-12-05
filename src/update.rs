@@ -6,9 +6,16 @@
 //! `SHA256SUMS` lists the archive for this machine's target. `curl` does every download, as in
 //! `build-git`. See ADR 0018.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
+
+use child::{Failed, Runner};
+
+pub mod apply;
+pub mod cache;
+pub mod child;
 
 /// The repository releases are published from.
 pub const REPO: &str = "OttoOps/drawbar";
@@ -27,21 +34,31 @@ pub const AVAILABLE: u8 = 10;
 pub const USAGE: &str = "\
 Usage: drawbar update [--check] [--version <vX.Y.Z>]
 
-Finds the latest drawbar release, or the one --version names, and compares it
-with the running drawbar. `drawbar upgrade` is the same command.
+Finds the latest drawbar release, or the one --version names, and installs it
+when it differs: downloads the archive, checks it against SHA256SUMS and, when
+gh is signed in to github.com, its build attestation, then runs the new
+binary's `drawbar install --refresh-units`, which swaps the installed copy and
+refreshes the systemd user units you have installed. Ends with `drawbar doctor`.
+`drawbar upgrade` is the same command.
+
+Run it as the installed copy, ~/.local/opt/drawbar/drawbar (`drawbar` on PATH).
+A failed update leaves the old install as it was; one stopped after the swap
+is finished by running `drawbar update` again.
 
 Options:
   --check              Report whether the release differs from this drawbar,
                        and change nothing
   --version <vX.Y.Z>   Use that release instead of the latest, including an
-                       older one
+                       older one, back to v0.7.0
   -h, --help           Print this help message
 
 DRAWBAR_RELEASES_URL replaces https://github.com/OttoOps/drawbar/releases as the
-release host (https, or plain http on 127.0.0.1 or localhost).
+release host (https, or plain http on 127.0.0.1 or localhost). DRAWBAR_GH names
+the gh program, and DRAWBAR_SYSTEMCTL the systemctl program.
 
-Exit status: 0 when drawbar is up to date; 10 with --check when an update is
-available; 1 when the lookup or the update failed; 2 for a bad argument.";
+Exit status: 0 when drawbar is up to date or was updated; 10 with --check when
+an update is available; 1 when the lookup, the update or doctor failed; 2 for a
+bad argument.";
 
 /// A release version, `X.Y.Z`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -237,27 +254,29 @@ impl Release {
 /// # Errors
 ///
 /// A message naming the URL that failed, or what the release lacks.
-pub fn resolve(base: &str, version: Option<Version>, target: &str) -> Result<Release, String> {
+pub fn resolve(runner: &Runner, base: &str, version: Option<Version>, target: &str) -> Result<Release, Stop> {
     let version = match version {
         Some(version) => version,
-        None => latest(base)?,
+        None => latest(runner, base)?,
     };
     let mut release =
         Release { base: base.to_owned(), version, archive: archive_name(version, target), sha256: String::new() };
     let sums_url = release.url("SHA256SUMS");
-    let sums = curl(base, &["-fsL", "--max-filesize", "1048576"], "", &sums_url)
-        .map_err(|err| format!("cannot find release {} at {}: {err}", version.tag(), origin(base)))?;
+    let sums = curl(runner, base, &["-fsL", "--max-redirs", "5", "--max-filesize", "1048576"], "", &sums_url, 60)
+        .map_err(|err| {
+            err.context(|err| format!("cannot find release {} at {}: {err}", version.tag(), origin(base)))
+        })?;
     release.sha256 = match listed_sum(&sums, &release.archive) {
         Some(Some(digest)) => digest,
         Some(None) => {
-            return Err(format!("release {} lists no valid SHA-256 for {}", version.tag(), release.archive));
+            return Err(format!("release {} lists no valid SHA-256 for {}", version.tag(), release.archive).into());
         }
         None => {
-            return Err(format!(
+            return Err(Stop::Error(format!(
                 "release {} has no {} in its SHA256SUMS; there is no build for {target}",
                 version.tag(),
                 release.archive
-            ));
+            )));
         }
     };
     Ok(release)
@@ -269,49 +288,117 @@ const MAX_REDIRECTS: usize = 5;
 
 /// Follows `<base>/latest` one redirect at a time, each on `base`'s own origin or https, until a
 /// `.../tag/<name>` URL, which it does not fetch. Errors name only `base`'s origin.
-fn latest(base: &str) -> Result<Version, String> {
+fn latest(runner: &Runner, base: &str) -> Result<Version, Stop> {
     let origin = origin(base);
     let missing = || format!("no published release at {origin}: its /latest does not redirect to a vX.Y.Z tag");
     let mut url = format!("{base}/latest");
     for _ in 0..MAX_REDIRECTS {
-        let next = curl(base, &["-fsI", "-o", "/dev/null"], "%{redirect_url}", &url)
-            .map_err(|err| format!("cannot look up the latest release (/latest) at {origin}: {err}"))?;
+        let next = curl(runner, base, &["-fsI", "-o", "/dev/null"], "%{redirect_url}", &url, 60).map_err(|err| {
+            err.context(|err| format!("cannot look up the latest release (/latest) at {origin}: {err}"))
+        })?;
         let next = next.trim();
         if !(next.starts_with("https://") || next.starts_with(&format!("{origin}/"))) {
             break;
         }
         if let Some(tag) = tag_in_url(next) {
-            return tag.ok_or_else(missing);
+            return tag.ok_or_else(|| missing().into());
         }
         url = next.to_owned();
     }
-    Err(missing())
+    Err(missing().into())
 }
 
-/// Runs curl with no config file and no TLS key log, only `base`'s scheme for the first request, and
+/// Downloads `url` from the release host `base` to `dest`.
+///
+/// # Errors
+///
+/// What failed, without the URL.
+pub fn download(runner: &Runner, base: &str, url: &str, dest: &Path) -> Result<(), Stop> {
+    let args = ["-fsL", "--max-redirs", "5", "--max-filesize", "268435456", "-o"].map(OsStr::new);
+    let args = [&args[..], &[dest.as_os_str()]].concat();
+    curl(runner, base, &args, "", url, 600).map(|_| ())
+}
+
+/// Why an update, or its lookup, stopped.
+#[derive(Debug)]
+pub enum Stop {
+    /// A failure, as the one line to print.
+    Error(String),
+    /// A stopping signal, which update exits with once it has cleaned up.
+    Signal(i32),
+}
+
+impl Stop {
+    fn context(self, wrap: impl FnOnce(&str) -> String) -> Self {
+        match self {
+            Self::Error(message) => Self::Error(wrap(&message)),
+            stop @ Self::Signal(_) => stop,
+        }
+    }
+}
+
+impl From<String> for Stop {
+    fn from(message: String) -> Self {
+        Self::Error(message)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(message: &str) -> Self {
+        Self::Error(message.to_owned())
+    }
+}
+
+/// Runs curl with no config file but the one on its stdin that names `url`, no TLS key log, only `base`'s scheme for the first request, and
 /// https for every redirect, so a plain-http host on loopback can only send curl on to https.
-fn curl(base: &str, args: &[&str], write_out: &str, url: &str) -> Result<String, String> {
+fn curl(
+    runner: &Runner,
+    base: &str,
+    args: &[impl AsRef<OsStr>],
+    write_out: &str,
+    url: &str,
+    limit: u32,
+) -> Result<String, Stop> {
     let proto = if base.starts_with("http://") { "=http,https" } else { "=https" };
-    let out = Command::new("curl")
-        .arg("--disable")
+    let mut cmd = Command::new("curl");
+    cmd.arg("--disable")
         .args(args)
-        .args(["--proto", proto, "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "15", "--max-time", "60"])
+        .args(["--proto", proto, "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "15"])
+        .args(["--max-time", &limit.to_string()])
         .args(["--write-out", &format!("{write_out}{STATUS_MARK}%{{http_code}}")])
-        .arg(url)
-        .env_remove("SSLKEYLOGFILE")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("cannot run curl: {err}"))?;
+        .args(["--config", "-"])
+        .env_remove("SSLKEYLOGFILE");
+    let out = runner.output_with_input(&mut cmd, curl_config(url).into_bytes()).map_err(|failed| match failed {
+        Failed::Spawn(err) => Stop::Error(format!("cannot run curl: {err}")),
+        Failed::Signal(signo) => Stop::Signal(signo),
+    })?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let (body, status) = stdout.rsplit_once(STATUS_MARK).unwrap_or((&stdout, ""));
     let status = status.trim().parse::<u16>().ok().filter(|&code| code != 0);
     if !out.status.success() {
-        return Err(curl_failure(out.status.code(), status));
+        return Err(curl_failure(out.status.code(), status).into());
     }
     if std::str::from_utf8(&out.stdout).is_err() {
-        return Err("the reply is not UTF-8 text".to_owned());
+        return Err("the reply is not UTF-8 text".into());
     }
     Ok(body.to_owned())
+}
+
+/// The curl config that names `url`, which curl reads from stdin so a token in the URL never shows
+/// in its command line, where other users can read it.
+#[must_use]
+pub fn curl_config(url: &str) -> String {
+    let quoted: String = url
+        .chars()
+        .flat_map(|c| match c {
+            '"' | '\\' => vec!['\\', c],
+            '\n' => vec!['\\', 'n'],
+            '\r' => vec!['\\', 'r'],
+            '\t' => vec!['\\', 't'],
+            c => vec![c],
+        })
+        .collect();
+    format!("url = \"{quoted}\"\n")
 }
 
 /// Separates curl's output from the HTTP status written after it, on stdout, since `%{stderr}`
@@ -370,20 +457,74 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
     match update(&options) {
         Ok(code) => code,
-        Err(message) => {
+        Err(Stop::Error(message)) => {
             eprintln!("drawbar: {message}");
             ExitCode::from(FAILED)
+        }
+        Err(Stop::Signal(signo)) => {
+            eprintln!("drawbar: update stopped by signal {signo}");
+            child::die_of(signo)
         }
     }
 }
 
-fn update(options: &Options) -> Result<ExitCode, String> {
+fn env(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
+/// The release host from [`RELEASES_ENV`], checked by [`releases_base`], and this machine's
+/// release target.
+///
+/// # Errors
+///
+/// When the host is refused or no release is built for this machine.
+pub fn release_host(env: impl Fn(&str) -> Option<OsString>) -> Result<(String, String), String> {
+    let configured = env(RELEASES_ENV).map(|v| v.to_string_lossy().into_owned());
+    Ok((releases_base(configured.as_deref().unwrap_or(DEFAULT_RELEASES))?, host_target()?))
+}
+
+/// How long the maintenance timer job keeps a cached latest release before it looks again.
+pub const CACHE_REFRESH_SECS: u64 = 24 * 60 * 60;
+
+/// For the maintenance timer job: looks up the latest release when the cache has no entry for this
+/// release host and target from the last day, and records it. Returns the release it looked up,
+/// `None` when the entry was fresh.
+///
+/// # Errors
+///
+/// Why the lookup or the cache write failed.
+pub fn refresh_cache(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Version>, String> {
+    let (base, target) = release_host(&env)?;
+    let file = cache::dir(&env).ok_or("neither XDG_CACHE_HOME nor HOME is an absolute path")?.join(cache::FILE);
+    let now = cache::now();
+    if !cache::claim(&file, &base, &target, now, CACHE_REFRESH_SECS)? {
+        return Ok(None);
+    }
+    let release = resolve(&Runner::plain(), &base, None, &target).map_err(|stop| match stop {
+        Stop::Error(message) => message,
+        Stop::Signal(signo) => format!("stopped by signal {signo}"),
+    })?;
+    cache::write(&file, &base, &target, &cache::Entry { latest: release.version, checked: now })?;
+    Ok(Some(release.version))
+}
+
+fn update(options: &Options) -> Result<ExitCode, Stop> {
     let running = Version::parse(crate::version())
         .ok_or_else(|| format!("this drawbar's version {} is not X.Y.Z", crate::version()))?;
-    let configured = std::env::var(RELEASES_ENV).ok().filter(|v| !v.is_empty());
-    let base = releases_base(configured.as_deref().unwrap_or(DEFAULT_RELEASES))?;
-    let release = resolve(&base, options.version, &host_target()?)?;
-
+    if !options.check {
+        let layout = crate::install::Layout::from_lookup(env)?;
+        let exe = std::env::current_exe().map_err(|err| format!("cannot find the running drawbar: {err}"))?;
+        apply::preflight(&layout, &exe, options.version, running)?;
+        let seen = apply::file_id(&layout.binary);
+        let lock = apply::lock(&layout)?;
+        let runner = Runner::guarded().map_err(|err| format!("cannot handle signals: {err}"))?;
+        apply::preflight(&layout, &exe, options.version, running)?;
+        apply::still_installed(&layout, &runner, seen, running)?;
+        let update = apply::Update { layout, exe, runner, lock, env: &env };
+        return update.run(options.version, running);
+    }
+    let (base, target) = release_host(env)?;
+    let release = resolve(&Runner::plain(), &base, options.version, &target)?;
     let wanted = match options.version {
         Some(_) => release.version != running,
         None => release.version > running,
@@ -396,15 +537,8 @@ fn update(options: &Options) -> Result<ExitCode, String> {
         Some(version) => format!("drawbar update --version {}", version.tag()),
         None => "drawbar update".to_owned(),
     };
-    if options.check {
-        println!("drawbar: {running} -> {} available; run `{command}`", release.version);
-        return Ok(ExitCode::from(AVAILABLE));
-    }
-    Err(format!(
-        "{running} -> {}: installing a release is not implemented yet; run deploy/install.sh --version {} instead",
-        release.version,
-        release.version.tag()
-    ))
+    println!("drawbar: {running} -> {} available; run `{command}`", release.version);
+    Ok(ExitCode::from(AVAILABLE))
 }
 
 #[cfg(test)]

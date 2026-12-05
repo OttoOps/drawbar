@@ -35,7 +35,7 @@ pub const MAINTENANCE_ARGS: [&str; 3] = ["maintenance", "run", "--auto"];
 
 /// The subcommand's help text.
 pub const USAGE: &str = "\
-Usage: drawbar maintenance [<repo>...]
+Usage: drawbar maintenance [--check-updates] [<repo>...]
 
 Runs git maintenance run --auto in each repository, through the drawbar shim,
 so each run holds that repository's lease. With no paths, the repositories are
@@ -43,7 +43,10 @@ the maintenance.repo values in git's global and system config, the list git
 maintenance register adds to.
 
 Options:
-  -h, --help  Print this help message
+  --check-updates  Also look up the latest drawbar release, at most once a
+                   day, and cache it for drawbar status; a failed lookup is
+                   reported and does not change the exit status
+  -h, --help       Print this help message
 
 Exit status: 0 when every repository's maintenance succeeded or was skipped;
 1 when one failed or the registry could not be read; 2 for a bad argument.";
@@ -53,6 +56,8 @@ Exit status: 0 when every repository's maintenance succeeded or was skipped;
 pub struct Options {
     /// Repositories named on the command line.
     pub repos: Vec<PathBuf>,
+    /// `--check-updates`.
+    pub check_updates: bool,
     /// `--help`.
     pub help: bool,
 }
@@ -70,6 +75,7 @@ impl Options {
             match arg.to_str() {
                 Some("--") if !paths_only => paths_only = true,
                 Some("-h" | "--help") if !paths_only => out.help = true,
+                Some("--check-updates") if !paths_only => out.check_updates = true,
                 Some(flag) if !paths_only && flag.starts_with('-') => {
                     return Err(format!("unknown argument '{flag}'"));
                 }
@@ -93,7 +99,19 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let repos = if options.repos.is_empty() { registered() } else { Ok(options.repos) };
+    let code = maintain_all(options.repos);
+    if options.check_updates {
+        match crate::update::refresh_cache(|name| std::env::var_os(name).filter(|v| !v.is_empty())) {
+            Ok(Some(version)) => println!("drawbar: the latest drawbar release is {version}"),
+            Ok(None) => {}
+            Err(message) => println!("drawbar: skipped the release lookup: {message}"),
+        }
+    }
+    code
+}
+
+fn maintain_all(repos: Vec<PathBuf>) -> ExitCode {
+    let repos = if repos.is_empty() { registered() } else { Ok(repos) };
     let repos = match repos.and_then(|repos| repos.iter().map(absolute).collect::<Result<Vec<_>, _>>()) {
         Ok(repos) => dedup(repos),
         Err(message) => {

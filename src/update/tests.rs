@@ -143,6 +143,12 @@ fn the_latest_tag_is_the_redirects_last_segment() {
 }
 
 #[test]
+fn curl_config_quotes_the_url() {
+    assert_eq!(curl_config("https://h/a"), "url = \"https://h/a\"\n");
+    assert_eq!(curl_config("https://h/\"x\\y\nz"), "url = \"https://h/\\\"x\\\\y\\nz\"\n");
+}
+
+#[test]
 fn curl_failures_never_quote_curl() {
     assert_eq!(curl_failure(Some(22), Some(404)), "HTTP 404");
     assert_eq!(curl_failure(Some(7), None), "curl exit 7: cannot connect");
@@ -160,4 +166,157 @@ fn release_urls_sit_under_the_tag() {
         sha256: String::new(),
     };
     assert_eq!(release.url("SHA256SUMS"), "http://127.0.0.1:9/download/v0.6.0/SHA256SUMS");
+}
+
+#[test]
+fn pending_markers_round_trip_and_refuse_anything_else() {
+    let pending = apply::Pending { version: v(1, 2, 3), drawbard_active: true };
+    assert_eq!(pending.render(), "drawbar-update 1\nversion 1.2.3\ndrawbard active\n");
+    assert_eq!(apply::Pending::parse(&pending.render()), Some(pending));
+    let inactive = apply::Pending { drawbard_active: false, ..pending };
+    assert_eq!(apply::Pending::parse(&inactive.render()), Some(inactive));
+    for text in [
+        "",
+        "drawbar-update 2\nversion 1.2.3\ndrawbard active\n",
+        "drawbar-update 1\nversion 01.2.3\ndrawbard active\n",
+        "drawbar-update 1\nversion 1.2.3\ndrawbard maybe\n",
+        "drawbar-update 1\nversion 1.2.3\ndrawbard active\nextra\n",
+    ] {
+        assert_eq!(apply::Pending::parse(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn gh_versions_read_major_and_minor() {
+    assert_eq!(apply::gh_version("gh version 2.49.0 (2024-04-30)\nhttps://github.com/cli/cli"), Some((2, 49)));
+    assert_eq!(apply::gh_version("gh version 2.63.2-rc1 (2024-12-01)"), Some((2, 63)));
+    assert_eq!(apply::gh_version("gh 2.49.0"), None);
+    assert_eq!(apply::gh_version(""), None);
+    assert!(Some((2, 48)) < Some(apply::GH_MINIMUM) && (3, 0) > apply::GH_MINIMUM);
+}
+
+#[test]
+fn doctor_failures_pair_each_fail_with_its_fix() {
+    let report = "drawbar doctor 1.0.0\n\nok    install.binary: fine\nwarn  path.order: late\n      fix: move it\n\
+                  fail  path.git: git on PATH is /usr/bin/git, not the drawbar shim\n      fix: put it first\n\
+                  fail  install.real-git: none\n\nunhealthy: 2 failed, 1 warned\n";
+    assert_eq!(
+        apply::doctor_failures(report),
+        [
+            ("path.git: git on PATH is /usr/bin/git, not the drawbar shim".to_owned(), "put it first".to_owned()),
+            ("install.real-git: none".to_owned(), "see the report".to_owned()),
+        ]
+    );
+    assert!(apply::doctor_failures("ok    a: b\nwarn  c: d\n      fix: e\n").is_empty());
+}
+
+#[test]
+fn the_cache_directory_is_private_to_this_user() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let base = std::env::temp_dir().join(format!("drawbar-private-{}", std::process::id()));
+    let dir = base.join("open").join("drawbar");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    cache::private(&dir).unwrap();
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+    let target = base.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(base.join("shared")).unwrap();
+    symlink(&target, base.join("shared").join("drawbar")).unwrap();
+    let linked = base.join("shared").join("drawbar");
+    assert!(cache::private(&linked).unwrap_err().contains("not a directory this user owns"));
+    let entry = cache::Entry { latest: v(1, 0, 0), checked: 1 };
+    assert!(cache::write(&linked.join(cache::FILE), "https://example.com", "t", &entry).is_err());
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn the_cache_keeps_other_hosts_and_never_names_a_host() {
+    let dir =
+        std::env::temp_dir().join(format!("drawbar-cache-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let file = dir.join(cache::FILE);
+    let (a, b) = ("https://example.com/s3cret/releases", "https://acme.example/releases");
+    let entry = |latest, checked| cache::Entry { latest, checked };
+    cache::write(&file, a, "x86_64-unknown-linux-musl", &entry(v(1, 0, 0), 10)).unwrap();
+    cache::write(&file, b, "x86_64-unknown-linux-musl", &entry(v(2, 0, 0), 20)).unwrap();
+    cache::write(&file, a, "x86_64-unknown-linux-musl", &entry(v(1, 1, 0), 30)).unwrap();
+    assert_eq!(cache::read(&file, a, "x86_64-unknown-linux-musl"), Some(entry(v(1, 1, 0), 30)));
+    assert_eq!(cache::read(&file, b, "x86_64-unknown-linux-musl"), Some(entry(v(2, 0, 0), 20)));
+    assert_eq!(cache::read(&file, a, "aarch64-apple-darwin"), None);
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(!raw.contains("s3cret") && !raw.contains("example"), "{raw}");
+    std::fs::write(&file, "not json").unwrap();
+    assert_eq!(cache::read(&file, a, "x86_64-unknown-linux-musl"), None);
+    cache::write(&file, a, "x86_64-unknown-linux-musl", &entry(v(1, 2, 0), 40)).unwrap();
+    assert_eq!(cache::read(&file, a, "x86_64-unknown-linux-musl"), Some(entry(v(1, 2, 0), 40)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_named_downgrade_is_refused_only_below_the_first_updatable_release() {
+    let home = std::env::temp_dir().join(format!("drawbar-floor-{}", std::process::id()));
+    std::fs::create_dir_all(home.join(".local/opt/drawbar")).unwrap();
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    std::fs::write(home.join(".local/opt/drawbar/drawbar"), "").unwrap();
+    let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+    let layout = crate::install::Layout::from_lookup(env).unwrap();
+    let running = v(1, 4, 0);
+    let check = |version| apply::preflight_as(&layout, &layout.binary, version, running);
+    assert!(check(None).is_ok());
+    assert!(check(Some(apply::REFRESH_FLOOR)).is_ok());
+    assert!(check(Some(v(1, 2, 0))).is_ok());
+    let err = check(Some(v(0, 6, 0))).unwrap_err();
+    assert_eq!(err, "drawbar update installs v0.7.0 or later; run deploy/install.sh --version v0.6.0 for v0.6.0");
+    let older = apply::preflight_as(&layout, &layout.binary, Some(v(0, 6, 0)), v(0, 6, 0));
+    assert!(older.is_ok(), "{older:?}");
+    let elsewhere = home.join("drawbar");
+    std::fs::write(&elsewhere, "").unwrap();
+    let err = apply::preflight_as(&layout, &elsewhere, None, running).unwrap_err();
+    assert!(err.contains("not the installed copy"), "{err}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn only_one_lookup_a_day_claims_the_cache() {
+    let dir = std::env::temp_dir().join(format!("drawbar-claim-{}", std::process::id()));
+    let file = dir.join(cache::FILE);
+    let (base, target) = ("https://acme.example/releases", "x86_64-unknown-linux-musl");
+    assert!(cache::claim(&file, base, target, 1_000, 100).unwrap());
+    assert!(!cache::claim(&file, base, target, 1_050, 100).unwrap());
+    assert!(cache::claim(&file, "https://other.example/releases", target, 1_050, 100).unwrap());
+    assert!(cache::claim(&file, base, target, 1_100, 100).unwrap());
+    cache::write(&file, base, target, &cache::Entry { latest: v(1, 0, 0), checked: 1_190 }).unwrap();
+    assert!(!cache::claim(&file, base, target, 1_250, 100).unwrap());
+    assert_eq!(cache::read(&file, base, target).map(|e| e.latest), Some(v(1, 0, 0)));
+    cache::write(&file, base, target, &cache::Entry { latest: v(1, 0, 0), checked: 9_000_000 }).unwrap();
+    assert!(cache::claim(&file, base, target, 1_260, 100).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_installed_copy_reporting_another_version_is_not_still_installed() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("drawbar-still-{}", std::process::id()));
+    std::fs::create_dir_all(home.join(".local/opt/drawbar")).unwrap();
+    let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+    let layout = crate::install::Layout::from_lookup(env).unwrap();
+    std::fs::write(&layout.binary, "#!/bin/sh\necho 'drawbar 9.0.0'\n").unwrap();
+    std::fs::set_permissions(&layout.binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runner = child::Runner::plain();
+    let seen = apply::file_id(&layout.binary);
+    let message = |result: Result<(), Stop>| match result {
+        Err(Stop::Error(message)) => message,
+        other => panic!("{other:?}"),
+    };
+    assert!(apply::still_installed(&layout, &runner, seen, v(9, 0, 0)).is_ok());
+    let err = message(apply::still_installed(&layout, &runner, seen, v(8, 0, 0)));
+    assert!(err.contains("another install replaced") && err.contains("this drawbar 8.0.0 waited"), "{err}");
+    let tmp = layout.opt.join("replacement");
+    std::fs::copy(&layout.binary, &tmp).unwrap();
+    std::fs::rename(&tmp, &layout.binary).unwrap();
+    let err = message(apply::still_installed(&layout, &runner, seen, v(9, 0, 0)));
+    assert!(err.contains("another install replaced"), "{err}");
+    let _ = std::fs::remove_dir_all(&home);
 }

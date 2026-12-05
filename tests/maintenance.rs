@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod fake_releases;
+
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -150,4 +152,65 @@ fn bad_arguments_exit_two_and_help_exits_zero() {
     let help = sandbox.maintenance(&["--help"]);
     assert!(help.status.success());
     assert!(stdout(&help).starts_with("Usage: drawbar maintenance"));
+}
+
+#[test]
+fn check_updates_caches_the_latest_release_at_most_once_a_day() {
+    let sandbox = Sandbox::new();
+    let releases = fake_releases::FakeReleases::start();
+    releases.release("99.0.0", &[&fake_releases::host_target()], std::path::Path::new(DRAWBAR));
+    releases.set_latest("v99.0.0");
+    let run = || {
+        let mut cmd = sandbox.command(DRAWBAR);
+        cmd.env("DRAWBAR_RELEASES_URL", releases.base()).arg("maintenance");
+        cmd
+    };
+
+    let out = run().arg("--check-updates").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).ends_with("drawbar: the latest drawbar release is 99.0.0\n"), "{}", stdout(&out));
+    let cache = fs::read_to_string(sandbox.at("cache/drawbar/releases.json")).unwrap();
+    assert!(cache.contains("\"latest\":\"99.0.0\""), "{cache}");
+    let requests = releases.requests().len();
+
+    let out = run().arg("--check-updates").output().unwrap();
+    assert_eq!(stdout(&out), "drawbar: no repositories are registered for maintenance\n");
+    run().output().unwrap();
+    assert_eq!(releases.requests().len(), requests);
+}
+
+#[test]
+fn a_failed_release_lookup_is_not_retried_within_the_day() {
+    let sandbox = Sandbox::new();
+    let releases = fake_releases::FakeReleases::start();
+    for _ in 0..2 {
+        let out = sandbox
+            .command(DRAWBAR)
+            .env("DRAWBAR_RELEASES_URL", releases.base())
+            .args(["maintenance", "--check-updates"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(releases.requests(), ["HEAD /latest"]);
+}
+
+#[test]
+fn a_failed_release_lookup_does_not_fail_maintenance() {
+    let sandbox = Sandbox::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let out = sandbox
+        .command(DRAWBAR)
+        .env("DRAWBAR_RELEASES_URL", format!("http://127.0.0.1:{port}"))
+        .args(["maintenance", "--check-updates"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout(&out).contains("drawbar: skipped the release lookup: cannot look up the latest release"),
+        "{}",
+        stdout(&out)
+    );
+    let cache = fs::read_to_string(sandbox.at("cache/drawbar/releases.json")).unwrap();
+    assert!(!cache.contains("latest"), "{cache}");
 }

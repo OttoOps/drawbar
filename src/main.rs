@@ -40,7 +40,7 @@ fn main() -> ExitCode {
                    maintenance Run git maintenance in each registered repository under its lease\n  \
                    status      Report the install, the real git, the config and the current repo's fsmonitor\n  \
                    uninstall   Remove what install added and put back what it replaced\n  \
-                   update      Check for a newer release with --check (alias: upgrade)\n  \
+                   update      Install the latest release in place, or check for one with --check (alias: upgrade)\n  \
                    version     Print version information\n  \
                    help        Print this help message",
                 drawbar::version()

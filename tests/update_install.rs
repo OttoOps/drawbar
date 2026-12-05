@@ -1,0 +1,693 @@
+#![cfg(unix)]
+
+mod fake_releases;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use fake_releases::{FakeReleases, fresh_dir, host_target, versioned};
+
+#[cfg(target_os = "linux")]
+use fake_releases::rebuilt;
+
+const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const NEWER: &str = "99.0.0";
+const UNIT_DIR: &str = ".config/systemd/user";
+const MAINTENANCE: &str = "drawbar-maintenance.service";
+const DRAWBARD: &str = "drawbard.service";
+
+struct Sandbox {
+    root: PathBuf,
+    releases: FakeReleases,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = fresh_dir("drawbar-update-install");
+        fs::create_dir_all(root.join("home")).unwrap();
+        script(
+            &root.join("systemctl"),
+            &format!(
+                r#"echo "$*" >> '{root}/systemctl.log'
+[ -e '{root}/fail-'"$2" ] && exit 1
+if [ "$2" = is-active ]; then
+  [ -e '{root}/active-'"$4" ] && exit 0
+  exit 3
+fi
+if [ "$2" = show ]; then
+  units=
+  for arg; do
+    if [ -n "$units" ]; then
+      dropins=
+      [ -e '{root}/dropin-'"$arg" ] && dropins=/etc/acme/override.conf
+      printf 'Id=%s\nFragmentPath=%s\nDropInPaths=%s\n\n' "$arg" '{units}/'"$arg" "$dropins"
+    fi
+    [ "$arg" = -- ] && units=1
+  done
+fi
+exit 0
+"#,
+                root = root.display(),
+                units = root.join("home").join(UNIT_DIR).display(),
+            ),
+        );
+        Self { root, releases: FakeReleases::start() }
+    }
+
+    fn home(&self, rel: &str) -> PathBuf {
+        self.root.join("home").join(rel)
+    }
+
+    fn installed(&self) -> PathBuf {
+        self.home(".local/opt/drawbar/drawbar")
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", self.home(".local/bin").display()))
+            .env("HOME", self.home(""))
+            .env("XDG_CONFIG_HOME", self.home(".config"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("DRAWBAR_SYSTEMCTL", self.root.join("systemctl"))
+            .env("DRAWBAR_GH", self.root.join("no-gh"))
+            .env("DRAWBAR_RELEASES_URL", self.releases.base())
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn install(&self, flags: &[&str]) {
+        let out = self.command(DRAWBAR).arg("install").args(flags).output().unwrap();
+        assert!(out.status.success(), "install: {}", text(&out.stderr));
+        let _ = fs::remove_file(self.root.join("systemctl.log"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_from(&self, binary: &Path, flags: &[&str]) {
+        let out = self.command(binary).arg("install").args(flags).output().unwrap();
+        assert!(out.status.success(), "install: {}", text(&out.stderr));
+        let _ = fs::remove_file(self.root.join("systemctl.log"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn installed_version(&self) -> String {
+        text(&self.command(self.installed()).arg("--version").output().unwrap().stdout)
+    }
+
+    fn update(&self, args: &[&str]) -> Output {
+        self.command(self.installed()).arg("update").args(args).output().unwrap()
+    }
+
+    fn publish(&self, version: &str) {
+        let binary = if version == VERSION {
+            PathBuf::from(DRAWBAR)
+        } else {
+            versioned(&self.root, version, Path::new(DRAWBAR))
+        };
+        self.releases.release(version, &[&host_target()], &binary);
+        self.releases.set_latest(&format!("v{version}"));
+    }
+
+    fn systemctl_calls(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
+        let reads = ["--user show", "--user list-units"];
+        log.lines().filter(|call| !reads.iter().any(|read| call.starts_with(read))).map(str::to_owned).collect()
+    }
+
+    fn flag(&self, name: &str) {
+        fs::write(self.root.join(name), "").unwrap();
+    }
+
+    fn unflag(&self, name: &str) {
+        fs::remove_file(self.root.join(name)).unwrap();
+    }
+
+    fn gh(&self, body: &str) {
+        script(&self.root.join("gh"), body);
+    }
+
+    fn with_gh(&self, args: &[&str]) -> Output {
+        self.command(self.installed())
+            .env("DRAWBAR_GH", self.root.join("gh"))
+            .arg("update")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn unit(&self, name: &str) -> String {
+        fs::read_to_string(self.home(UNIT_DIR).join(name)).unwrap()
+    }
+
+    fn pending(&self) -> PathBuf {
+        self.home(".local/opt/drawbar/update.pending")
+    }
+
+    /// Everything under the home directory, except the update lock file.
+    fn snapshot(&self) -> BTreeMap<PathBuf, (Vec<u8>, u64)> {
+        let mut out = BTreeMap::new();
+        walk(&self.home(""), &mut out);
+        out.retain(|path, _| !path.ends_with("update.lock"));
+        out
+    }
+
+    fn scratch_dirs(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(self.root.join("cache/drawbar")) else { return Vec::new() };
+        entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("update-"))
+            .collect()
+    }
+
+    fn downloads(&self) -> Vec<String> {
+        self.releases.requests().into_iter().filter(|r| r.ends_with(".tar.gz")).collect()
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, (Vec<u8>, u64)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = path.symlink_metadata().unwrap();
+        if meta.is_dir() {
+            walk(&path, out);
+        } else if meta.file_type().is_symlink() {
+            out.insert(path.clone(), (fs::read_link(&path).unwrap().into_os_string().into_encoded_bytes(), 0));
+        } else {
+            out.insert(path.clone(), (fs::read(&path).unwrap(), meta.ino()));
+        }
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn expect(out: &Output, code: i32) -> (String, String) {
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(code), "stdout: {stdout}\nstderr: {stderr}");
+    (stdout, stderr)
+}
+
+fn embedded(name: &str) -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy").join(name)).unwrap()
+}
+
+#[test]
+fn already_up_to_date_changes_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--timers", "--drawbard"]);
+    sandbox.publish(VERSION);
+    let before = sandbox.snapshot();
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert_eq!(stdout, format!("drawbar: up to date ({VERSION})\n"));
+    assert_eq!(sandbox.snapshot(), before);
+    assert!(sandbox.systemctl_calls().is_empty(), "{:?}", sandbox.systemctl_calls());
+    assert!(sandbox.downloads().is_empty(), "{:?}", sandbox.downloads());
+}
+
+#[test]
+fn update_with_timers_and_drawbard_installed() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--timers", "--drawbard"]);
+    sandbox.flag(&format!("active-{DRAWBARD}"));
+    let old_unit = embedded(MAINTENANCE).replace(" --check-updates", "");
+    fs::write(sandbox.home(UNIT_DIR).join(MAINTENANCE), &old_unit).unwrap();
+    let old_copy = fs::metadata(sandbox.installed()).unwrap().ino();
+    sandbox.publish(NEWER);
+
+    let (stdout, stderr) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains("matches SHA256SUMS"), "{stdout}");
+    assert!(stdout.contains("gh is not installed, so the build attestation was not checked"), "{stdout}");
+    assert!(stdout.contains(&format!("drawbar: updated {VERSION} -> {NEWER}")), "{stdout}");
+    assert!(stdout.contains(&format!("drawbar doctor {VERSION}")), "{stdout}");
+    assert!(!stderr.contains("doctor reports"), "{stderr}");
+
+    assert_ne!(fs::metadata(sandbox.installed()).unwrap().ino(), old_copy, "the copy was not swapped");
+    assert_eq!(sandbox.unit(MAINTENANCE), embedded(MAINTENANCE));
+    assert_eq!(
+        sandbox.systemctl_calls(),
+        [
+            format!("--user is-active --quiet {DRAWBARD}"),
+            "--user daemon-reload".to_owned(),
+            format!("--user try-restart {DRAWBARD}"),
+        ]
+    );
+    assert!(!sandbox.pending().exists());
+    assert!(sandbox.scratch_dirs().is_empty(), "{:?}", sandbox.scratch_dirs());
+    let cache = fs::read_to_string(sandbox.root.join("cache/drawbar/releases.json")).unwrap();
+    assert!(cache.contains(&format!("\"latest\":\"{NEWER}\"")), "{cache}");
+    assert!(!cache.contains("127.0.0.1"), "the cache names the release host: {cache}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cache_directory_that_is_not_utf8_still_updates() {
+    use std::os::unix::ffi::OsStrExt;
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    let cache = sandbox.root.join(std::ffi::OsStr::from_bytes(b"cache-\xff"));
+    let out = sandbox.command(sandbox.installed()).env("XDG_CACHE_HOME", &cache).arg("update").output().unwrap();
+    let (stdout, _) = expect(&out, 0);
+    assert!(stdout.contains(&format!("drawbar: updated {VERSION} -> {NEWER}")), "{stdout}");
+}
+
+#[test]
+fn curl_never_sees_the_release_url_in_its_arguments() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    let real = ["/usr/bin/curl", "/bin/curl"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+    let bin = sandbox.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    script(
+        &bin.join("curl"),
+        &format!("printf '%s\\n' \"$@\" >> '{}/curl.args'\nexec {real} \"$@\"\n", sandbox.root.display()),
+    );
+    let out = sandbox
+        .command(sandbox.installed())
+        .env("PATH", format!("{}:{}:/usr/bin:/bin", bin.display(), sandbox.home(".local/bin").display()))
+        .arg("update")
+        .output()
+        .unwrap();
+    expect(&out, 0);
+    let args = fs::read_to_string(sandbox.root.join("curl.args")).unwrap();
+    assert!(args.contains("--config"), "{args}");
+    assert!(!args.contains(sandbox.releases.base()), "{args}");
+}
+
+#[test]
+fn units_are_refreshed_without_flags_and_none_is_added() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--timers"]);
+    fs::write(sandbox.home(UNIT_DIR).join(MAINTENANCE), embedded(MAINTENANCE).replace(" --check-updates", "")).unwrap();
+    fs::remove_file(sandbox.home(UNIT_DIR).join("drawbar-gc-daemons.timer")).unwrap();
+    let foreign = "[Service]\nExecStart=/bin/true\n";
+    fs::write(sandbox.home(UNIT_DIR).join("drawbar-gc-daemons.service"), foreign).unwrap();
+    sandbox.publish(VERSION);
+
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains(&format!("{MAINTENANCE} differ from this drawbar's")), "{stdout}");
+    assert!(stdout.ends_with(&format!("drawbar: up to date ({VERSION})\n")), "{stdout}");
+    assert_eq!(sandbox.unit(MAINTENANCE), embedded(MAINTENANCE));
+    assert_eq!(sandbox.unit("drawbar-gc-daemons.service"), foreign);
+    assert!(!sandbox.home(UNIT_DIR).join("drawbar-gc-daemons.timer").exists());
+    assert!(!sandbox.home(UNIT_DIR).join(DRAWBARD).exists());
+    assert_eq!(sandbox.systemctl_calls(), ["--user daemon-reload"]);
+    assert!(sandbox.downloads().is_empty(), "{:?}", sandbox.downloads());
+}
+
+#[test]
+fn a_checksum_mismatch_leaves_the_install_unchanged() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--timers", "--drawbard"]);
+    sandbox.publish(NEWER);
+    let name = format!("drawbar-{NEWER}-{}.tar.gz", host_target());
+    sandbox.releases.put(&format!("v{NEWER}"), &name, b"not the archive SHA256SUMS lists".to_vec());
+    let before = sandbox.snapshot();
+
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains(&format!("{name} does not match its SHA-256 in SHA256SUMS; nothing was changed")));
+    assert_eq!(sandbox.snapshot(), before);
+    assert!(sandbox.systemctl_calls().is_empty(), "{:?}", sandbox.systemctl_calls());
+    assert!(sandbox.scratch_dirs().is_empty(), "{:?}", sandbox.scratch_dirs());
+}
+
+#[test]
+fn a_version_downgrade_below_the_first_updatable_release_is_refused() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish("0.0.1");
+    let (_, stderr) = expect(&sandbox.update(&["--version", "v0.0.1"]), 1);
+    assert_eq!(
+        stderr,
+        "drawbar: drawbar update installs v0.7.0 or later; run deploy/install.sh --version v0.0.1 for v0.0.1\n"
+    );
+    assert!(sandbox.releases.requests().is_empty(), "{:?}", sandbox.releases.requests());
+}
+
+#[test]
+fn a_named_version_installs_the_release_it_names() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish("98.0.0");
+    sandbox.publish(NEWER);
+    let (stdout, _) = expect(&sandbox.update(&["--version", "v98.0.0"]), 0);
+    assert!(stdout.contains(&format!("drawbar: updated {VERSION} -> 98.0.0")), "{stdout}");
+    assert!(!sandbox.releases.requests().iter().any(|r| r.contains("/latest")), "{:?}", sandbox.releases.requests());
+    assert!(!sandbox.root.join("cache/drawbar/releases.json").exists(), "--version wrote the cache");
+}
+
+#[test]
+fn a_binary_reporting_another_version_is_never_installed() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.releases.release(NEWER, &[&host_target()], Path::new(DRAWBAR));
+    sandbox.releases.set_latest(&format!("v{NEWER}"));
+    let before = sandbox.snapshot();
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains(&format!("does not run here as drawbar {NEWER} (it printed \"drawbar {VERSION}\"")));
+    assert!(stderr.contains("nothing was changed"), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn only_the_installed_copy_updates() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    let out = sandbox.command(DRAWBAR).arg("update").output().unwrap();
+    let (_, stderr) = expect(&out, 1);
+    assert!(stderr.contains(&format!("not the installed copy {}", sandbox.installed().display())), "{stderr}");
+    assert!(stderr.contains("run `drawbar install` from this build"), "{stderr}");
+    assert!(sandbox.releases.requests().is_empty(), "{:?}", sandbox.releases.requests());
+    expect(&sandbox.command(DRAWBAR).args(["update", "--check"]).output().unwrap(), 10);
+}
+
+#[test]
+fn an_unwritable_install_is_refused() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    let bin = sandbox.home(".local/bin");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = sandbox.update(&[]);
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (_, stderr) = expect(&out, 1);
+    assert!(stderr.contains(&format!("{} is not writable", bin.display())), "{stderr}");
+    assert!(sandbox.releases.requests().is_empty(), "{:?}", sandbox.releases.requests());
+}
+
+#[test]
+fn a_second_update_is_refused_while_one_holds_the_lock() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    let lock = sandbox.home(".local/opt/drawbar/update.lock");
+    let file = fs::File::create(&lock).unwrap();
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains("another drawbar update is running"), "{stderr}");
+    assert!(sandbox.releases.requests().is_empty(), "{:?}", sandbox.releases.requests());
+    drop(file);
+    expect(&sandbox.update(&[]), 0);
+}
+
+#[test]
+fn an_interrupted_update_is_finished_offline() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--drawbard"]);
+    fs::write(sandbox.pending(), format!("drawbar-update 1\nversion {VERSION}\ndrawbard active\n")).unwrap();
+
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains(&format!("finishing the update to {VERSION}")), "{stdout}");
+    assert!(stdout.contains(&format!("restarted {DRAWBARD}, which was running before the update")), "{stdout}");
+    assert!(!sandbox.pending().exists());
+    assert!(sandbox.releases.requests().is_empty(), "{:?}", sandbox.releases.requests());
+    assert_eq!(
+        sandbox.systemctl_calls(),
+        [
+            "--user daemon-reload".to_owned(),
+            format!("--user try-restart {DRAWBARD}"),
+            format!("--user is-active --quiet {DRAWBARD}"),
+            format!("--user restart {DRAWBARD}"),
+        ]
+    );
+}
+
+#[test]
+fn a_marker_for_another_version_is_dropped() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(VERSION);
+    fs::write(sandbox.pending(), format!("drawbar-update 1\nversion {NEWER}\ndrawbard inactive\n")).unwrap();
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains(&format!("removed the marker of an update to {NEWER}")), "{stdout}");
+    assert!(stdout.ends_with(&format!("up to date ({VERSION})\n")), "{stdout}");
+    assert!(!sandbox.pending().exists());
+}
+
+#[test]
+fn an_install_refused_before_the_swap_changes_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--timers"]);
+    sandbox.publish(NEWER);
+    sandbox.flag("fail-show-environment");
+    let before = sandbox.snapshot();
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains("before it replaced anything; nothing was changed"), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+    assert!(!sandbox.pending().exists());
+}
+
+#[test]
+fn drawbard_with_drop_ins_is_left_running() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--drawbard"]);
+    sandbox.flag(&format!("dropin-{DRAWBARD}"));
+    sandbox.publish(NEWER);
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(
+        stdout.contains(&format!("left {DRAWBARD} running as it is; check that `systemctl --user cat")),
+        "{stdout}"
+    );
+    assert!(!sandbox.systemctl_calls().iter().any(|c| c.contains("restart")), "{:?}", sandbox.systemctl_calls());
+}
+
+#[test]
+fn a_signed_in_gh_must_verify_the_attestation() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    let log = sandbox.root.join("gh.log");
+    let gh = |verify: u8| {
+        format!(
+            "echo \"GH_HOST=$GH_HOST $*\" >> '{}'\ncase \"$1 $2\" in\n  '--version ') echo 'gh version 2.63.0 (2024-11-27)';;\n  \
+             'auth token') echo gho_s3cret;;\n  'attestation verify') exit {verify};;\nesac\n",
+            log.display()
+        )
+    };
+    sandbox.gh(&gh(1));
+    let before = sandbox.snapshot();
+    let (stdout, stderr) = expect(&sandbox.with_gh(&[]), 1);
+    assert!(stderr.contains("`gh attestation verify` rejected"), "{stderr}");
+    assert!(!stdout.contains("gho_s3cret") && !stderr.contains("gho_s3cret"));
+    assert_eq!(sandbox.snapshot(), before);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains(" -R OttoOps/drawbar\n") && calls.contains("GH_HOST=github.com attestation verify"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("attestation verify --hostname") && !calls.contains("OttoOps/drawbar --hostname"),
+        "{calls}"
+    );
+
+    sandbox.gh(&gh(0));
+    let (stdout, _) = expect(&sandbox.with_gh(&[]), 0);
+    assert!(stdout.contains("verified the build attestation with gh"), "{stdout}");
+}
+
+#[test]
+fn gh_signed_out_skips_the_check_and_anything_else_stops() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    let gh = |config: &str| {
+        format!(
+            "case \"$1 $2\" in\n  '--version ') echo 'gh version 2.49.0 (2024-04-30)';;\n  'auth token') exit 1;;\n  \
+             'config get') {config};;\n  *) exit 3;;\nesac\n"
+        )
+    };
+    sandbox.gh(&gh("echo 'could not find key \"user\"' >&2; exit 1"));
+    let before = sandbox.snapshot();
+    let (_, stderr) = expect(
+        &sandbox
+            .command(sandbox.installed())
+            .env("DRAWBAR_GH", sandbox.root.join("gh"))
+            .env("GH_TOKEN", "x")
+            .args(["update"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(stderr.contains("gh has a github.com account but cannot give its token"), "{stderr}");
+    sandbox.gh(&gh("echo octocat"));
+    let (_, stderr) = expect(&sandbox.with_gh(&[]), 1);
+    assert!(stderr.contains("run `gh auth logout --hostname github.com`"), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+
+    sandbox.gh(&gh("echo 'could not find key \"user\"' >&2; exit 1"));
+    let (stdout, _) = expect(&sandbox.with_gh(&[]), 0);
+    assert!(stdout.contains("gh is not signed in to github.com, so the build attestation was not checked"), "{stdout}");
+}
+
+#[test]
+fn an_old_gh_stops_the_update() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    sandbox.gh("echo 'gh version 2.48.0 (2024-04-17)'\n");
+    let (_, stderr) = expect(&sandbox.with_gh(&[]), 1);
+    assert!(stderr.contains("gh is older than 2.49"), "{stderr}");
+}
+
+#[test]
+fn a_signal_during_the_download_stops_the_update_and_cleans_up() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    sandbox.publish(NEWER);
+    sandbox.releases.stall(&format!("/download/v{NEWER}/drawbar-{NEWER}-{}.tar.gz", host_target()));
+    let before = sandbox.snapshot();
+    let child =
+        sandbox.command(sandbox.installed()).arg("update").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sandbox.downloads().is_empty() {
+        assert!(Instant::now() < deadline, "the download never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!sandbox.scratch_dirs().is_empty());
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{:?}", out.status);
+    assert!(sandbox.scratch_dirs().is_empty(), "{:?}", sandbox.scratch_dirs());
+    assert_eq!(sandbox.snapshot(), before);
+    assert!(!sandbox.pending().exists());
+}
+
+#[test]
+fn a_failed_reload_during_a_unit_refresh_is_finished_by_the_next_update() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--timers"]);
+    fs::write(sandbox.home(UNIT_DIR).join(MAINTENANCE), embedded(MAINTENANCE).replace(" --check-updates", "")).unwrap();
+    sandbox.publish(VERSION);
+    sandbox.flag("fail-daemon-reload");
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains("run `drawbar update` again to finish it"), "{stderr}");
+    assert!(sandbox.pending().exists());
+
+    sandbox.unflag("fail-daemon-reload");
+    let _ = fs::remove_file(sandbox.root.join("systemctl.log"));
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains(&format!("finished the update to {VERSION}")), "{stdout}");
+    assert_eq!(sandbox.systemctl_calls(), ["--user daemon-reload"]);
+    assert!(!sandbox.pending().exists());
+}
+
+#[test]
+fn a_resume_never_starts_a_drawbard_unit_drawbar_did_not_write() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+    fs::write(sandbox.home(UNIT_DIR).join(DRAWBARD), "[Service]\nExecStart=/bin/true\n").unwrap();
+    fs::write(sandbox.pending(), format!("drawbar-update 1\nversion {VERSION}\ndrawbard active\n")).unwrap();
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains(&format!("finished the update to {VERSION}")), "{stdout}");
+    assert!(!sandbox.systemctl_calls().iter().any(|c| c.contains("restart")), "{:?}", sandbox.systemctl_calls());
+}
+
+#[test]
+fn a_resume_needs_no_valid_release_host() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    fs::write(sandbox.pending(), format!("drawbar-update 1\nversion {VERSION}\ndrawbard inactive\n")).unwrap();
+    let out = sandbox
+        .command(sandbox.installed())
+        .env("DRAWBAR_RELEASES_URL", "http://example.com/releases")
+        .arg("update")
+        .output()
+        .unwrap();
+    let (stdout, _) = expect(&out, 0);
+    assert!(stdout.contains(&format!("finished the update to {VERSION}")), "{stdout}");
+}
+
+#[test]
+fn an_unknown_drawbard_state_stops_the_update_before_the_swap() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--drawbard"]);
+    sandbox.publish(NEWER);
+    sandbox.flag("fail-is-active");
+    let before = sandbox.snapshot();
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains(&format!("cannot tell whether {DRAWBARD} is running")), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+fn versions() -> (String, String) {
+    let with_major = |digit: char| format!("{digit}{}", &VERSION[1..]);
+    (with_major('9'), with_major('8'))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_version_downgrade_installs_the_older_release() {
+    let sandbox = Sandbox::new();
+    let (high, low) = versions();
+    sandbox.install_from(&rebuilt(&sandbox.root, Path::new(DRAWBAR), &high), &["--timers"]);
+    let older = rebuilt(&sandbox.root, Path::new(DRAWBAR), &low);
+    sandbox.releases.release(&low, &[&host_target()], &older);
+    sandbox.releases.release(&high, &[&host_target()], &rebuilt(&sandbox.root, Path::new(DRAWBAR), &high));
+    sandbox.releases.set_latest(&format!("v{high}"));
+    assert_eq!(sandbox.installed_version(), format!("drawbar {high}\n"));
+
+    let (stdout, _) = expect(&sandbox.update(&["--version", &format!("v{low}")]), 0);
+    assert!(stdout.contains(&format!("drawbar: updated {high} -> {low}")), "{stdout}");
+    assert_eq!(sandbox.installed_version(), format!("drawbar {low}\n"));
+    assert_eq!(sandbox.systemctl_calls(), ["--user daemon-reload"]);
+    assert!(!sandbox.pending().exists());
+
+    let (stdout, _) = expect(&sandbox.update(&["--check"]), 10);
+    assert!(stdout.contains(&format!("{low} -> {high} available")), "{stdout}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failure_after_the_swap_is_finished_offline_from_the_marker_it_wrote() {
+    let sandbox = Sandbox::new();
+    let (high, low) = versions();
+    sandbox.install_from(&rebuilt(&sandbox.root, Path::new(DRAWBAR), &low), &["--timers"]);
+    sandbox.releases.release(&high, &[&host_target()], &rebuilt(&sandbox.root, Path::new(DRAWBAR), &high));
+    sandbox.releases.set_latest(&format!("v{high}"));
+    sandbox.flag("fail-daemon-reload");
+
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains(&format!("drawbar {high} is installed, but its install stopped")), "{stderr}");
+    assert!(stderr.contains("run `drawbar update` to finish it"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(sandbox.pending()).unwrap(),
+        format!("drawbar-update 1\nversion {high}\ndrawbard inactive\n")
+    );
+    assert_eq!(sandbox.installed_version(), format!("drawbar {high}\n"));
+
+    sandbox.unflag("fail-daemon-reload");
+    let _ = fs::remove_file(sandbox.root.join("systemctl.log"));
+    let requests = sandbox.releases.requests().len();
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains(&format!("finished the update to {high}")), "{stdout}");
+    assert_eq!(sandbox.systemctl_calls(), ["--user daemon-reload"]);
+    assert!(!sandbox.pending().exists());
+    assert_eq!(sandbox.releases.requests().len(), requests);
+}
