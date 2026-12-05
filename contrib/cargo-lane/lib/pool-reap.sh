@@ -57,9 +57,10 @@ pool_reap_log() {
 }
 
 pool_still() {
-  local nn=$1 id=$2 kind=$3 row name state
-  row=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null \
-    | jq -r --arg id "$id" '.sandbox | select(.id == $id) | [(.name // ""), (.state // "")] | @tsv' 2>/dev/null) || row=""
+  local nn=$1 id=$2 kind=$3 out row="" name state
+  if out=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null); then
+    row=$(jq -r --arg id "$id" '.sandbox | select(.id == $id) | [(.name // ""), (.state // "")] | @tsv' <<<"$out" 2>/dev/null) || row=""
+  fi
   IFS=$'\t' read -r name state <<<"$row"
   [ "$name" = "$(pool_name "$nn")" ] && [ "$(pool_state_kind "$state")" = "$kind" ] && return 0
   cl_say "pool sandbox $(pool_name "$nn") ($id) changed since the list; leaving it for the next reap"
