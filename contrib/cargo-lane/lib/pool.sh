@@ -151,7 +151,7 @@ pool_foreign() {
 }
 
 pool_stale() {
-  [ "$(pool_json_get "$1" .reaped)" -ge "$PL_LISTED" ] 2>/dev/null && return 0
+  [ "$(pool_json_get "$1" .reaped)" -ge $((PL_LISTED - ${3:-0})) ] 2>/dev/null && return 0
   [ "$(pool_json_get "$1" .lastUse)" -ge "$PL_LISTED" ] 2>/dev/null && [ "$(pool_json_get "$1" .id)" != "$2" ]
 }
 
@@ -195,8 +195,8 @@ pool_try() {
 
   for nn in $(pool_by_last_use "${running[@]}"); do
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
+    if pool_stale "$nn" "${B_ID[$nn]}" 120; then pool_unlock; PL_HELD+=("$nn"); continue; fi
     if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
-    if pool_stale "$nn" "${B_ID[$nn]}"; then pool_unlock; PL_HELD+=("$nn"); continue; fi
     PL_HYDRATED=${B_HYD[$nn]}
     pool_take "$nn" "${B_ID[$nn]}" running
     return 0
@@ -205,8 +205,8 @@ pool_try() {
   for nn in $(pool_by_last_use "${stopped[@]}"); do
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
     id=${B_ID[$nn]}
-    if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
     if pool_stale "$nn" "$id"; then pool_unlock; PL_HELD+=("$nn"); continue; fi
+    if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
     if [ "$(pool_json_get "$nn" .lastUse || echo 0)" -ge "$PL_LISTED" ] 2>/dev/null; then
       state=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.state // empty')
       if [ "$(pool_state_kind "$state")" = running ]; then

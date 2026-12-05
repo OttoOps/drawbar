@@ -132,6 +132,7 @@ case $1 in
     if compgen -G "$boxes/bx_*" >/dev/null; then cat "$boxes"/bx_* | jq -sc '{sandboxes:.}'; else echo '{"sandboxes":[]}'; fi ;;
   info)
     [ -z "${FAKE_INFO_FAILS:-}" ] || exit 1
+    [ -z "${FAKE_INFO_ERRS:-}" ] || { jq -c '{sandbox:.}' "$boxes/$2"; exit 1; }
     if [ -n "${FAKE_SLOW_HYDRATE:-}" ] && [ "$(jq -r .hydrated "$boxes/$2")" = false ]; then
       echo >> "$FAKE_LOG/hydrating-$2"
       [ "$(wc -l < "$FAKE_LOG/hydrating-$2")" -le 4 ] || box "$2" '.hydrated = true' >/dev/null
@@ -1784,6 +1785,22 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(self.boat_calls("resume"), [])
         self.assertIn("reaped", json.loads(record.read_text()))
 
+    def test_a_slot_still_listed_running_just_after_a_reap_is_busy(self) -> None:
+        box = self.seed("01", "idle", created=time.time() - 3600)
+        record = self.state / "pool" / "drawbar" / "01.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 60}))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
+        self.assertFalse(any(line.startswith(box) for line in (self.log / "boat.exec").read_text().splitlines()))
+
+    def test_a_failed_recheck_never_authorizes_a_delete(self) -> None:
+        now = time.time()
+        self.seed("01", "stopped", created=now - 30 * 86400, stopped=now - 86400)
+        r = self.cargo_lane("pool", "reap", FAKE_INFO_ERRS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [])
+
     def test_taking_a_slot_clears_the_reaper_mark(self) -> None:
         self.seed("01", "stopped", created=time.time() - 3600)
         record = self.state / "pool" / "drawbar" / "01.json"
@@ -1823,11 +1840,13 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_slot_replaced_after_the_list_is_left_to_its_new_owner(self) -> None:
         old = self.seed("01", "stopped", created=time.time() - 3600)
         record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({"id": "bx_replacement", "slug": "OttoOps/drawbar", "lastUse": int(time.time()) + 600}))
+        record.write_text(json.dumps({"id": "bx_replacement", "slug": "OttoOps/drawbar", "retire": True,
+                                      "lastUse": int(time.time()) + 600}))
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn(f"resume {old} --ttl 7200 --json", self.boat_calls("resume"))
         self.assertEqual(json.loads(record.read_text())["id"], "bx_replacement")
+        self.assertTrue(json.loads(record.read_text())["retire"])
         self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
 
     def test_pool_status_lists_slots_and_todays_starts(self) -> None:

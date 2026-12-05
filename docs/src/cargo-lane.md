@@ -239,8 +239,8 @@ read. Otherwise:
 - a stopped slot created more than `pool_retire_days` (7) days ago, or
   stopped for more than 13 days (boat keeps a stopped sandbox's data for 14),
   is deleted, as is any slot an earlier run marked for deletion but could not
-  delete. A slot whose creation or stop time boat does not report is never
-  deleted for its age;
+  delete. When boat does not report a slot's creation or stop time, the rule
+  that needs that time does not apply to it;
 - a slot file under `~/.local/state/cargo-lane/pool/<repo>/` whose sandbox
   `boat list` no longer shows is removed.
 
@@ -255,9 +255,10 @@ Each stop, delete and forgotten slot is logged to `decisions.jsonl` with
 `boat stop` returns while the sandbox is still `stopping`. A run treats a
 slot in that state as busy, as it does one a run holds: it takes another
 slot or waits, and can resume this one once boat lists it as stopped. The
-reaper marks a slot in its JSON before and after it calls `boat stop`, so a
-run that listed the slot as running just before then treats it the same
-way, even when the stop call fails after boat accepted it. A run that finds
+reaper marks a slot in its JSON before and after it calls `boat stop`, and a
+run treats a slot boat still lists as running within 2 minutes of that mark
+the same way, even when the stop call fails or the reaper dies before boat
+reports the stop. A run that finds
 a slot replaced by another run since its list also leaves it alone. If the
 timer is off or the reaper dies, each slot still stops on its auto-stop, at
 most `offload_ttl` (3600) seconds after its last run.
