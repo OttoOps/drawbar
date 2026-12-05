@@ -141,9 +141,8 @@ if [ -n "${CARGO_LANE_SUB:-}" ]; then
     infra "cannot open the boat start lock in $CL_STATE/pool"
   fi
   flock -w 60 "$startfd" || infra "another run held the boat start lock for 60 s"
-  left=$(timeout 20 boat limits --json 2>/dev/null | jq -r '.starts.day.remaining // 0' 2>/dev/null)
-  [ "${left:-0}" -gt "$pool_start_reserve" ] 2>/dev/null \
-    || infra "no free boat start (${left:-0} left today, pool_start_reserve=$pool_start_reserve)"
+  lim=$(timeout 20 boat limits --json 2>/dev/null) || infra "boat limits failed"
+  cl_start_allowed "$lim" || infra "$CL_WHY"
   CARGO_LANE_BOAT_READY=1
 fi
 from=$(cl_snapshot_for "$slug")

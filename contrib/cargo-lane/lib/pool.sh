@@ -91,7 +91,7 @@ pool_by_last_use() {
 }
 
 pool_can_start() {
-  local fd lim left
+  local fd lim
   exec {fd}>"$CL_STATE/pool/starts.lock" || { PL_WHY="cannot open the start lock"; return 1; }
   if ! flock -n "$fd"; then
     exec {fd}>&-
@@ -100,20 +100,7 @@ pool_can_start() {
   fi
   PL_SFD=$fd
   lim=$(timeout 20 boat limits --json 2>/dev/null) || { pool_start_done; PL_WHY="boat limits failed"; return 1; }
-  left=$(jq -r '.starts.day.remaining // 0' <<<"$lim" 2>/dev/null)
-  if ! jq -e --argjson r "$pool_start_reserve" '.canStart == true and .startWindowFull == null
-      and (.starts.day.remaining // 0) > $r and (.starts.hour.remaining // 0) > 0
-      and (.starts.minute.remaining // 0) > 0' >/dev/null 2>&1 <<<"$lim"; then
-    pool_start_done
-    PL_WHY="no free boat start (${left:-0} left today, pool_start_reserve=$pool_start_reserve)"
-    return 1
-  fi
-  left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
-  if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
-    pool_start_done
-    PL_WHY="only ${left} included boat hours left (min_plan_hours=$min_plan_hours)"
-    return 1
-  fi
+  cl_start_allowed "$lim" || { pool_start_done; PL_WHY=$CL_WHY; return 1; }
 }
 
 pool_start_done() {
@@ -138,11 +125,17 @@ pool_retired() {
   local nn=$1
   [ "$(pool_json_get "$nn" .retire)" = true ] || return 1
   if [ "$(pool_json_get "$nn" .id)" != "${B_ID[$nn]}" ]; then
-    rm -f "$PL_DIR/$nn.json"
+    pool_json_set "$nn" 'del(.retire, .id)' || rm -f "$PL_DIR/$nn.json"
     return 1
   fi
   pool_retire "$nn" "${B_ID[$nn]}" || true
   return 0
+}
+
+pool_foreign() {
+  [ "$(pool_json_get "$1" .slug)" != "$PL_SLUG" ] || return 1
+  cl_say "pool sandbox $(pool_name "$1") is not recorded as $PL_SLUG's; deleting it"
+  pool_retire "$1" "${B_ID[$1]}" || true
 }
 
 pool_soft_error() {
@@ -155,9 +148,9 @@ pool_take() {
   now=$(date +%s)
   PL_NN=$1 PL_ID=$2 PL_VIA=$3
   case $3 in running) PL_START=false ;; *) PL_START=true ;; esac
-  pool_json_set "$1" --arg id "$2" --arg name "$(pool_name "$1")" --argjson now "$now" \
+  pool_json_set "$1" --arg id "$2" --arg name "$(pool_name "$1")" --arg slug "$PL_SLUG" --argjson now "$now" \
     --argjson created "${B_CREATED[$1]:-$now}" \
-    '.id = $id | .name = $name | .created = (.created // $created) | .lastUse = $now | del(.retire)' || true
+    '.id = $id | .name = $name | .slug = $slug | .created = (.created // $created) | .lastUse = $now | del(.retire)' || true
 }
 
 # Steps 1 to 3 of acquire. 0: got a slot; 1: nothing now; 2: a failure that ends the offload.
@@ -178,7 +171,7 @@ pool_try() {
 
   for nn in $(pool_by_last_use "${running[@]}"); do
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
-    if pool_retired "$nn"; then pool_unlock; continue; fi
+    if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
     PL_HYDRATED=${B_HYD[$nn]}
     pool_take "$nn" "${B_ID[$nn]}" running
     return 0
@@ -187,7 +180,7 @@ pool_try() {
   for nn in $(pool_by_last_use "${stopped[@]}"); do
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
     id=${B_ID[$nn]}
-    if pool_retired "$nn"; then pool_unlock; continue; fi
+    if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
     if [ "$(pool_json_get "$nn" .lastUse || echo 0)" -ge "$PL_LISTED" ] 2>/dev/null; then
       state=$(timeout 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.state // empty')
       if [ "$(pool_state_kind "$state")" = running ]; then
@@ -238,6 +231,7 @@ pool_try() {
 pool_create() {
   local nn=$1 name out err id rc
   name=$(pool_name "$nn")
+  pool_json_set "$nn" --arg name "$name" --arg slug "$PL_SLUG" '.name = $name | .slug = $slug' || { PL_WHY="cannot record $name"; return 1; }
   err=$(mktemp "$PL_DIR/.new.XXXXXX")
   out=$(timeout 600 boat new --from "$(cl_snapshot_for "$PL_SLUG")" --type large --ttl "$pool_ttl" --no-env --name "$name" --json 2>"$err")
   rc=$?

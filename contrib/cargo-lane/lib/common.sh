@@ -210,6 +210,22 @@ cl_boat_ready() {
   return 0
 }
 
+cl_start_allowed() {
+  local lim=$1 left
+  left=$(jq -r '.starts.day.remaining // 0' <<<"$lim" 2>/dev/null)
+  if ! jq -e --argjson r "$pool_start_reserve" '.canStart == true and .startWindowFull == null
+      and (.starts.day.remaining // 0) > $r and (.starts.hour.remaining // 0) > 0
+      and (.starts.minute.remaining // 0) > 0' >/dev/null 2>&1 <<<"$lim"; then
+    CL_WHY="no free boat start (${left:-0} left today, pool_start_reserve=$pool_start_reserve)"
+    return 1
+  fi
+  left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
+  if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
+    CL_WHY="only ${left} included boat hours left (min_plan_hours=$min_plan_hours)"
+    return 1
+  fi
+}
+
 cl_local_slot() {
   local i waited=0
   mkdir -p "$CL_STATE"

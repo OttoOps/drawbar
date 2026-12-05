@@ -35,7 +35,8 @@ process_id() {
   local -a fields
   stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
   read -r -a fields <<<"${stat##*) }"
-  [ "${fields[2]}" = "$2" ] || return 1
+  [ "${fields[0]}" != Z ] || return 1
+  [ -z "$2" ] || [ "${fields[2]}" = "$2" ] || return 1
   printf '%s:%s\n' "$1" "${fields[19]}"
 }
 
@@ -73,6 +74,31 @@ stop_run() {
   done
 }
 
+stop_strays() {
+  local e pid id n=0 sig=TERM
+  local -A live=()
+  while :; do
+    live=()
+    for e in /proc/[0-9]*/environ; do
+      pid=${e#/proc/}; pid=${pid%/environ}
+      [ "$pid" != "$$" ] || continue
+      grep -qz '^CARGO_LANE_RUN=' "$e" 2>/dev/null || continue
+      grep -qzxF "HOME=$HOME" "$e" 2>/dev/null || continue
+      ! has_token "$pid" "$token" || continue
+      id=$(process_id "$pid" "") || continue
+      live[$id]=1
+    done
+    [ ${#live[@]} -gt 0 ] || return 0
+    [ "$n" -lt 20 ] || sig=KILL
+    for id in "${!live[@]}"; do
+      [ "$(process_id "${id%%:*}" "")" != "$id" ] || kill "-$sig" "${id%%:*}" 2>/dev/null || true
+    done
+    n=$((n + 1))
+    [ "$n" -gt 60 ] && { echo "a process left by an earlier cargo run on this sandbox did not stop" >&2; exit 1; }
+    sleep 0.5
+  done
+}
+
 printf '%s\n' "$token" > "$meta/current"
 mkdir -p "$meta/runs"
 for f in "$meta"/runs/*; do
@@ -81,8 +107,9 @@ for f in "$meta"/runs/*; do
   [[ $pg =~ ^[0-9]+$ ]] && stop_run "$pg" "${f##*/}"
   rm -f "$f"
 done
+stop_strays
 
-tar xzf - -C "$stage"
+tar xzpf - -C "$stage"
 if [ -d "$stage/target" ] && [ ! -L "$stage/target" ]; then rm -rf "$stage/target"; fi
 
 declare -A old_hash=() old_stat=() cur=() new=()
@@ -100,8 +127,9 @@ tree_stat() {
 }
 
 hash_into() {
-  local root=$1 p h line m n=0
+  local root=$1 p h line n=0
   local -n into=$2
+  local -A mode=()
   local -a files=() links=()
   shift 2
   for p in "$@"; do
@@ -110,10 +138,12 @@ hash_into() {
   if [ ${#files[@]} -gt 0 ]; then
     printf '%s\0' "${files[@]}" > "$work/list"
     (cd "$root" && xargs -0 sha256sum -z -- < "$work/list") > "$work/sums"
+    (cd "$root" && xargs -0 stat --printf '%a %n\0' -- < "$work/list") > "$work/modes"
+    while IFS= read -r -d '' line; do mode[${line#* }]=${line%% *}; done < "$work/modes"
     while IFS= read -r -d '' line; do
       p=${line:66}
-      if [ -x "$root/$p" ]; then m=x; else m=-; fi
-      into[$p]=${line:0:64}$m
+      [ -n "${mode[$p]-}" ] || { echo "no mode for $root/$p" >&2; exit 1; }
+      into[$p]=${line:0:64}m${mode[$p]}
       n=$((n + 1))
     done < "$work/sums"
     [ "$n" = ${#files[@]} ] || { echo "hashed $n of ${#files[@]} files under $root" >&2; exit 1; }
@@ -148,7 +178,7 @@ for p in "${!new[@]}"; do
   case $p in */*) d=${p%/*} ;; *) d=. ;; esac
   [ "$d" = . ] || { [ -d "$dir/$d" ] && [ ! -L "$dir/$d" ]; } || { rm -rf -- "${dir:?}/$d"; mkdir -p -- "$dir/$d"; }
   if [ -d "$dir/$p" ] && [ ! -L "$dir/$p" ]; then rm -rf -- "${dir:?}/$p"; fi
-  cp -P --remove-destination -- "$stage/$p" "$dir/$p"
+  cp -P --preserve=mode --remove-destination -- "$stage/$p" "$dir/$p"
   touch -h -- "$dir/$p"
   [ ! -L "$dir/$p" ] || links+=("$p")
   changed=$((changed + 1))
