@@ -155,7 +155,7 @@ pool_take() {
   case $3 in running) PL_START=false ;; *) PL_START=true ;; esac
   pool_json_set "$1" --arg id "$2" --arg name "$(pool_name "$1")" --arg slug "$PL_SLUG" --argjson now "$now" \
     --argjson created "${B_CREATED[$1]:-$now}" \
-    '.id = $id | .name = $name | .slug = $slug | .created = (.created // $created) | .lastUse = $now | del(.retire)' || true
+    '.id = $id | .name = $name | .slug = $slug | .created = (.created // $created) | .lastUse = $now | del(.retire, .reaped)' || true
 }
 
 # Steps 1 to 3 of acquire. 0: got a slot; 1: nothing now; 2: a failure that ends the offload.
@@ -184,6 +184,7 @@ pool_try() {
   for nn in $(pool_by_last_use "${running[@]}"); do
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
     if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
+    if [ "$(pool_json_get "$nn" .reaped)" -ge "$PL_LISTED" ] 2>/dev/null; then pool_unlock; PL_HELD+=("$nn"); continue; fi
     PL_HYDRATED=${B_HYD[$nn]}
     pool_take "$nn" "${B_ID[$nn]}" running
     return 0

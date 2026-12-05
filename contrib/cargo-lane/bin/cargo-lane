@@ -2,6 +2,7 @@
 # shellcheck disable=SC2154
 # usage: cargo-lane route REAL_CARGO SUBCOMMAND ARGS...   (called by the cargo shim)
 #        cargo-lane status
+#        cargo-lane pool reap|status
 set -u
 self=$(readlink -f "${BASH_SOURCE[0]}")
 here=$(dirname "$self")
@@ -377,10 +378,18 @@ case ${1:-} in
       route_offload "$real" "$sub" "$@"
     fi ;;
   status) status ;;
+  pool)
+    # shellcheck source=../lib/pool-reap.sh
+    . "$here/../lib/pool-reap.sh"
+    case ${2:-} in
+      reap) pool_reap; exit $? ;;
+      status) pool_status; exit $? ;;
+      *) echo "usage: cargo-lane pool reap|status" >&2; exit 2 ;;
+    esac ;;
   golden) shift
     # shellcheck disable=SC2086
     [ $# -ge 1 ] || set -- $golden_repos
     [ $# -ge 1 ] || { echo "usage: cargo-lane golden OWNER/REPO... (or set golden_repos in $CL_CONFIG)" >&2; exit 2; }
     rc=0; for s in "$@"; do ( golden "$s" ) || rc=$?; done; exit $rc ;;
-  *) echo "usage: cargo-lane route REAL SUB ARGS... | cargo-lane status | cargo-lane golden OWNER/REPO..." >&2; exit 2 ;;
+  *) echo "usage: cargo-lane route REAL SUB ARGS... | cargo-lane status | cargo-lane golden OWNER/REPO... | cargo-lane pool reap|status" >&2; exit 2 ;;
 esac
