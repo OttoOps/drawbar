@@ -56,7 +56,7 @@ case $1 in
     if [ -n "${FAKE_BOAT_NO_STARTS:-}" ]; then
       echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":0}},"startWindowFull":{"freesAt":"2026-12-04T22:56:19Z"}}'
     else
-      echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500}}'
+      echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":'"${FAKE_STARTS_LEFT:-500}"'}}}'
     fi ;;
   snapshots) echo '{"named":[],"saved":[]}' ;;
   new)
@@ -727,6 +727,53 @@ class CargoLaneTest(LaneHarness):
         r = self.remote()
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertFalse(self.posted())
+
+    def starts_spent(self) -> int:
+        return sum(1 for c in self.calls("boat") if c.startswith("new "))
+
+    def test_remote_grading_keeps_the_batch_start_reserve(self) -> None:
+        r = self.remote("--shards", "1", FAKE_STARTS_LEFT="250")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.starts_spent(), 0)
+        self.assertIn("250 boat starts left today", r.stderr)
+        self.assertIn("more than mutants_remote_start_reserve=250", r.stderr)
+        self.assertFalse((self.repo / "mutants.out").exists())
+        r = self.remote("--shards", "1", FAKE_STARTS_LEFT="251")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.starts_spent(), 1)
+
+    def test_the_batch_reserve_counts_every_shard(self) -> None:
+        r = self.remote("--shards", "8", FAKE_STARTS_LEFT="257")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.starts_spent(), 0)
+        r = self.remote("--shards", "8", FAKE_STARTS_LEFT="258")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.starts_spent(), 8)
+
+    def test_the_batch_reserve_fails_closed_without_limits(self) -> None:
+        r = self.remote(CARGO_LANE_BOAT_READY="1", FAKE_BOAT_DOWN="1")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.starts_spent(), 0)
+
+    def test_the_batch_reserve_is_configurable(self) -> None:
+        self.set_config(mutants_remote_start_reserve="10")
+        r = self.remote(FAKE_STARTS_LEFT="12")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        r = self.remote(FAKE_STARTS_LEFT="11")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        spent = self.starts_spent()
+        self.set_config(mutants_remote_start_reserve="lots")
+        r = self.remote()
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("needs a whole number", r.stderr)
+        self.assertEqual(self.starts_spent(), spent)
+
+    def test_the_batch_reserve_holds_after_the_routers_boat_check(self) -> None:
+        r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_STARTS_LEFT="100")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("falling back to the local lane", r.stderr)
+        self.assertEqual(self.starts_spent(), 0)
+        self.assertEqual(self.calls("cargo")[-1], "mutants")
 
     def test_zero_shards_is_rejected(self) -> None:
         r = subprocess.run(["mutants-remote", "--shards", "0"], cwd=self.repo, env=self.env(), capture_output=True, text=True, timeout=30)

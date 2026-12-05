@@ -17,6 +17,7 @@ cl_defaults() {
   mutants_remote_shards=8
   mutants_remote_per_shard=40
   mutants_remote_ttl=14400
+  mutants_remote_start_reserve=250
   mutants_remote_max_dollars=0.50
   mutants_seconds_per_mutant="default=10 drawbar=6.5 inspan=45 t3-codemode=45"
   mutants_local_hard_max=200
@@ -59,7 +60,7 @@ cl_load_config() {
     case $key in
       mutants_lane_memory_max|mutants_lane_build_jobs|mutants_lane_max_jobs|mutants_lane_wait|\
       mutants_local_max|mutants_cache_hours|mutants_remote|mutants_remote_type|mutants_remote_shards|\
-      mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_seconds_per_mutant|\
+      mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_remote_start_reserve|mutants_seconds_per_mutant|\
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
       offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
       local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_days|\

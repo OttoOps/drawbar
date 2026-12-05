@@ -2,7 +2,7 @@
 # shellcheck disable=SC2154
 # usage: mutants-remote [--shards N] [--type T] [--from SNAPSHOT] [--root DIR] [WORKTREE] [-- CARGO-MUTANTS-ARGS...]
 # Grades WORKTREE (uncommitted changes included) on N boat sandboxes, one shard each,
-# and writes the merged result to DIR/mutants.out. Exits like cargo-mutants; 75 when boat failed first.
+# and writes the merged result to DIR/mutants.out. Exits like cargo-mutants; 75 when boat failed first or the shards would spend the start reserve.
 set -uo pipefail
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=../lib/common.sh
@@ -40,6 +40,16 @@ if ! flock -n 8; then
   exit 75
 fi
 if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || exit 75; fi
+case $mutants_remote_start_reserve in
+  ''|*[!0-9]*) cl_say "mutants_remote_start_reserve needs a whole number, not '$mutants_remote_start_reserve'; not starting sandboxes"; exit 75 ;;
+esac
+lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed; not starting sandboxes"; exit 75; }
+left=$(jq -r '.starts.day.remaining // 0' <<<"$lim" 2>/dev/null)
+[[ $left =~ ^[0-9]+$ ]] || left=0
+if [ "$((10#$left))" -lt $((10#$mutants_remote_start_reserve + 10#$shards)) ]; then
+  cl_say "$left boat starts left today; mutants-remote starts a sandbox only while more than mutants_remote_start_reserve=$mutants_remote_start_reserve remain, and needs $shards; not starting sandboxes"
+  exit 75
+fi
 
 cleanup() { cl_delete_named "$run-"; rm -rf "$work"; }
 trap cleanup EXIT
