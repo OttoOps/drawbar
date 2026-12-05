@@ -61,7 +61,7 @@ pool_list() {
   local out nn id state hyd created cached
   B_ID=() B_STATE=() B_HYD=() B_CREATED=()
   PL_LISTED=$(date +%s)
-  out=$(timeout 20 boat list --all --json 2>/dev/null) || { PL_WHY="boat list failed"; return 1; }
+  out=$(timeout -k 10 20 boat list --all --json 2>/dev/null) || { PL_WHY="boat list failed"; return 1; }
   while IFS=$'\t' read -r nn id state hyd created; do
     [ -n "$nn" ] || continue
     cached=$(pool_json_get "$nn" .id)
@@ -99,7 +99,7 @@ pool_can_start() {
     return 1
   fi
   PL_SFD=$fd
-  lim=$(timeout 20 boat limits --json 2>/dev/null) || { pool_start_done; PL_WHY="boat limits failed"; return 1; }
+  lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { pool_start_done; PL_WHY="boat limits failed"; return 1; }
   cl_start_allowed "$lim" || { pool_start_done; PL_WHY=$CL_WHY; return 1; }
 }
 
@@ -112,7 +112,7 @@ pool_start_done() {
 pool_retire() {
   local nn=$1 id=$2
   pool_json_set "$nn" --arg id "$id" '.id = $id | .retire = true' || true
-  if timeout 60 boat delete "$id" --yes --json >/dev/null 2>&1; then
+  if timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1; then
     rm -f "$PL_DIR/$nn.json"
     unset 'B_ID[$nn]'
     cl_say "deleted pool sandbox $(pool_name "$nn") ($id)"
@@ -182,14 +182,14 @@ pool_try() {
     id=${B_ID[$nn]}
     if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
     if [ "$(pool_json_get "$nn" .lastUse || echo 0)" -ge "$PL_LISTED" ] 2>/dev/null; then
-      state=$(timeout 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.state // empty')
+      state=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.state // empty')
       if [ "$(pool_state_kind "$state")" = running ]; then
         pool_take "$nn" "$id" running
         return 0
       fi
     fi
     pool_can_start || { pool_unlock; break; }
-    if out=$(timeout 600 boat resume "$id" --ttl "$pool_ttl" --json 2>&1); then
+    if out=$(timeout -k 10 600 boat resume "$id" --ttl "$pool_ttl" --json 2>&1); then
       pool_start_done
       pool_take "$nn" "$id" resumed
       return 0
@@ -214,7 +214,7 @@ pool_try() {
     pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
     id=$(pool_json_get "$nn" .id)
     if [ -n "$id" ] && [ "$(pool_json_get "$nn" .retire)" != true ] \
-        && [ -n "$(timeout 20 boat info "$id" --json 2>/dev/null \
+        && [ -n "$(timeout -k 10 20 boat info "$id" --json 2>/dev/null \
           | jq -r --arg n "$(pool_name "$nn")" 'select(.sandbox.name == $n) | .sandbox.id // empty' 2>/dev/null)" ]; then
       pool_unlock; continue
     fi
@@ -234,7 +234,7 @@ pool_create() {
   name=$(pool_name "$nn")
   pool_json_set "$nn" --arg name "$name" --arg slug "$PL_SLUG" '.name = $name | .slug = $slug' || { PL_WHY="cannot record $name"; return 1; }
   err=$(mktemp "$PL_DIR/.new.XXXXXX")
-  out=$(timeout 600 boat new --from "$(cl_snapshot_for "$PL_SLUG")" --type large --ttl "$pool_ttl" --no-env --name "$name" --json 2>"$err")
+  out=$(timeout -k 10 600 boat new --from "$(cl_snapshot_for "$PL_SLUG")" --type large --ttl "$pool_ttl" --no-env --name "$name" --json 2>"$err")
   rc=$?
   out=$out$'\n'$(cat "$err"); rm -f "$err"
   id=$(jq -Rr 'fromjson? | select(type == "object" and (.id | type) == "string") | .id' <<<"$out" 2>/dev/null | head -1)
@@ -282,7 +282,7 @@ pool_wait_hydrated() {
   while :; do
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || return 1
-    [ "$(timeout "$((left < 20 ? left : 20))" boat info "$PL_ID" --json 2>/dev/null | jq -r .sandbox.hydrated)" = true ] && return 0
+    [ "$(timeout -k 10 "$((left < 20 ? left : 20))" boat info "$PL_ID" --json 2>/dev/null | jq -r .sandbox.hydrated)" = true ] && return 0
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || return 1
     sleep $((left < 2 ? left : 2))

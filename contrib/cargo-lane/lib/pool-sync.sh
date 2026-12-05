@@ -1,10 +1,11 @@
 # shellcheck shell=bash disable=SC2034
-# Runs inside a pool sandbox as: bash -c SCRIPT pool-sync REPO OWNER/REPO RUN-TOKEN < worktree.tar.gz
+# Runs inside a pool sandbox as: bash -c SCRIPT pool-sync REPO OWNER/REPO RUN-TOKEN [MANIFEST-SHA] < worktree.tar.gz
 # Stops what is left of an earlier run, then brings ~/REPO to exactly the tarball's tree. Files whose
 # content or mode changed, and the files a changed symlink points at, get the current time as their
-# mtime; unchanged files keep theirs; target/ is never touched. Prints "digest <sha256>".
+# mtime; unchanged files keep theirs; target/ is never touched. The manifest of the last sync is trusted only
+# when its sha256 is MANIFEST-SHA, as the desktop recorded it. Prints "digest <sha256>" and "manifest <sha256>".
 set -euo pipefail
-repo=$1 slug=$2 token=$3
+repo=$1 slug=$2 token=$3 expect=${4:-}
 dir=$HOME/$repo
 meta=$HOME/.cargo-lane
 manifest=$meta/$repo.manifest
@@ -109,7 +110,7 @@ if [ -d "$stage/target" ] && [ ! -L "$stage/target" ]; then rm -rf "$stage/targe
 
 declare -A old_hash=() old_stat=() cur=() new=()
 
-if [ -f "$manifest" ]; then
+if [ -n "$expect" ] && [ -f "$manifest" ] && [ "$(sha256sum < "$manifest" | cut -c1-64)" = "$expect" ]; then
   while IFS= read -r -d '' rec; do
     h=${rec%% *}; rest=${rec#* }
     st=${rest%% *}; p=${rest#* }
@@ -202,3 +203,4 @@ mv -f "$tmp" "$manifest"
 digest=$(for p in "${!new[@]}"; do printf '%s %s\0' "${new[$p]}" "$p"; done | sort -z | sha256sum)
 printf 'synced %d changed, %d removed\n' "$changed" "$removed" >&2
 printf 'digest %s\n' "${digest:0:64}"
+printf 'manifest %s\n' "$(sha256sum < "$manifest" | cut -c1-64)"

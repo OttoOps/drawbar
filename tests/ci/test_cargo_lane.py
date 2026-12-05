@@ -1486,11 +1486,15 @@ class CargoLanePoolTest(LaneHarness):
         )
         try:
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                kids = Path(f"/proc/{ours.pid}/task/{ours.pid}/children").read_text().split()
-                if kids and b"CARGO_LANE_RUN" not in Path(f"/proc/{kids[0]}/environ").read_bytes():
-                    break
+            cleared = False
+            while not cleared and time.monotonic() < deadline:
+                try:
+                    kids = Path(f"/proc/{ours.pid}/task/{ours.pid}/children").read_text().split()
+                    cleared = bool(kids) and b"CARGO_LANE_RUN" not in Path(f"/proc/{kids[0]}/environ").read_bytes()
+                except OSError:
+                    pass
                 time.sleep(0.05)
+            self.assertTrue(cleared)
             (home / ".cargo-lane" / "runs" / "7-8").write_text(f"{ours.pid}\n")
             r = self.cargo("test", CLAUDECODE="1")
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -1498,7 +1502,10 @@ class CargoLanePoolTest(LaneHarness):
             self.assertEqual(self.calls("cargo"), ["test"])
             self.assertIsNone(ours.poll())
         finally:
-            os.killpg(ours.pid, 9)
+            try:
+                os.killpg(ours.pid, 9)
+            except ProcessLookupError:
+                pass
             ours.wait()
 
     def test_an_origin_off_github_is_not_an_owner(self) -> None:
@@ -1511,6 +1518,26 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("holds an unknown repository", r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
+
+    def test_a_forged_manifest_is_not_trusted(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        tree = home / "drawbar"
+        lib = tree / "src" / "lib.rs"
+        lib.write_text("pub fn f() -> bool { true }\n")
+        live = subprocess.run(["find", "src/lib.rs", "-printf", "%s:%T@:%C@:%m"], cwd=tree,
+                              capture_output=True, text=True, check=True).stdout
+        manifest = home / ".cargo-lane" / "drawbar.manifest"
+        records = []
+        for rec in manifest.read_bytes().split(b"\0"):
+            if rec.endswith(b" src/lib.rs"):
+                rec = rec.split(b" ", 1)[0] + b" " + live.encode() + b" src/lib.rs"
+            records.append(rec)
+        manifest.write_bytes(b"\0".join(records))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(lib.read_text(), (self.repo / "src" / "lib.rs").read_text())
 
     def test_a_cargo_failure_keeps_the_slot(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")

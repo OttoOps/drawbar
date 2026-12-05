@@ -150,7 +150,10 @@ whose record names another repository. A slot is one `large` sandbox named
 and a small JSON file under `~/.local/state/cargo-lane/pool/<repo>/`; the lock
 is held for the whole run, so two runs never share a slot. `boat list` is the
 truth for whether a slot exists and whether it is running; the JSON caches its
-id, creation time, last use, and the digest of the tree it last received.
+id, creation time, last use, the digest of the tree it last received, and
+the sha256 of the manifest that sync left on the slot. The next sync trusts
+that manifest only when it still matches, so a build that rewrites it on the
+sandbox just makes the next sync hash every file again.
 
 An offloaded run takes a slot in this order, the most recently used first
 within each step:
