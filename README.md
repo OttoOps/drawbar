@@ -51,8 +51,8 @@ drawbar doctor           # checks the install and what could bypass it
 
 The installer checks the archive against the release's `SHA256SUMS` and its
 build attestation, then runs `drawbar install`, which links the shim at
-`~/.local/bin/git`. Put `~/.local/bin` ahead of `/usr/bin` on `PATH`. Undo it
-with `bash install.sh --uninstall`. See
+`~/.local/bin/git`. Put `~/.local/bin` ahead of `/usr/bin` on `PATH`. Upgrade
+later with `drawbar update`, and undo it with `bash install.sh --uninstall`. See
 [Installing](https://ottoops.com/drawbar/installing.html) for the flags, what
 install touches and how uninstall puts it back.
 
@@ -62,6 +62,7 @@ install touches and how uninstall puts it back.
 |---|---|
 | `git` (the shim) | Runs the real git under the [per-repo lease](https://ottoops.com/drawbar/per-repo-lease.html), the [fsmonitor scoping rules](https://ottoops.com/drawbar/fsmonitor-scoping.html) and the [auto-GC guard](https://ottoops.com/drawbar/exit-codes-and-auto-gc.html). |
 | `drawbar install`, `uninstall` | [Put the shim on `PATH` and take it off again](https://ottoops.com/drawbar/installing.html), keeping every file it replaced. |
+| `drawbar update` | [Install the latest verified release in place](https://ottoops.com/drawbar/installing.html#updating), refreshing the units you have; `--check` only reports. |
 | `drawbar build-git` | [Build a git of 2.55 or newer](https://ottoops.com/drawbar/building-git.html) from a verified tarball. |
 | `drawbar gc-daemons` | [Stop orphaned or unneeded `fsmonitor` daemons](https://ottoops.com/drawbar/fsmonitor-daemons.html). Linux only. |
 | `drawbar maintenance` | [Run `git maintenance run --auto`](https://ottoops.com/drawbar/scheduled-maintenance.html) in each registered repository, under its lease. |

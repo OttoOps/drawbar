@@ -1,6 +1,7 @@
 # Installing
 
-On Linux or macOS, `deploy/install.sh` installs the latest GitHub release:
+On Linux or macOS, `deploy/install.sh` installs the latest GitHub release the
+first time. After that, `drawbar update` upgrades it; see [Updating](#updating).
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/OttoOps/drawbar/main/deploy/install.sh
@@ -34,7 +35,7 @@ drawbar: set init.defaultRefFormat=files in /home/acme/.gitconfig
 The copy goes through a temporary file and a rename, and each link is a new
 symlink renamed over the old path, so a git call that runs during install gets
 either the old file or the shim. Running install again replaces the copy and
-leaves the links alone, which is how you upgrade after a rebuild.
+leaves the links alone, which is how you upgrade after a rebuild from source.
 
 Install checks everything before it changes anything. It refuses, and changes
 nothing, when `~/.local/bin/git` or `~/.local/bin/drawbar` holds something
@@ -83,3 +84,73 @@ only.
 Both commands exit `0` on success, `1` when they refuse or a step fails, and
 `2` for a bad argument. See
 [ADR 0008](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0008-install-by-copy-with-reversible-edits.md).
+
+`drawbar install --refresh-units` rewrites each systemd user unit that is
+installed and that drawbar wrote, from the binary's own copy, then runs
+`systemctl --user daemon-reload`. It never adds a unit you do not have and never
+enables, disables, starts or stops one, so a timer you removed or disabled stays
+that way, and it leaves a unit drawbar did not write alone. It restarts a
+running `drawbard.service` only when systemd loads drawbar's own unit file with
+no drop-ins; otherwise it prints what to check and leaves the daemon running.
+Unlike `--timers` and `--drawbard`, it rewrites drawbar's file even when systemd
+loads that unit from another file. `drawbar update` runs it for you.
+
+## Updating
+
+Once drawbar is installed, update it with:
+
+```console
+$ drawbar update
+drawbar: downloading drawbar-0.8.0-x86_64-unknown-linux-musl.tar.gz
+drawbar: drawbar-0.8.0-x86_64-unknown-linux-musl.tar.gz matches SHA256SUMS
+drawbar: verified the build attestation with gh
+drawbar: installing 0.8.0
+...
+drawbar: updated 0.7.0 -> 0.8.0
+```
+
+`drawbar update` finds the latest release, or the one `--version vX.Y.Z` names,
+older ones included back to v0.7.0, and when it differs from the running
+drawbar:
+
+1. downloads the archive into a scratch directory under
+   `$XDG_CACHE_HOME/drawbar` and stops, with nothing changed, when its SHA-256
+   does not match the release's `SHA256SUMS`;
+2. checks the build attestation with `gh attestation verify` when `gh` is
+   signed in to github.com. Without `gh`, or with `gh` signed out, it says so
+   and skips the check. A `gh` older than 2.49, or one with an account whose
+   token it cannot read, stops the update;
+3. unpacks the archive and requires the new binary to report the release's
+   version, so a binary that does not run here never becomes `git`;
+4. runs the new binary's `drawbar install --refresh-units`, which swaps the
+   copy and the links as install always does and refreshes exactly the units
+   you have, so the timers and drawbard run the new definitions without you
+   passing `--timers` or `--drawbard` again;
+5. ends with `drawbar doctor`. A failed check makes update exit `1` with
+   doctor's fix; a warning does not.
+
+`drawbar update --check` only reports: it exits `0` when drawbar is up to date
+and `10` when an update is available, and changes nothing. `drawbar upgrade` is
+the same command. A plain update exits `0` when drawbar is up to date or was
+updated, `1` when it stopped or doctor failed, and `2` for a bad argument.
+
+Run update as the installed copy, the `drawbar` on your `PATH`. It refuses, in
+one line and before it downloads anything, when the running binary is not
+`~/.local/opt/drawbar/drawbar` (a source build upgrades with `drawbar install`),
+when `~/.local/opt/drawbar` or `~/.local/bin` is not writable, when `--version`
+names a release older than v0.7.0 (use `deploy/install.sh --version` for one),
+and when another `drawbar update` holds `~/.local/opt/drawbar/update.lock`.
+`drawbar install` and `drawbar uninstall` refuse, changing nothing, while an
+update holds it, except for the install the update runs itself.
+
+A failure, or a Ctrl-C, before the swap leaves the old install as it was and
+removes the download. Update writes `~/.local/opt/drawbar/update.pending`
+before the swap and removes it once the units are reloaded. When the update
+stops after the swap, the new version already runs as `git`, and running
+`drawbar update` again finishes it without the network: it reruns install,
+restarts drawbard if it was running before, and runs doctor. A plain update
+that finds drawbar up to date still refreshes any installed unit that differs
+from the binary's copy. It also records the latest release in
+`$XDG_CACHE_HOME/drawbar/releases.json`, as the
+maintenance timer does once a day. See
+[ADR 0018](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0018-update-in-place-from-a-verified-release.md).
