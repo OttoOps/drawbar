@@ -31,7 +31,10 @@ if [ -e "$prefix" ] && ! owned && [ -n "$(ls -A "$prefix" 2>/dev/null)" ]; then
 fi
 
 if [ $uninstall = 1 ]; then
-  if [ -z "${CARGO_LANE_UNIT_DIR:-}" ] && [ -e "$unit/cargo-lane-pool.service" ] && systemctl --user show-environment >/dev/null 2>&1; then
+  if [ -z "${CARGO_LANE_UNIT_DIR:-}" ] && [ -e "$unit/cargo-lane-pool.service" ]; then
+    if ! systemctl --user show-environment >/dev/null 2>&1; then
+      echo "install.sh: cannot reach the systemd user manager to stop cargo-lane-pool.service, so nothing was removed; run --uninstall again where systemctl --user works, or with CARGO_LANE_UNIT_DIR=$unit if this machine runs no user manager" >&2; exit 1
+    fi
     timer=$(systemctl --user is-active cargo-lane-pool.timer 2>/dev/null || true)
     quiesce=(cargo-lane-pool.service)
     [ ! -e "$unit/cargo-lane-pool.timer" ] || quiesce=(cargo-lane-pool.timer cargo-lane-pool.service)
@@ -54,8 +57,24 @@ if [ $uninstall = 1 ]; then
 fi
 
 case $prefix in
-  *[\"\\]*|*$'\n'*) echo "install.sh: systemd cannot run a unit from a prefix with a quote, backslash or newline in it; pick another --prefix" >&2; exit 1 ;;
+  *[\"\\[:cntrl:]]*) echo "install.sh: systemd cannot run a unit from a prefix with a quote, backslash or control character in it; pick another --prefix" >&2; exit 1 ;;
 esac
+unit_dir_ok() { case $1 in ''|*[\"\\:[:cntrl:]]*) return 1 ;; esac; }
+if ! unit_dir_ok "$bin"; then
+  echo "install.sh: the services' PATH cannot hold a --bin with a quote, backslash, colon or control character in it; pick another --bin" >&2; exit 1
+fi
+path_dirs=("${bin//%/%%}")
+boat_cmd=$(type -P boat || true)
+boat_dir=""
+[ -z "$boat_cmd" ] || boat_dir=$(cd "$(dirname "$boat_cmd")" && pwd) || boat_dir=""
+if [ -z "$boat_dir" ]; then
+  echo "warning: boat is not on PATH; the reaper finds it only in $bin, ~/.local/bin, ~/.cargo/bin, /usr/local/bin, /usr/bin or /bin"
+elif unit_dir_ok "$boat_dir"; then
+  path_dirs+=("${boat_dir//%/%%}")
+else
+  echo "warning: boat is in $boat_dir, which the services' PATH cannot hold; the reaper will not find it there"
+fi
+path_dirs+=(%h/.local/bin %h/.cargo/bin /usr/local/bin /usr/bin /bin)
 for t in "${tools[@]}"; do
   if [ -e "$bin/$t" ] && [ ! -L "$bin/$t" ]; then
     echo "install.sh: $bin/$t exists and is not a link; move it away first" >&2; exit 1
@@ -85,9 +104,14 @@ fi
 
 mkdir -p "$unit"
 exec_prefix=${prefix//%/%%}
+service_path=""
+for d in "${path_dirs[@]}"; do
+  case ":$service_path:" in *":$d:"*) ;; *) service_path=${service_path:+$service_path:}$d ;; esac
+done
 for u in cargo-lane-golden.service cargo-lane-pool.service; do
   service=$(<"$src/systemd/$u")
-  printf '%s\n' "${service//@PREFIX@/"$exec_prefix"}" > "$unit/$u"
+  service=${service//@PREFIX@/"$exec_prefix"}
+  printf '%s\n' "${service//@PATH@/"$service_path"}" > "$unit/$u"
 done
 cp "$src/systemd/cargo-lane-golden.timer" "$src/systemd/cargo-lane-pool.timer" "$src/systemd/cargo-lane.slice" "$unit/"
 mkdir -p "$unit/cargo-lane.slice.d"
