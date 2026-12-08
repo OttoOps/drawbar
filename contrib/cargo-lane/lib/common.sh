@@ -161,7 +161,7 @@ cl_log_unscoped() {
 }
 
 cl_sccache_server() {
-  cl_wraps_sccache || return 0
+  [ "$scope_slice" = cargo-lane.slice ] && cl_wraps_sccache || return 0
   systemctl --user start cargo-lane-sccache.service >/dev/null 2>&1 || true
 }
 

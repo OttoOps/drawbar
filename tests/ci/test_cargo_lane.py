@@ -1516,6 +1516,13 @@ class CargoLaneSccacheTest(LaneHarness):
         self.assertEqual(self.events(), ["systemd-run", "cargo"])
         self.assertNotIn("--user start cargo-lane-sccache.service", self.calls("systemctl"))
 
+    def test_a_custom_slice_does_not_start_the_unit(self) -> None:
+        self.set_config(scope_slice="custom.slice")
+        r = self.cargo("build", RUSTC_WRAPPER="sccache")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["systemd-run", "cargo"])
+        self.assertIn("--slice=custom.slice", self.calls("systemd-run")[0])
+
     def test_an_unscoped_build_does_not_start_the_unit(self) -> None:
         self.set_config(scope="off")
         r = self.cargo("build", RUSTC_WRAPPER="sccache", CARGO_LANE_SYSTEMD="")
