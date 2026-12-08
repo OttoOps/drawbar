@@ -15,6 +15,9 @@
 //! forwards `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` to git, releases the lease once git exits,
 //! and then exits with git's status, or dies of the signal that killed git.
 //!
+//! Before a leased command waits for the lease, the shim records its repository in the
+//! [`registry`], which `drawbar worktree` reads when `worktree.roots` is unset.
+//!
 //! A leased `git fetch` first asks `drawbard` to run it ([`coalesce`]), holding no lease while it
 //! waits, and replays the answer. With no daemon, or any answer but a fetch's result, it runs its own
 //! fetch under the lease.
@@ -46,7 +49,7 @@ use crate::args::{self, Invocation};
 use crate::lease::{self, AcquireError};
 use crate::protocol::Status;
 use crate::resolve::{self, DEPTH_ENV, REAL_GIT_ENV, ResolveError};
-use crate::{config, events, fsmonitor};
+use crate::{config, events, fsmonitor, registry};
 
 /// Environment variable that turns the auto-GC guard off with `0` and on with any other value.
 pub const GC_AUTO_GUARD_ENV: &str = "DRAWBAR_GC_AUTO_GUARD";
@@ -85,6 +88,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let name = lock.as_ref().and(invocation.name()).map(|name| event_name(name).to_owned());
     let args = git_args(fsmonitor::inject(&settings.fsmonitor, real.version, args), guard, lock.is_some());
     let Some(lock) = lock else { return exec(&mut command(&real.path, args, depth)) };
+    if let (Some(dir), Some(common_dir)) = (registry::dir(), lock.parent()) {
+        let _ = registry::record(&dir, common_dir);
+    }
     let wait = lease::wait(|name| env::var_os(name), || settings.lease.timeout_secs, |line| eprintln!("{line}"));
     let lock = match fetch.then(|| coalesce::fetch(&real.path, &args, wait)) {
         Some(coalesce::Delegated::Answered(code)) => return code,

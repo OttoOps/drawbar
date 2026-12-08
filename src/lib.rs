@@ -18,6 +18,7 @@ pub mod lease;
 pub mod maintenance;
 pub mod output;
 pub mod protocol;
+pub mod registry;
 pub mod resolve;
 pub mod shim;
 pub mod status;

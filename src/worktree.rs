@@ -1,6 +1,7 @@
 //! `drawbar worktree audit`: list the linked worktrees of the repositories in `worktree.roots`, with
-//! what a cleanup needs to know about each one. `drawbar worktree prune` acts on that audit: see
-//! [`prune`].
+//! what a cleanup needs to know about each one. With `worktree.roots` unset, the repositories are
+//! the ones the shim has leased in that have linked worktrees ([`Roots`]). `drawbar worktree prune`
+//! acts on that audit: see [`prune`].
 //!
 //! Discovery runs `git worktree list --porcelain -z` with the resolved real git in each root, so a
 //! root can be any worktree of its repository, and repositories reached from two roots count once.
@@ -33,6 +34,7 @@ use crate::lease;
 use crate::maintenance::LOCATION_VARS;
 use crate::output;
 use crate::protocol::Status;
+use crate::registry;
 use crate::resolve::{self, CacheState, RealGit, ResolveError, Resolver};
 use crate::shim;
 
@@ -67,7 +69,9 @@ Usage: drawbar worktree audit [--json] [<repo>...]
        drawbar worktree prune [--dry-run | --apply] [--merged] [--allow <skip>]... [<repo>...]
 
 audit lists the linked worktrees of each repository in worktree.roots, or of
-the repositories named on the command line, with the branch's merge status
+the repositories named on the command line. With worktree.roots unset, it
+covers the repositories the drawbar shim has taken a lease in that have
+linked worktrees. For each worktree it shows the branch's merge status
 against the default branch, uncommitted changes, unpushed commits, lock and
 session markers, the size on disk, and the largest untracked target/,
 node_modules/ and .venv/ directories. Audit changes nothing.
@@ -87,8 +91,9 @@ Options:
   -h, --help      Print this help message
 
 Exit status: 0 when every repository was read and every removal worked; 1 when
-one could not be read or removed, no real git resolves, or the config file was
-ignored; 2 for a bad argument.";
+one could not be read or removed, the list of leased repositories or one in it
+could not be read, no real git resolves, or the config file was ignored; 2 for a bad
+argument.";
 
 /// What `drawbar worktree` does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -218,15 +223,32 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         eprintln!("{line}");
         ignored = true;
     });
-    let roots = if options.repos.is_empty() { settings.worktree.roots } else { options.repos };
+    let found_roots = if options.repos.is_empty() {
+        Roots::of(&settings.worktree, registry::dir().as_deref())
+    } else {
+        Roots {
+            roots: options.repos.into_iter().map(Root::named).collect(),
+            source: RootsSource::CommandLine,
+            problems: Vec::new(),
+        }
+    };
+    for problem in &found_roots.problems {
+        eprintln!("drawbar: {problem}");
+    }
+    let unread = !found_roots.problems.is_empty();
+    let roots = found_roots.roots;
     if roots.is_empty() {
         if options.json {
             output::print_json(&json!({ "roots": [], "repositories": [] }));
         } else {
             let verb = if options.action == Action::Prune { "prune" } else { "audit" };
-            println!("drawbar: no repositories to {verb}; set worktree.roots in the config file or name them");
+            let why = match found_roots.source {
+                RootsSource::Config => "worktree.roots is empty",
+                _ => "no repository the shim has leased in has linked worktrees",
+            };
+            println!("drawbar: no repositories to {verb}: {why}; set worktree.roots in the config file or name them");
         }
-        return ExitCode::from(if ignored { FAILED } else { 0 });
+        return ExitCode::from(if ignored || unread { FAILED } else { 0 });
     }
     let found = match real_git() {
         Ok(found) => found,
@@ -245,7 +267,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         let plan =
             prune::Prune { apply: options.apply && !ignored, merged: options.merged, allow: options.allow, wait };
         return match prune::run(&git, &found, &roots, &plan) {
-            prune::Finish::Done(failed) => ExitCode::from(if ignored || failed { FAILED } else { 0 }),
+            prune::Finish::Done(failed) => ExitCode::from(if ignored || unread || failed { FAILED } else { 0 }),
             prune::Finish::Stopped(signo) => shim::exit_with(Status::Signaled(signo)),
         };
     }
@@ -255,7 +277,93 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     } else {
         print!("{}", report.render());
     }
-    ExitCode::from(if ignored || report.failed() { FAILED } else { 0 })
+    ExitCode::from(if ignored || unread || report.failed() { FAILED } else { 0 })
+}
+
+/// Where `drawbar worktree` took its roots from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootsSource {
+    /// The repositories named on the command line.
+    CommandLine,
+    /// `worktree.roots` in the config file.
+    Config,
+    /// The [`registry`] of repositories the shim has leased in, those with linked worktrees.
+    Discovered,
+}
+
+impl RootsSource {
+    /// The name `drawbar status` reports.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CommandLine => "command line",
+            Self::Config => "config",
+            Self::Discovered => "discovered",
+        }
+    }
+}
+
+/// A root to audit: a path in a repository, and for a discovered one the identity its common
+/// directory was recorded with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// A path in the repository.
+    pub path: PathBuf,
+    /// The [`registry::Identity`] its common directory must still have, for a discovered root.
+    pub identity: Option<registry::Identity>,
+}
+
+impl Root {
+    /// A root named on the command line or in the config file, with no recorded identity.
+    #[must_use]
+    pub fn named(path: PathBuf) -> Self {
+        Self { path, identity: None }
+    }
+}
+
+/// The repositories `drawbar worktree` covers when none are named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roots {
+    /// The roots, in order.
+    pub roots: Vec<Root>,
+    /// Where they came from.
+    pub source: RootsSource,
+    /// Why the registry, or a repository recorded in it, could not be read.
+    pub problems: Vec<String>,
+}
+
+impl Roots {
+    /// The roots' paths, in order.
+    #[must_use]
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.roots.iter().map(|root| root.path.clone()).collect()
+    }
+
+    /// `worktree.roots` when the config sets it, even to an empty list. Otherwise the common
+    /// directories in the registry at `registry` that are [`registry::discoverable`].
+    #[must_use]
+    pub fn of(settings: &config::Worktree, registry: Option<&Path>) -> Self {
+        if let Some(paths) = &settings.roots {
+            let roots = paths.iter().cloned().map(Root::named).collect();
+            return Self { roots, source: RootsSource::Config, problems: Vec::new() };
+        }
+        let mut problems = Vec::new();
+        let recorded = registry.map_or_else(|| Ok(Vec::new()), registry::recorded).unwrap_or_else(|problem| {
+            problems.push(problem);
+            Vec::new()
+        });
+        let roots = recorded
+            .into_iter()
+            .filter(|(dir, _)| {
+                registry::discoverable(dir).unwrap_or_else(|err| {
+                    problems.push(format!("cannot check {}: {err}", dir.display()));
+                    false
+                })
+            })
+            .map(|(path, identity)| Root { path, identity: Some(identity) })
+            .collect();
+        Self { roots, source: RootsSource::Discovered, problems }
+    }
 }
 
 /// The real git from a fresh resolve cache, else resolved without writing the cache, so audit
@@ -426,6 +534,8 @@ pub struct Repository {
     pub base: Option<String>,
     /// Its common git directory, canonical.
     pub common_dir: PathBuf,
+    /// The identity of its common git directory, when it could be read.
+    pub identity: Option<registry::Identity>,
     /// Its linked worktrees, in `git worktree list` order.
     pub worktrees: Vec<Entry>,
 }
@@ -447,12 +557,14 @@ pub fn discover(git: &Git, root: &Path) -> Result<Repository, String> {
     let common_dir = Path::new(common)
         .canonicalize()
         .map_err(|err| format!("cannot resolve {}: {err}", Path::new(common).display()))?;
+    let identity = std::fs::metadata(&common_dir).ok().map(|meta| registry::Identity::of(&meta));
     Ok(Repository {
         root: root.to_path_buf(),
         main: main.path,
         bare: main.bare,
         base,
         common_dir,
+        identity,
         worktrees: entries.collect(),
     })
 }
@@ -1016,14 +1128,20 @@ pub struct Report {
     pub repositories: Vec<RootReport>,
 }
 
-/// Discovers and audits every root's repository, each repository once.
+/// Discovers and audits every root's repository, each repository once. A discovered root whose
+/// common directory no longer has the identity it was recorded with could not be read.
 #[must_use]
-pub fn audit(git: &Git, roots: &[PathBuf]) -> Report {
+pub fn audit(git: &Git, roots: &[Root]) -> Report {
     let processes = sessions::list();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut repositories = Vec::new();
-    for root in roots {
-        let result = discover(git, root);
+    for Root { path: root, identity } in roots {
+        let result = discover(git, root).and_then(|repo| match identity {
+            Some(recorded) if repo.identity != Some(*recorded) => {
+                Err(format!("{} is no longer the repository drawbar leased in", repo.common_dir.display()))
+            }
+            _ => Ok(repo),
+        });
         if result.as_ref().is_ok_and(|repo| !seen.insert(repo.main.clone())) {
             continue;
         }
@@ -1033,7 +1151,7 @@ pub fn audit(git: &Git, roots: &[PathBuf]) -> Report {
         });
         repositories.push(RootReport { root: root.clone(), result });
     }
-    Report { roots: roots.to_vec(), repositories }
+    Report { roots: roots.iter().map(|root| root.path.clone()).collect(), repositories }
 }
 
 impl Report {

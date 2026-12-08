@@ -22,9 +22,11 @@ use crate::install::{self, DRAWBARD, Layout, Slot};
 use crate::lease::{LEGACY_WAIT_ENV, WAIT_ENV};
 use crate::output;
 use crate::protocol::{self, VERSION};
+use crate::registry;
 use crate::resolve::{self, CacheState, LEGACY_REAL_GIT_ENV, REAL_GIT_ENV, RealGit, ResolveError, Resolver};
 use crate::shim::GC_AUTO_GUARD_ENV;
 use crate::update::{self, Version, cache as releases};
+use crate::worktree::{Roots, RootsSource};
 
 /// Exit status for a bad argument.
 pub const USAGE_ERROR: u8 = 2;
@@ -308,6 +310,8 @@ pub struct ConfigReport {
     pub state: ConfigState,
     /// The settings in force: the file's, or the defaults.
     pub settings: Config,
+    /// The repositories `drawbar worktree` covers when none are named, and where they came from.
+    pub roots: Roots,
 }
 
 /// What became of the config file.
@@ -346,7 +350,7 @@ impl Status {
             CacheState::Fresh(hit) => resolve::check_depth(resolver.depth).map(|()| hit.clone()),
             _ => Resolver { cache_file: None, ..resolver.clone() }.resolve(),
         };
-        let config = ConfigReport::gather(&Location::from_lookup(&var));
+        let config = ConfigReport::gather(&Location::from_lookup(&var), registry::dir_from_lookup(&var).as_deref());
         let repo = RepoReport::gather(&config.settings, real_git.as_ref().ok(), cwd, &var);
         let layout = Layout::from_lookup(&var);
         Self {
@@ -502,18 +506,22 @@ impl Install {
 }
 
 impl ConfigReport {
-    fn gather(location: &Location) -> Self {
-        let Some(path) = location.file.clone() else {
-            return Self { path: None, state: ConfigState::Unset, settings: Config::default() };
+    fn gather(location: &Location, registry: Option<&Path>) -> Self {
+        let (path, state, settings) = match location.file.clone() {
+            None => (None, ConfigState::Unset, Config::default()),
+            Some(path) => {
+                let (state, settings) = match path.try_exists() {
+                    Ok(false) => (ConfigState::Absent, Config::default()),
+                    _ => match config::load_file(&path, location.home.as_deref()) {
+                        Ok(settings) => (ConfigState::Loaded, settings),
+                        Err(err) => (ConfigState::Ignored(err.to_string()), Config::default()),
+                    },
+                };
+                (Some(path), state, settings)
+            }
         };
-        let (state, settings) = match path.try_exists() {
-            Ok(false) => (ConfigState::Absent, Config::default()),
-            _ => match config::load_file(&path, location.home.as_deref()) {
-                Ok(settings) => (ConfigState::Loaded, settings),
-                Err(err) => (ConfigState::Ignored(err.to_string()), Config::default()),
-            },
-        };
-        Self { path: Some(path), state, settings }
+        let roots = Roots::of(&settings.worktree, registry);
+        Self { path, state, settings, roots }
     }
 
     fn to_json(&self) -> Value {
@@ -545,7 +553,9 @@ impl ConfigReport {
                     "coalesce_ttl_secs": self.settings.drawbard.coalesce_ttl_secs,
                 },
                 "worktree": {
-                    "roots": paths(&self.settings.worktree.roots),
+                    "roots": paths(&self.roots.paths()),
+                    "roots_from": self.roots.source.name(),
+                    "roots_problems": self.roots.problems,
                 },
             },
         })
@@ -575,7 +585,15 @@ impl ConfigReport {
         line(out, &format!("lease.timeout_secs = {}", self.settings.lease.timeout_secs));
         line(out, &format!("lease.suppress_auto_gc = {}", self.settings.lease.suppress_auto_gc));
         line(out, &format!("drawbard.coalesce_ttl_secs = {}", self.settings.drawbard.coalesce_ttl_secs));
-        line(out, &format!("worktree.roots = {}", paths(&self.settings.worktree.roots)));
+        let roots = &self.roots;
+        let from = match roots.source {
+            RootsSource::Discovered => "unset; discovered from the repositories the shim leased in",
+            _ => "from the config file",
+        };
+        line(out, &format!("worktree.roots = {} ({from})", paths(&roots.paths())));
+        for problem in &roots.problems {
+            line(out, &format!("worktree.roots discovery: {problem}"));
+        }
     }
 }
 

@@ -283,12 +283,41 @@ fn reports_loaded_config_settings() {
     assert_eq!(settings["lease"]["timeout_secs"], 30);
     assert_eq!(settings["lease"]["suppress_auto_gc"], false);
     assert_eq!(settings["worktree"]["roots"], serde_json::json!([s(&sb.home("src/acme"))]));
+    assert_eq!(settings["worktree"]["roots_from"], "config");
 
     let text = sb.text();
     assert!(text.contains(&format!("{}: loaded", path.display())), "{text}");
     assert!(text.contains("fsmonitor.exclude = [\"/srv/widgets\"]"), "{text}");
     assert!(text.contains("lease.timeout_secs = 30"), "{text}");
-    assert!(text.contains(&format!("worktree.roots = [{:?}]", s(&sb.home("src/acme")))), "{text}");
+    assert!(
+        text.contains(&format!("worktree.roots = [{:?}] (from the config file)", s(&sb.home("src/acme")))),
+        "{text}"
+    );
+}
+
+#[test]
+fn reports_discovered_worktree_roots_when_the_config_sets_none() {
+    let sb = Sandbox::new();
+    let widgets = sb.at("acme/widgets/.git");
+    let gadgets = sb.at("acme/gadgets/.git");
+    fs::create_dir_all(widgets.join("worktrees/feat")).unwrap();
+    fs::create_dir_all(&gadgets).unwrap();
+    let registry = sb.home(".local/state/drawbar/repositories");
+    drawbar::registry::record(&registry, &widgets).unwrap();
+    drawbar::registry::record(&registry, &gadgets).unwrap();
+
+    let worktree = &sb.json()["config"]["settings"]["worktree"];
+    assert_eq!(worktree["roots"], serde_json::json!([s(&widgets)]));
+    assert_eq!(worktree["roots_from"], "discovered");
+    assert_eq!(worktree["roots_problems"], serde_json::json!([]));
+    let text = sb.text();
+    assert!(
+        text.contains(&format!(
+            "worktree.roots = [{:?}] (unset; discovered from the repositories the shim leased in)",
+            s(&widgets)
+        )),
+        "{text}"
+    );
 }
 
 #[test]

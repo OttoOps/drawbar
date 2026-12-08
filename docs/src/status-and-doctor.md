@@ -30,7 +30,7 @@ config
   lease.timeout_secs = 120
   lease.suppress_auto_gc = true
   drawbard.coalesce_ttl_secs = 0
-  worktree.roots = []
+  worktree.roots = ["/home/acme/src/widgets/.git"] (unset; discovered from the repositories the shim leased in)
 
 fsmonitor
   /home/acme/src/widgets, 48210 tracked files
@@ -63,7 +63,11 @@ Each section of the report answers one question:
   path (`fresh`) or has to probe the candidates again (`missing` or `stale`).
 - `config` names the file it read and lists the settings in force. When the
   shim would ignore the file, the report gives the reason and lists the
-  defaults in its place.
+  defaults in its place. `worktree.roots` shows the repositories
+  `drawbar worktree` covers, and whether they came from the config file or
+  were discovered from the repositories the shim leased in; with `--json`,
+  `roots_from` is `config` or `discovered`, and `roots_problems` says why the
+  list of leased repositories, or a repository in it, could not be read.
 - `environment` lists the variables that change the shim, such as
   `DRAWBAR_REAL_GIT` and `DRAWBAR_LEASE_WAIT`, and appears only when one is
   set.

@@ -73,7 +73,7 @@ fn defaults_match_the_documented_values() {
     assert_eq!(config.lease.timeout_secs, 120);
     assert!(config.lease.suppress_auto_gc);
     assert_eq!(config.drawbard.coalesce_ttl_secs, 0);
-    assert!(config.worktree.roots.is_empty());
+    assert!(config.worktree.roots.is_none());
 }
 
 #[test]
@@ -144,10 +144,16 @@ fn parses_every_key() {
             lease: Lease { timeout_secs: 30, suppress_auto_gc: false },
             drawbard: Drawbard { coalesce_ttl_secs: 2 },
             worktree: Worktree {
-                roots: vec![PathBuf::from("/srv/acme/widgets"), PathBuf::from("/home/acme/src/acme/gadgets")],
+                roots: Some(vec![PathBuf::from("/srv/acme/widgets"), PathBuf::from("/home/acme/src/acme/gadgets")]),
             },
         }
     );
+}
+
+#[test]
+fn an_empty_roots_list_is_set_not_unset() {
+    assert_eq!(parse("worktree.roots = []", None).unwrap().worktree.roots, Some(Vec::new()));
+    assert_eq!(parse("[worktree]", None).unwrap().worktree.roots, None);
 }
 
 #[test]
