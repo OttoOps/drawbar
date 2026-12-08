@@ -175,6 +175,11 @@ pool_status() {
   local lim rc=0 repo nn id state created stopped now last held use idle seen=""
   now=$(date +%s)
   echo "pool: $pool  max [$pool_max]  hot idle ${pool_hot_idle} s  retire after ${pool_retire_days} days, or ${pool_stopped_retire_days} days stopped"
+  if [ "$pool_resume_window_hours" -gt 0 ]; then
+    echo "golden create over a slower resume: medians of the last ${pool_resume_window_hours} h, at least ${pool_resume_min_runs} runs of each"
+  else
+    echo "golden create over a slower resume: off (pool_resume_window_hours=0)"
+  fi
   if lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) \
       && jq -e '.starts.day.remaining | numbers' >/dev/null 2>&1 <<<"$lim"; then
     jq -r --argjson r "$pool_start_reserve" \

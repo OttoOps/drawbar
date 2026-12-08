@@ -29,6 +29,7 @@ pool_init() {
   PL_DIR=$CL_STATE/pool/$PL_REPO
   PL_MAX=$(pool_slots_for "$PL_SLUG")
   PL_FD="" PL_SFD="" PL_NN="" PL_ID="" PL_VIA="" PL_FROM="" PL_START=false PL_WAITED=0 PL_WHY="" PL_HYDRATED=false PL_HELD=()
+  PL_CHECK="" PL_CHECKED=""
   declare -gA B_ID=() B_STATE=() B_HYD=() B_CREATED=()
   mkdir -p "$PL_DIR" 2>/dev/null && [ -w "$PL_DIR" ]
 }
@@ -137,7 +138,7 @@ pool_retire() {
   pool_json_set "$nn" --arg id "$id" '.id = $id | .retire = true' || true
   if timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1; then
     rm -f "$PL_DIR/$nn.json"
-    unset 'B_ID[$nn]'
+    unset 'B_ID[$nn]' 'B_CREATED[$nn]'
     cl_say "deleted pool sandbox $(pool_name "$nn") ($id)"
     return 0
   fi
@@ -201,9 +202,108 @@ pool_take() {
     '.id = $id | .name = $name | .slug = $slug | .created = (.created // $created) | .lastUse = $now | del(.retire, .reaped)' || true
 }
 
+# Whether recent golden creates got cargo started sooner than recent resumes, from the completion
+# records in runs.jsonl. Sets PL_CHECK to the comparison, as JSON, once per acquire.
+pool_golden_first() {
+  local f=$CL_STATE/runs.jsonl since
+  if [ -z "$PL_CHECKED" ]; then
+    PL_CHECKED=1 PL_CHECK=""
+    [ "$pool_resume_window_hours" -gt 0 ] || return 1
+    since=$(date -u -d "$pool_resume_window_hours hours ago" +%FT%TZ) || return 1
+    PL_CHECK=$({ [ ! -s "$f" ] || tail -n 50000 "$f"; } | jq -Rnc --arg since "$since" --arg p "pool-cargo-$PL_REPO-" \
+        --argjson min "$pool_resume_min_runs" --argjson h "$pool_resume_window_hours" '
+      def med: if length == 0 then null else sort | .[(length / 2 | ceil) - 1] end;
+      [inputs | fromjson? | objects
+        | select((.t | type) == "string" and .t >= $since and (.ready_ms | type) == "number"
+            and (.sandbox | type) == "string" and (.sandbox | startswith($p))
+            and (.sandbox | ltrimstr($p) | test("^[0-9]{2,}$")))] as $r
+      | [$r[] | select(.path == "resumed") | .ready_ms] as $a
+      | [$r[] | select(.path == "golden") | .ready_ms] as $g
+      | {hours: $h, resumed_runs: ($a | length), resumed_p50_ms: ($a | med),
+         golden_runs: ($g | length), golden_p50_ms: ($g | med)}
+      | if .resumed_runs < $min or .golden_runs < $min then .choice = "resume" | .reason = "fewer than \($min) runs of each"
+        elif .resumed_p50_ms > .golden_p50_ms then .choice = "golden" | .reason = "resumes slower"
+        else .choice = "resume" | .reason = "resumes not slower" end' 2>/dev/null) || PL_CHECK=""
+    [ -n "$PL_CHECK" ] || return 1
+    if [ "$(jq -r .choice <<<"$PL_CHECK")" = golden ] && [ "$(cl_snapshot_for "$PL_SLUG")" = "$snapshot_base" ]; then
+      PL_CHECK=$(jq -c '.choice = "resume" | .reason = "no golden snapshot"' <<<"$PL_CHECK")
+    fi
+    if [ "$(jq -r .choice <<<"$PL_CHECK")" = golden ]; then
+      cl_say "$(jq -r '"in the last \(.hours) h, resumed slots started cargo in a median \(.resumed_p50_ms / 1000 | round) s (\(.resumed_runs) runs) and golden creates in \(.golden_p50_ms / 1000 | round) s (\(.golden_runs) runs); creating from golden instead of resuming"' <<<"$PL_CHECK")"
+    fi
+  fi
+  [ -n "$PL_CHECK" ] && [ "$(jq -r .choice <<<"$PL_CHECK")" = golden ]
+}
+
+# 0: still a stopped slot of ours, locked; 1: skip it; 3: another run resumed it after the list, taken.
+pool_lock_stopped() {
+  local nn=$1 id=${B_ID[$1]:-} state
+  [ -n "$id" ] || return 1
+  pool_lock "$nn" || { PL_HELD+=("$nn"); return 1; }
+  if pool_stale "$nn" "$id"; then pool_unlock; PL_HELD+=("$nn"); return 1; fi
+  if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; return 1; fi
+  if [ "$(pool_json_get "$nn" .lastUse || echo 0)" -ge "$PL_LISTED" ] 2>/dev/null; then
+    state=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.state // empty')
+    if [ "$(pool_state_kind "$state")" = running ]; then
+      pool_take "$nn" "$id" running
+      return 3
+    fi
+  fi
+}
+
+# 0: got a slot; 1: nothing now; 2: a failure that ends the offload; 3: no free slot number.
+pool_try_create() {
+  local nn id i rc
+  for ((i = 1; i <= PL_MAX; i++)); do
+    printf -v nn '%02d' "$i"
+    [ -z "${B_ID[$nn]:-}" ] || continue
+    pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
+    id=$(pool_json_get "$nn" .id)
+    if [ -n "$id" ] && [ "$(pool_json_get "$nn" .retire)" != true ] \
+        && [ -n "$(timeout -k 10 20 boat info "$id" --json 2>/dev/null \
+          | jq -r --arg n "$(pool_name "$nn")" 'select(.sandbox.name == $n) | .sandbox.id // empty' 2>/dev/null)" ]; then
+      pool_unlock; continue
+    fi
+    rm -f "$PL_DIR/$nn.json"
+    pool_can_start || { pool_unlock; return 1; }
+    pool_create "$nn"
+    rc=$?
+    pool_start_done
+    case $rc in 0) return 0 ;; 1) pool_unlock; return 1 ;; esac
+    return 2
+  done
+  return 3
+}
+
+# Deletes the least recently used stopped slot and creates its number again from golden, under one
+# budgeted start. Same codes as pool_try_create; 3: no stopped slot could be replaced.
+pool_replace_stopped() {
+  local nn id rc
+  for nn in $(pool_by_last_use "$@" | tac); do
+    pool_lock_stopped "$nn"
+    case $? in 1) continue ;; 3) return 0 ;; esac
+    id=${B_ID[$nn]}
+    pool_can_start || { pool_unlock; return 1; }
+    cl_say "replacing stopped pool sandbox $(pool_name "$nn") ($id) with a golden create"
+    if ! pool_retire "$nn" "$id"; then
+      cl_say "could not delete $(pool_name "$nn") ($id); resuming it instead"
+      pool_json_set "$nn" 'del(.retire)' || true
+      pool_start_done
+      pool_unlock
+      return 3
+    fi
+    pool_create "$nn"
+    rc=$?
+    pool_start_done
+    case $rc in 0) return 0 ;; 1) pool_unlock; return 1 ;; esac
+    return 2
+  done
+  return 3
+}
+
 # Steps 1 to 3 of acquire. 0: got a slot; 1: nothing now; 2: a failure that ends the offload.
 pool_try() {
-  local nn id state out kind i rc
+  local nn id out kind rc
   local -a running=() stopped=()
   PL_LIMITS="" PL_HELD=() PL_STARTING=""
   pool_list || return 2
@@ -233,18 +333,22 @@ pool_try() {
     return 0
   done
 
+  if [ ${#stopped[@]} -gt 0 ] && pool_golden_first; then
+    pool_try_create
+    rc=$?
+    [ "$rc" = 3 ] || return "$rc"
+    pool_replace_stopped "${stopped[@]}"
+    rc=$?
+    [ "$rc" = 3 ] || return "$rc"
+    pool_try_create
+    rc=$?
+    [ "$rc" = 3 ] || return "$rc"
+  fi
+
   for nn in $(pool_by_last_use "${stopped[@]}"); do
-    pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
+    pool_lock_stopped "$nn"
+    case $? in 1) continue ;; 3) return 0 ;; esac
     id=${B_ID[$nn]}
-    if pool_stale "$nn" "$id"; then pool_unlock; PL_HELD+=("$nn"); continue; fi
-    if pool_retired "$nn" || pool_foreign "$nn"; then pool_unlock; continue; fi
-    if [ "$(pool_json_get "$nn" .lastUse || echo 0)" -ge "$PL_LISTED" ] 2>/dev/null; then
-      state=$(timeout -k 10 20 boat info "$id" --json 2>/dev/null | jq -r '.sandbox.state // empty')
-      if [ "$(pool_state_kind "$state")" = running ]; then
-        pool_take "$nn" "$id" running
-        return 0
-      fi
-    fi
     pool_can_start || { pool_unlock; break; }
     if out=$(timeout -k 10 600 boat resume "$id" --ttl "$pool_ttl" --json 2>&1); then
       pool_start_done
@@ -265,25 +369,10 @@ pool_try() {
     return 2
   done
 
-  for ((i = 1; i <= PL_MAX; i++)); do
-    printf -v nn '%02d' "$i"
-    [ -z "${B_ID[$nn]:-}" ] || continue
-    pool_lock "$nn" || { PL_HELD+=("$nn"); continue; }
-    id=$(pool_json_get "$nn" .id)
-    if [ -n "$id" ] && [ "$(pool_json_get "$nn" .retire)" != true ] \
-        && [ -n "$(timeout -k 10 20 boat info "$id" --json 2>/dev/null \
-          | jq -r --arg n "$(pool_name "$nn")" 'select(.sandbox.name == $n) | .sandbox.id // empty' 2>/dev/null)" ]; then
-      pool_unlock; continue
-    fi
-    rm -f "$PL_DIR/$nn.json"
-    pool_can_start || { pool_unlock; break; }
-    pool_create "$nn"
-    rc=$?
-    pool_start_done
-    case $rc in 0) return 0 ;; 1) pool_unlock; break ;; esac
-    return 2
-  done
-  return 1
+  pool_try_create
+  rc=$?
+  [ "$rc" = 3 ] && return 1
+  return "$rc"
 }
 
 pool_create() {

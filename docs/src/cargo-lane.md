@@ -399,6 +399,27 @@ within each step:
    5 seconds, or every second while another run holds the start lock;
 5. otherwise it runs locally, through the local slots.
 
+Steps 2 and 3 swap when recent resumes were slower than golden creates. When
+no running slot is free and a stopped one is, the run reads the repository's
+completion records from the last `pool_resume_window_hours` (168) hours of
+[the run log](#the-run-log): those whose `sandbox` is one of this repository's
+slots and that have a `ready_ms`. With at least `pool_resume_min_runs` (5)
+records of each `path`, `resumed` and `golden`, and a median `ready_ms` for
+`resumed` above the median for `golden`, it creates from `golden-<repo>`
+instead of resuming:
+
+- in a free slot number, while the repository has fewer than `pool_max`;
+- otherwise in the number of the least recently used stopped slot. It deletes
+  that slot first, after the start check below has passed, so a run that may
+  not start a sandbox never deletes one. When that delete fails, the run
+  clears the slot's deletion mark and resumes it instead.
+
+With fewer records, resumes as fast as golden creates or faster, no
+`golden-<repo>` snapshot, or `pool_resume_window_hours=0`, the order above
+holds. Once golden creates win, few new resumes are recorded, so after
+`pool_resume_window_hours` without enough of them the run resumes again and
+measures afresh.
+
 Steps 2 and 3 are budgeted as a boat start, so they run only while
 `boat limits` reports `canStart`, no full start window, more than
 `pool_start_reserve` (60) starts left today, a free start this hour and this
@@ -457,7 +478,12 @@ Each pool offload in `decisions.jsonl` has `"decision":"offload"` with its
 `run`, `cmd`, `reason` and `repo`, and names its `sandbox`, how it got it (`via`:
 `running`, `resumed` or `created`), whether it was budgeted as a `start` (a
 resume boat serves on the same machine may not be charged), and how many
-seconds it `waited`. cargo-lane logs a one-shot run with the pool on as
+seconds it `waited`. When the run compared resumes with golden creates, the
+entry carries `resume_check`: the window in `hours`, `resumed_runs`,
+`resumed_p50_ms`, `golden_runs`, `golden_p50_ms`, the `choice` (`golden` or
+`resume`) and its `reason` (`resumes slower`, `resumes not slower`,
+`fewer than N runs of each` or `no golden snapshot`); the run's completion
+record carries the same object. cargo-lane logs a one-shot run with the pool on as
 `"via":"one-shot"`, with no `sandbox`, `start` or `waited`, before it asks
 boat, so a `local` entry follows when boat cannot start the sandbox. The
 entry for a run with `pool=off` has no `via`. `pool=off` turns the pool off.
@@ -481,7 +507,9 @@ read. Otherwise:
   its id;
 - a stopped slot created more than `pool_retire_days` (7) days ago, or
   stopped for more than `pool_stopped_retire_days` (13) days (boat keeps a
-  stopped sandbox's data for 14, so keep it under 14),
+  stopped sandbox's data for 14, so keep it under 14; a run replaces a
+  stopped slot itself when resumes are slower, so a shorter period is not
+  needed for that),
   is deleted, as is any slot an earlier run marked for deletion but could not
   delete. When boat does not report a slot's creation or stop time, the rule
   that needs that time does not apply to it;
@@ -524,7 +552,8 @@ directory still has a record of, and only when boat shows no run has touched
 them since.
 
 `cargo-lane pool status` prints the pool settings (`pool`, `pool_max`,
-`pool_hot_idle`, `pool_retire_days`, `pool_stopped_retire_days`), today's boat starts, used and left, with
+`pool_hot_idle`, `pool_retire_days`, `pool_stopped_retire_days`,
+`pool_resume_window_hours`, `pool_resume_min_runs`), today's boat starts, used and left, with
 `pool_start_reserve`, and one line per slot, or `slots: none`: its sandbox id,
 boat state, whether a run holds it, how long it has been idle (`-` while a run
 holds it), and its last use. A slot file whose sandbox boat no longer lists is
@@ -630,6 +659,7 @@ that logs nothing gets neither. The reaper's records carry no `run`.
 | `ready_ms` | Milliseconds from the shim's call until cargo started, including slot waits, packing, syncing and any failed boat attempt. |
 | `cargo_ms` | Milliseconds cargo ran. On boat it is the whole `boat exec` that runs cargo, so connecting to the sandbox counts here and not in `ready_ms`; for `shards` it runs from the first shard's `cargo mutants` start to the end of grading, so packing and starting sandboxes count in `ready_ms`. |
 | `sandbox`, `snapshot` | The pool slot, and the snapshot a new sandbox started from. |
+| `resume_check` | The comparison of resumes with golden creates that picked the slot, as in its `offload` entry (see [The sandbox pool](#the-sandbox-pool)). |
 | `boat_failure` | Why boat could not serve the run, such as `could not pack ...`, `boat exec ... cargo's result could not be read`, or `boat has no sandbox starts left until ...`; `where` then says where it ran instead. |
 | `signal` | The signal that cancelled the run. |
 
@@ -659,9 +689,10 @@ ignored with a warning. See `contrib/cargo-lane/config.example` for every key
 and its default. Its `offload_repos` and `golden_repos` are the suggested
 values; without them in the config both are empty, so nothing offloads and no
 golden snapshot is rebuilt. When `pool_hot_idle`, `pool_ttl`,
-`pool_retire_days`, `pool_stopped_retire_days`, `pool_start_reserve` or
-`pool_wait` is empty or not a whole number, or `pool_ttl`, `pool_retire_days`
-or `pool_stopped_retire_days` is 0, cargo-lane warns and uses that key's
+`pool_retire_days`, `pool_stopped_retire_days`, `pool_start_reserve`,
+`pool_wait`, `pool_resume_window_hours` or `pool_resume_min_runs` is empty or
+not a whole number, or `pool_ttl`, `pool_retire_days`,
+`pool_stopped_retire_days` or `pool_resume_min_runs` is 0, cargo-lane warns and uses that key's
 default, so a blank `pool_retire_days=` keeps the 7 days
 instead of retiring every stopped slot. A `pool_max` entry whose size is not a
 whole number is ignored with a warning, and its repository keeps its default
@@ -684,5 +715,6 @@ reported once per run on stderr and in `decisions.jsonl` as
 `override-refused`. Other keys apply as written. Outside an agent session the
 other file replaces the machine config, as before.
 
-See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md)
-and [ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md).
+See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md),
+[ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md)
+and [ADR 0028](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0028-prefer-a-golden-create-over-a-slower-resume.md).
