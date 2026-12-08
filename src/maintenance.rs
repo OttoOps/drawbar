@@ -1,9 +1,11 @@
-//! `drawbar maintenance`: run `git maintenance run --auto` in each registered repository, through
-//! the shim so each run holds that repository's lease.
+//! `drawbar maintenance`: prune stale worktree entries and run `git maintenance run --auto` in each
+//! registered repository, through the shim so each run holds that repository's lease.
 //!
 //! The repositories are the paths given on the command line, else every `maintenance.repo` value
-//! that git reads outside any repository, the registry `git maintenance register` writes to. Each
-//! run starts this executable with argv\[0\] `git`, which is shim mode, so it takes the per-repo
+//! that git reads outside any repository, the registry `git maintenance register` writes to, then
+//! the repositories with linked worktrees in drawbar's [`registry`] of leased repositories, then
+//! `worktree.roots`. The shim holds back automatic GC in every leased repository, so those runs do
+//! the housekeeping it skips. Each run starts this executable with argv\[0\] `git`, which is shim mode, so it takes the per-repo
 //! lease exactly as an agent's `git maintenance` does. `git for-each-repo` would start git from its
 //! exec path and skip the shim.
 
@@ -13,7 +15,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use crate::config::{self, Worktree};
+use crate::registry;
 use crate::resolve::Resolver;
+use crate::worktree::Roots;
 
 /// Exit status when a repository's maintenance failed or the registry could not be read.
 pub const FAILED: u8 = 1;
@@ -30,17 +35,22 @@ pub const LOCATION_VARS: [&str; 6] = [
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 ];
-/// What each repository runs, after `git -C <repo>`.
+/// What each repository runs first, after `git -C <repo>`: drop the entries of linked worktrees
+/// whose directories are gone.
+pub const PRUNE_ARGS: [&str; 2] = ["worktree", "prune"];
+/// What each repository runs next, after `git -C <repo>`.
 pub const MAINTENANCE_ARGS: [&str; 3] = ["maintenance", "run", "--auto"];
 
 /// The subcommand's help text.
 pub const USAGE: &str = "\
 Usage: drawbar maintenance [--check-updates] [<repo>...]
 
-Runs git maintenance run --auto in each repository, through the drawbar shim,
-so each run holds that repository's lease. With no paths, the repositories are
-the maintenance.repo values in git's global and system config, the list git
-maintenance register adds to.
+Runs git worktree prune, then git maintenance run --auto, in each repository,
+through the drawbar shim, so each run holds that repository's lease. With no
+paths, the repositories are the maintenance.repo values in git's global and
+system config, the list git maintenance register adds to, then the
+repositories with linked worktrees that the shim has taken a lease in, then
+worktree.roots from the config file.
 
 Options:
   --check-updates  Also look up the latest drawbar release, at most once a
@@ -111,7 +121,15 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 }
 
 fn maintain_all(repos: Vec<PathBuf>) -> ExitCode {
-    let repos = if repos.is_empty() { registered() } else { Ok(repos) };
+    let mut problems = 0;
+    let repos = if repos.is_empty() {
+        scheduled(|problem| {
+            eprintln!("drawbar: {problem}");
+            problems += 1;
+        })
+    } else {
+        Ok(repos)
+    };
     let repos = match repos.and_then(|repos| repos.iter().map(absolute).collect::<Result<Vec<_>, _>>()) {
         Ok(repos) => dedup(repos),
         Err(message) => {
@@ -121,7 +139,7 @@ fn maintain_all(repos: Vec<PathBuf>) -> ExitCode {
     };
     if repos.is_empty() {
         println!("drawbar: no repositories are registered for maintenance");
-        return ExitCode::SUCCESS;
+        return if problems == 0 { ExitCode::SUCCESS } else { ExitCode::from(FAILED) };
     }
     let shim = match std::env::current_exe() {
         Ok(shim) => shim,
@@ -130,8 +148,24 @@ fn maintain_all(repos: Vec<PathBuf>) -> ExitCode {
             return ExitCode::from(FAILED);
         }
     };
-    let failures = repos.iter().filter(|repo| !maintain(&shim, repo)).count();
+    let failures = problems + repos.iter().filter(|repo| !maintain(&shim, repo)).count();
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::from(FAILED) }
+}
+
+/// Every repository the hourly run covers: git's `maintenance.repo` registry, the leased
+/// repositories with linked worktrees in drawbar's [`registry`], then `worktree.roots`. Each
+/// problem reading drawbar's registry goes to `problem`, and the others are still covered.
+///
+/// # Errors
+///
+/// When git's registry cannot be read.
+fn scheduled(problem: impl FnMut(String)) -> Result<Vec<PathBuf>, String> {
+    let mut repos = registered()?;
+    let discovered = Roots::of(&Worktree { roots: None }, registry::dir().as_deref());
+    repos.extend(discovered.paths());
+    discovered.problems.into_iter().for_each(problem);
+    repos.extend(config::load().worktree.roots.unwrap_or_default());
+    Ok(repos)
 }
 
 /// The repositories in git's `maintenance.repo` registry, read by the real git outside any
@@ -195,11 +229,11 @@ fn dedup(repos: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// The command that runs maintenance in `repo` through the shim at `shim`.
+/// The command that runs `git -C <repo> <args>` through the shim at `shim`.
 #[must_use]
-pub fn command(shim: &Path, repo: &Path) -> Command {
+pub fn command(shim: &Path, repo: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(shim);
-    cmd.arg0("git").arg("-C").arg(repo).args(MAINTENANCE_ARGS).stdin(Stdio::null());
+    cmd.arg0("git").arg("-C").arg(repo).args(args).stdin(Stdio::null());
     for var in LOCATION_VARS {
         cmd.env_remove(var);
     }
@@ -211,18 +245,19 @@ fn maintain(shim: &Path, repo: &Path) -> bool {
         println!("drawbar: skipped {}: not a directory", repo.display());
         return true;
     }
-    match command(shim, repo).status() {
-        Ok(status) if status.success() => {
-            println!("drawbar: maintained {}", repo.display());
-            true
-        }
-        Ok(status) => {
-            eprintln!("drawbar: maintenance failed in {}: git {status}", repo.display());
-            false
-        }
-        Err(err) => {
-            eprintln!("drawbar: cannot run the shim for {}: {err}", repo.display());
-            false
+    for args in [&PRUNE_ARGS[..], &MAINTENANCE_ARGS[..]] {
+        match command(shim, repo, args).status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                eprintln!("drawbar: maintenance failed in {}: git {}: {status}", repo.display(), args.join(" "));
+                return false;
+            }
+            Err(err) => {
+                eprintln!("drawbar: cannot run the shim for {}: {err}", repo.display());
+                return false;
+            }
         }
     }
+    println!("drawbar: maintained {}", repo.display());
+    true
 }
