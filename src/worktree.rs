@@ -66,7 +66,8 @@ pub const TABLE_ARTIFACTS: usize = 3;
 /// The subcommand's help text.
 pub const USAGE: &str = "\
 Usage: drawbar worktree audit [--json] [<repo>...]
-       drawbar worktree prune [--dry-run | --apply] [--merged] [--allow <skip>]... [<repo>...]
+       drawbar worktree prune [--dry-run | --apply] [--merged] [--branches] [--allow <skip>]...
+                              [<repo>...]
 
 audit lists the linked worktrees of each repository in worktree.roots, or of
 the repositories named on the command line. With worktree.roots unset, it
@@ -79,13 +80,17 @@ node_modules/ and .venv/ directories. Audit changes nothing.
 prune removes the linked worktrees audit finds clean: no uncommitted changes,
 no unpushed commits, no lock, no session, and nothing it could not check. It
 stops each one's fsmonitor daemon, then runs git worktree remove and git
-worktree prune. Without --apply it only prints what it would remove.
+worktree prune. With --branches it then deletes the local branches whose
+upstream is gone, whose tip the default branch holds, that have no unpushed
+commits, and that no worktree has checked out. Without --apply it only prints
+what it would remove.
 
 Options:
   --json          Print one JSON object instead of a table (audit)
   -n, --dry-run   Print what prune would remove and change nothing (the default)
   --apply         Remove the worktrees prune would remove
   --merged        Only remove worktrees whose branch the default branch holds
+  --branches      Also delete merged local branches whose upstream is gone
   --allow <skip>  Remove worktrees prune would skip for this reason: dirty,
                   unpushed, locked or session; repeat for more than one
   -h, --help      Print this help message
@@ -145,6 +150,8 @@ pub struct Options {
     pub apply: bool,
     /// `--merged`.
     pub merged: bool,
+    /// `--branches`.
+    pub branches: bool,
     /// `--allow`.
     pub allow: Allow,
     /// Repositories named on the command line, made absolute.
@@ -181,6 +188,7 @@ impl Options {
                 Some("-n" | "--dry-run") if !paths_only && prune => dry_run = true,
                 Some("--apply") if !paths_only && prune => out.apply = true,
                 Some("--merged") if !paths_only && prune => out.merged = true,
+                Some("--branches") if !paths_only && prune => out.branches = true,
                 Some("--allow") if !paths_only && prune => {
                     let value = args.next().ok_or_else(|| "--allow needs a value".to_owned())?;
                     out.allow.set(&value.to_string_lossy())?;
@@ -264,8 +272,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
         let wait =
             lease::wait(|name| std::env::var_os(name), || settings.lease.timeout_secs, |line| eprintln!("{line}"));
-        let plan =
-            prune::Prune { apply: options.apply && !ignored, merged: options.merged, allow: options.allow, wait };
+        let plan = prune::Prune {
+            apply: options.apply && !ignored,
+            merged: options.merged,
+            allow: options.allow,
+            wait,
+            branches: options.branches,
+        };
         return match prune::run(&git, &found, &roots, &plan) {
             prune::Finish::Done(failed) => ExitCode::from(if ignored || unread || failed { FAILED } else { 0 }),
             prune::Finish::Stopped(signo) => shim::exit_with(Status::Signaled(signo)),
