@@ -18,16 +18,17 @@ A fetch can start two kinds of git that outlive it:
 
 - **Detached auto maintenance.** `git fetch` ends with
   `git maintenance run --auto`, which detaches unless
-  `maintenance.autoDetach` (git 2.47 on) or `gc.autoDetach` (before 2.47) is
-  false. ADR 0005 already puts both keys off ahead of a leased command's
-  arguments, but a caller's own `-c` for either key comes later and wins.
-- **An fsmonitor daemon.** The shim puts `-c core.fsmonitor=true` ahead of the
-  arguments of a command in a repository that qualifies (ADR 0004), a fetch
+  `maintenance.autoDetach` is false. Before git 2.47 the key is
+  `gc.autoDetach`. ADR 0005 already puts both keys off ahead of a leased
+  command's arguments, but a caller's own `-c` for either key comes later and
+  wins.
+- **An fsmonitor daemon.** ADR 0004 has the shim put `-c core.fsmonitor=true`
+  ahead of the arguments of a command in a repository that qualifies, a fetch
   included. A fetch that succeeds in a worktree reads the index to look for
-  submodules to fetch, unless submodule recursion is off, and with fsmonitor
-  on, reading the index starts `git fsmonitor--daemon`, which detaches and runs
-  until it is stopped. Started by drawbard's fetch, it runs
-  in drawbard's cgroup until the next stop kills it.
+  submodules to fetch, unless submodule recursion is off. With fsmonitor on,
+  reading the index starts `git fsmonitor--daemon`, which detaches and runs
+  until it is stopped. Started by drawbard's fetch, it runs in drawbard's
+  cgroup until the next stop kills it.
 
 With the default `lease.suppress_auto_gc = true`, the shim also puts
 `-c gc.auto=0` ahead of every fetch, so a fetch through the shim runs no auto
