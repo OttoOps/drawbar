@@ -22,6 +22,7 @@ fn main() -> ExitCode {
         Some("maintenance") => drawbar::maintenance::run(args),
         Some("status") => drawbar::status::run(args),
         Some("update" | "upgrade") => drawbar::update::run(args),
+        Some("worktree") => drawbar::worktree::run(args),
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
             ExitCode::SUCCESS
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
                    uninstall   Remove what install added and put back what it replaced\n  \
                    update      Install the latest release in place, or check for one with --check (alias: upgrade)\n  \
                    version     Print version information\n  \
+                   worktree    Audit the linked worktrees of the configured repositories\n  \
                    help        Print this help message",
                 drawbar::version()
             );
