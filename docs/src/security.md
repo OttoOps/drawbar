@@ -142,6 +142,17 @@ Commands that rewrite refs and packs take an exclusive `flock` on
   turns off its own core dumps (`RLIMIT_CORE` and `PR_SET_DUMPABLE` to 0) and
   dies of the same signal.
 
+## The maintenance stamp
+
+When `drawbar maintenance` finishes in a repository, it sets the modification
+time of `<common-dir>/drawbar-maintenance.stamp` to now, creating it empty with
+mode `0644` less the umask. It opens the file with `O_NOFOLLOW` and
+`O_NONBLOCK` and never truncates or writes to it, so a link at that name is
+never followed and a FIFO there is never waited on. A stamp it cannot set is
+reported and does not fail the run. `drawbar status` reads only the stamp's
+modification time, and only when it is a regular file
+([ADR 0027](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0027-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md)).
+
 ## Stopping fsmonitor daemons
 
 `drawbar gc-daemons` only looks at processes whose real and effective user ID
