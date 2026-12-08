@@ -279,6 +279,19 @@ fn a_relative_registry_entry_is_taken_from_home_wherever_maintenance_runs() {
 }
 
 #[test]
+fn a_registered_subdirectory_stamps_its_enclosing_repository() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo("widgets");
+    fs::create_dir_all(widgets.join("docs")).unwrap();
+    sandbox.register(widgets.join("docs").to_str().unwrap());
+
+    let out = sandbox.maintenance(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), maintained(&[&widgets.join("docs")]));
+    assert!(widgets.join(STAMP).is_file());
+}
+
+#[test]
 fn a_finished_run_stamps_the_repository_and_never_follows_a_link_at_the_stamp() {
     let sandbox = Sandbox::new();
     let widgets = sandbox.repo("widgets");

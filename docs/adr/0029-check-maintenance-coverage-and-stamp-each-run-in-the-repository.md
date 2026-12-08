@@ -22,7 +22,10 @@ list the maintained repositories with when each was last maintained.
   locations an environment lookup gives. Maintenance runs it, status shows it,
   and doctor checks against it, so the three cannot disagree. A relative
   `maintenance.repo` value, which `git maintenance register` never writes, is
-  taken from `HOME`, the timer's working directory, not from the caller's.
+  taken from `HOME`, the timer's working directory, by maintenance, status and
+  every doctor check that reads the registry. A listed subdirectory stands for
+  the repository that holds it, as it does when git runs there, for the stamp
+  and for doctor's coverage.
 - **Non-UTF-8 paths.** Doctor's fix names the repository only when its path is
   UTF-8; otherwise it says to run `git maintenance register` inside it, since
   a lossy path could name another repository.
@@ -58,7 +61,6 @@ repository, so no stale entry outlives it.
 - A repository maintained by plain `git maintenance run` gets no stamp; status
   shows only runs of `drawbar maintenance`.
 - Setting `worktree.roots` stops `drawbar worktree` from discovering leased
-  repositories, but not maintenance. The doctor fix is
-  `git maintenance register`, not a `worktree.roots` entry, because adding the
-  first entry there would hide the other discovered repositories from
-  `drawbar worktree`.
+  repositories, while maintenance still covers them. The doctor fix is
+  `git maintenance register`, because a first `worktree.roots` entry would hide
+  the other discovered repositories from `drawbar worktree`.

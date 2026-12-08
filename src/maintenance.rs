@@ -26,7 +26,7 @@ use std::time::SystemTime;
 use rustix::fs::{OFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, futimens};
 
 use crate::config::{self, Location, Worktree};
-use crate::doctor::repos::common_dir_at;
+use crate::doctor::repos::enclosing_common_dir;
 use crate::registry::{self, Identity};
 use crate::resolve::Resolver;
 use crate::worktree::Roots;
@@ -149,7 +149,7 @@ impl Repo {
     /// `None` when it has none.
     #[must_use]
     pub fn last_maintained(&self) -> Option<SystemTime> {
-        let stamp = common_dir_at(&self.path)?.join(STAMP_FILE);
+        let stamp = enclosing_common_dir(&self.path)?.join(STAMP_FILE);
         fs::symlink_metadata(stamp).ok().filter(fs::Metadata::is_file)?.modified().ok()
     }
 }
@@ -183,10 +183,9 @@ fn maintain_all(paths: Vec<PathBuf>) -> ExitCode {
 
 /// Every repository the hourly run covers, in order and each once: git's `maintenance.repo`
 /// registry read by the real git at `git`, the leased repositories with linked worktrees in
-/// drawbar's [`registry`], then `worktree.roots`, with the locations `var` gives. A relative
-/// `maintenance.repo` value is taken from `HOME`, where the maintenance timer runs, so every caller
-/// resolves it alike. A source that cannot be read, or an ignored config file, goes to `problem` as
-/// a line, and the other sources are still covered.
+/// drawbar's [`registry`], then `worktree.roots`, with the locations `var` gives, `maintenance.repo`
+/// read as [`registered_from_home`] reads it. A source that cannot be read, or an ignored config
+/// file, goes to `problem` as a line, and the other sources are still covered.
 pub fn scheduled(
     git: Result<&Path, &str>,
     var: &dyn Fn(&str) -> Option<OsString>,
@@ -194,18 +193,12 @@ pub fn scheduled(
 ) -> Vec<Repo> {
     let registered = git
         .map_err(|err| format!("cannot read {REGISTRY_KEY}: {err}"))
-        .and_then(registered_with)
+        .and_then(|git| registered_from_home(git, var))
         .unwrap_or_else(|message| {
             problem(format!("drawbar: {message}"));
             Vec::new()
         });
-    let home = var("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
-    let from_home = |path: PathBuf| match &home {
-        Some(home) if path.is_relative() => home.join(path),
-        _ => path,
-    };
-    let mut repos: Vec<Repo> =
-        registered.into_iter().map(|path| Repo { path: from_home(path), identity: None }).collect();
+    let mut repos: Vec<Repo> = registered.into_iter().map(|path| Repo { path, identity: None }).collect();
     let discovered = Roots::of(&Worktree { roots: None }, registry::dir_from_lookup(var).as_deref());
     repos.extend(discovered.roots.into_iter().map(|root| Repo { path: root.path, identity: root.identity }));
     for line in discovered.problems {
@@ -226,6 +219,25 @@ fn absolute_unique(repos: impl IntoIterator<Item = Repo>, problem: &mut dyn FnMu
             None
         }
     }))
+}
+
+/// The repositories in git's `maintenance.repo` registry, read by `git` outside any repository, with
+/// a relative value taken from `HOME` as `var` gives it, where the maintenance timer runs, so every
+/// command resolves it alike.
+///
+/// # Errors
+///
+/// As [`registered_with`].
+pub fn registered_from_home(git: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> Result<Vec<PathBuf>, String> {
+    let home = var("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
+    let paths = registered_with(git)?;
+    Ok(paths
+        .into_iter()
+        .map(|path| match &home {
+            Some(home) if path.is_relative() => home.join(path),
+            _ => path,
+        })
+        .collect())
 }
 
 /// The repositories in git's `maintenance.repo` registry, read by `git` outside any repository.
@@ -332,7 +344,8 @@ fn maintain(shim: &Path, Repo { path: repo, identity }: &Repo) -> bool {
 /// `repo` to now, creating it when missing. It never follows a link at that name, so the stamp
 /// cannot touch a file outside the repository, and never waits on a FIFO there.
 fn stamp(repo: &Path) -> io::Result<()> {
-    let dir = common_dir_at(repo).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no git directory found"))?;
+    let dir =
+        enclosing_common_dir(repo).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no git directory found"))?;
     let file = OpenOptions::new()
         .write(true)
         .create(true)

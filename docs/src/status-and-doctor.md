@@ -191,7 +191,8 @@ unhealthy: 3 failed, 2 warned
 | `drawbard.daemon` | warn | drawbard speaks another protocol, so it refuses every fetch; a socket is there but nothing answers; something that is not a socket is at the socket path; the shim will not use the socket because another user could reach or replace it; a `drawbard.service`, drawbar's or not, is there but nothing listens, or `XDG_RUNTIME_DIR` is not set; or the unit file cannot be read. Before it suggests `systemctl --user restart drawbard.service`, it checks that systemd loads drawbar's unit file with no drop-ins. When systemd has no file loaded for the unit, or loads another file, the fix says to run `systemctl --user daemon-reload` and doctor again, and to move that other file only if it still wins. With drop-ins, it says to check `systemctl --user cat drawbard.service` first. drawbard is optional, so no daemon and no unit passes. |
 
 The configured repositories are the `maintenance.repo` registry that
-`drawbar maintenance` runs on, each `fsmonitor.include` entry that is itself a
+`drawbar maintenance` runs on, with a relative value taken from your home
+directory as maintenance takes it, each `fsmonitor.include` entry that is itself a
 repository, and the repository in the current directory. Doctor finds each
 one's common git directory without running git, so it still reads a
 repository that an old git cannot open. Linked worktrees of one clone share a
