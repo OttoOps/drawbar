@@ -27,7 +27,8 @@ bash, not part of the `drawbar` binary, and is installed on its own.
 - a load average per CPU of the repository's `LOAD` (default
   `offload_min_load`, 1.25);
 - the repository's `RUNS` (default `offload_min_scopes`, 2) other cargo runs
-  active in the slice.
+  active in the slice. A scope whose only live processes are `sccache` is not
+  a run (see [The sccache server](#the-sccache-server)).
 
 `offload_repos` lists `OWNER/REPO[:LOAD[:RUNS]]`, so each repository gets
 thresholds that match its suite:
@@ -89,6 +90,41 @@ Codex shells, cargo-lane uses `/run/user/$UID`. Without a reachable user
 systemd there, builds run directly and `decisions.jsonl` records them as
 `unscoped`. Nested cargo
 calls, such as the ones cargo-mutants makes, stay in their parent's scope.
+
+### The sccache server
+
+When a build's rustc wrapper is `sccache`, the first wrapped compile starts
+the sccache server, which stays in the cgroup of the run that started it.
+Inside a run's scope, that shared server keeps the scope alive long after the
+run ends, counts as a cargo run, and has its memory charged to that one run,
+where the OOM killer can pick it.
+
+To keep the server out of run scopes, the installer adds
+`cargo-lane-sccache.service`, which runs
+`SCCACHE_NO_DAEMON=1 sccache --start-server` in `cargo-lane.slice` with
+`LimitNOFILE=1048576`. Before cargo-lane scopes a build or a mutants run
+whose wrapper is `sccache`, it starts that unit, which returns once the server
+listens, so the run's compiles use the unit's server instead of starting one
+in the run's scope. The server stops itself after sccache's idle timeout, and
+the next build starts it again. The wrapper is `RUSTC_WRAPPER` or
+`RUSTC_WORKSPACE_WRAPPER`, their `CARGO_BUILD_` forms, or `build.rustc-wrapper`
+or `build.rustc-workspace-wrapper` in the nearest `.cargo/config` or
+`.cargo/config.toml`, or in `$CARGO_HOME`'s, with their `include` files read
+in cargo's order; a `--config` flag on the command line is not read.
+An unscoped build does not start the unit.
+
+The unit's server reads its settings from sccache's config file and the user
+manager's environment, so an `SCCACHE_*` variable exported in the shell that
+ran cargo does not reach it. Set those variables for the unit with
+`systemctl --user edit cargo-lane-sccache.service`. A
+client whose `SCCACHE_SERVER_PORT` differs from the unit's starts its own
+server, as before.
+
+A scope whose only live processes are `sccache`, such as a server stranded by
+an older cargo-lane or one that started before the unit, is not counted as a
+run. `contention` skips it, and `cargo-lane status` lists it under
+`stranded sccache` instead of `running`. `sccache --stop-server` clears one,
+and the next build starts the unit.
 
 ## The local mutants lane
 
@@ -375,8 +411,8 @@ cargo-lane status
 
 The installer copies the scripts to `~/.local/opt/cargo-lane`, links `cargo`,
 `cargo-lane`, `mutants-remote` and `boat-cargo` into `~/.local/bin`, installs
-`cargo-lane.slice` and the golden and pool reaper services and timers in
-`~/.config/systemd/user`, and writes
+`cargo-lane.slice`, the golden and pool reaper services and timers, and the
+sccache server's service in `~/.config/systemd/user`, and writes
 `~/.config/cargo-lane/config` from `config.example` if there is none.
 `~/.local/bin` has to come before `~/.cargo/bin` on `PATH`. It refuses to
 replace a file it did not install, and it refuses a prefix with a quote,
@@ -387,7 +423,7 @@ because systemd does not expand variables in the program a unit runs. When `boat
 `pool-cargo-` sandboxes, it has to trust the installed `bin/cargo-lane`,
 which runs the reaper, and `bin/boat-cargo`, which deletes a slot that
 failed; with the default prefix both paths contain `/cargo-lane/bin/`. The
-reaper and golden services run with `PATH` set to the `--bin` directory, the
+reaper, golden and sccache services run with `PATH` set to the `--bin` directory, the
 directory `boat` was found in when you installed, then `~/.local/bin`,
 `~/.cargo/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`; run the installer
 again if you move `boat`. It refuses a `--bin` with a quote, backslash, colon
@@ -401,8 +437,9 @@ exits without changing anything else. When the pool service is installed but
 the user manager cannot be reached, it cannot tell whether a reap is running,
 so it exits 1 and changes nothing; on a machine with no user manager, run it
 with `CARGO_LANE_UNIT_DIR=~/.config/systemd/user`, which skips `systemctl`.
-Then it disables both timers and removes the links, the copy and the units,
-and leaves the config and state.
+Then it disables both timers, stops the sccache server's service (when that
+fails it warns, and the server exits at its idle timeout), removes the links,
+the copy and the units, and leaves the config and state.
 
 The shim finds the real `cargo` further down `PATH`, skipping any copy of
 itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` passes every call straight

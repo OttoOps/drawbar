@@ -21,7 +21,7 @@ bin=$(realpath -m -- "$bin" && echo .)
 bin=${bin%$'\n.'}
 marker=.cargo-lane-install
 tools=(cargo cargo-lane mutants-remote boat-cargo)
-units=(cargo-lane-golden.service cargo-lane-golden.timer cargo-lane-pool.service cargo-lane-pool.timer cargo-lane.slice)
+units=(cargo-lane-golden.service cargo-lane-golden.timer cargo-lane-pool.service cargo-lane-pool.timer cargo-lane-sccache.service cargo-lane.slice)
 unit=${CARGO_LANE_UNIT_DIR:-$HOME/.config/systemd/user}
 sctl() { [ -n "${CARGO_LANE_UNIT_DIR:-}" ] || systemctl --user "$@" 2>/dev/null || true; }
 
@@ -44,6 +44,10 @@ if [ $uninstall = 1 ]; then
     fi
   fi
   sctl disable --now cargo-lane-golden.timer cargo-lane-pool.timer
+  if [ -z "${CARGO_LANE_UNIT_DIR:-}" ] && [ -e "$unit/cargo-lane-sccache.service" ] \
+     && ! systemctl --user stop cargo-lane-sccache.service 2>/dev/null; then
+    echo "warning: could not stop cargo-lane-sccache.service; its sccache server exits on its own at sccache's idle timeout"
+  fi
   for t in "${tools[@]}"; do
     if [ -L "$bin/$t" ] && [ "$(readlink "$bin/$t")" = "$prefix/bin/$t" ]; then rm -f "$bin/$t" && echo "removed $bin/$t"; fi
   done
@@ -108,7 +112,7 @@ service_path=""
 for d in "${path_dirs[@]}"; do
   case ":$service_path:" in *":$d:"*) ;; *) service_path=${service_path:+$service_path:}$d ;; esac
 done
-for u in cargo-lane-golden.service cargo-lane-pool.service; do
+for u in cargo-lane-golden.service cargo-lane-pool.service cargo-lane-sccache.service; do
   service=$(<"$src/systemd/$u")
   service=${service//@PREFIX@/"$exec_prefix"}
   printf '%s\n' "${service//@PATH@/"$service_path"}" > "$unit/$u"

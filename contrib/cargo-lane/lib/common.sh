@@ -148,6 +148,7 @@ cl_scope_exec() {
   local name=$1; shift
   export CARGO_LANE_ACTIVE=1
   if cl_scope_ok; then
+    cl_sccache_server
     exec systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "$@"
   fi
   cl_log_unscoped "$name"
@@ -159,13 +160,116 @@ cl_log_unscoped() {
   cl_log "\"cmd\":\"$1\",\"decision\":\"unscoped\",\"reason\":\"no systemd user bus\""
 }
 
-cl_active_scopes() {
-  local cg n=0 f
+cl_sccache_server() {
+  cl_wraps_sccache || return 0
+  systemctl --user start cargo-lane-sccache.service >/dev/null 2>&1 || true
+}
+
+cl_wraps_sccache() {
+  local key wrapper
+  for key in rustc-wrapper rustc-workspace-wrapper; do
+    wrapper=$(cl_cargo_build_setting "$key") || continue
+    case ${wrapper##*/} in sccache|sccache.exe) return 0 ;; esac
+  done
+  return 1
+}
+
+cl_cargo_build_setting() {
+  local key=$1 var vars="" d f
+  case $key in
+    rustc-wrapper) vars="RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER" ;;
+    rustc-workspace-wrapper) vars="RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" ;;
+  esac
+  for var in $vars; do
+    if [ -n "${!var+x}" ]; then printf '%s\n' "${!var}"; return 0; fi
+  done
+  d=$PWD
+  while :; do
+    f=$(cl_cargo_config_file "$d/.cargo") && cl_cargo_config_key "$f" "$key" && return 0
+    [ "$d" = / ] && break
+    d=$(dirname "$d")
+  done
+  f=$(cl_cargo_config_file "${CARGO_HOME:-$HOME/.cargo}") && cl_cargo_config_key "$f" "$key"
+}
+
+cl_cargo_config_file() {
+  if [ -f "$1/config" ]; then printf '%s\n' "$1/config"; elif [ -f "$1/config.toml" ]; then printf '%s\n' "$1/config.toml"; else return 1; fi
+}
+
+cl_cargo_config_key() {
+  local f=$1 key=$2 seen=${3:-} real inc i
+  local -a incs=()
+  real=$(readlink -f -- "$f") || return 1
+  case $seen in *$'\n'"$real"$'\n'*) return 1 ;; esac
+  seen=${seen:-$'\n'}$real$'\n'
+  cl_toml_build_key "$f" "$key" && return 0
+  while IFS= read -r inc; do
+    case $inc in /*) ;; *) inc=$(dirname "$f")/$inc ;; esac
+    incs+=("$inc")
+  done < <(cl_toml_includes "$f")
+  for ((i = ${#incs[@]} - 1; i >= 0; i--)); do
+    [ -f "${incs[$i]}" ] && cl_cargo_config_key "${incs[$i]}" "$key" "$seen" && return 0
+  done
+  return 1
+}
+
+cl_toml_includes() {
+  awk '
+    !open && /^[[:space:]]*\[/ { exit }
+    !open && /^[[:space:]]*include[[:space:]]*=/ { open = 1; sub(/^[^=]*=/, "") }
+    open {
+      line = $0; rest = ""
+      while (match(line, /"[^"]*"|\047[^\047]*\047|#/)) {
+        if (substr(line, RSTART, 1) == "#") { line = substr(line, 1, RSTART - 1); break }
+        path = substr(line, RSTART + 1, RLENGTH - 2)
+        rest = rest substr(line, 1, RSTART - 1)
+        line = substr(line, RSTART + RLENGTH)
+        if (path ~ /\.toml$/) print path
+      }
+      rest = rest line
+      depth += gsub(/\[/, "", rest) - gsub(/\]/, "", rest)
+      if (depth <= 0) exit
+    }' "$1"
+}
+
+cl_toml_build_key() {
+  awk -v want="$2" '
+    /^[[:space:]]*\[/ { section = $0; gsub(/[[:space:]]|#.*/, "", section); next }
+    {
+      line = $0; sub(/^[[:space:]]+/, "", line)
+      key = line; sub(/[[:space:]]*=.*/, "", key); gsub(/["\047]/, "", key)
+      if (!(section == "[build]" && key == want) && !(section == "" && key == "build." want)) next
+      value = line; sub(/^[^=]*=[[:space:]]*/, "", value)
+      quote = substr(value, 1, 1)
+      if (quote == "\"" || quote == "\047") { value = substr(value, 2); sub(quote ".*", "", value) }
+      print value; found = 1; exit
+    }
+    END { exit !found }' "$1"
+}
+
+cl_lane_scopes() {
+  local cg f
   cg=$(systemctl --user show -P ControlGroup "$scope_slice" 2>/dev/null)
-  if [ -n "$cg" ]; then
-    for f in "/sys/fs/cgroup$cg"/cargo-lane-*.scope; do [ -d "$f" ] && n=$((n+1)); done
-  fi
-  printf '%s\n' "$n"
+  [ -n "$cg" ] || return 0
+  for f in "${CARGO_LANE_CGROUP_ROOT:-/sys/fs/cgroup}$cg"/cargo-lane-*.scope; do
+    [ -d "$f" ] || continue
+    if cl_only_sccache "$f"; then printf 'sccache %s\n' "${f##*/}"; else printf 'run %s\n' "${f##*/}"; fi
+  done
+}
+
+cl_only_sccache() {
+  local pid comm seen=0
+  [ -r "$1/cgroup.procs" ] || return 1
+  while read -r pid; do
+    comm=$(cat "/proc/$pid/comm" 2>/dev/null) || continue
+    [ "$comm" = sccache ] || return 1
+    seen=1
+  done < "$1/cgroup.procs"
+  [ "$seen" = 1 ]
+}
+
+cl_active_scopes() {
+  cl_lane_scopes | grep -c '^run ' || true
 }
 
 cl_rate() {
