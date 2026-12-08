@@ -31,3 +31,4 @@ them all and has the template.
 - [ADR 0023: Record lease waits and drawbard requests in a private, bounded event log](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0023-record-lease-waits-and-drawbard-requests-in-a-private-event-log.md)
 - [ADR 0024: Record leased repositories as symlinks, so worktree commands find them](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0024-record-leased-repositories-as-symlinks-for-worktree-discovery.md)
 - [ADR 0025: Maintain the leased repositories with linked worktrees](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0025-maintain-the-leased-repositories-with-linked-worktrees.md)
+- [ADR 0026: Remove the leased-repository record on uninstall, and recheck it before maintenance](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0026-remove-the-leased-repository-record-on-uninstall.md)
