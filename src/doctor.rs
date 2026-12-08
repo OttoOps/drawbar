@@ -12,7 +12,8 @@
 //! - [`path_checks`]: `~/.local/bin` comes before `/usr/bin`, and `git` on `PATH` is the shim.
 //! - [`gitconfig::checks`]: `init.defaultRefFormat` and `core.fsmonitor` in the shared config.
 //! - [`repos::checks`]: `extensions.relativeWorktrees` and the lease lock files in the configured
-//!   repositories, the ones [`repos::configured`] lists.
+//!   repositories, the ones [`repos::configured`] lists, and that `drawbar maintenance` covers every
+//!   repository the shim leased in while it holds back automatic GC.
 //! - `systemd::checks` (Linux): the systemd user services that run git have `~/.local/bin` ahead of
 //!   `/usr/bin` on their effective `PATH`.
 //! - `daemons::checks` (Linux): the `git fsmonitor--daemon` processes, their RSS and verdicts, and
@@ -66,7 +67,9 @@ per check, with a one-line fix under each problem:
   repos      in the maintenance.repo repositories, the fsmonitor.include
              repositories and the current one: no extensions.relativeWorktrees
              while a git older than 2.48 is installed, and no drawbar-lease.lock
-             that is unreadable or held longer than the lease wait
+             that is unreadable or held longer than the lease wait; and every
+             repository the shim leased in while it holds back auto-GC is one
+             drawbar maintenance covers
   systemd    the active systemd user services that run git, by their command
              line or a GIT_* variable, and drawbar's own units: ~/.local/bin
              comes before /usr/bin on the PATH each one runs with (Linux)

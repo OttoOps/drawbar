@@ -382,7 +382,8 @@ impl Roots {
 
 /// The main worktree whose `.git` directory is the common directory `dir`, or `dir` itself when it
 /// has none, so git finds the repository from a worktree as it does for a configured root.
-fn worktree_of(dir: PathBuf) -> PathBuf {
+#[must_use]
+pub fn worktree_of(dir: PathBuf) -> PathBuf {
     match dir.parent() {
         Some(parent)
             if dir.file_name() == Some(OsStr::new(".git"))

@@ -184,6 +184,36 @@ esac
         path
     }
 
+    /// A repository at `rel` that the installed shim has taken a lease in, with a linked worktree
+    /// when `worktree` is set.
+    fn leased_repo(&self, rel: &str, worktree: bool) -> PathBuf {
+        for dir in [self.root.clone(), self.at("home")] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = self.at(rel);
+        self.git(&["init", "-q", path.to_str().unwrap()]);
+        if worktree {
+            let dir = path.to_str().unwrap();
+            self.git(&[
+                "-C",
+                dir,
+                "-c",
+                "user.name=Acme",
+                "-c",
+                "user.email=acme@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "start",
+            ]);
+            self.git(&["-C", dir, "worktree", "add", "-q", "-b", "side", &format!("{dir}-side")]);
+        }
+        let out = self.command(self.home(".local/bin/git")).arg("-C").arg(&path).arg("pack-refs").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        path
+    }
+
     fn doctor(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut cmd = self.command(DRAWBAR);
         cmd.arg("doctor").args(args);
@@ -265,6 +295,7 @@ fn a_healthy_install_passes_every_check_and_exits_zero() {
         "gitconfig.fsmonitor",
         "repos.relative-worktrees",
         "repos.lease-lock",
+        "repos.maintenance",
         "systemd.path",
         "daemons.fsmonitor",
         "daemons.inotify",
@@ -274,7 +305,7 @@ fn a_healthy_install_passes_every_check_and_exits_zero() {
     }
     assert_eq!(check(&report, "repos.lease-lock")["message"], "the lease is free in 1 of 1 configured repositories");
     assert_eq!(check(&report, "daemons.fsmonitor")["message"], "no git fsmonitor--daemon is running");
-    assert!(text.contains("\nhealthy: 15 checks passed\n"), "{text}");
+    assert!(text.contains("\nhealthy: 16 checks passed\n"), "{text}");
     assert!(!text.contains("fix:"), "{text}");
 }
 
@@ -469,6 +500,38 @@ fn the_current_repository_counts_once_with_its_registration() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(0), "{report:#}");
     assert_eq!(check(&report, "repos.lease-lock")["message"], "the lease is free in 1 of 1 configured repositories");
+}
+
+#[test]
+fn a_leased_repository_maintenance_does_not_cover_fails_until_it_is_registered() {
+    let sb = Sandbox::healthy();
+    sb.leased_repo("src/widgets", true);
+    let gadgets = sb.leased_repo("src/gadgets", false);
+
+    let fix = format!("run `git -C {} maintenance register`", gadgets.display());
+    let problem = assert_problem(&sb, &[], "repos.maintenance", "fail", &fix);
+    assert_eq!(
+        problem["message"],
+        format!(
+            "the shim holds back automatic GC in {}, and drawbar maintenance does not cover it, so nothing repacks it",
+            gadgets.display()
+        )
+    );
+    let (_, report, _) = sb.report(&[]);
+    assert_eq!(checks(&report, "repos.maintenance").len(), 1, "{report:#}");
+
+    let (_, report, text) = sb.report(&[("DRAWBAR_GC_AUTO_GUARD", "0")]);
+    let guard_off = check(&report, "repos.maintenance");
+    assert_eq!(guard_off["level"], "ok", "{text}");
+    assert_eq!(guard_off["message"], "the shim does not hold back automatic GC, so git runs its own");
+
+    sb.git(&["config", "--global", "--add", "maintenance.repo", gadgets.to_str().unwrap()]);
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        check(&report, "repos.maintenance")["message"],
+        "drawbar maintenance covers every repository the shim holds back automatic GC in"
+    );
 }
 
 #[test]

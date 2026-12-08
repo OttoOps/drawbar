@@ -144,7 +144,7 @@ fn wants_guard(invocation: &Invocation<'_>) -> bool {
 
 /// Whether the auto-GC guard is on: [`GC_AUTO_GUARD_ENV`] set to `0` turns it off and any other
 /// non-empty value turns it on. Unset or empty, `config` decides.
-fn gc_auto_guard(value: Option<&OsStr>, config: impl FnOnce() -> bool) -> bool {
+pub fn gc_auto_guard(value: Option<&OsStr>, config: impl FnOnce() -> bool) -> bool {
     match value.filter(|v| !v.is_empty()) {
         Some(v) => v != "0",
         None => config(),
