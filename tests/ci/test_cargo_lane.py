@@ -18,8 +18,25 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[2] / "contrib" / "cargo-lane"
 
 FAKE_CARGO = r"""#!/usr/bin/env bash
+if [[ " $* " == *" metadata --format-version 1 --offline --locked "* ]]; then
+  echo $$ > "$FAKE_LOG/metadata.pid"
+  printf '%s\n' "$*" >> "$FAKE_LOG/metadata.calls"
+  [ -z "${FAKE_META_SLEEP:-}" ] || sleep "$FAKE_META_SLEEP"
+  d=$PWD
+  while [ ! -f "$d/Cargo.toml" ] && [ "$d" != / ]; do d=$(dirname "$d"); done
+  jq -nc --arg root "$d" --arg target "${FAKE_META_TARGET:-$d/target}" --arg pkgs "$d ${FAKE_META_PKGS:-}" '{
+    workspace_root: $root, target_directory: $target,
+    packages: ([$pkgs | split(" ")[] | select(length > 0)
+        | {source: null, manifest_path: (. + "/Cargo.toml"), name: (if . == $root then "app" else (split("/") | last) end)}]
+      + [{source: "registry+https://github.com/rust-lang/crates.io-index", manifest_path: "/registry/serde/Cargo.toml", name: "serde"}])}'
+  exit 0
+fi
 printf '%s\n' "$*" >> "$FAKE_LOG/cargo.calls"
 echo cargo >> "$FAKE_LOG/events"
+if [ -n "${FAKE_BUILD_SLEEP:-}" ]; then
+  echo $$ > "$FAKE_LOG/cargo.pid"
+  exec sleep "$FAKE_BUILD_SLEEP"
+fi
 if [ -n "${FAKE_SCOPE:-}" ] && [ -n "${FAKE_SCCACHE:-}" ]; then
   "$FAKE_SCCACHE" </dev/null >/dev/null 2>&1 &
   echo $! >> "$FAKE_SCOPE/cgroup.procs"
@@ -1058,6 +1075,23 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.stdout.split(), ["always", "0", "0.5", "12", "1"])
         self.assertNotIn("ignoring", r.stderr)
 
+    def test_an_agent_override_can_only_lower_the_seed_timeout_to_one_second_or_more(self) -> None:
+        self.machine_config(seed_timeout="5")
+        for value, want in (("0", "5"), ("9", "5"), ("3", "3"), ("1", "1")):
+            with self.subTest(value=value):
+                self.set_config(seed_timeout=value)
+                self.assertEqual(self.loaded("seed_timeout", CODEX_THREAD_ID="t").stdout.split(), [want])
+
+    def test_an_agent_override_can_turn_seeding_off_but_not_on(self) -> None:
+        self.machine_config(seed_target="off")
+        self.set_config(seed_target="auto")
+        r = self.loaded("seed_target", CODEX_THREAD_ID="t")
+        self.assertEqual(r.stdout.split(), ["off"])
+        self.assertIn("ignoring seed_target=auto", r.stderr)
+        self.machine_config(seed_target="auto")
+        self.set_config(seed_target="off")
+        self.assertEqual(self.loaded("seed_target", CODEX_THREAD_ID="t").stdout.split(), ["off"])
+
     def test_an_override_outside_an_agent_session_is_honoured(self) -> None:
         self.machine_config(offload="auto", scope="auto")
         self.set_config(offload="off", scope="off")
@@ -1662,6 +1696,443 @@ class CargoLaneSccacheTest(LaneHarness):
         self.assertEqual(r.returncode, 2, r.stderr)
         events = self.events()
         self.assertEqual(events[events.index("start-sccache") + 1], "systemd-run", events)
+
+
+FAKE_RUSTC = r"""#!/usr/bin/env bash
+rel=${FAKE_RUSTC_RELEASE:-1.99.0}
+[ "${RUSTUP_TOOLCHAIN:-}" != nightly-x86_64-unknown-linux-gnu ] || rel=1.101.0-nightly
+printf 'rustc %s (abc123 2026-11-25)\nbinary: rustc\ncommit-hash: abc123\nhost: x86_64-unknown-linux-gnu\nrelease: %s\n' "$rel" "$rel"
+"""
+
+FAKE_RUSTUP = r"""#!/usr/bin/env bash
+[ "$1" = run ] || exit 1
+tc=$2
+shift 2
+case $tc in *-*-*-*) ;; *) tc=$tc-x86_64-unknown-linux-gnu ;; esac
+RUSTUP_TOOLCHAIN=$tc exec "$@"
+"""
+
+FAKE_SEED_CP = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG/cp.calls"
+reflink="" args=()
+for a in "$@"; do
+  if [ "$a" = --reflink=always ]; then reflink=1; else args+=("$a"); fi
+done
+if [ -n "$reflink" ] && [ -n "${FAKE_NO_REFLINK:-}" ]; then echo "cp: failed to clone: Operation not supported" >&2; exit 1; fi
+if [ -n "$reflink" ] && [ -n "${FAKE_CP_FAIL:-}" ] && [ "$1" = -a ]; then mkdir -p "${@: -1}/partial"; exit 1; fi
+exec REAL_CP "${args[@]}"
+"""
+
+FAKE_SEED_TOUCH = r"""#!/usr/bin/env bash
+[ -z "${FAKE_TOUCH_FAIL:-}" ] || exit 1
+[ -z "${FAKE_TOUCH_MKDIR:-}" ] || mkdir -p "$FAKE_TOUCH_MKDIR"
+exec REAL_TOUCH "$@"
+"""
+
+FAKE_SEED_STAT = r"""#!/usr/bin/env bash
+if [ -n "${FAKE_FOREIGN:-}" ] && [ "${@: -1}" = "$FAKE_FOREIGN" ]; then echo 4242; exit 0; fi
+exec REAL_STAT "$@"
+"""
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
+class CargoLaneSeedTest(LaneHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        write_exe(self.fake / "rustc", FAKE_RUSTC)
+        write_exe(self.fake / "rustup", FAKE_RUSTUP)
+        self.seed_bin = self.tmp / "seedbin"
+        self.seed_bin.mkdir()
+        write_exe(self.seed_bin / "cp", FAKE_SEED_CP.replace("REAL_CP", str(shutil.which("cp"))))
+        write_exe(self.seed_bin / "stat", FAKE_SEED_STAT.replace("REAL_STAT", str(shutil.which("stat"))))
+        write_exe(self.seed_bin / "touch", FAKE_SEED_TOUCH.replace("REAL_TOUCH", str(shutil.which("touch"))))
+        (self.repo / "Cargo.toml").write_text('[package]\nname = "widgets"\nversion = "0.1.0"\n')
+        self.git("add", "Cargo.toml")
+        self.git("commit", "-q", "-m", "manifest")
+        self.locks: list[int] = []
+
+    def tearDown(self) -> None:
+        for fd in self.locks:
+            os.close(fd)
+        super().tearDown()
+
+    def env(self, **extra: str) -> dict[str, str]:
+        env = super().env(**extra)
+        if "SEED_REAL_CP" not in extra:
+            env["PATH"] = f"{self.seed_bin}:{env['PATH']}"
+        return env
+
+    def worktree(self, name: str) -> Path:
+        path = self.tmp / name
+        self.git("worktree", "add", "-q", "--detach", str(path))
+        return path
+
+    def sibling(self, name: str, release: str = "1.99.0", age: float = 0, sub: str = "") -> Path:
+        tree = self.worktree(name)
+        target = tree / sub / "target"
+        (target / "debug" / "deps").mkdir(parents=True)
+        (target / "debug" / "marker").write_text(name)
+        (target / "debug" / ".cargo-lock").write_text("")
+        vv = f"rustc {release} (abc123 2026-11-25)\nbinary: rustc\ncommit-hash: abc123\nhost: x86_64-unknown-linux-gnu\nrelease: {release}\n"
+        (target / ".rustc_info.json").write_text(json.dumps({"rustc_fingerprint": 1, "outputs": {"1": {"success": True, "status": "", "code": 0, "stdout": vv, "stderr": ""}}}))
+        stamp = time.time() - 3600 - age
+        for d in sorted([target, *target.rglob("*")], reverse=True):
+            os.utime(d, (stamp, stamp))
+        return tree
+
+    def build(self, tree: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        r = subprocess.run(["cargo", *(args or ("build",))], cwd=tree, env=self.env(**extra), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo")[-1], " ".join(args or ("build",)))
+        return r
+
+    def marker(self, tree: Path) -> str | None:
+        path = tree / "target" / "debug" / "marker"
+        return path.read_text() if path.exists() else None
+
+    def seeds(self) -> list[dict[str, object]]:
+        return [d for d in self.decisions() if str(d["decision"]).startswith("seed")]
+
+    def leftovers(self, tree: Path) -> list[str]:
+        return [p.name for p in tree.iterdir() if p.name.startswith(".cargo-lane-seed")]
+
+    def test_a_new_worktree_is_seeded_from_the_newest_sibling(self) -> None:
+        self.sibling("wt-old", age=600)
+        newest = self.sibling("wt-new")
+        tree = self.worktree("wt-fresh")
+        r = self.build(tree)
+        self.assertEqual(self.marker(tree), "wt-new")
+        self.assertIn("seeded", r.stderr)
+        self.assertEqual(self.seeds()[-1]["decision"], "seeded")
+        self.assertEqual(self.seeds()[-1]["from"], str(newest / "target"))
+        self.assertEqual(self.leftovers(tree), [])
+        self.assertTrue(any("--reflink=always" in c for c in self.calls("cp")))
+
+    def test_the_worktree_is_made_newer_than_the_seeded_artifacts(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        (tree / "notes.txt").write_text("untracked\n")
+        (tree / "debug.log").write_text("ignored\n")
+        (tree / ".gitignore").write_text("/target\n*.log\n")
+        old = time.time() - 7200
+        for f in (tree / "src" / "lib.rs", tree / "notes.txt", tree / "debug.log", tree / ".gitignore"):
+            os.utime(f, (old, old))
+        start = time.time()
+        self.build(tree)
+        self.assertEqual(self.marker(tree), "wt-a")
+        for f in (tree / "src" / "lib.rs", tree / "notes.txt", tree / ".gitignore"):
+            self.assertGreaterEqual(f.stat().st_mtime, start - 1, f)
+        self.assertLess((tree / "debug.log").stat().st_mtime, start - 3600)
+        self.assertLess((tree / "target" / "debug" / "marker").stat().st_mtime, start - 1)
+
+    def test_path_packages_outside_the_worktrees_git_are_touched(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        nested = tree / "vendor" / "dep"
+        (nested / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=nested, check=True)
+        (nested / "Cargo.toml").write_text('[package]\nname = "dep"\n')
+        (nested / "src" / "lib.rs").write_text("pub fn g() {}\n")
+        (nested / "target").mkdir()
+        (nested / "target" / "keep").write_text("")
+        outside = self.tmp / "shared-dep"
+        outside.mkdir()
+        (outside / "lib.rs").write_text("")
+        old = time.time() - 7200
+        for f in (nested / "Cargo.toml", nested / "src" / "lib.rs", nested / "target" / "keep", outside / "lib.rs"):
+            os.utime(f, (old, old))
+        start = time.time()
+        self.build(tree, FAKE_META_PKGS=f"{nested} {outside}")
+        self.assertEqual(self.marker(tree), "wt-a")
+        self.assertGreaterEqual((nested / "src" / "lib.rs").stat().st_mtime, start - 1)
+        self.assertGreaterEqual((nested / "Cargo.toml").stat().st_mtime, start - 1)
+        self.assertLess((nested / "target" / "keep").stat().st_mtime, start - 3600)
+        self.assertLess((outside / "lib.rs").stat().st_mtime, start - 3600)
+
+    def test_a_target_dir_only_cargo_knows_is_not_seeded(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        (tree / ".cargo").mkdir()
+        (tree / ".cargo" / "config.toml").write_text('["build"]\ntarget-dir = "out"\n')
+        self.build(tree, FAKE_META_TARGET=str(tree / "out"))
+        self.assertFalse((tree / "target").exists())
+        self.assertEqual(self.calls("cp"), [])
+
+    def test_a_toolchain_override_picks_the_matching_sibling(self) -> None:
+        self.sibling("wt-stable")
+        self.sibling("wt-nightly", release="1.101.0-nightly", age=600)
+        tree = self.worktree("wt-fresh")
+        (tree / ".cargo").mkdir()
+        (tree / ".cargo" / "config.toml").write_text('[build]\nrustc = "rustc"\n')
+        self.build(tree, "+nightly", "build")
+        self.assertEqual(self.marker(tree), "wt-nightly")
+
+    def test_siblings_built_within_one_second_are_ordered(self) -> None:
+        base = float(int(time.time())) - 3600
+        newer = self.sibling("wt-a")
+        older = self.sibling("wt-b")
+        for tree, stamp in ((newer, base + 0.7), (older, base + 0.2)):
+            target = tree / "target"
+            for d in sorted([target, *target.rglob("*")], reverse=True):
+                os.utime(d, (stamp, stamp))
+        tree = self.worktree("wt-fresh")
+        self.build(tree)
+        self.assertEqual(self.marker(tree), "wt-a")
+
+    def test_a_target_that_appears_during_the_seed_is_kept(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, FAKE_TOUCH_MKDIR=str(tree / "target"))
+        self.assertTrue((tree / "target").is_dir())
+        self.assertEqual(list((tree / "target").iterdir()), [])
+        self.assertEqual(self.seeds()[-1]["decision"], "seed-skipped")
+        self.assertEqual(self.leftovers(tree), [])
+
+    def test_a_sibling_with_future_dated_files_is_not_a_source(self) -> None:
+        future = self.sibling("wt-a")
+        ahead = time.time() + 7200
+        os.utime(future / "target" / "debug" / "marker", (ahead, ahead))
+        tree = self.worktree("wt-fresh")
+        stale = tree / ".cargo-lane-seed.Ab12Cd"
+        (stale / "target").mkdir(parents=True)
+        (stale / ".cargo-lane-seed").write_text("1\n")
+        (tree / ".cargo-lane-seed.Ef34Gh").mkdir()
+        mine = tree / ".cargo-lane-seed.Ij56Kl"
+        mine.mkdir()
+        (mine / "notes").write_text("keep\n")
+        (tree / ".cargo-lane-seed.notes").mkdir()
+        (tree / ".cargo-lane-seed.Mn78Op").write_text("keep\n")
+        recent = tree / ".cargo-lane-seed.Qr90St"
+        recent.mkdir()
+        (recent / ".cargo-lane-seed").write_text("1\n")
+        live = tree / ".cargo-lane-seed.Uv12Wx"
+        live.mkdir()
+        (live / ".cargo-lane-seed").write_text("1\n")
+        held = open(live / ".cargo-lane-seed")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        linked = tree / ".cargo-lane-seed.Yz34Ab"
+        linked.mkdir()
+        (linked / "notes").write_text("keep\n")
+        (linked / ".cargo-lane-seed").symlink_to(self.tmp / "elsewhere")
+        (self.tmp / "elsewhere").write_text("x\n")
+        old = time.time() - 3600
+        for p in tree.iterdir():
+            if p.name.startswith(".cargo-lane-seed") and p != recent:
+                os.utime(p, (old, old))
+        self.build(tree)
+        self.assertFalse((tree / "target").exists())
+        self.assertIn("future", str(self.seeds()[-1]["reason"]))
+        self.assertEqual(
+            sorted(self.leftovers(tree)),
+            [".cargo-lane-seed.Ef34Gh", ".cargo-lane-seed.Ij56Kl", ".cargo-lane-seed.Mn78Op", ".cargo-lane-seed.Qr90St", ".cargo-lane-seed.Uv12Wx", ".cargo-lane-seed.Yz34Ab", ".cargo-lane-seed.notes"],
+        )
+        self.assertEqual((mine / "notes").read_text(), "keep\n")
+
+    def test_a_seed_that_outlasts_seed_timeout_is_dropped(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.set_config(seed_timeout="2")
+        start = time.time()
+        self.build(tree, FAKE_META_SLEEP="30")
+        self.assertLess(time.time() - start, 20)
+        self.assertFalse((tree / "target").exists())
+        self.assertIn("took over 2 s", str(self.seeds()[-1]["reason"]))
+
+    def test_an_interrupt_during_the_seed_stops_the_seed_and_the_run(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        calls = self.log / "metadata.calls"
+        for sig, name, code in ((signal.SIGINT, "INT", 130), (signal.SIGTERM, "TERM", 143), (signal.SIGHUP, "HUP", 129)):
+            with self.subTest(signal=name):
+                calls.unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    ["cargo", "test"], cwd=tree, env=self.env(FAKE_META_SLEEP="30"),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                deadline = time.time() + 20
+                while not calls.exists() and time.time() < deadline:
+                    time.sleep(0.05)
+                start = time.time()
+                os.killpg(proc.pid, sig)
+                self.assertEqual(proc.wait(timeout=20), code)
+                self.assertLess(time.time() - start, 10)
+                meta = Path(f"/proc/{int((self.log / 'metadata.pid').read_text())}")
+                deadline = time.time() + 5
+                while meta.exists() and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(meta.exists(), "the seed outlived its cancelled run")
+                self.assertEqual(self.calls("cargo"), [])
+                self.assertFalse((tree / "target").exists())
+                self.assertEqual((self.runs()[-1]["outcome"], self.runs()[-1]["signal"], self.runs()[-1]["exit"]),
+                                 ("cancelled", name, code))
+
+    def test_cancelling_a_seeded_build_still_stops_cargo(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        pidfile = self.log / "cargo.pid"
+        proc = subprocess.Popen(
+            ["cargo", "test"], cwd=tree, env=self.env(FAKE_BUILD_SLEEP="30"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.time() + 20
+            while not pidfile.exists() and time.time() < deadline:
+                time.sleep(0.05)
+            child = int(pidfile.read_text())
+            self.assertEqual(self.marker(tree), "wt-a")
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=10), 143)
+            self.assertFalse(Path(f"/proc/{child}").exists(), "cargo outlived its cancelled wrapper")
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertEqual((self.runs()[-1]["outcome"], self.runs()[-1]["signal"], self.runs()[-1]["exit"]),
+                         ("cancelled", "TERM", 143))
+
+    def test_the_workspaces_own_fingerprints_are_dropped_from_the_copy(self) -> None:
+        sib = self.sibling("wt-a")
+        fps = [sib / "target" / "debug" / ".fingerprint", sib / "target" / "x86_64-unknown-linux-gnu" / "release" / ".fingerprint"]
+        for fp in fps:
+            for d in ("app-1a2b", "app-3c4d", "inner-5e6f", "serde-7a8b", "application-9c0d"):
+                (fp / d).mkdir(parents=True)
+                (fp / d / "lib-app").write_text("x\n")
+        build = sib / "target" / "debug" / "build"
+        for d in ("app/1a2b", "app/3c4d", "inner/5e6f", "serde/7a8b", "application/9c0d"):
+            (build / d / "fingerprint").mkdir(parents=True)
+            (build / d / "out").mkdir()
+        tree = self.worktree("wt-fresh")
+        (tree / "inner").mkdir()
+        self.build(tree, FAKE_META_PKGS=str(tree / "inner"))
+        self.assertEqual(self.marker(tree), "wt-a")
+        for fp in fps:
+            seeded = tree / fp.relative_to(sib)
+            self.assertEqual(sorted(p.name for p in seeded.iterdir()), ["application-9c0d", "serde-7a8b"])
+            self.assertEqual(len(list(fp.iterdir())), 5)
+        seeded = tree / build.relative_to(sib)
+        self.assertEqual(sorted(str(p.relative_to(seeded)) for p in seeded.glob("*/*/*")), [
+            "app/1a2b/out", "app/3c4d/out", "application/9c0d/fingerprint", "application/9c0d/out",
+            "inner/5e6f/out", "serde/7a8b/fingerprint", "serde/7a8b/out",
+        ])
+        self.assertTrue((build / "app" / "1a2b" / "fingerprint").is_dir())
+
+    def test_a_failed_touch_abandons_the_seed(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, FAKE_TOUCH_FAIL="1")
+        self.assertFalse((tree / "target").exists())
+        self.assertEqual(self.seeds()[-1]["decision"], "seed-skipped")
+        self.assertEqual(self.leftovers(tree), [])
+
+    def test_a_workspace_below_the_worktree_root_seeds_its_own_target(self) -> None:
+        (self.repo / "rust").mkdir()
+        (self.repo / "rust" / "Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        self.git("add", "rust/Cargo.toml")
+        self.git("commit", "-q", "-m", "workspace")
+        self.sibling("wt-a", sub="rust")
+        tree = self.worktree("wt-fresh")
+        self.build(tree / "rust")
+        self.assertEqual((tree / "rust" / "target" / "debug" / "marker").read_text(), "wt-a")
+        self.assertFalse((tree / "target").exists())
+
+    def test_an_existing_target_is_left_alone(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        (tree / "target").mkdir()
+        self.build(tree)
+        self.assertIsNone(self.marker(tree))
+        self.assertEqual(self.calls("metadata"), [])
+        self.assertEqual(self.calls("cp"), [])
+        self.assertEqual(self.seeds(), [])
+
+    def test_no_seed_when_the_filesystem_cannot_reflink(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, FAKE_NO_REFLINK="1")
+        self.assertFalse((tree / "target").exists())
+        self.assertIn("cannot reflink", str(self.seeds()[-1]["reason"]))
+        self.assertEqual(len(self.calls("cp")), 1)
+        self.assertEqual(self.leftovers(tree), [])
+
+    def test_a_failed_copy_leaves_nothing_behind(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, FAKE_CP_FAIL="1")
+        self.assertFalse((tree / "target").exists())
+        self.assertEqual(self.seeds()[-1]["decision"], "seed-skipped")
+        self.assertEqual(self.leftovers(tree), [])
+
+    def test_only_a_sibling_built_by_the_same_toolchain_seeds(self) -> None:
+        self.sibling("wt-other", release="1.98.0")
+        tree = self.worktree("wt-fresh")
+        self.build(tree)
+        self.assertFalse((tree / "target").exists())
+        self.assertIn("toolchain", str(self.seeds()[-1]["reason"]))
+        self.sibling("wt-same", age=600)
+        self.build(tree)
+        self.assertEqual(self.marker(tree), "wt-same")
+
+    def test_another_users_tree_is_not_a_source(self) -> None:
+        self.sibling("wt-mine", age=600)
+        theirs = self.sibling("wt-theirs")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, FAKE_FOREIGN=str(theirs / "target"))
+        self.assertEqual(self.marker(tree), "wt-mine")
+
+    def test_another_repositorys_tree_is_not_a_source(self) -> None:
+        stale = self.sibling("wt-stale")
+        shutil.rmtree(stale)
+        stale.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=stale, check=True)
+        (stale / "target").mkdir()
+        shutil.copytree(self.sibling("wt-donor", age=600) / "target", stale / "target", dirs_exist_ok=True)
+        (stale / "target" / "debug" / "marker").write_text("foreign")
+        tree = self.worktree("wt-fresh")
+        self.build(tree)
+        self.assertEqual(self.marker(tree), "wt-donor")
+
+    def test_a_sibling_that_is_building_is_passed_over(self) -> None:
+        self.sibling("wt-idle", age=600)
+        busy = self.sibling("wt-busy")
+        fd = os.open(busy / "target" / "debug" / ".cargo-lock", os.O_RDONLY)
+        self.locks.append(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        tree = self.worktree("wt-fresh")
+        self.build(tree)
+        self.assertEqual(self.marker(tree), "wt-idle")
+
+    def test_a_custom_target_dir_is_not_seeded(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, CARGO_TARGET_DIR=str(self.tmp / "elsewhere"))
+        self.build(tree, "build", "--target-dir", str(self.tmp / "elsewhere"))
+        self.build(tree, "build", "--manifest-path", "Cargo.toml")
+        (tree / ".cargo").mkdir()
+        (tree / ".cargo" / "config.toml").write_text('[build]\ntarget-dir = "out"\n')
+        self.build(tree)
+        self.assertFalse((tree / "target").exists())
+        self.assertEqual(self.calls("metadata"), [])
+        self.assertEqual(self.seeds(), [])
+
+    def test_seed_target_off_and_install_never_seed(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, "install", "--path", ".")
+        self.set_config(seed_target="off")
+        self.build(tree)
+        self.assertFalse((tree / "target").exists())
+        self.assertEqual(self.calls("metadata"), [])
+
+    def test_seed_with_the_real_cp(self) -> None:
+        self.sibling("wt-a")
+        probe = self.tmp / "probe"
+        probe.write_text("x")
+        reflinks = subprocess.run(["cp", "--reflink=always", str(probe), str(self.tmp / "probe2")], capture_output=True).returncode == 0
+        tree = self.worktree("wt-fresh")
+        self.build(tree, SEED_REAL_CP="1")
+        self.assertEqual(self.marker(tree), "wt-a" if reflinks else None)
+        self.assertEqual(self.seeds()[-1]["decision"], "seeded" if reflinks else "seed-skipped")
+        self.assertEqual(self.leftovers(tree), [])
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")

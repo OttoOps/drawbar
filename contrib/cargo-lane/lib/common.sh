@@ -47,6 +47,8 @@ cl_defaults() {
   scope_slice=cargo-lane.slice
   min_plan_hours=40
   status_post=auto
+  seed_target=auto
+  seed_timeout=120
 }
 
 cl_agent_session() {
@@ -82,7 +84,7 @@ cl_read_config() {
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
       offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
       local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_days|pool_stopped_retire_days|\
-      pool_start_reserve|pool_wait)
+      pool_start_reserve|pool_wait|seed_target|seed_timeout)
         if [ "$mode" = tighten ] && ! cl_config_tightens "$key" "$value"; then
           if [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ]; then
             cl_say "ignoring $key=$value from $file: an agent session's config can only tighten $CL_MACHINE_CONFIG ($key=${!key})"
@@ -116,15 +118,18 @@ cl_config_tightens() {
     local_slots|offload_min_rustc|offload_min_scopes|mutants_lane_build_jobs|mutants_lane_max_jobs|\
     mutants_local_max|mutants_local_hard_max)
       [[ $new =~ ^[0-9]{1,9}$ && $old =~ ^[0-9]{1,9}$ ]] && [ "$((10#$new))" -le "$((10#$old))" ] ;;
+    seed_timeout)
+      [[ $new =~ ^[0-9]{1,9}$ && $old =~ ^[0-9]{1,9}$ ]] && [ "$((10#$new))" -ge 1 ] && [ "$((10#$new))" -le "$((10#$old))" ] ;;
     offload_min_load) awk -v n="$new" -v o="$old" 'BEGIN{exit !(n ~ /^[0-9]+(\.[0-9]+)?$/ && n + 0 <= o + 0)}' ;;
     offload_min_mem_avail_gib) awk -v n="$new" -v o="$old" 'BEGIN{exit !(n ~ /^[0-9]+(\.[0-9]+)?$/ && n + 0 >= o + 0)}' ;;
     scope_slice|offload_repos|mutants_lane_memory_max) return 1 ;;
+    seed_target) [ "$new" = off ] ;;
   esac
 }
 
 cl_pool_numbers() {
   local key min value
-  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_days:1 pool_stopped_retire_days:1 pool_start_reserve:0 pool_wait:0; do
+  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_days:1 pool_stopped_retire_days:1 pool_start_reserve:0 pool_wait:0 seed_timeout:1; do
     min=${key#*:} key=${key%:*} value=${!key}
     if [[ $value =~ ^[0-9]{1,9}$ ]] && [ "$((10#$value))" -ge "$min" ]; then
       printf -v "$key" '%d' "$((10#$value))"
@@ -147,6 +152,7 @@ cl_scope_ok() {
 
 cl_scope_exec() {
   local name=$1; shift
+  cl_seed_target "$name" "$@"
   export CARGO_LANE_ACTIVE=1
   if cl_scope_ok; then
     cl_sccache_server
@@ -167,6 +173,184 @@ cl_sccache_server() {
   systemctl --user start cargo-lane-sccache.service >/dev/null 2>&1 || true
 }
 
+cl_seed_target() {
+  local name=$1 real=$2 a root code
+  local -a tc=()
+  shift 2
+  [ "$seed_target" = auto ] && [ "$name" != install ] || return 0
+  [ -z "${CARGO_TARGET_DIR+x}${CARGO_BUILD_TARGET_DIR+x}" ] || return 0
+  case ${1:-} in +*) tc=("$1") ;; esac
+  for a in "$@"; do
+    case $a in
+      --) break ;;
+      --target-dir|--target-dir=*|--manifest-path|--manifest-path=*|--config|--config=*|-C|-C?*) return 0 ;;
+    esac
+  done
+  root=$(cl_cargo_root .) || return 0
+  { [ -e "$root/target" ] || [ -L "$root/target" ]; } && return 0
+  cl_cargo_build_setting target-dir >/dev/null && return 0
+  # shellcheck disable=SC2016
+  timeout -k 5 "$seed_timeout" bash -c '. "$0" && cl_seed_into "$@"' "${BASH_SOURCE[0]}" "$name" "$real" "${tc[@]}" </dev/null &
+  CL_SEED_PID=$!
+  CL_SEED_TRAPS=$(trap -p INT TERM HUP)
+  trap 'cl_seed_stop INT' INT
+  trap 'cl_seed_stop TERM' TERM
+  trap 'cl_seed_stop HUP' HUP
+  wait "$CL_SEED_PID"
+  code=$?
+  cl_seed_traps
+  case $code in
+    124|137) cl_log "\"cmd\":\"$name\",\"decision\":\"seed-skipped\",\"reason\":$(cl_json "the seed took over $seed_timeout s")" ;;
+  esac
+  return 0
+}
+
+cl_seed_stop() {
+  kill -TERM -- "-$CL_SEED_PID" 2>/dev/null || kill -TERM "$CL_SEED_PID" 2>/dev/null
+  wait "$CL_SEED_PID" 2>/dev/null
+  cl_seed_traps
+  kill -s "$1" "$$"
+}
+
+cl_seed_traps() {
+  trap - INT TERM HUP
+  eval "$CL_SEED_TRAPS"
+}
+
+cl_seed_into() {
+  local name=$1 real=$2 meta root top rel common rustc vv line src t code
+  local -a tc=("${@:3}") found=() pkgs=()
+  CL_SEED_CMD=$name CL_SEED_TMP=""
+  trap 'rm -rf -- "$CL_SEED_TMP"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  command -v jq >/dev/null 2>&1 || exit 0
+  meta=$("$real" "${tc[@]}" metadata --format-version 1 --offline --locked 2>/dev/null) || exit 0
+  root=$(jq -r .workspace_root <<<"$meta") && root=$(realpath -e -- "$root" 2>/dev/null) || exit 0
+  { [ -e "$root/target" ] || [ -L "$root/target" ]; } && exit 0
+  [ "$(realpath -m -- "$(jq -r .target_directory <<<"$meta")")" = "$root/target" ] || exit 0
+  mapfile -d '' pkgs < <(jq -j '.packages[] | select(.source == null) | (.manifest_path | rtrimstr("Cargo.toml")) + "\u0000"' <<<"$meta")
+  mapfile -d '' CL_SEED_NAMES < <(jq -j '.packages[] | select(.source == null) | .name + "\u0000"' <<<"$meta")
+  top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || exit 0
+  top=$(realpath -e -- "$top") || exit 0
+  case $root/ in "$top"/*) rel=${root#"$top"} ;; *) cl_seed_skip "the workspace root is outside its git worktree" ;; esac
+  common=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || cl_seed_skip "no git common dir"
+  rustc=$(cl_cargo_build_setting rustc) || rustc=""
+  [ -n "$rustc" ] || rustc=rustc
+  if [ ${#tc[@]} -gt 0 ]; then vv=$(rustup run "${tc[0]#+}" "$rustc" -vV 2>/dev/null); else vv=$("$rustc" -vV 2>/dev/null); fi \
+    || cl_seed_skip "rustc -vV failed"
+  while IFS= read -r -d '' line; do
+    case $line in "worktree "*) ;; *) continue ;; esac
+    src=$(cl_seed_source "${line#worktree }" "$rel" "$top" "$common" "$vv") || continue
+    t=$(find "$src" -maxdepth 3 -type d -printf '%T@\n' 2>/dev/null | sort -rn | head -n 1)
+    found+=("${t:-0} $src")
+  done < <(git -C "$top" worktree list --porcelain -z 2>/dev/null)
+  [ ${#found[@]} -gt 0 ] || cl_seed_skip "no sibling worktree has a target/ built by this toolchain"
+  while IFS= read -r line; do
+    src=${line#* }
+    cl_seed_copy "$src" "$root/target" "$top" "${pkgs[@]}"
+    code=$?
+    case $code in
+      0) exit 0 ;;
+      1) continue ;;
+      2) cl_seed_skip "the filesystem cannot reflink $src into $root" ;;
+      4) cl_seed_skip "$src has files dated in the future" ;;
+      *) cl_seed_skip "copying $src failed" ;;
+    esac
+  done < <(printf '%s\n' "${found[@]}" | sort -rn)
+  cl_seed_skip "every candidate sibling is building"
+}
+
+cl_seed_skip() {
+  cl_log "\"cmd\":\"$CL_SEED_CMD\",\"decision\":\"seed-skipped\",\"reason\":$(cl_json "$1")"
+  exit 0
+}
+
+cl_seed_source() {
+  local sib=$1 rel=$2 top=$3 common=$4 vv=$5 src me
+  case $sib in *$'\n'*) return 1 ;; esac
+  sib=$(realpath -e -- "$sib" 2>/dev/null) || return 1
+  [ "$sib" != "$top" ] || return 1
+  src=$sib$rel/target
+  [ -d "$src" ] && [ "$(realpath -e -- "$src" 2>/dev/null)" = "$src" ] || return 1
+  me=$(id -u)
+  [ "$(stat -c %u -- "$sib")" = "$me" ] && [ "$(stat -c %u -- "$src")" = "$me" ] || return 1
+  [ "$(git -C "$sib" rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>/dev/null)" = "$sib"$'\n'"$common" ] \
+    || return 1
+  jq -e --arg vv "$vv" 'any(.outputs[]?; (.stdout | rtrimstr("\n")) == $vv)' "$src/.rustc_info.json" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$src"
+}
+
+cl_seed_copy() {
+  local src=$1 dest=$2 top=$3 lock fd start=$SECONDS
+  local -a fds=()
+  shift 3
+  for lock in "$src"/*/.cargo-lock "$src"/*/*/.cargo-lock; do
+    [ -f "$lock" ] || continue
+    exec {fd}<"$lock" || continue
+    fds+=("$fd")
+    if ! flock -n "$fd"; then
+      for fd in "${fds[@]}"; do exec {fd}<&-; done
+      return 1
+    fi
+  done
+  cl_seed_sweep "$(dirname -- "$dest")"
+  CL_SEED_TMP=$(mktemp -d "$(dirname -- "$dest")/.cargo-lane-seed.XXXXXX") || return 3
+  exec {CL_SEED_LOCK}>"$CL_SEED_TMP/.cargo-lane-seed" && flock -n "$CL_SEED_LOCK" || return 3
+  cp --reflink=always -- "$src/.rustc_info.json" "$CL_SEED_TMP/probe" 2>/dev/null || return 2
+  cp -a --reflink=always -- "$src" "$CL_SEED_TMP/target" 2>/dev/null || return 3
+  : > "$CL_SEED_TMP/now" || return 3
+  [ -z "$(find "$CL_SEED_TMP/target" -newer "$CL_SEED_TMP/now" -print -quit)" ] || return 4
+  cl_seed_forget "$CL_SEED_TMP/target" || return 3
+  cl_seed_touch "$top" "$@" || return 3
+  mv -n -T -- "$CL_SEED_TMP/target" "$dest" 2>/dev/null
+  [ ! -e "$CL_SEED_TMP/target" ] || return 3
+  cl_say "seeded $dest from $src by reflink in $((SECONDS - start)) s"
+  cl_log "\"cmd\":\"$CL_SEED_CMD\",\"decision\":\"seeded\",\"from\":$(cl_json "$src"),\"seconds\":$((SECONDS - start))"
+}
+
+cl_seed_sweep() {
+  local dir fd
+  while IFS= read -r -d '' dir; do
+    [ -f "$dir/.cargo-lane-seed" ] && [ ! -L "$dir/.cargo-lane-seed" ] || continue
+    exec {fd}<"$dir/.cargo-lane-seed" || continue
+    flock -n "$fd" && rm -rf -- "$dir"
+    exec {fd}<&-
+  done < <(find "$1" -mindepth 1 -maxdepth 1 -type d -user "$(id -u)" -name '.cargo-lane-seed.??????' -mmin +10 -print0 2>/dev/null)
+}
+
+cl_seed_forget() {
+  local dir name
+  while IFS= read -r -d '' dir; do
+    for name in "${CL_SEED_NAMES[@]}"; do
+      case $name in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+      if [ "${dir##*/}" = .fingerprint ]; then
+        rm -rf -- "$dir/$name"-* || return 1
+      else
+        rm -rf -- "$dir/$name"/*/fingerprint || return 1
+      fi
+    done
+  done < <(find "$1" -maxdepth 3 -type d \( -name .fingerprint -o -name build \) -print0)
+}
+
+cl_seed_touch() {
+  local top=$1 dir
+  shift
+  (
+    set -o pipefail
+    cd "$top" || exit 1
+    git ls-files -z --cached --others --exclude-standard -- . \
+        ':(exclude,glob)**/target/**' ':(exclude,glob)**/.cargo-lane-seed.*/**' \
+      | xargs -0 -r touch -c -h -m --
+  ) || return 1
+  for dir in "$@"; do
+    dir=$(realpath -e -- "$dir" 2>/dev/null) || return 1
+    case $dir/ in "$top"/) continue ;; "$top"/*) ;; *) continue ;; esac
+    find "$dir" \( -name target -o -name .git -o -name '.cargo-lane-seed.*' \) -prune -o -type f -print0 \
+      | xargs -0 -r touch -c -h -m -- || return 1
+  done
+}
+
 cl_wraps_sccache() {
   local key wrapper
   for key in rustc-wrapper rustc-workspace-wrapper; do
@@ -181,6 +365,8 @@ cl_cargo_build_setting() {
   case $key in
     rustc-wrapper) vars="RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER" ;;
     rustc-workspace-wrapper) vars="RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" ;;
+    target-dir) vars="CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR" ;;
+    rustc) vars="RUSTC CARGO_BUILD_RUSTC" ;;
   esac
   for var in $vars; do
     if [ -n "${!var+x}" ]; then printf '%s\n' "${!var}"; return 0; fi
