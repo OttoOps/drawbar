@@ -698,6 +698,49 @@ fn inotify_watches_near_the_limit_warn() {
 }
 
 #[test]
+fn inotify_warns_at_seventy_percent() {
+    let sb = Sandbox::healthy();
+    fs::write(sb.at("proc/sys/fs/inotify/max_user_watches"), "100\n").unwrap();
+    let editor = sb.process(4301, uid(), "/usr/bin/acme-editor", 1024);
+    sb.inotify(&editor, 5, None, 69);
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "daemons.inotify")["level"], "ok", "{text}");
+
+    sb.inotify(&editor, 6, None, 1);
+    let warn = assert_problem(&sb, &[], "daemons.inotify", "warn", "fs.inotify.max_user_watches=65536");
+    assert!(warn["message"].as_str().unwrap().starts_with("70 of 100 inotify watches"), "{warn}");
+}
+
+#[test]
+fn the_inotify_warning_names_the_daemons_holding_the_most_watches() {
+    let sb = Sandbox::healthy();
+    fs::write(sb.at("proc/sys/fs/inotify/max_user_watches"), "100\n").unwrap();
+    for (pid, name, watches) in
+        [(4401, "widgets", 10), (4402, "gadgets", 30), (4403, "sprockets", 20), (4404, "cogs", 5)]
+    {
+        let repo = sb.at(&format!("src/{name}"));
+        sb.git(&["init", "-q", repo.to_str().unwrap()]);
+        sb.fsmonitor_daemon(pid, &repo.join(".git"), Some(&repo), watches);
+    }
+    let editor = sb.process(4405, uid(), "/usr/bin/acme-editor", 1024);
+    sb.inotify(&editor, 7, None, 6);
+
+    let warn = assert_problem(&sb, &[], "daemons.inotify", "warn", "fs.inotify.max_user_watches=65536");
+    let src = sb.at("src");
+    assert_eq!(
+        warn["message"],
+        format!(
+            "71 of 100 inotify watches (fs.inotify.max_user_watches) in use, 65 of them by fsmonitor daemons, near \
+             the limit past which new fsmonitor daemons and file watchers fail; the fsmonitor daemons holding the \
+             most watches serve {src}/gadgets (30 watches), {src}/sprockets (20 watches), {src}/widgets (10 \
+             watches)",
+            src = src.display()
+        )
+    );
+}
+
+#[test]
 fn a_missing_proc_skips_the_daemon_checks() {
     let sb = Sandbox::healthy();
     let (code, report, text) = sb.report(&[("DRAWBAR_PROC", sb.at("no-proc").to_str().unwrap())]);
