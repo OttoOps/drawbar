@@ -22,12 +22,15 @@ is maintained without `git maintenance register`, and drawbar never writes
 git's `maintenance.repo`. A clone with no linked worktree still needs
 `git maintenance register` or a `worktree.roots` entry. `drawbar worktree`
 reads the same record; see [Auditing worktrees](worktree-audit.md).
-A repository whose directory is gone, or was replaced, is skipped.
+A recorded repository whose directory is gone, or was replaced since the
+shim leased in it, is skipped. Paths that resolve to the same directory are
+maintained once, under the first name.
 
 drawbar reads that record only while its directory is private to you and no
 other user can change a directory above it, because maintenance runs git in
-each repository it lists. When it is not, `drawbar maintenance` says why,
-still covers the other repositories, and exits `1`.
+each repository it lists. When it is not, or git cannot read
+`maintenance.repo`, or drawbar ignores the config file, `drawbar maintenance`
+says why, still covers the other sources, and exits `1`.
 
 ## Each run
 
@@ -81,6 +84,7 @@ When `systemctl` fails, it keeps the files, along with the links and the
 binary their services run, reports the error, and removes them all on the next
 uninstall. `DRAWBAR_SYSTEMCTL` names a `systemctl` other
 than the one on `PATH`. See
-[ADR 0009](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0009-scheduled-maintenance-through-the-shim.md)
+[ADR 0009](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0009-scheduled-maintenance-through-the-shim.md),
+[ADR 0025](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0025-maintain-the-leased-repositories-with-linked-worktrees.md)
 and
-[ADR 0025](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0025-maintain-the-leased-repositories-with-linked-worktrees.md).
+[ADR 0026](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0026-remove-the-leased-repository-record-on-uninstall.md).
