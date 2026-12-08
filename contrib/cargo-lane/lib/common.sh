@@ -238,8 +238,11 @@ cl_toml_build_key() {
     {
       line = $0; sub(/^[[:space:]]+/, "", line)
       key = line; sub(/[[:space:]]*=.*/, "", key); gsub(/["\047]/, "", key)
-      if (!(section == "[build]" && key == want) && !(section == "" && key == "build." want)) next
       value = line; sub(/^[^=]*=[[:space:]]*/, "", value)
+      if (section == "" && key == "build" && value ~ /^\{/) {
+        if (!match(value, "[{,][[:space:]]*[\"\047]?" want "[\"\047]?[[:space:]]*=[[:space:]]*")) next
+        value = substr(value, RSTART + RLENGTH)
+      } else if (!(section == "[build]" && key == want) && !(section == "" && key == "build." want)) next
       quote = substr(value, 1, 1)
       if (quote == "\"" || quote == "\047") { value = substr(value, 2); sub(quote ".*", "", value) }
       print value; found = 1; exit

@@ -8,4 +8,5 @@ Environment="PATH=@PATH@"
 Environment=SCCACHE_NO_DAEMON=1
 ExecStart=/usr/bin/env sccache --start-server
 LimitNOFILE=1048576
+OOMPolicy=continue
 TimeoutStartSec=30

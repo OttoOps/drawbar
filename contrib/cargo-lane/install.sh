@@ -79,6 +79,14 @@ else
   echo "warning: boat is in $boat_dir, which the services' PATH cannot hold; the reaper will not find it there"
 fi
 path_dirs+=(%h/.local/bin %h/.cargo/bin /usr/local/bin /usr/bin /bin)
+sccache_cmd=$(type -P sccache || true)
+sccache_dir=""
+[ -z "$sccache_cmd" ] || sccache_dir=$(cd "$(dirname "$sccache_cmd")" && pwd) || sccache_dir=""
+if [ -n "$sccache_dir" ] && unit_dir_ok "$sccache_dir"; then
+  path_dirs+=("${sccache_dir//%/%%}")
+elif [ -n "$sccache_dir" ]; then
+  echo "warning: sccache is in $sccache_dir, which the services' PATH cannot hold; cargo-lane-sccache.service will not find it there"
+fi
 for t in "${tools[@]}"; do
   if [ -e "$bin/$t" ] && [ ! -L "$bin/$t" ]; then
     echo "install.sh: $bin/$t exists and is not a link; move it away first" >&2; exit 1

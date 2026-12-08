@@ -102,11 +102,21 @@ where the OOM killer can pick it.
 To keep the server out of run scopes, the installer adds
 `cargo-lane-sccache.service`, which runs
 `SCCACHE_NO_DAEMON=1 sccache --start-server` in `cargo-lane.slice` with
-`LimitNOFILE=1048576`. Before cargo-lane scopes a build or a mutants run
-whose wrapper is `sccache`, it starts that unit, which returns once the server
-listens, so the run's compiles use the unit's server instead of starting one
-in the run's scope. The server stops itself after sccache's idle timeout, and
-the next build starts it again. The wrapper is `RUSTC_WRAPPER` or
+`LimitNOFILE=1048576` and `OOMPolicy=continue`. Before cargo-lane scopes a
+build or a mutants run whose wrapper is `sccache`, it starts that unit, which
+returns once the server listens, so the run's compiles use the unit's server
+instead of starting one in the run's scope. The server stops itself after
+sccache's idle timeout, and the next build starts it again.
+
+On a cache miss for a crate sccache can cache, the server runs `rustc` itself,
+so that compile runs in the unit, under the slice's limits and outside the
+run's scope and the mutants lane's `MemoryMax`. A compile sccache cannot cache,
+such as an incremental build of a workspace member, stays in the run's scope.
+`OOMPolicy=continue` keeps the server and the other runs' compiles going when
+the OOM killer stops one of those compiles. The unit runs the `sccache` it finds
+on its `PATH`, which includes the directory `sccache` was in when you
+installed; when the wrapper names an `sccache` the unit cannot find, the unit
+fails to start and the build starts its own server as before. The wrapper is `RUSTC_WRAPPER` or
 `RUSTC_WORKSPACE_WRAPPER`, their `CARGO_BUILD_` forms, or `build.rustc-wrapper`
 or `build.rustc-workspace-wrapper` in the nearest `.cargo/config` or
 `.cargo/config.toml`, or in `$CARGO_HOME`'s, with their `include` files read
@@ -425,8 +435,9 @@ which runs the reaper, and `bin/boat-cargo`, which deletes a slot that
 failed; with the default prefix both paths contain `/cargo-lane/bin/`. The
 reaper, golden and sccache services run with `PATH` set to the `--bin` directory, the
 directory `boat` was found in when you installed, then `~/.local/bin`,
-`~/.cargo/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`; run the installer
-again if you move `boat`. It refuses a `--bin` with a quote, backslash, colon
+`~/.cargo/bin`, `/usr/local/bin`, `/usr/bin`, `/bin` and the directory
+`sccache` was found in; run the installer again if you move `boat` or
+`sccache`. It refuses a `--bin` with a quote, backslash, colon
 or control character in it, which that `PATH` cannot hold, and warns when
 `boat` is not on `PATH` or sits in such a directory.
 Enable the reaper with `systemctl --user enable --now cargo-lane-pool.timer`;

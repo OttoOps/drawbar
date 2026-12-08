@@ -1089,9 +1089,13 @@ class CargoLaneTest(LaneHarness):
             self.assertNotIn(secret, names)
 
     def test_installer_links_and_uninstalls(self) -> None:
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        write_exe(tools / "sccache", "#!/usr/bin/env bash\nexit 0\n")
         prefix = self.tmp / "install" / "cargo-lane"
         bindir = self.tmp / "install" / "bin"
-        env = self.env(XDG_CONFIG_HOME=str(self.tmp / "xdg"), CARGO_LANE_UNIT_DIR=str(self.tmp / "units"))
+        env = self.env(XDG_CONFIG_HOME=str(self.tmp / "xdg"), CARGO_LANE_UNIT_DIR=str(self.tmp / "units"),
+                       PATH=f"{self.shim_bin}:{self.fake}:{tools}:/usr/bin:/bin")
         r = subprocess.run(
             ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(bindir)],
             env=env, capture_output=True, text=True, timeout=60,
@@ -1108,9 +1112,10 @@ class CargoLaneTest(LaneHarness):
         self.assertIn("MemorySwapMax=0", (self.tmp / "units" / "cargo-lane.slice").read_text())
         server = (self.tmp / "units" / "cargo-lane-sccache.service").read_text()
         for line in ("Type=forking", "Slice=cargo-lane.slice", "Environment=SCCACHE_NO_DAEMON=1",
-                     "ExecStart=/usr/bin/env sccache --start-server", "LimitNOFILE=1048576"):
+                     "ExecStart=/usr/bin/env sccache --start-server", "LimitNOFILE=1048576", "OOMPolicy=continue"):
             self.assertIn(line, server.splitlines())
         self.assertIn(f'Environment="PATH={bindir}:', server)
+        self.assertIn(f':/usr/bin:/bin:{tools}"', server)
         dropins = self.tmp / "units" / "cargo-lane.slice.d"
         self.assertIn(f"CPUQuota={len(os.sched_getaffinity(0)) * 50}%", (dropins / "50-cargo-lane-cpu.conf").read_text())
         (dropins / "override.conf").write_text("[Slice]\nMemoryMax=30%\n")
@@ -1344,7 +1349,11 @@ class CargoLaneSccacheTest(LaneHarness):
         r = self.cargo("build", FAKE_SCCACHE=str(self.daemons / "sccache"))
         self.assertEqual(r.returncode, 0, r.stderr)
         pid = (self.log / "sccache.pids").read_text().split()[0]
-        self.assertEqual(Path(f"/proc/{pid}/comm").read_text().strip(), "sccache")
+        comm = Path(f"/proc/{pid}/comm")
+        deadline = time.time() + 10
+        while comm.read_text().strip() != "sccache" and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(comm.read_text().strip(), "sccache")
         scopes = [d.name for d in (self.cgroup / "fake.slice").iterdir()]
         self.assertEqual(len(scopes), 1, scopes)
         procs = (self.cgroup / "fake.slice" / scopes[0] / "cgroup.procs").read_text().split()
@@ -1467,6 +1476,24 @@ class CargoLaneSccacheTest(LaneHarness):
         r = self.cargo("check")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+
+    def test_the_wrapper_is_read_from_an_inline_build_table(self) -> None:
+        cargo_dir = self.repo / ".cargo"
+        cargo_dir.mkdir()
+        (cargo_dir / "config.toml").write_text('build = { jobs = 2, rustc-wrapper = "sccache" }\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+        (self.log / "events").unlink()
+        (cargo_dir / "config.toml").write_text('build = { rustc-workspace-wrapper = "sccache", rustc-wrapper = "x" }\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+        (self.log / "events").unlink()
+        (cargo_dir / "config.toml").write_text('build = { jobs = 2 }\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["systemd-run", "cargo"])
 
     def test_extensionless_config_wins_over_config_toml(self) -> None:
         cargo_dir = self.repo / ".cargo"
