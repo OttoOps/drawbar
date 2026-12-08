@@ -221,7 +221,7 @@ cl_seed_traps() {
 }
 
 cl_seed_into() {
-  local name=$1 real=$2 meta root top rel common rustc vv line src t code
+  local name=$1 real=$2 meta root top rel common rustc vv line src t code why
   local -a tc=("${@:3}") found=() pkgs=()
   CL_SEED_CMD=$name CL_SEED_TMP=""
   trap 'rm -rf -- "$CL_SEED_TMP"' EXIT
@@ -249,6 +249,7 @@ cl_seed_into() {
     found+=("${t:-0} $src")
   done < <(git -C "$top" worktree list --porcelain -z 2>/dev/null)
   [ ${#found[@]} -gt 0 ] || cl_seed_skip "no sibling worktree has a target/ built by this toolchain"
+  why="every candidate sibling is building"
   while IFS= read -r line; do
     src=${line#* }
     cl_seed_copy "$src" "$root/target" "$top" "${pkgs[@]}"
@@ -256,12 +257,14 @@ cl_seed_into() {
     case $code in
       0) exit 0 ;;
       1) continue ;;
+      5) why="every candidate sibling is building or writable by another user"; continue ;;
       2) cl_seed_skip "the filesystem cannot reflink $src into $root" ;;
       4) cl_seed_skip "$src has files dated in the future" ;;
+      6) cl_seed_skip "the copy of $src is writable by another user" ;;
       *) cl_seed_skip "copying $src failed" ;;
     esac
   done < <(printf '%s\n' "${found[@]}" | sort -rn)
-  cl_seed_skip "every candidate sibling is building"
+  cl_seed_skip "$why"
 }
 
 cl_seed_skip() {
@@ -297,6 +300,10 @@ cl_seed_copy() {
       return 1
     fi
   done
+  if cl_seed_exposed "$src"; then
+    for fd in "${fds[@]}"; do exec {fd}<&-; done
+    return 5
+  fi
   cl_seed_sweep "$(dirname -- "$dest")"
   CL_SEED_TMP=$(mktemp -d "$(dirname -- "$dest")/.cargo-lane-seed.XXXXXX") || return 3
   exec {CL_SEED_LOCK}>"$CL_SEED_TMP/.cargo-lane-seed" && flock -n "$CL_SEED_LOCK" || return 3
@@ -306,10 +313,55 @@ cl_seed_copy() {
   [ -z "$(find "$CL_SEED_TMP/target" -newer "$CL_SEED_TMP/now" -print -quit)" ] || return 4
   cl_seed_forget "$CL_SEED_TMP/target" || return 3
   cl_seed_touch "$top" "$@" || return 3
+  ! cl_seed_exposed "$CL_SEED_TMP/target" || return 6
   mv -n -T -- "$CL_SEED_TMP/target" "$dest" 2>/dev/null
   [ ! -e "$CL_SEED_TMP/target" ] || return 3
   cl_say "seeded $dest from $src by reflink in $((SECONDS - start)) s"
   cl_log "\"cmd\":\"$CL_SEED_CMD\",\"decision\":\"seeded\",\"from\":$(cl_json "$src"),\"seconds\":$((SECONDS - start))"
+}
+
+cl_seed_exposed() {
+  local tree=$1 dir me out link
+  local -a up=()
+  dir=$tree
+  while [ "$dir" != / ]; do
+    dir=${dir%/*}
+    dir=${dir:-/}
+    up+=("$dir")
+  done
+  me=$(id -u) || return 0
+  out=$(find "${up[@]}" -maxdepth 0 ! -uid 0 ! -uid "$me" -print -quit 2>/dev/null) || return 0
+  [ -z "$out" ] || return 0
+  out=$(find "$tree" ! -uid 0 ! -uid "$me" -print -quit 2>/dev/null) || return 0
+  [ -z "$out" ] || return 0
+  while IFS= read -r -d '' link; do
+    dir=$(realpath -m -- "$link") || return 0
+    case $dir/ in "$tree"/*) ;; *) return 0 ;; esac
+  done < <(find "$tree" -type l -print0 2>/dev/null)
+  cl_seed_writable "${up[@]}" -maxdepth 0 ! -perm -1000 || cl_seed_writable "$tree" ! -type l
+}
+
+cl_seed_writable() {
+  local out gid
+  out=$(find "$@" -perm -o+w -print -quit 2>/dev/null) || return 0
+  [ -z "$out" ] || return 0
+  out=$(find "$@" -perm -g+w -printf '%G\n' 2>/dev/null) || return 0
+  [ -n "$out" ] || return 1
+  while read -r gid; do
+    cl_seed_private_group "$gid" || return 0
+  done < <(sort -u <<<"$out")
+  find "$@" -perm -g+w -print0 2>/dev/null | xargs -0 -r ls -ld -- 2>/dev/null | cut -c11 | grep -qF +
+}
+
+cl_seed_private_group() {
+  local gid=$1 me uid line member users
+  local -a members=()
+  me=$(id -un) && uid=$(id -u) && line=$(getent group "$gid") && users=$(getent passwd) || return 1
+  IFS=, read -ra members <<<"${line##*:}"
+  for member in "${members[@]}"; do
+    [ "$member" = "$me" ] || return 1
+  done
+  awk -F: -v g="$gid" -v u="$uid" '$4 == g && $3 != u && $3 != 0 { other = 1 } END { exit other }' <<<"$users"
 }
 
 cl_seed_sweep() {
