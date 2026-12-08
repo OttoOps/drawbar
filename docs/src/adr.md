@@ -33,3 +33,4 @@ them all and has the template.
 - [ADR 0025: Maintain the leased repositories with linked worktrees](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0025-maintain-the-leased-repositories-with-linked-worktrees.md)
 - [ADR 0026: Remove the leased-repository record on uninstall, and recheck it before maintenance](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0026-remove-the-leased-repository-record-on-uninstall.md)
 - [ADR 0027: Seed a new worktree's target by reflink from a sibling worktree](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0027-seed-a-new-worktrees-target-by-reflink-from-a-sibling.md)
+- [ADR 0028: Prefer a golden create over a slower resume](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0028-prefer-a-golden-create-over-a-slower-resume.md)
