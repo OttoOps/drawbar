@@ -23,7 +23,7 @@ const REAL_GIT: &str = "/usr/bin/git";
 const WAIT: Duration = Duration::from_secs(60);
 
 /// A bare remote with `main` and `topic`, a clone of it with a linked worktree `wt`, and a stand-in
-/// git that logs each fetch and holds it until the `go` file exists. It lives under `/tmp`, whose
+/// git that logs the arguments of each fetch and holds it until the `go` file exists. It lives under `/tmp`, whose
 /// short path keeps the socket path within the 104 bytes macOS allows. Every process it starts
 /// runs in its process group, which dropping it kills.
 struct Sandbox {
@@ -51,7 +51,7 @@ impl Sandbox {
         sb.real(&["commit", "-q", "--allow-empty", "-m", "topic"], "seed");
         sb.real(&["push", "-q", "origin", "HEAD:topic"], "seed");
         let script = format!(
-            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) echo fetch >> '{log}'\n{gate};; esac\nexec {REAL_GIT} \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) echo \"$*\" >> '{log}'\n{gate};; esac\nexec {REAL_GIT} \"$@\"\n",
             log = sb.at("fetches").display(),
             gate = sb.group.until(&format!("[ -e '{}' ]", sb.at("go").display())),
         );
@@ -111,6 +111,23 @@ impl Sandbox {
 
     fn send(&self, request: &Request) -> Response {
         protocol::send(&self.socket(), request, WAIT).unwrap()
+    }
+
+    /// Whether an fsmonitor daemon watches the worktree `dir`.
+    fn watched(&self, dir: &str) -> bool {
+        self.fsmonitor(dir, "status").success()
+    }
+
+    fn fsmonitor(&self, dir: &str, command: &str) -> std::process::ExitStatus {
+        Command::new(REAL_GIT)
+            .args(["fsmonitor--daemon", command])
+            .env_clear()
+            .envs(self.env())
+            .current_dir(self.at(dir))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
     }
 
     fn fetches(&self) -> usize {
@@ -500,4 +517,33 @@ fn a_directory_another_user_could_replace_is_refused() {
     fs::set_permissions(sb.at("open"), fs::Permissions::from_mode(0o1777)).unwrap();
     assert!(!refused(&sb.send(&sb.request("open/repo", &["fetch", "origin"]))).contains("another user"));
     assert_eq!(sb.fetches(), 0);
+}
+
+/// Stops the fsmonitor daemons a test may have started in its sandbox's worktrees, which leave the
+/// sandbox's process group when they start.
+struct Fsmonitors<'a>(&'a Sandbox);
+
+impl Drop for Fsmonitors<'_> {
+    fn drop(&mut self) {
+        for dir in ["clone", "wt"] {
+            self.0.fsmonitor(dir, "stop");
+        }
+    }
+}
+
+#[test]
+fn a_fetch_leaves_no_fsmonitor_daemon_or_detached_maintenance_running() {
+    let sb = Sandbox::new();
+    let _stop = Fsmonitors(&sb);
+    sb.go();
+    let _daemon = sb.daemon();
+    sb.real(&["-c", "core.fsmonitor=true", "fetch", "-q", "origin"], "wt");
+    assert!(sb.watched("wt"), "this git's own fetch starts no fsmonitor daemon, so the test shows nothing");
+    let caller = ["-c", "maintenance.autoDetach=true", "-c", "gc.autoDetach=true", "-c", "core.fsmonitor=true"];
+    let args = [&caller[..], &["fetch", "origin"]].concat();
+    assert_eq!(done(&sb.send(&sb.request("clone", &args))).0, Status::Exited(0));
+    assert!(!sb.watched("clone"), "drawbard's fetch left an fsmonitor daemon running");
+    let fetches = fs::read_to_string(sb.at("fetches")).unwrap();
+    let ours = "-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor=false fetch origin";
+    assert!(fetches.contains(&format!("{} {ours}", caller.join(" "))), "{fetches}");
 }

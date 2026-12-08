@@ -261,3 +261,27 @@ fn output_left_open_by_a_background_process_stops_being_awaited() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"done\n");
 }
+
+#[test]
+fn a_fetch_runs_with_detaching_and_fsmonitor_off_after_the_callers_own_config() {
+    let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    let caller = args(&["-C", "sub", "-c", "maintenance.autoDetach=true", "fetch", "--prune", "origin"]);
+    assert_eq!(
+        fetch_args(&caller),
+        args(&[
+            "-C",
+            "sub",
+            "-c",
+            "maintenance.autoDetach=true",
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "gc.autoDetach=false",
+            "-c",
+            "core.fsmonitor=false",
+            "fetch",
+            "--prune",
+            "origin"
+        ])
+    );
+}

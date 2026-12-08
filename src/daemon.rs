@@ -559,7 +559,7 @@ impl Daemon {
         }
         let start = view(request)?;
         let mut cmd = command(request);
-        cmd.args(&request.args);
+        cmd.args(fetch_args(&request.args));
         same_dir(request)?;
         let output = capture(&mut cmd, request.umask, true).map_err(|err| format!("cannot run git: {err}"))?;
         let state = if self.table.ttl.is_zero() {
@@ -584,6 +584,19 @@ pub const MAX_OUTPUT: usize = protocol::MAX_RESPONSE as usize - (64 << 10);
 const LEASE_POLL: Duration = Duration::from_millis(50);
 const DRAIN: Duration = Duration::from_secs(1);
 const COMMON_DIR: &[&str] = &["rev-parse", "--git-common-dir"];
+/// Config that keeps a fetch from starting a git that outlives it in drawbard's service: auto
+/// maintenance stays attached, through `maintenance.autoDetach` from git 2.47 and `gc.autoDetach`
+/// before it, and reading the index starts no fsmonitor daemon.
+const NOTHING_LEFT_RUNNING: [&str; 6] =
+    ["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false", "-c", "core.fsmonitor=false"];
+
+/// The arguments drawbard runs a fetch with: the caller's, with [`NOTHING_LEFT_RUNNING`] just before
+/// the subcommand, after any `-c` of the caller's, so git keeps these values.
+fn fetch_args(args: &[OsString]) -> Vec<OsString> {
+    let Some((at, _)) = args::parse(args).subcommand else { return args.to_vec() };
+    let config = NOTHING_LEFT_RUNNING.iter().map(OsString::from);
+    args[..at].iter().cloned().chain(config).chain(args[at..].iter().cloned()).collect()
+}
 
 /// Takes the lease, trying again every [`LEASE_POLL`] until `wait` runs out, so a wait that times out
 /// leaves no thread blocked on the lock behind it.
