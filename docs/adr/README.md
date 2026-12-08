@@ -92,3 +92,4 @@ the code.
 | [0024](0024-record-leased-repositories-as-symlinks-for-worktree-discovery.md) | Record leased repositories as symlinks, so worktree commands find them | Accepted | 2026-12-08 |
 | [0025](0025-maintain-the-leased-repositories-with-linked-worktrees.md) | Maintain the leased repositories with linked worktrees | Accepted; supersedes the first consequence of 0009 | 2026-12-08 |
 | [0026](0026-remove-the-leased-repository-record-on-uninstall.md) | Remove the leased-repository record on uninstall, and recheck it before maintenance | Accepted; supersedes the last consequence of 0024 and parts of 0025 | 2026-12-08 |
+| [0027](0027-seed-a-new-worktrees-target-by-reflink-from-a-sibling.md) | Seed a new worktree's target by reflink from a sibling worktree | Accepted | 2026-12-08 |

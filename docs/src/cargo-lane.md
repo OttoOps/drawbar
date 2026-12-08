@@ -174,6 +174,121 @@ new worktree, and so do the crates built on it. In drawbar these are
 took 20 of its 25 cacheable dependency crates from the cache. The 5 misses were
 the crates listed above.
 
+## Seeding a new worktree's target
+
+A new git worktree starts with no `target/`, so its first build compiles
+every dependency again, though a sibling worktree of the same repository
+built them minutes before. When cargo-lane is about to put a run in the
+slice and the workspace has no `target/`, it asks
+`cargo metadata --offline --locked` for the workspace root, the target
+directory and the path packages, and, when the target directory is `target/`
+beside the workspace root, copies a sibling's `target/` in with
+`cp --reflink=always`. On a filesystem that can reflink,
+such as btrfs or XFS, the copy shares the sibling's data blocks: it takes no
+extra disk until either tree rewrites a file, and about a second. cargo then
+finds the dependencies already built and compiles only the workspace crates.
+
+cargo decides whether a workspace crate is fresh by comparing its source
+files' modification times with the build's, through paths relative to the
+package, so a copied build looks fresh to a worktree whose files are older
+than it, even where the two worktrees' sources differ. Before the copy is
+put in place, cargo-lane sets the modification time of every file in this
+worktree that git tracks or would track (`git ls-files --cached --others
+--exclude-standard`, leaving out any `target/`) to now, and of every file in
+the directory of each path package inside the worktree, which covers members
+in a submodule or a nested repository. A file git ignores, such as a
+generated source at the worktree root, keeps its time, so cargo-lane also
+deletes the copy's fingerprints for every path package: each
+`<profile>/.fingerprint/<package>-*` directory, and in cargo's newer layout
+each `<profile>/build/<package>/*/fingerprint`. With no fingerprint, cargo
+rebuilds the unit whatever the times say, so every workspace crate and its
+build script run again. When either step fails, the copy is discarded.
+
+The source is the most recently built `target/` among the repository's other
+worktrees (`git worktree list`), newest by the latest directory time in its
+top three levels, that:
+
+- sits at the same path below its worktree root as the workspace below this
+  one;
+- belongs to the same repository: that worktree's own
+  `git rev-parse --git-common-dir` is this one's, so a stale entry whose path
+  now holds another repository is skipped;
+- is owned by you, as is its worktree;
+- was built by the same toolchain: its `.rustc_info.json` holds the
+  `rustc -vV` output of the `rustc` this run uses (`RUSTC`, `build.rustc` or
+  `rustc`, run through `rustup run <toolchain>` when the command names a
+  `+toolchain`, as rustup runs the `rustc` cargo calls). cargo does not write that
+  file when `RUSTC_WRAPPER` is set but empty, so such a build is never a
+  source;
+- is not building. cargo-lane takes each profile's `.cargo-lock` without
+  waiting and holds it for the copy, so a build that starts in the sibling
+  meanwhile waits for the copy to finish. A sibling whose lock is held is
+  passed over for the next one.
+
+The copy never fails the run. The whole seed, from `cargo metadata` to the
+rename, runs under a `seed_timeout` limit (120 seconds by default); a seed
+still running then is stopped and the run goes on unseeded. Ctrl-C, a TERM
+or a HUP during the seed stops the seed and the run. cargo-lane reflinks one small file first; when the filesystem cannot reflink
+it (ext4, tmpfs, or a sibling on another filesystem), nothing is copied. The
+copy goes into a hidden `.cargo-lane-seed.*` directory beside `target/` and
+is renamed into place only once it is complete and the worktree's files are
+touched, and never over a `target/` that appeared meanwhile, even an empty
+one. A failed copy, a stopped seed or a lost race leaves nothing behind
+that the next seed does not clear: each seed directory holds a
+`.cargo-lane-seed` marker file, locked for as long as its seed runs, and a
+later seed removes only your own marked directories untouched for ten
+minutes whose lock it can take. Nothing else with that prefix is touched. A source with any file dated after the
+copy is discarded: touching the worktree could not make its crates newer
+than those artifacts, so cargo would reuse them. Either way cargo
+runs next. `decisions.jsonl` records each seed as `seeded`, with its source
+and time, and each skip as `seed-skipped`, with the reason.
+
+Runs that are not seeded:
+
+- a run with its own target directory: `--target-dir`, `CARGO_TARGET_DIR`,
+  `CARGO_BUILD_TARGET_DIR`, or any other the `cargo metadata` above reports,
+  and any run with `--config`, `--manifest-path` or `-C`, whose target
+  cargo-lane does not work out;
+- a workspace where that `cargo metadata` fails, such as one with no
+  `Cargo.lock`, one whose lock file is out of date, or one with a dependency
+  not yet downloaded;
+- `cargo install`, which builds in a directory of its own;
+- runs outside a git worktree, runs offloaded to boat, and the mutants lane,
+  whose builds happen elsewhere;
+- every run with `seed_target=off` or `CARGO_LANE=off`.
+
+The newest sibling is not always the one with the most to give. A sibling
+that only ran `cargo build` has no `clippy` or `check` artifacts, so a first
+`cargo clippy` seeded from it still checks every dependency.
+
+### With sccache
+
+With both on, the seed wins. It runs before cargo starts, and cargo then
+finds the dependencies fresh and never calls `rustc`, or its `sccache`
+wrapper, for them. What the seed leaves is mostly the workspace crates,
+which sccache does not cache (see [What the cache holds](#what-the-cache-holds)),
+so after a seed sccache has little to do. When there was nothing to seed
+from, sccache serves the cold build's dependency crates. A cold build that
+sccache serves still runs every build script, links, compiles the crates
+sccache cannot cache, such as proc-macros, and misses on the crates whose
+cache key holds the new worktree's `OUT_DIR`; a seeded one does none of that.
+
+First build in a new worktree on btrfs, 16 CPUs, with other agents' work
+running (load average 3 to 8 for drawbar, 17 to 24 for Inspan):
+
+| Build | Cold, no sccache | Cold, sccache | Seeded |
+|---|---|---|---|
+| drawbar, `cargo build --all-targets` | 5.6 s, 26 crates | 4.4-5.4 s, 26 crates | 4.4-4.6 s, 1 crate |
+| Inspan, `cargo build` | 72 s, 252 crates | 73 s, 252 crates | 51 s, 1 crate |
+
+The crate left is the repository's own, which is most of the time in both:
+Inspan's build script compiles helper binaries of its own. The copy itself
+took a second or less.
+
+`seed_target=off` in the config turns seeding off, and `seed_timeout` sets
+the limit in seconds. See
+[ADR 0027](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0027-seed-a-new-worktrees-target-by-reflink-from-a-sibling.md).
+
 ## The local mutants lane
 
 Every local `cargo mutants` run takes an exclusive `flock` on
@@ -562,7 +677,8 @@ other file can only tighten it: `offload` can only move up from `off` to
 only to `auto` (any other value keeps mutants local);
 `local_slots`, `offload_min_rustc`, `offload_min_scopes`, `offload_min_load`,
 the mutants job counts and `mutants_local_max`/`mutants_local_hard_max` can only
-go down; `offload_min_mem_avail_gib` can only go up; and `offload_repos`,
+go down; `offload_min_mem_avail_gib` can only go up; `seed_target` can only
+be turned `off`; `seed_timeout` can only go down, and not below 1; and `offload_repos`,
 `scope_slice` and `mutants_lane_memory_max` cannot change. Each refused key is
 reported once per run on stderr and in `decisions.jsonl` as
 `override-refused`. Other keys apply as written. Outside an agent session the
