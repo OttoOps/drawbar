@@ -47,7 +47,7 @@ killed process fits an fsmonitor daemon better than maintenance.
 ## Considered options
 
 1. Run every drawbard fetch with `-c maintenance.autoDetach=false
-   -c gc.autoDetach=false -c core.fsmonitor=false` just before the subcommand,
+   -c gc.autoDetach=false -c core.fsmonitor=` just before the subcommand,
    after the caller's own `-c`.
 2. Run the fetch with `--no-auto-maintenance`, answer the caller, then run
    `git maintenance run --auto` attached as drawbard's own child, and have a
@@ -68,6 +68,11 @@ the lease as ADR 0005 does.
   cannot turn detaching or fsmonitor back on for this fetch. The values reach
   the submodule fetches and the maintenance the fetch starts through
   `GIT_CONFIG_PARAMETERS`.
+- `core.fsmonitor` is set empty. Git 2.36 and later read the empty value as
+  false. Older git, which drawbard still runs, treats any non-empty value as
+  a hook command and would look up `false` on the caller's `PATH`, where a
+  checked-out repository could supply it. To that git an empty value means no
+  hook.
 - The key, and the config the daemon reads to decide whether two fetches
   match, stay the caller's request as it was sent.
 - Auto maintenance the fetch runs finishes before the fetch exits. The caller

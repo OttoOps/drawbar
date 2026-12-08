@@ -61,7 +61,7 @@ caller would fail with them.
 
 A fetch drawbard runs starts no git that outlives it, so a stop has nothing
 else of git's to kill. drawbard runs each fetch with
-`-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor=false`
+`-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor=`
 after the caller's own `-c` flags:
 
 - The auto maintenance a fetch starts runs in the foreground, under the lease,
