@@ -307,14 +307,14 @@ fn reports_discovered_worktree_roots_when_the_config_sets_none() {
     drawbar::registry::record(&registry, &gadgets).unwrap();
 
     let worktree = &sb.json()["config"]["settings"]["worktree"];
-    assert_eq!(worktree["roots"], serde_json::json!([s(&widgets)]));
+    assert_eq!(worktree["roots"], serde_json::json!([s(&sb.at("acme/widgets"))]));
     assert_eq!(worktree["roots_from"], "discovered");
     assert_eq!(worktree["roots_problems"], serde_json::json!([]));
     let text = sb.text();
     assert!(
         text.contains(&format!(
             "worktree.roots = [{:?}] (unset; discovered from the repositories the shim leased in)",
-            s(&widgets)
+            s(&sb.at("acme/widgets"))
         )),
         "{text}"
     );

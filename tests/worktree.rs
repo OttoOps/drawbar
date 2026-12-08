@@ -442,9 +442,11 @@ fn audits_the_leased_repositories_with_linked_worktrees_when_roots_is_unset() {
     lease(&sb, &sb.at("widgets-wt"));
     let registry = sb.at("home/.local/state/drawbar/repositories");
     assert_eq!(fs::read_dir(&registry).unwrap().count(), 2);
+    assert!(!sb.at("home/.gitconfig").exists());
+    fs::write(sb.at("home/.gitconfig"), "[safe]\n\tbareRepository = explicit\n").unwrap();
 
     let report = sb.json(&[]);
-    assert_eq!(report["roots"], serde_json::json!([s(&widgets.join(".git"))]));
+    assert_eq!(report["roots"], serde_json::json!([s(&widgets)]));
     assert_eq!(report["repositories"].as_array().unwrap().len(), 1);
     assert_eq!(report["repositories"][0]["path"], s(&widgets));
     worktree(&report, &sb.at("widgets-wt"));
@@ -479,7 +481,7 @@ fn a_repository_made_at_a_recorded_path_is_not_discovered_until_it_is_leased() {
     assert!(sb.at("widgets-wt").exists());
 
     lease(&sb, &main);
-    assert_eq!(sb.json(&[])["roots"], serde_json::json!([s(&main.join(".git"))]));
+    assert_eq!(sb.json(&[])["roots"], serde_json::json!([s(&main)]));
 }
 
 #[test]
@@ -501,7 +503,7 @@ fn a_recorded_repository_that_cannot_be_checked_fails_the_audit() {
         assert!(stderr.contains(&format!("cannot check {}", widgets.join(".git").display())), "{stderr}");
     }
     let report: Value = serde_json::from_slice(&audit.stdout).unwrap();
-    assert_eq!(report["roots"], serde_json::json!([s(&gadgets.join(".git"))]));
+    assert_eq!(report["roots"], serde_json::json!([s(&gadgets)]));
     assert!(stdout(&prune).contains(&s(&gadgets)), "{}", stdout(&prune));
 }
 
@@ -512,7 +514,7 @@ fn a_discovered_repository_replaced_after_discovery_is_not_audited() {
     let widgets = leased(&sb, "widgets", true);
     let registry = sb.at("home/.local/state/drawbar/repositories");
     let roots = Roots::of(&drawbar::config::Worktree::default(), Some(&registry)).roots;
-    assert_eq!(roots.iter().map(|root| root.path.clone()).collect::<Vec<_>>(), [widgets.join(".git")]);
+    assert_eq!(roots.iter().map(|root| root.path.clone()).collect::<Vec<_>>(), std::slice::from_ref(&widgets));
     let git = Git::new(PathBuf::from(GIT));
     assert!(!audit(&git, &roots).failed());
 
