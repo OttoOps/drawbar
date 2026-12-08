@@ -143,6 +143,7 @@ run_mutants_lane() {
   while IFS= read -r -d '' a; do args+=("$a"); done < <(clamp_jobs "$mutants_lane_max_jobs" "$@")
   local runner=()
   if cl_scope_ok; then
+    cl_sccache_server
     runner=(systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-mutants-$$"
             -p "MemoryMax=$mutants_lane_memory_max" -p MemorySwapMax=0 -p OOMPolicy=continue --)
   else
@@ -361,7 +362,12 @@ status() {
   echo "offload: $offload repos=[$offload_repos] type=$offload_type pool=$pool"
   if cl_scope_ok; then
     echo "slice: $scope_slice $(systemctl --user show "$scope_slice" -p MemoryCurrent -p MemoryHigh -p MemoryMax -p CPUWeight 2>/dev/null | tr '\n' ' ')"
-    echo "running: $(systemctl --user list-units --type=scope --state=active --no-legend --plain 'cargo-lane-*' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
+    local scopes stranded
+    scopes=$(cl_lane_scopes)
+    echo "running: $(sed -n 's/^run //p' <<<"$scopes" | tr '\n' ' ')"
+    echo "sccache server: $(systemctl --user is-active cargo-lane-sccache.service 2>/dev/null || true)"
+    stranded=$(sed -n 's/^sccache //p' <<<"$scopes" | tr '\n' ' ')
+    [ -z "$stranded" ] || echo "stranded sccache, not counted as runs: $stranded"
   else
     echo "slice: off (scope=$scope)"
   fi

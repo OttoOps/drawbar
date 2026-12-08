@@ -1,0 +1,11 @@
+[Unit]
+Description=sccache server for cargo-lane builds, outside any one cargo run's scope
+
+[Service]
+Type=forking
+Slice=cargo-lane.slice
+Environment="PATH=@PATH@"
+Environment=SCCACHE_NO_DAEMON=1
+ExecStart=/usr/bin/env sccache --start-server
+LimitNOFILE=1048576
+TimeoutStartSec=30

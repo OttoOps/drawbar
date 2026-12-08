@@ -18,6 +18,12 @@ SRC = Path(__file__).resolve().parents[2] / "contrib" / "cargo-lane"
 
 FAKE_CARGO = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG/cargo.calls"
+echo cargo >> "$FAKE_LOG/events"
+if [ -n "${FAKE_SCOPE:-}" ] && [ -n "${FAKE_SCCACHE:-}" ]; then
+  "$FAKE_SCCACHE" </dev/null >/dev/null 2>&1 &
+  echo $! >> "$FAKE_SCOPE/cgroup.procs"
+  echo $! >> "$FAKE_LOG/sccache.pids"
+fi
 printf 'ACTIVE=%s JOBS=%s\n' "${CARGO_LANE_ACTIVE:-}" "${CARGO_BUILD_JOBS:-}" >> "$FAKE_LOG/cargo.env"
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
@@ -43,7 +49,18 @@ FAKE_SYSTEMD_RUN = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG/systemd-run.calls"
 printf '%s\n' "${XDG_RUNTIME_DIR:-}" >> "$FAKE_LOG/systemd-run.xdg"
 [ -n "${FAKE_SYSTEMD_DOWN:-}" ] && { echo "Failed to connect to bus" >&2; exit 1; }
-while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+echo systemd-run >> "$FAKE_LOG/events"
+while [ $# -gt 0 ] && [ "$1" != -- ]; do
+  case $1 in
+    --unit=*)
+      if [ -n "${FAKE_CGROUP:-}" ]; then
+        export FAKE_SCOPE=$FAKE_CGROUP/fake.slice/${1#--unit=}.scope
+        mkdir -p "$FAKE_SCOPE"
+        echo $$ >> "$FAKE_SCOPE/cgroup.procs"
+      fi ;;
+  esac
+  shift
+done
 shift
 exec "$@"
 """
@@ -229,6 +246,16 @@ esac
 """
 
 
+FAKE_SYSTEMCTL = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG/systemctl.calls"
+case "$*" in
+  "--user show -P ControlGroup cargo-lane.slice") [ -z "${FAKE_CGROUP:-}" ] || echo /fake.slice ;;
+  "--user start cargo-lane-sccache.service") echo start-sccache >> "$FAKE_LOG/events" ;;
+  "--user is-active cargo-lane-sccache.service") echo active ;;
+esac
+exit 0
+"""
+
 def write_exe(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -285,7 +312,8 @@ class LaneHarness(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_OVERRIDE_REPORTED")
+            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_OVERRIDE_REPORTED",
+                         "CARGO_HOME", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         }
         env.update(
             PATH=f"{self.shim_bin}:{self.fake}:/usr/bin:/bin",
@@ -1050,6 +1078,11 @@ class CargoLaneTest(LaneHarness):
         self.assertIn(f'ExecStart="{prefix}/bin/cargo-lane" pool reap', reaper)
         self.assertIn("OnCalendar=minutely", (self.tmp / "units" / "cargo-lane-pool.timer").read_text())
         self.assertIn("MemorySwapMax=0", (self.tmp / "units" / "cargo-lane.slice").read_text())
+        server = (self.tmp / "units" / "cargo-lane-sccache.service").read_text()
+        for line in ("Type=forking", "Slice=cargo-lane.slice", "Environment=SCCACHE_NO_DAEMON=1",
+                     "ExecStart=/usr/bin/env sccache --start-server", "LimitNOFILE=1048576"):
+            self.assertIn(line, server.splitlines())
+        self.assertIn(f'Environment="PATH={bindir}:', server)
         dropins = self.tmp / "units" / "cargo-lane.slice.d"
         self.assertIn(f"CPUQuota={len(os.sched_getaffinity(0)) * 50}%", (dropins / "50-cargo-lane-cpu.conf").read_text())
         (dropins / "override.conf").write_text("[Slice]\nMemoryMax=30%\n")
@@ -1059,7 +1092,7 @@ class CargoLaneTest(LaneHarness):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(prefix.exists())
-        for u in ("cargo-lane.slice", "cargo-lane-pool.service", "cargo-lane-pool.timer"):
+        for u in ("cargo-lane.slice", "cargo-lane-pool.service", "cargo-lane-pool.timer", "cargo-lane-sccache.service"):
             self.assertFalse((self.tmp / "units" / u).exists(), u)
         self.assertEqual([f.name for f in dropins.iterdir()], ["override.conf"])
         self.assertEqual(list(bindir.iterdir()), [])
@@ -1169,6 +1202,21 @@ class CargoLaneTest(LaneHarness):
         self.assertTrue((prefix / "bin" / "cargo-lane").exists())
         self.assertTrue((self.tmp / ".config" / "systemd" / "user" / "cargo-lane-pool.service").exists())
 
+    def test_uninstall_warns_when_the_sccache_server_cannot_be_stopped(self) -> None:
+        prefix = self.tmp / "p"
+        env = self.env(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "xdg"))
+        args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
+        r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        write_exe(self.fake / "systemctl",
+                  '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG/systemctl.calls"\n'
+                  '[ "$*" != "--user stop cargo-lane-sccache.service" ] || exit 5\nexit 0\n')
+        r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--user stop cargo-lane-sccache.service", self.calls("systemctl"))
+        self.assertIn("warning: could not stop cargo-lane-sccache.service", r.stdout)
+        self.assertFalse((self.tmp / ".config" / "systemd" / "user" / "cargo-lane-sccache.service").exists())
+
     def test_installer_refuses_a_prefix_that_resolves_to_a_newline(self) -> None:
         target = self.tmp / "lane\n"
         target.mkdir()
@@ -1228,6 +1276,202 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 1)
         self.assertIn("not a link", r.stderr)
         self.assertFalse((self.tmp / "p").exists())
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock") and Path("/proc/self/comm").exists(), "needs jq, flock and /proc")
+class CargoLaneSccacheTest(LaneHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        write_exe(self.fake / "systemctl", FAKE_SYSTEMCTL)
+        self.cgroup = self.tmp / "cgroup"
+        (self.cgroup / "fake.slice").mkdir(parents=True)
+        self.daemons = self.tmp / "daemons"
+        self.daemons.mkdir()
+        write_exe(self.daemons / "sccache", f"#!{shutil.which('bash')}\nwhile :; do sleep 1; done\n")
+        self.others: list[subprocess.Popen[bytes]] = []
+
+    def tearDown(self) -> None:
+        pids = self.log / "sccache.pids"
+        for pid in pids.read_text().split() if pids.exists() else []:
+            try:
+                os.kill(int(pid), 9)
+            except ProcessLookupError:
+                pass
+        for proc in self.others:
+            proc.kill()
+            proc.wait()
+        super().tearDown()
+
+    def env(self, **extra: str) -> dict[str, str]:
+        extra.setdefault("FAKE_CGROUP", str(self.cgroup))
+        extra.setdefault("CARGO_LANE_CGROUP_ROOT", str(self.cgroup))
+        extra.setdefault("CARGO_HOME", str(self.tmp / ".cargo"))
+        return super().env(**extra)
+
+    def events(self) -> list[str]:
+        path = self.log / "events"
+        return path.read_text().split() if path.exists() else []
+
+    def strand_sccache(self) -> str:
+        r = self.cargo("build", FAKE_SCCACHE=str(self.daemons / "sccache"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pid = (self.log / "sccache.pids").read_text().split()[0]
+        self.assertEqual(Path(f"/proc/{pid}/comm").read_text().strip(), "sccache")
+        scopes = [d.name for d in (self.cgroup / "fake.slice").iterdir()]
+        self.assertEqual(len(scopes), 1, scopes)
+        procs = (self.cgroup / "fake.slice" / scopes[0] / "cgroup.procs").read_text().split()
+        self.assertEqual(len(procs), 2, procs)
+        return scopes[0]
+
+    def live_scope(self, name: str) -> None:
+        proc = subprocess.Popen(["sleep", "300"])
+        self.others.append(proc)
+        scope = self.cgroup / "fake.slice" / name
+        scope.mkdir()
+        (scope / "cgroup.procs").write_text(f"{proc.pid}\n")
+
+    def status(self) -> str:
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.repo, env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def quiet_except_scopes(self) -> None:
+        self.set_config(
+            offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="100000",
+            offload_min_load="100000", offload_min_mem_avail_gib="0", offload_min_scopes="1",
+        )
+
+    def test_a_stranded_sccache_scope_is_not_a_cargo_run(self) -> None:
+        self.quiet_except_scopes()
+        stranded = self.strand_sccache()
+        out = self.status()
+        self.assertIn("contention now: none", out)
+        self.assertIn(f"stranded sccache, not counted as runs: {stranded}", out)
+        running = next(line for line in out.splitlines() if line.startswith("running:"))
+        self.assertNotIn(stranded, running)
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.decisions()[-1]["decision"], "local")
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_a_scope_with_another_live_process_still_counts(self) -> None:
+        self.quiet_except_scopes()
+        self.live_scope("cargo-lane-test-1.scope")
+        out = self.status()
+        self.assertIn("contention now: 1 other cargo runs in cargo-lane.slice", out)
+        self.assertIn("running: cargo-lane-test-1.scope", out)
+        self.assertNotIn("stranded sccache", out)
+
+    def test_a_scope_shared_by_sccache_and_a_build_counts(self) -> None:
+        self.quiet_except_scopes()
+        stranded = self.strand_sccache()
+        proc = subprocess.Popen(["sleep", "300"])
+        self.others.append(proc)
+        with (self.cgroup / "fake.slice" / stranded / "cgroup.procs").open("a") as f:
+            f.write(f"{proc.pid}\n")
+        out = self.status()
+        self.assertIn("contention now: 1 other cargo runs in cargo-lane.slice", out)
+        self.assertIn(f"running: {stranded}", out)
+
+    def test_a_sccache_build_starts_the_server_unit_first(self) -> None:
+        r = self.cargo("build", RUSTC_WRAPPER="sccache")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+        self.assertIn("--user start cargo-lane-sccache.service", self.calls("systemctl"))
+
+    def test_the_wrapper_is_read_from_cargo_config(self) -> None:
+        cargo_home = self.tmp / ".cargo"
+        cargo_home.mkdir()
+        (cargo_home / "config.toml").write_text('[build]\nrustc-wrapper = "/opt/tools/sccache"\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+        (self.log / "events").unlink()
+        (self.repo / ".cargo").mkdir()
+        (self.repo / ".cargo" / "config.toml").write_text("[build]\nrustc-wrapper = ''\n")
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["systemd-run", "cargo"])
+        (self.log / "events").unlink()
+        (self.repo / ".cargo" / "config.toml").write_text('build.rustc-workspace-wrapper = "sccache"\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+
+    def test_an_empty_wrapper_variable_overrides_the_config(self) -> None:
+        cargo_home = self.tmp / ".cargo"
+        cargo_home.mkdir()
+        (cargo_home / "config.toml").write_text('[build]\nrustc-wrapper = "sccache"\n')
+        r = self.cargo("build", RUSTC_WRAPPER="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["systemd-run", "cargo"])
+
+    def test_the_wrapper_is_read_from_included_config(self) -> None:
+        cargo_dir = self.repo / ".cargo"
+        (cargo_dir / "tools").mkdir(parents=True)
+        (cargo_dir / "config.toml").write_text(
+            'include = [\n  "first.toml",\n  { path = "tools/second.toml", optional = true },\n]\n[build]\njobs = 2\n')
+        (cargo_dir / "first.toml").write_text('[build]\nrustc-wrapper = "ccache-rustc"\n')
+        (cargo_dir / "tools" / "second.toml").write_text('build.rustc-wrapper = "sccache"\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+        (self.log / "events").unlink()
+        (cargo_dir / "config.toml").write_text('include = ["tools/second.toml"]\n[build]\nrustc-wrapper = "ccache-rustc"\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["systemd-run", "cargo"])
+
+    def test_commented_includes_are_skipped_and_deep_chains_followed(self) -> None:
+        cargo_dir = self.repo / ".cargo"
+        cargo_dir.mkdir()
+        (cargo_dir / "config.toml").write_text('include = [\n  # "old.toml",\n  "a.toml", # "old.toml"\n]\n')
+        (cargo_dir / "old.toml").write_text('build.rustc-wrapper = "sccache"\n')
+        (cargo_dir / "a.toml").write_text('build.rustc-wrapper = "ccache-rustc"\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["systemd-run", "cargo"])
+        (self.log / "events").unlink()
+        (cargo_dir / "config.toml").write_text('include = ["c1.toml"]\n')
+        for i in range(1, 12):
+            (cargo_dir / f"c{i}.toml").write_text(f'include = ["c{i + 1}.toml", "c1.toml"]\n')
+        (cargo_dir / "c12.toml").write_text('build.rustc-wrapper = "sccache"\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+
+    def test_extensionless_config_wins_over_config_toml(self) -> None:
+        cargo_dir = self.repo / ".cargo"
+        cargo_dir.mkdir()
+        (cargo_dir / "config").write_text('[build]\nrustc-wrapper = "sccache"\n')
+        (cargo_dir / "config.toml").write_text('[build]\nrustc-wrapper = ""\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
+        (self.log / "events").unlink()
+        (cargo_dir / "config").write_text('[build]\nrustc-wrapper = ""\n')
+        (cargo_dir / "config.toml").write_text('[build]\nrustc-wrapper = "sccache"\n')
+        r = self.cargo("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["systemd-run", "cargo"])
+
+    def test_a_build_without_sccache_leaves_the_unit_alone(self) -> None:
+        r = self.cargo("build", RUSTC_WRAPPER="/usr/bin/ccache-rustc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["systemd-run", "cargo"])
+        self.assertNotIn("--user start cargo-lane-sccache.service", self.calls("systemctl"))
+
+    def test_an_unscoped_build_does_not_start_the_unit(self) -> None:
+        self.set_config(scope="off")
+        r = self.cargo("build", RUSTC_WRAPPER="sccache", CARGO_LANE_SYSTEMD="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["cargo"])
+
+    def test_the_mutants_lane_starts_the_server_unit_first(self) -> None:
+        r = self.cargo("mutants", "--file", "src/lib.rs", FAKE_BOAT_DOWN="1", RUSTC_WRAPPER="sccache")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        events = self.events()
+        self.assertEqual(events[events.index("start-sccache") + 1], "systemd-run", events)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
