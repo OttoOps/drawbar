@@ -156,13 +156,26 @@ drawbard writes one of these events per request:
 
 | `event` | When | Other fields |
 | --- | --- | --- |
-| `fetch` | drawbard ran git for this request. | `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
-| `joined` | The request shared a fetch another request was running. | `repo`, and `exit` or `signal` |
-| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | `repo`, and `exit` or `signal` |
-| `lease` | drawbard's wait for the lease ran out, or the lock file could not be locked, so git did not run and the caller exits `75`. | `repo`, `cmd`, `waiters`, `wait_ms`, `limit_secs`, `outcome` (`timed-out` or `error`), `exit` (`75`) |
+| `fetch` | drawbard ran git for this request. | `key`, `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+| `joined` | The request shared a fetch another request was running. | `key`, `repo`, and `exit` or `signal` |
+| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | `key`, `repo`, and `exit` or `signal` |
+| `lease` | drawbard's wait for the lease ran out, or the lock file could not be locked, so git did not run and the caller exits `75`. | `key`, `repo`, `cmd`, `waiters`, `wait_ms`, `limit_secs`, `outcome` (`timed-out` or `error`), `exit` (`75`) |
 | `refused` | drawbard did not take the request, so the caller ran its own fetch under the lease. | `reason` |
-| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | `key`, `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
 
+- `key` names the request's equivalence. Two requests carry the same `key`
+  when drawbard would run them as one fetch, which means the same git with the
+  same arguments, umask, lease wait and environment, leaving out `PWD`,
+  `OLDPWD`, `SHLVL` and `_`, in the same working directory. Requests that
+  differ in any of those carry different ones. The `key` is 16 hex digits of
+  an HMAC-SHA-256 over all of them, under a secret drawbard reads from
+  `/dev/urandom` when it starts and keeps only in memory. It matches only
+  within one run of drawbard, so after a restart the same request has a new
+  `key`. Nobody can recover an argument, environment value or path from it,
+  and without the secret nobody can check a guess at one against it. The
+  `refused` records and the shim's records have no `key`. Neither does any
+  record when drawbard could not read `/dev/urandom` at start, which it
+  reports on its standard error.
 - `repo` is the repository's common directory, the directory that holds its
   lease lock file.
 - `waiters` counts the requests that waited on this fetch, the one that started
@@ -188,7 +201,7 @@ counts for the last day, with the p50 and p95 of the lease waits the log holds
 
 Records carry no command-line arguments, remote URLs, environment values or
 file contents: a request's only paths in the log are its repository's common
-directory. The directory is `0700` and the file `0600` whatever the writer's
+directory, and its `key` is a keyed hash that does not disclose them. The directory is `0700` and the file `0600` whatever the writer's
 umask, and a directory or file found with any other mode is set to it. Nothing
 is written to a link, to a file with a second hard link, or to a directory or
 file another user owns, and nothing is made, changed or written below a

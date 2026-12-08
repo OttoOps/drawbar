@@ -14,6 +14,8 @@
 //!
 //! After each answer it appends one record to the [`events`] log: the fetch it ran, the fetch it
 //! joined or reused, its lease wait that ran out, or why it refused the request or gave no answer.
+//! Every record of a request it took carries an id of its key, equal for equal keys within one
+//! run of the daemon.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -46,6 +48,10 @@ use crate::lease::{self, AcquireError};
 use crate::protocol::{self, MAX_REQUEST, Request, Response, Status};
 use crate::resolve::{self, DEPTH_ENV};
 use crate::{args, events, shim};
+
+mod key_id;
+
+use key_id::KeyIds;
 
 /// The lock file beside the socket that keeps a second daemon from taking it over.
 pub const LOCK_FILE: &str = "drawbard.lock";
@@ -97,6 +103,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     eprintln!("drawbard: listening on {}", socket.display());
     let daemon = Daemon { events: events::path(|name| env::var_os(name)), ..Daemon::new(&settings) };
+    if daemon.ids.is_none() {
+        eprintln!("drawbard: cannot read /dev/urandom, so the event log's records carry no key");
+    }
     server.serve(Arc::new(daemon))
 }
 
@@ -562,6 +571,7 @@ pub struct Daemon {
     table: Table<Key>,
     lease_secs: u64,
     events: Option<PathBuf>,
+    ids: Option<KeyIds>,
 }
 
 impl Daemon {
@@ -572,6 +582,7 @@ impl Daemon {
             table: Table::new(Duration::from_secs(settings.drawbard.coalesce_ttl_secs)),
             lease_secs: settings.lease.timeout_secs,
             events: None,
+            ids: KeyIds::random().ok(),
         }
     }
 
@@ -610,14 +621,16 @@ impl Daemon {
             return refused(reason);
         }
         let request = &Request { env: git_env(&request.env), ..request.clone() };
+        let key = Key::of(request);
+        let id = self.ids.as_ref().map(|ids| ids.of(&key));
         let mut ran = None;
         let (answer, served) = self.table.serve(
-            Key::of(request),
+            key,
             |done| still_current(request, done),
             |done| still_as_found(request, done),
             || self.fetch(request, &mut ran),
         );
-        match answer {
+        let (response, mut record) = match answer {
             Ok(outcome) => {
                 let record = served_record(&outcome, served);
                 let response = Response::Done {
@@ -626,7 +639,7 @@ impl Daemon {
                     stdout: outcome.stdout.clone(),
                     stderr: outcome.stderr.clone(),
                 };
-                (response, Some(record))
+                (response, record)
             }
             Err(reason) => {
                 let mut record = events::record(SRC, "fallback", json!({ "reason": reason_code(&reason) }));
@@ -639,9 +652,13 @@ impl Daemon {
                     }
                     record["waiters"] = json!(waiters);
                 }
-                (Response::Refused { reason }, Some(record))
+                (Response::Refused { reason }, record)
             }
+        };
+        if let Some(id) = id {
+            record["key"] = json!(id);
         }
+        (response, Some(record))
     }
 
     /// Runs the request's fetch under the repository's lease, reading the repository before it and,

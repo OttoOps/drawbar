@@ -317,6 +317,9 @@ fn each_answer_is_logged_once_and_a_fetch_counts_its_waiters() {
         assert_eq!((record["src"].as_str(), record["repo"].as_str()), (Some("drawbard"), Some(&*sb.common_dir())));
         assert_eq!(record["exit"], 0);
     }
+    let key = fetch[0]["key"].as_str().unwrap();
+    assert!(key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()), "{key}");
+    assert!(records.iter().all(|r| r["key"] == key), "{records:?}");
     assert_eq!(fetch[0]["waiters"], 4);
     assert!(fetch[0]["ms"].as_u64().unwrap() >= 1000, "{fetch:?}");
     assert!(fetch[0]["lease_wait_ms"].as_u64().unwrap() < 1000, "{fetch:?}");
@@ -335,9 +338,28 @@ fn a_reused_result_is_logged_as_reused() {
     let request = sb.request("clone", &["fetch", "origin"]);
     assert!(!done(&sb.send(&request)).1);
     assert!(done(&sb.send(&request)).1);
-    let events: Vec<_> = sb.events(2).iter().map(|r| (r["event"].clone(), r["repo"].clone())).collect();
+    let records = sb.events(2);
+    let events: Vec<_> = records.iter().map(|r| (r["event"].clone(), r["repo"].clone())).collect();
     let repo = serde_json::Value::from(sb.common_dir());
     assert_eq!(events, [("fetch".into(), repo.clone()), ("reused".into(), repo)]);
+    assert!(records[0]["key"].is_string() && records[0]["key"] == records[1]["key"], "{records:?}");
+}
+
+#[test]
+fn a_key_id_matches_only_within_one_run_of_drawbard() {
+    let sb = Sandbox::new();
+    sb.go();
+    let request = sb.request("clone", &["fetch", "origin"]);
+    {
+        let _daemon = sb.daemon();
+        done(&sb.send(&request));
+        sb.events(1);
+    }
+    let _daemon = sb.daemon();
+    done(&sb.send(&request));
+    let records = sb.events(2);
+    assert!(records[0]["key"].is_string() && records[1]["key"].is_string(), "{records:?}");
+    assert_ne!(records[0]["key"], records[1]["key"]);
 }
 
 #[test]
@@ -360,6 +382,10 @@ fn requests_that_could_differ_fetch_separately() {
     ssh.env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
     let mut private = sb.request("clone", &["fetch", "origin"]);
     private.umask = 0o077;
+    let mut token = sb.request("clone", &["fetch", "origin"]);
+    token.env.push(("GIT_ASKPASS_TOKEN".into(), "hunter2".into()));
+    let mut other_token = token.clone();
+    other_token.env.last_mut().unwrap().1 = "hunter3".into();
     let requests = vec![
         sb.request("clone", &["fetch", "origin"]),
         sb.request("clone", &["fetch", "origin", "main"]),
@@ -367,13 +393,19 @@ fn requests_that_could_differ_fetch_separately() {
         sb.request("clone", &["-c", "fetch.prune=true", "fetch", "origin"]),
         ssh,
         private,
+        sb.request("wt", &["fetch", "origin"]),
+        token,
+        other_token,
     ];
     let responses = sb.race(requests);
-    assert_eq!(sb.fetches(), 6);
+    assert_eq!(sb.fetches(), 9);
     for response in &responses {
         assert_eq!(done(response).0, Status::Exited(0), "{response:?}");
         assert!(!done(response).1);
     }
+    let records = sb.events(9);
+    let keys: std::collections::BTreeSet<_> = records.iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(keys.len(), 9, "{records:?}");
 }
 
 #[test]
@@ -572,11 +604,12 @@ fn it_refuses_what_it_does_not_run() {
     assert_eq!(sb.fetches(), 0);
     drop(UnixStream::connect(sb.socket()).unwrap());
     protocol::probe(&sb.socket(), WAIT).unwrap();
-    let mut events: Vec<_> = sb
-        .events(9)
-        .iter()
-        .map(|r| format!("{} {}", r["event"].as_str().unwrap(), r["reason"].as_str().unwrap()))
-        .collect();
+    let records = sb.events(9);
+    for record in &records {
+        assert_eq!(record["key"].is_string(), record["event"] == "fallback", "{record}");
+    }
+    let mut events: Vec<_> =
+        records.iter().map(|r| format!("{} {}", r["event"].as_str().unwrap(), r["reason"].as_str().unwrap())).collect();
     events.sort();
     let expected = [
         "fallback git-failed",

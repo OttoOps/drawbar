@@ -217,6 +217,7 @@ fn a_lease_wait_that_runs_out_is_logged_without_the_command_line() {
     assert_eq!(record["outcome"], "timed-out");
     assert_eq!(record["exit"], TIMED_OUT);
     assert_eq!(record["limit_secs"], 0);
+    assert!(record.get("key").is_none(), "{record}");
 }
 
 #[test]
