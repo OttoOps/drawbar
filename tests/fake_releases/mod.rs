@@ -208,7 +208,9 @@ pub fn rebuilt(dir: &Path, real: &Path, version: &str) -> PathBuf {
     let part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_digit() || *b == b'.');
     let hits: Vec<usize> = (1..bytes.len().saturating_sub(current.len()))
         .filter(|&at| {
-            bytes[at..].starts_with(current) && !part(bytes.get(at - 1)) && !part(bytes.get(at + current.len()))
+            bytes[at..].starts_with(current)
+                && !part(bytes.get(at - 1))
+                && !bytes.get(at + current.len()).is_some_and(u8::is_ascii_digit)
         })
         .collect();
     assert!(!hits.is_empty(), "{} embeds no {}", real.display(), env!("CARGO_PKG_VERSION"));
