@@ -519,9 +519,10 @@ fn every_service_unit_raises_the_fd_limit_and_puts_the_shim_first_on_path() {
 }
 
 #[test]
-fn the_drawbard_unit_runs_the_daemon_and_stops_it_without_killing_its_fetches() {
+fn the_drawbard_unit_runs_the_daemon_waits_for_it_to_listen_and_stops_it_without_killing_its_fetches() {
     let lines: Vec<&str> = drawbar::install::DRAWBARD_UNIT.lines().collect();
     for want in [
+        "Type=notify",
         "ExecStart=%h/.local/bin/drawbar daemon",
         "Environment=XDG_RUNTIME_DIR=%t",
         "KillMode=mixed",

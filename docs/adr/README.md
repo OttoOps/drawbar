@@ -86,3 +86,4 @@ the code.
 | [0018](0018-update-in-place-from-a-verified-release.md) | Update in place from a verified release, reusing install and the installed units | Accepted | 2026-12-04 |
 | [0019](0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md) | Reuse warm boat sandboxes for offloaded cargo runs | Accepted | 2026-12-04 |
 | [0020](0020-start-no-git-that-outlives-a-drawbard-fetch.md) | Start no git that outlives a drawbard fetch | Accepted | 2026-12-08 |
+| [0021](0021-tell-systemd-when-drawbard-listens.md) | Tell systemd when drawbard listens, so its start returns only then | Accepted; supersedes the `Type=simple` in 0017 | 2026-12-08 |

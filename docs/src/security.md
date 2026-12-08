@@ -294,7 +294,11 @@ as root and nothing is system-wide
 - `drawbard.service` runs `%h/.local/bin/drawbar daemon` with the same `PATH`
   and `LimitNOFILE`, and `XDG_RUNTIME_DIR=%t`. Its `KillMode=mixed` sends
   `SIGTERM` to the daemon alone, so the fetches it runs for other processes
-  finish before it exits. Uninstall removes `$XDG_RUNTIME_DIR/drawbar` only
+  finish before it exits. It is `Type=notify` with systemd's default
+  `NotifyAccess=main`, so systemd takes readiness only from the daemon's own
+  process, and the daemon starts each git with the caller's environment, which
+  leaves out its `NOTIFY_SOCKET` ([ADR 0021](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0021-tell-systemd-when-drawbard-listens.md)).
+  Uninstall removes `$XDG_RUNTIME_DIR/drawbar` only
   when it belongs to you and no daemon holds its lock
   ([ADR 0017](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0017-run-drawbard-as-a-user-service-that-stops-without-killing-fetches.md)).
 
