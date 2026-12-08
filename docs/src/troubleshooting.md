@@ -99,7 +99,9 @@ Every fetch still works without drawbard: it takes the lease instead.
   `journalctl --user -u drawbard.service` says why the daemon stopped or did not
   start: another daemon holds `drawbard.lock`, another user could replace
   `XDG_RUNTIME_DIR` or a directory above it, or something that is not a socket
-  is at the socket path.
+  is at the socket path. A start that timed out means the unit expects a
+  drawbar newer than the one installed, so run `drawbar install
+  --refresh-units`, as [Running drawbard](drawbard.md) explains.
 - **Nothing answers.** A socket is there, but no daemon answers on it, as after
   a daemon was killed with `SIGKILL`. Restart drawbard, which replaces the
   socket.

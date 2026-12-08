@@ -25,7 +25,10 @@ drawbar: enabled and started drawbard.service
 `deploy/install.sh --drawbard` passes the flag on. The unit runs
 `%h/.local/bin/drawbar daemon` with `XDG_RUNTIME_DIR=%t`, `~/.local/bin` first
 on `PATH`, and `LimitNOFILE=1048576`, starts with the user manager
-(`WantedBy=default.target`), and restarts two seconds after it fails.
+(`WantedBy=default.target`), and restarts two seconds after it fails. It is
+`Type=notify`, and drawbard sends systemd `READY=1` once its socket listens, so
+`systemctl --user start`, `restart` and `try-restart` return only then, and the
+`drawbar doctor` report at the end of `drawbar update` finds it listening.
 drawbard reads `drawbard.coalesce_ttl_secs` from the
 [config file](configuration.md) when it starts, so restart it after you change
 that setting:
@@ -47,6 +50,14 @@ drawbar wrote it, install runs `systemctl --user try-restart drawbard.service`,
 so a running drawbard switches to the copy just installed. An older drawbard
 speaks an older protocol and refuses every fetch, so until it restarts each
 fetch takes the lease, and `drawbar doctor` says to restart it.
+
+drawbar 0.14.0 and older never send `READY=1`, so under this unit their daemon
+never finishes starting. systemd fails the start after its start timeout, 90
+seconds by default, and starts it again. `drawbar update --version` to an older
+release rewrites the unit from that release, so it does not hit this. After
+`deploy/install.sh --version` to an older release, run `drawbar install
+--refresh-units`, which puts back that release's own unit. See
+[ADR 0021](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0021-tell-systemd-when-drawbard-listens.md).
 
 ### Stopping
 

@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -200,6 +200,65 @@ fn refused(response: &Response) -> &str {
         Response::Refused { reason } => reason,
         Response::Done { .. } => panic!("expected a refusal, got {response:?}"),
     }
+}
+
+impl Sandbox {
+    /// Starts drawbard with `NOTIFY_SOCKET` set to `target`, waits for the one datagram it sends on
+    /// `notify`, and checks that its socket already answers then.
+    fn ready_through(&self, notify: &UnixDatagram, target: &str) -> Daemon {
+        notify.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let log = File::create(self.at("daemon.log")).unwrap();
+        let mut drawbard = self.daemon_command();
+        drawbard.env("NOTIFY_SOCKET", target);
+        let daemon = Daemon::start(&self.group, &drawbard, log);
+        let mut buf = [0; 64];
+        let len = notify.recv(&mut buf).unwrap_or_else(|err| {
+            panic!("no READY from drawbard ({err}): {}", fs::read_to_string(self.at("daemon.log")).unwrap())
+        });
+        assert_eq!(&buf[..len], drawbar::daemon::READY);
+        assert_eq!(drawbar::daemon::READY, b"READY=1");
+        UnixStream::connect(self.socket()).expect("drawbard said it was ready before it listened");
+        daemon
+    }
+}
+
+#[test]
+fn drawbard_tells_systemd_it_is_ready_once_it_listens() {
+    let sb = Sandbox::new();
+    let path = sb.at("notify");
+    let notify = UnixDatagram::bind(&path).unwrap();
+    let _daemon = sb.ready_through(&notify, path.to_str().unwrap());
+    sb.go();
+    assert_eq!(done(&sb.send(&sb.request("clone", &["fetch", "origin"]))).0, Status::Exited(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn drawbard_tells_systemd_it_is_ready_on_an_abstract_socket() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::SocketAddr;
+    let sb = Sandbox::new();
+    let name = sb.dir.file_name().unwrap().to_str().unwrap().to_owned();
+    let notify = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap()).unwrap();
+    let _daemon = sb.ready_through(&notify, &format!("@{name}"));
+}
+
+#[test]
+fn drawbard_starts_when_it_cannot_tell_systemd_it_is_ready() {
+    let sb = Sandbox::new();
+    let log = File::create(sb.at("daemon.log")).unwrap();
+    let mut drawbard = sb.daemon_command();
+    drawbard.env("NOTIFY_SOCKET", "relative/notify");
+    let _daemon = Daemon::start(&sb.group, &drawbard, log);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(sb.socket()).is_err() {
+        assert!(Instant::now() < deadline, "drawbard never listened");
+        thread::sleep(Duration::from_millis(10));
+    }
+    sb.go();
+    assert_eq!(done(&sb.send(&sb.request("clone", &["fetch", "origin"]))).0, Status::Exited(0));
+    let log = fs::read_to_string(sb.at("daemon.log")).unwrap();
+    assert!(log.contains("cannot tell systemd it is ready"), "{log}");
 }
 
 #[test]

@@ -21,7 +21,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -46,6 +46,9 @@ use crate::{args, shim};
 pub const LOCK_FILE: &str = "drawbard.lock";
 /// Environment variables left out of the key: the shell's bookkeeping, which no git reads.
 pub const IGNORED_ENV: [&str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"];
+/// What drawbard sends to `$NOTIFY_SOCKET` once its socket listens, so that systemd's start of the
+/// `Type=notify` unit returns only then. See ADR 0021.
+pub const READY: &[u8] = b"READY=1";
 const USAGE: &str = "\
 Usage: drawbar daemon
 
@@ -152,6 +155,9 @@ impl Server {
             }
         };
         thread::spawn(stop);
+        if let Err(err) = notify_ready(env::var_os("NOTIFY_SOCKET").as_deref()) {
+            eprintln!("drawbard: cannot tell systemd it is ready through $NOTIFY_SOCKET: {err}");
+        }
         for stream in self.listener.incoming() {
             match stream {
                 Ok(stream) => {
@@ -167,6 +173,35 @@ impl Server {
         }
         ExitCode::FAILURE
     }
+}
+
+/// Sends [`READY`] to the service manager's socket `target`, a path or, after `@`, a Linux abstract
+/// socket name. Does nothing when `target` is unset or empty, as for a daemon run by hand.
+fn notify_ready(target: Option<&OsStr>) -> io::Result<()> {
+    let Some(target) = target.filter(|target| !target.is_empty()) else {
+        return Ok(());
+    };
+    let sender = UnixDatagram::unbound()?;
+    match target.as_bytes() {
+        [b'@', name @ ..] => send_abstract(&sender, name),
+        [b'/', ..] => sender.send_to(READY, target).map(drop),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is neither an absolute path nor an abstract socket name", target.to_string_lossy()),
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_abstract(sender: &UnixDatagram, name: &[u8]) -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+    sender.send_to_addr(READY, &addr).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_abstract(_: &UnixDatagram, _: &[u8]) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "abstract socket names are Linux-only"))
 }
 
 /// Creates `dir` as `0700` when it is missing; refuses one that is a symlink, not a directory, or

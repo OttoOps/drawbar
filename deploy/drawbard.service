@@ -4,7 +4,7 @@ Description=drawbard: run one git fetch for each set of equivalent fetches in fl
 Documentation=https://ottoops.com/drawbar/drawbard.html
 
 [Service]
-Type=simple
+Type=notify
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=XDG_RUNTIME_DIR=%t
 LimitNOFILE=1048576
