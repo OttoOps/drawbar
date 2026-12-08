@@ -7,6 +7,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -41,7 +42,15 @@ impl Sandbox {
     fn fake_git(&self, version: &str) {
         fs::create_dir_all(self.real_git.parent().unwrap()).unwrap();
         let tmp = self.at("real/.git.tmp");
-        fs::write(&tmp, format!("#!/bin/sh\necho 'git version {version}'\n")).unwrap();
+        fs::write(&tmp, format!("#!/bin/sh\n[ \"$1\" = config ] && exit 1\necho 'git version {version}'\n")).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&tmp, &self.real_git).unwrap();
+    }
+
+    fn fake_git_failing_config(&self) {
+        let tmp = self.at("real/.git.tmp");
+        let script = "#!/bin/sh\nif [ \"$1\" = config ]; then echo 'fatal: bad config line 1' >&2; exit 128; fi\necho 'git version 2.56.1'\n";
+        fs::write(&tmp, script).unwrap();
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
         fs::rename(&tmp, &self.real_git).unwrap();
     }
@@ -318,6 +327,59 @@ fn reports_discovered_worktree_roots_when_the_config_sets_none() {
         )),
         "{text}"
     );
+}
+
+#[test]
+fn reports_the_maintained_repositories_with_their_last_maintenance() {
+    let sb = Sandbox::new();
+    let widgets = sb.at("acme/widgets/.git");
+    fs::create_dir_all(widgets.join("worktrees/feat")).unwrap();
+    drawbar::registry::record(&sb.home(".local/state/drawbar/repositories"), &widgets).unwrap();
+    let gadgets = sb.at("acme/gadgets");
+    fs::create_dir_all(gadgets.join(".git")).unwrap();
+    sb.config(&format!("[worktree]\nroots = [{:?}]\n", s(&gadgets)));
+
+    let report = sb.json();
+    assert_eq!(
+        report["maintenance"],
+        serde_json::json!({
+            "repos": [
+                { "path": s(&sb.at("acme/widgets")), "last_maintained": null },
+                { "path": s(&gadgets), "last_maintained": null },
+            ],
+            "problems": [],
+        })
+    );
+    let text = sb.text();
+    assert!(
+        text.contains(&format!("\nmaintenance\n  {}: not maintained yet\n", sb.at("acme/widgets").display())),
+        "{text}"
+    );
+
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3600 + 30);
+    let stamp = fs::File::create(widgets.join("drawbar-maintenance.stamp")).unwrap();
+    stamp.set_modified(two_hours_ago).unwrap();
+    let secs = two_hours_ago.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(sb.json()["maintenance"]["repos"][0]["last_maintained"], secs);
+    let text = sb.text();
+    assert!(text.contains(&format!("  {}: maintained 2h ago\n", sb.at("acme/widgets").display())), "{text}");
+    assert!(text.contains(&format!("  {}: not maintained yet\n", gadgets.display())), "{text}");
+}
+
+#[test]
+fn reports_no_maintained_repositories_and_why_a_source_could_not_be_read() {
+    let sb = Sandbox::new();
+    let text = sb.text();
+    assert!(text.contains("\nmaintenance\n  no repositories are registered for maintenance\n"), "{text}");
+
+    sb.fake_git_failing_config();
+    let report = sb.json();
+    assert_eq!(report["maintenance"]["repos"], serde_json::json!([]));
+    assert_eq!(
+        report["maintenance"]["problems"],
+        serde_json::json!(["cannot read maintenance.repo: bad config line 1"])
+    );
+    assert!(sb.text().contains("  cannot read maintenance.repo: bad config line 1\n"));
 }
 
 #[test]

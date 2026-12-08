@@ -2,7 +2,9 @@
 //! which settings are in force, and whether the current repository gets `core.fsmonitor`.
 //!
 //! Status only reads. It takes the real git from a fresh resolve cache, as the shim does, and
-//! otherwise probes the candidates with `--version` without writing the cache or any other file. A config file the shim would ignore
+//! otherwise probes the candidates with `--version` without writing the cache or any other file. It
+//! lists the repositories `drawbar maintenance` covers, from [`maintenance::scheduled`], which has
+//! the real git read `maintenance.repo`, and when each was last maintained. A config file the shim would ignore
 //! is reported with its reason instead of the shim's stderr warning. It asks a listening
 //! `drawbard` which protocol it speaks with a request every daemon refuses without running anything.
 //! It names a newer release only from the release cache that `drawbar update` and the maintenance
@@ -13,7 +15,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -22,6 +24,7 @@ use crate::events::{self, summary};
 use crate::fsmonitor::{self, Decision, Globals, Judgment, MIN_GIT, Repo};
 use crate::install::{self, DRAWBARD, Layout, Slot};
 use crate::lease::{LEGACY_WAIT_ENV, WAIT_ENV};
+use crate::maintenance;
 use crate::output;
 use crate::protocol::{self, VERSION};
 use crate::registry;
@@ -42,8 +45,9 @@ Usage: drawbar status [--json]
 Reports the ~/.local/bin/git and ~/.local/bin/drawbar entries and whether each
 is drawbar, the real git the shim runs and its version, the real-git resolve
 cache, the config file and the settings in force, whether drawbard listens
-and which protocol it speaks, and whether the repository in the current
-directory gets core.fsmonitor. When the release cache that drawbar update and
+and which protocol it speaks, whether the repository in the current
+directory gets core.fsmonitor, and the repositories drawbar maintenance covers
+with when each was last maintained. When the release cache that drawbar update and
 the maintenance timer keep names a newer release, it says so. From the event
 log it counts the last day's drawbard fetches run and requests served, and the
 lease waits logged with their p50 and p95. Status changes nothing and never
@@ -109,6 +113,79 @@ pub struct Status {
     pub repo: RepoReport,
     /// drawbard's socket and unit, and whether it answers.
     pub drawbard: DrawbardReport,
+    /// The repositories `drawbar maintenance` covers, and when each was last maintained.
+    pub maintenance: MaintenanceReport,
+}
+
+/// The repositories `drawbar maintenance` covers when none are named, from
+/// [`maintenance::scheduled`].
+#[derive(Debug, Clone)]
+pub struct MaintenanceReport {
+    /// Each repository, in the order maintenance runs them.
+    pub repos: Vec<Maintained>,
+    /// Why a source of the list could not be read.
+    pub problems: Vec<String>,
+}
+
+/// One repository `drawbar maintenance` covers.
+#[derive(Debug, Clone)]
+pub struct Maintained {
+    /// The repository.
+    pub repo: maintenance::Repo,
+    /// When maintenance last finished in it, or `None` when it has not.
+    pub last: Option<SystemTime>,
+}
+
+impl MaintenanceReport {
+    /// The list for the real git `git` and the locations `var` gives.
+    pub fn gather(git: Result<&Path, &str>, var: &dyn Fn(&str) -> Option<OsString>) -> Self {
+        let mut problems = Vec::new();
+        let repos = maintenance::scheduled(git, var, &mut |line| {
+            problems.push(line.strip_prefix("drawbar: ").unwrap_or(&line).to_owned());
+        });
+        let repos = repos.into_iter().map(|repo| Maintained { last: repo.last_maintained(), repo }).collect();
+        Self { repos, problems }
+    }
+
+    fn to_json(&self) -> Value {
+        let repos: Vec<Value> = self
+            .repos
+            .iter()
+            .map(|entry| {
+                json!({
+                    "path": output::path(&entry.repo.path),
+                    "last_maintained": entry.last.and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+                })
+            })
+            .collect();
+        json!({ "repos": repos, "problems": self.problems })
+    }
+
+    fn render(&self, now: SystemTime, out: &mut String) {
+        if self.repos.is_empty() {
+            line(out, "no repositories are registered for maintenance");
+        }
+        for entry in &self.repos {
+            let when = entry
+                .last
+                .map_or_else(|| "not maintained yet".to_owned(), |last| format!("maintained {}", ago(now, last)));
+            line(out, &format!("{}: {when}", entry.repo.path.display()));
+        }
+        for problem in &self.problems {
+            line(out, problem);
+        }
+    }
+}
+
+/// How long before `now` `then` was, in its largest whole unit.
+fn ago(now: SystemTime, then: SystemTime) -> String {
+    let secs = now.duration_since(then).map_or(0, |d| d.as_secs());
+    match secs {
+        0..60 => format!("{secs}s ago"),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86_400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
 }
 
 /// How long status and doctor wait for drawbard to answer a probe.
@@ -361,6 +438,8 @@ impl Status {
         let config = ConfigReport::gather(&Location::from_lookup(&var), registry::dir_from_lookup(&var).as_deref());
         let repo = RepoReport::gather(&config.settings, real_git.as_ref().ok(), cwd, &var);
         let layout = Layout::from_lookup(&var);
+        let git = real_git.as_ref().map(|git| git.path.as_path()).map_err(crate::shim::diagnostic);
+        let maintenance = MaintenanceReport::gather(git.as_ref().map(|path| *path).map_err(String::as_str), &var);
         Self {
             version: crate::version(),
             update: None,
@@ -373,6 +452,7 @@ impl Status {
             env: ENV_OVERRIDES.iter().filter_map(|&name| Some((name, var(name)?))).collect(),
             config,
             repo,
+            maintenance,
         }
     }
 
@@ -395,6 +475,7 @@ impl Status {
             "env": self.env.iter().map(|(name, value)| (name.to_string(), json!(value.to_string_lossy()))).collect::<serde_json::Map<_, _>>(),
             "fsmonitor": self.repo.to_json(&self.config.settings),
             "drawbard": self.drawbard.to_json(),
+            "maintenance": self.maintenance.to_json(),
             "events": self.events.as_ref().map(events_json),
         })
     }
@@ -450,6 +531,8 @@ impl Status {
         self.repo.render(&self.config.settings, &mut out);
         out.push_str("\ndrawbard\n");
         self.drawbard.render(&mut out);
+        out.push_str("\nmaintenance\n");
+        self.maintenance.render(SystemTime::now(), &mut out);
         if let Some(report) = &self.events {
             out.push_str("\nevents, last 24 hours\n");
             render_events(report, &mut out);
