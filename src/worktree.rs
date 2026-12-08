@@ -339,8 +339,9 @@ impl Roots {
         self.roots.iter().map(|root| root.path.clone()).collect()
     }
 
-    /// `worktree.roots` when the config sets it, even to an empty list. Otherwise the common
-    /// directories in the registry at `registry` that are [`registry::discoverable`].
+    /// `worktree.roots` when the config sets it, even to an empty list. Otherwise the repositories
+    /// in the registry at `registry` that are [`registry::discoverable`], each as its main
+    /// worktree when its common directory is that worktree's `.git`.
     #[must_use]
     pub fn of(settings: &config::Worktree, registry: Option<&Path>) -> Self {
         if let Some(paths) = &settings.roots {
@@ -360,9 +361,24 @@ impl Roots {
                     false
                 })
             })
-            .map(|(path, identity)| Root { path, identity: Some(identity) })
+            .map(|(dir, identity)| Root { path: worktree_of(dir), identity: Some(identity) })
             .collect();
         Self { roots, source: RootsSource::Discovered, problems }
+    }
+}
+
+/// The main worktree whose `.git` directory is the common directory `dir`, or `dir` itself when it
+/// has none, so git finds the repository from a worktree as it does for a configured root.
+fn worktree_of(dir: PathBuf) -> PathBuf {
+    match dir.parent() {
+        Some(parent)
+            if dir.file_name() == Some(OsStr::new(".git"))
+                && std::fs::symlink_metadata(parent.join(".git")).is_ok_and(|meta| meta.is_dir())
+                && parent.join(".git").canonicalize().is_ok_and(|resolved| resolved == dir) =>
+        {
+            parent.to_path_buf()
+        }
+        _ => dir,
     }
 }
 

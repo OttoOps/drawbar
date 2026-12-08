@@ -30,7 +30,7 @@ config
   lease.timeout_secs = 120
   lease.suppress_auto_gc = true
   drawbard.coalesce_ttl_secs = 0
-  worktree.roots = ["/home/acme/src/widgets/.git"] (unset; discovered from the repositories the shim leased in)
+  worktree.roots = ["/home/acme/src/widgets"] (unset; discovered from the repositories the shim leased in)
 
 fsmonitor
   /home/acme/src/widgets, 48210 tracked files

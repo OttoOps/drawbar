@@ -147,7 +147,7 @@ pub fn trusted(dir: &Path) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// When the registry exists but is not [`trusted`] or cannot be listed.
+/// When the registry exists but is not [`trusted`], or it or a link in it cannot be read.
 pub fn recorded(dir: &Path) -> Result<Vec<(PathBuf, Identity)>, String> {
     if fs::symlink_metadata(dir).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
         return Ok(Vec::new());
@@ -158,15 +158,22 @@ pub fn recorded(dir: &Path) -> Result<Vec<(PathBuf, Identity)>, String> {
         Ok(meta) => link_name(target, &meta).is_some_and(|current| *name == *current),
         Err(err) => !matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
     };
-    let mut out: Vec<(PathBuf, Identity)> = entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let target = fs::read_link(entry.path()).ok()?;
-            let identity = Identity::recorded_in(&name)?;
-            (target.is_absolute() && current(&name, &target)).then_some((target, identity))
-        })
-        .collect();
+    let mut out: Vec<(PathBuf, Identity)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
+        let name = entry.file_name();
+        let target = match fs::read_link(entry.path()) {
+            Ok(target) => target,
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) => continue,
+            Err(err) => return Err(format!("cannot read {}: {err}", entry.path().display())),
+        };
+        if let Some(identity) = Identity::recorded_in(&name)
+            && target.is_absolute()
+            && current(&name, &target)
+        {
+            out.push((target, identity));
+        }
+    }
     out.sort();
     out.dedup_by(|a, b| a.0 == b.0);
     Ok(out)
@@ -327,6 +334,12 @@ mod tests {
         fs::remove_file(registry.join(&name)).unwrap();
         symlink(&widgets, registry.join(&name)).unwrap();
         assert_eq!(paths(&registry), vec![widgets]);
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+        let unsearchable = recorded(&registry);
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+        if !geteuid().is_root() {
+            assert!(unsearchable.unwrap_err().starts_with("cannot read "));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

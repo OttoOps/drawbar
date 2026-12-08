@@ -27,7 +27,7 @@ The registry is used only when it is a directory that only you can open, under
 directories no other user can change. Each entry records the repository's
 directory identity (device, inode and birth time) as well as its path, and a
 recorded repository is audited only while its path still has that identity and
-it has a linked worktree. The audit checks the identity again after reading the
+it has a linked worktree. A repository whose common directory is its main worktree's `.git` is audited from that worktree, as a configured root would be. The audit checks the identity again after reading the
 repository, and `drawbar worktree prune` checks it once more under the
 repository's lease before it removes anything. One that was removed is skipped, and so is a new
 repository made or moved later to the same path, until drawbar takes a lease in
