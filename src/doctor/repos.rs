@@ -1,5 +1,7 @@
 //! The configured repositories: `extensions.relativeWorktrees` where an older git could open them,
-//! and the state of each one's `drawbar-lease.lock`.
+//! and the state of each one's `drawbar-lease.lock`. And every repository the shim leased in while
+//! it holds back automatic GC: each needs `drawbar maintenance` to cover it, by the list
+//! [`maintenance::scheduled`] gives `drawbar status`.
 //!
 //! The configured repositories are the `maintenance.repo` registry that `drawbar maintenance` runs
 //! on, each `fsmonitor.include` entry that is itself a repository, and the repository in the working
@@ -20,7 +22,10 @@ use super::{Check, Context, git_config_reader, is_executable_file};
 use crate::fsmonitor::{Globals, Repo, follow_gitfile, normalize, read_small};
 use crate::lease::{self, LOCK_FILE};
 use crate::maintenance::{self, REGISTRY_KEY};
+use crate::registry;
 use crate::resolve::{self, GitVersion, SYSTEM_GIT};
+use crate::shim::{GC_AUTO_GUARD_ENV, gc_auto_guard};
+use crate::worktree::worktree_of;
 
 /// The first git that reads `extensions.relativeWorktrees`.
 pub const RELATIVE_WORKTREES_GIT: GitVersion = GitVersion::new(2, 48, 0);
@@ -97,7 +102,57 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
     let mut out: Vec<Check> = problems.into_iter().map(|err| Check::skip("repos.registry", err)).collect();
     out.extend(relative_worktrees(ctx, &repos));
     out.extend(leases(ctx, &repos));
+    out.extend(maintained(ctx));
     out
+}
+
+/// Each repository the shim leased in, and so holds back automatic GC in, that `drawbar
+/// maintenance` does not cover.
+fn maintained(ctx: &Context<'_>) -> Vec<Check> {
+    const ID: &str = "repos.maintenance";
+    if !gc_auto_guard((ctx.var)(GC_AUTO_GUARD_ENV).as_deref(), || ctx.settings().lease.suppress_auto_gc) {
+        return vec![Check::ok(ID, "the shim does not hold back automatic GC, so git runs its own")];
+    }
+    let Some(dir) = registry::dir_from_lookup(ctx.var) else {
+        return vec![Check::skip(
+            ID,
+            "neither XDG_STATE_HOME nor HOME is an absolute path, so no leased repository is recorded",
+        )];
+    };
+    let leased = match registry::recorded(&dir) {
+        Ok(leased) => leased,
+        Err(err) => return vec![Check::skip(ID, err)],
+    };
+    let covered: Vec<PathBuf> = ctx
+        .status
+        .maintenance
+        .repos
+        .iter()
+        .filter_map(|entry| common_dir_at(&entry.repo.path)?.canonicalize().ok())
+        .collect();
+    let uncovered: Vec<PathBuf> =
+        leased.into_iter().map(|(common_dir, _)| common_dir).filter(|dir| !covered.contains(dir)).collect();
+    if uncovered.is_empty() {
+        return vec![Check::ok(ID, "drawbar maintenance covers every repository the shim holds back automatic GC in")];
+    }
+    uncovered
+        .into_iter()
+        .map(|common_dir| {
+            let repo = worktree_of(common_dir);
+            Check::fail(
+                ID,
+                format!(
+                    "the shim holds back automatic GC in {}, and drawbar maintenance does not cover it, so nothing \
+                     repacks it",
+                    repo.display()
+                ),
+                repo.to_str().map_or_else(
+                    || "run `git maintenance register` from inside that repository".to_owned(),
+                    |_| format!("run `git -C {} maintenance register`", shell_quote(&repo)),
+                ),
+            )
+        })
+        .collect()
 }
 
 fn relative_worktrees(ctx: &Context<'_>, repos: &[Configured]) -> Vec<Check> {
