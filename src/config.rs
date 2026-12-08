@@ -35,6 +35,8 @@ pub struct Config {
     pub lease: Lease,
     /// The `[drawbard]` table.
     pub drawbard: Drawbard,
+    /// The `[worktree]` table.
+    pub worktree: Worktree,
 }
 
 /// When the shim injects `core.fsmonitor` and `core.untrackedCache`.
@@ -94,6 +96,14 @@ pub struct Drawbard {
     /// `drawbard.coalesce_ttl_secs`: how long a successful fetch's result also answers equivalent
     /// requests that arrive after it finished. `0` coalesces only fetches still in flight.
     pub coalesce_ttl_secs: u64,
+}
+
+/// The `[worktree]` settings for `drawbar worktree`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Worktree {
+    /// `worktree.roots`: absolute repository paths whose linked worktrees `drawbar worktree`
+    /// covers, `~/` already expanded.
+    pub roots: Vec<PathBuf>,
 }
 
 /// Why a config file was ignored.
@@ -238,6 +248,7 @@ pub fn parse(text: &str, home: Option<&Path>) -> Result<Config, ConfigError> {
             "fsmonitor" => parse_fsmonitor(section(name, value)?, home, &mut config.fsmonitor)?,
             "lease" => parse_lease(section(name, value)?, &mut config.lease)?,
             "drawbard" => parse_drawbard(section(name, value)?, &mut config.drawbard)?,
+            "worktree" => parse_worktree(section(name, value)?, home, &mut config.worktree)?,
             _ => return Err(ConfigError::UnknownKey(name.clone())),
         }
     }
@@ -299,6 +310,17 @@ fn parse_drawbard(table: &Table, out: &mut Drawbard) -> Result<(), ConfigError> 
         let key = format!("drawbard.{name}");
         match name.as_str() {
             "coalesce_ttl_secs" => out.coalesce_ttl_secs = count(&key, value)?,
+            _ => return Err(ConfigError::UnknownKey(key)),
+        }
+    }
+    Ok(())
+}
+
+fn parse_worktree(table: &Table, home: Option<&Path>, out: &mut Worktree) -> Result<(), ConfigError> {
+    for (name, value) in table {
+        let key = format!("worktree.{name}");
+        match name.as_str() {
+            "roots" => out.roots = paths(&key, value, home)?,
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }

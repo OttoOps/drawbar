@@ -29,6 +29,7 @@ config
   lease.timeout_secs = 120
   lease.suppress_auto_gc = true
   drawbard.coalesce_ttl_secs = 0
+  worktree.roots = []
 
 fsmonitor
   /home/acme/src/widgets, 48210 tracked files
