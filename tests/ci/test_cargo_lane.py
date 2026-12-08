@@ -1529,6 +1529,72 @@ class CargoLaneSccacheTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.events(), ["cargo"])
 
+    def fake_sccache(self, stats: dict[str, object]) -> None:
+        (self.log / "stats.json").write_text(json.dumps(stats))
+        write_exe(self.fake / "sccache",
+                  '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$FAKE_LOG/sccache.calls"\ncat "$FAKE_LOG/stats.json"\n')
+
+    def listening_port(self) -> int:
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        self.addCleanup(server.close)
+        return int(server.getsockname()[1])
+
+    def free_port(self) -> int:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def sccache_line(self, **extra: str) -> str:
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.repo, env=self.env(**extra), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return next(line for line in r.stdout.splitlines() if line.startswith("sccache stats:"))
+
+    def test_status_shows_the_hit_rate_and_cache_size(self) -> None:
+        self.fake_sccache({
+            "stats": {"cache_hits": {"counts": {"Rust": 20}}, "cache_misses": {"counts": {"Rust": 4, "C/C++": 1}},
+                      "requests_not_cacheable": 31},
+            "cache_size": 3 * 1073741824 // 2, "max_cache_size": 10 * 1073741824,
+        })
+        line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.listening_port()))
+        self.assertEqual(line, "sccache stats: 80% hit rate (20 hits, 5 misses, 31 not cacheable) since the server started;"
+                               " cache 1.5 of 10 GiB")
+        self.assertEqual(self.calls("sccache"), ["--show-stats --stats-format=json"])
+
+    def test_status_of_a_server_with_no_cacheable_compiles(self) -> None:
+        self.fake_sccache({
+            "stats": {"cache_hits": {"counts": {}}, "cache_misses": {"counts": {}}, "requests_not_cacheable": 6},
+            "cache_size": None, "max_cache_size": None,
+        })
+        line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.listening_port()))
+        self.assertEqual(line, "sccache stats: no hit rate (0 hits, 0 misses, 6 not cacheable) since the server started;"
+                               " cache size unknown")
+
+    def test_status_does_not_start_a_stopped_server(self) -> None:
+        self.fake_sccache({})
+        line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.free_port()))
+        self.assertEqual(line, "sccache stats: server not running; its stats start with the next build that uses it")
+        self.assertEqual(self.calls("sccache"), [])
+
+    def test_status_survives_unreadable_stats(self) -> None:
+        write_exe(self.fake / "sccache", "#!/usr/bin/env bash\necho 'not json'\n")
+        line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.listening_port()))
+        self.assertEqual(line, "sccache stats: server running, but its stats could not be read")
+        write_exe(self.fake / "sccache", "#!/usr/bin/env bash\nexit 2\n")
+        line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.listening_port()))
+        self.assertEqual(line, "sccache stats: server running, but sccache --show-stats failed")
+
+    def test_status_without_sccache(self) -> None:
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        for d in ("/bin", "/usr/bin"):
+            for exe in Path(d).iterdir():
+                if exe.name != "sccache" and not (tools / exe.name).exists():
+                    (tools / exe.name).symlink_to(exe)
+        line = self.sccache_line(PATH=f"{self.shim_bin}:{self.fake}:{tools}")
+        self.assertEqual(line, "sccache stats: sccache not installed")
+
     def test_the_mutants_lane_starts_the_server_unit_first(self) -> None:
         r = self.cargo("mutants", "--file", "src/lib.rs", FAKE_BOAT_DOWN="1", RUSTC_WRAPPER="sccache")
         self.assertEqual(r.returncode, 2, r.stderr)
