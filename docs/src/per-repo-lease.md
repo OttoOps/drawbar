@@ -50,8 +50,8 @@ as the shim would have. Git sees the caller's environment as it is, except for
 `PWD`, `OLDPWD`, `SHLVL` and `_`, which the daemon leaves out of every git it
 starts and out of the comparison. The daemon runs the fetch with
 `-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor=false`
-after the caller's own flags, so it starts no git that outlives it
-([Running drawbard](drawbard.md#stopping)).
+after the caller's own flags, so it starts no git that outlives it, as
+[Running drawbard](drawbard.md#stopping) describes.
 
 The shim runs its own fetch under the lease, as above, when the socket is
 missing or not private to this user, the daemon refuses the fetch, the whole
