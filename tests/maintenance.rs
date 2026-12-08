@@ -12,6 +12,7 @@ use rustix::fs::{FlockOperation, flock};
 
 const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
 const LOCK: &str = ".git/drawbar-lease.lock";
+const STAMP: &str = ".git/drawbar-maintenance.stamp";
 const REGISTRY: &str = "home/.local/state/drawbar/repositories";
 
 struct Sandbox(PathBuf);
@@ -264,6 +265,42 @@ fn a_leased_repository_with_worktrees_is_maintained_once_without_registering() {
     let git_registry =
         sandbox.command("/usr/bin/git").args(["config", "--global", "--get-all", "maintenance.repo"]).output().unwrap();
     assert!(git_registry.stdout.is_empty());
+}
+
+#[test]
+fn a_relative_registry_entry_is_taken_from_home_wherever_maintenance_runs() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo("home/widgets");
+    sandbox.register("widgets");
+
+    let out = sandbox.maintenance(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), maintained(&[&widgets]));
+}
+
+#[test]
+fn a_finished_run_stamps_the_repository_and_never_follows_a_link_at_the_stamp() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo("widgets");
+    let gadgets = sandbox.repo("gadgets");
+    let outside = sandbox.at("outside");
+    fs::write(&outside, "keep").unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    File::options().write(true).open(&outside).unwrap().set_modified(old).unwrap();
+    symlink(&outside, gadgets.join(STAMP)).unwrap();
+    let before = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+
+    let out = sandbox.maintenance(&[widgets.to_str().unwrap(), gadgets.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stamped = fs::symlink_metadata(widgets.join(STAMP)).unwrap();
+    assert!(stamped.is_file() && stamped.modified().unwrap() >= before);
+    assert!(stdout(&out).starts_with(&format!(
+        "drawbar: maintained {}\ndrawbar: maintained {}, but cannot record it in drawbar-maintenance.stamp: ",
+        widgets.display(),
+        gadgets.display()
+    )));
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+    assert_eq!(fs::metadata(&outside).unwrap().modified().unwrap(), old);
 }
 
 #[test]

@@ -8,15 +8,25 @@
 //! the housekeeping it skips. Each run starts this executable with argv\[0\] `git`, which is shim mode, so it takes the per-repo
 //! lease exactly as an agent's `git maintenance` does. `git for-each-repo` would start git from its
 //! exec path and skip the shim.
+//!
+//! [`scheduled`] is the one list of those repositories: `drawbar status` shows it, and `drawbar
+//! doctor` checks every leased repository against it. A run that finishes in a repository stamps
+//! [`STAMP_FILE`] in its common directory, which `drawbar status` reads as the last maintenance.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::SystemTime;
+
+use rustix::fs::{OFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, futimens};
 
 use crate::config::{self, Location, Worktree};
+use crate::doctor::repos::common_dir_at;
 use crate::registry::{self, Identity};
 use crate::resolve::Resolver;
 use crate::worktree::Roots;
@@ -41,6 +51,9 @@ pub const LOCATION_VARS: [&str; 6] = [
 pub const PRUNE_ARGS: [&str; 2] = ["worktree", "prune"];
 /// What each repository runs next, after `git -C <repo>`.
 pub const MAINTENANCE_ARGS: [&str; 3] = ["maintenance", "run", "--auto"];
+/// The file in a repository's common directory whose modification time is when `drawbar
+/// maintenance` last finished there.
+pub const STAMP_FILE: &str = "drawbar-maintenance.stamp";
 
 /// The subcommand's help text.
 pub const USAGE: &str = "\
@@ -124,9 +137,21 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 /// A repository to maintain, and for one found in the [`registry`] the identity its common
 /// directory was recorded with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Repo {
-    path: PathBuf,
-    identity: Option<Identity>,
+pub struct Repo {
+    /// Its absolute path: a working tree, or a bare repository's directory.
+    pub path: PathBuf,
+    /// The identity its common directory must still have, for a repository found in the registry.
+    pub identity: Option<Identity>,
+}
+
+impl Repo {
+    /// When `drawbar maintenance` last finished in it: [`STAMP_FILE`]'s modification time, or
+    /// `None` when it has none.
+    #[must_use]
+    pub fn last_maintained(&self) -> Option<SystemTime> {
+        let stamp = common_dir_at(&self.path)?.join(STAMP_FILE);
+        fs::symlink_metadata(stamp).ok().filter(fs::Metadata::is_file)?.modified().ok()
+    }
 }
 
 fn maintain_all(paths: Vec<PathBuf>) -> ExitCode {
@@ -136,17 +161,11 @@ fn maintain_all(paths: Vec<PathBuf>) -> ExitCode {
         problems += 1;
     };
     let repos = if paths.is_empty() {
-        scheduled(&mut problem)
+        let git = Resolver::from_env().resolve().map(|git| git.path).map_err(|err| err.to_string());
+        scheduled(git.as_deref().map_err(String::as_str), &|name| std::env::var_os(name), &mut problem)
     } else {
-        paths.into_iter().map(|path| Repo { path, identity: None }).collect()
+        absolute_unique(paths.into_iter().map(|path| Repo { path, identity: None }), &mut problem)
     };
-    let repos = dedup(repos.into_iter().filter_map(|repo| match std::path::absolute(&repo.path) {
-        Ok(path) => Some(Repo { path, ..repo }),
-        Err(err) => {
-            problem(format!("drawbar: cannot resolve {}: {err}", repo.path.display()));
-            None
-        }
-    }));
     if repos.is_empty() {
         println!("drawbar: no repositories are registered for maintenance");
         return if problems == 0 { ExitCode::SUCCESS } else { ExitCode::from(FAILED) };
@@ -162,38 +181,51 @@ fn maintain_all(paths: Vec<PathBuf>) -> ExitCode {
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::from(FAILED) }
 }
 
-/// Every repository the hourly run covers: git's `maintenance.repo` registry, the leased
-/// repositories with linked worktrees in drawbar's [`registry`], then `worktree.roots`. A source
-/// that cannot be read, or an ignored config file, goes to `problem` as a line, and the other
-/// sources are still covered.
-fn scheduled(problem: &mut impl FnMut(String)) -> Vec<Repo> {
-    let mut repos: Vec<Repo> = registered()
+/// Every repository the hourly run covers, in order and each once: git's `maintenance.repo`
+/// registry read by the real git at `git`, the leased repositories with linked worktrees in
+/// drawbar's [`registry`], then `worktree.roots`, with the locations `var` gives. A relative
+/// `maintenance.repo` value is taken from `HOME`, where the maintenance timer runs, so every caller
+/// resolves it alike. A source that cannot be read, or an ignored config file, goes to `problem` as
+/// a line, and the other sources are still covered.
+pub fn scheduled(
+    git: Result<&Path, &str>,
+    var: &dyn Fn(&str) -> Option<OsString>,
+    problem: &mut dyn FnMut(String),
+) -> Vec<Repo> {
+    let registered = git
+        .map_err(|err| format!("cannot read {REGISTRY_KEY}: {err}"))
+        .and_then(registered_with)
         .unwrap_or_else(|message| {
             problem(format!("drawbar: {message}"));
             Vec::new()
-        })
-        .into_iter()
-        .map(|path| Repo { path, identity: None })
-        .collect();
-    let discovered = Roots::of(&Worktree { roots: None }, registry::dir().as_deref());
+        });
+    let home = var("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
+    let from_home = |path: PathBuf| match &home {
+        Some(home) if path.is_relative() => home.join(path),
+        _ => path,
+    };
+    let mut repos: Vec<Repo> =
+        registered.into_iter().map(|path| Repo { path: from_home(path), identity: None }).collect();
+    let discovered = Roots::of(&Worktree { roots: None }, registry::dir_from_lookup(var).as_deref());
     repos.extend(discovered.roots.into_iter().map(|root| Repo { path: root.path, identity: root.identity }));
     for line in discovered.problems {
         problem(format!("drawbar: {line}"));
     }
-    let settings = config::load_at(&Location::from_env(), |line| problem(line.to_owned()));
+    let settings = config::load_at(&Location::from_lookup(var), |line| problem(line.to_owned()));
     repos.extend(settings.worktree.roots.unwrap_or_default().into_iter().map(|path| Repo { path, identity: None }));
-    repos
+    absolute_unique(repos, problem)
 }
 
-/// The repositories in git's `maintenance.repo` registry, read by the real git outside any
-/// repository, with `~` expanded.
-///
-/// # Errors
-///
-/// When the real git cannot be resolved or run, or fails for a reason other than an empty registry.
-pub fn registered() -> Result<Vec<PathBuf>, String> {
-    let git = Resolver::from_env().resolve().map_err(|err| format!("cannot read {REGISTRY_KEY}: {err}"))?.path;
-    registered_with(&git)
+/// `repos` made absolute, keeping the first of those that name the same directory once links are
+/// resolved. A path that cannot be made absolute goes to `problem`.
+fn absolute_unique(repos: impl IntoIterator<Item = Repo>, problem: &mut dyn FnMut(String)) -> Vec<Repo> {
+    dedup(repos.into_iter().filter_map(|repo| match std::path::absolute(&repo.path) {
+        Ok(path) => Some(Repo { path, ..repo }),
+        Err(err) => {
+            problem(format!("drawbar: cannot resolve {}: {err}", repo.path.display()));
+            None
+        }
+    }))
 }
 
 /// The repositories in git's `maintenance.repo` registry, read by `git` outside any repository.
@@ -289,6 +321,28 @@ fn maintain(shim: &Path, Repo { path: repo, identity }: &Repo) -> bool {
             }
         }
     }
-    println!("drawbar: maintained {}", repo.display());
+    match stamp(repo) {
+        Ok(()) => println!("drawbar: maintained {}", repo.display()),
+        Err(err) => println!("drawbar: maintained {}, but cannot record it in {STAMP_FILE}: {err}", repo.display()),
+    }
     true
+}
+
+/// Sets the modification time of [`STAMP_FILE`] in the common directory of the repository at
+/// `repo` to now, creating it when missing. It never follows a link at that name, so the stamp
+/// cannot touch a file outside the repository, and never waits on a FIFO there.
+fn stamp(repo: &Path) -> io::Result<()> {
+    let dir = common_dir_at(repo).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no git directory found"))?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o644)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(dir.join(STAMP_FILE))?;
+    let times = Timestamps {
+        last_access: Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT },
+        last_modification: Timespec { tv_sec: 0, tv_nsec: UTIME_NOW },
+    };
+    futimens(&file, &times).map_err(io::Error::from)
 }
