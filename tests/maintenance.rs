@@ -344,3 +344,71 @@ fn a_registry_other_users_could_change_fails_the_run_but_not_the_other_repositor
     assert!(stderr.contains("is not a directory only this user can open"), "{stderr}");
     assert_eq!(stdout(&out), maintained(&[&gadgets]));
 }
+
+#[test]
+fn a_leased_repository_replaced_while_maintenance_waits_is_skipped() {
+    let sandbox = Sandbox::new();
+    let gadgets = sandbox.repo("gadgets");
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    sandbox.shim(&widgets, &["pack-refs"]);
+    sandbox.register(gadgets.to_str().unwrap());
+    let held = hold(&gadgets.join(LOCK));
+
+    let run = sandbox
+        .command(DRAWBAR)
+        .env("DRAWBAR_LEASE_WAIT", "60")
+        .arg("maintenance")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    fs::remove_dir_all(&widgets).unwrap();
+    fs::remove_dir_all(sandbox.at("widgets-side")).unwrap();
+    sandbox.repo_with_worktree("widgets", "widgets-other");
+    drop(held);
+
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "drawbar: maintained {}\ndrawbar: skipped {}: replaced since the shim leased in it\n",
+            gadgets.display(),
+            widgets.display()
+        )
+    );
+    assert!(!widgets.join(LOCK).exists());
+}
+
+#[test]
+fn an_unreadable_source_fails_the_run_but_not_the_others() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    sandbox.shim(&widgets, &["pack-refs"]);
+    sandbox.register("~drawbar-no-such-user/gadgets");
+    let config = sandbox.at("home/.config/drawbar/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[worktree\n").unwrap();
+
+    let out = sandbox.maintenance(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("drawbar: cannot read maintenance.repo"), "{stderr}");
+    assert!(stderr.contains(&format!("drawbar: ignoring {}", config.display())), "{stderr}");
+    assert_eq!(stdout(&out), maintained(&[&widgets]));
+}
+
+#[test]
+fn a_repository_named_through_a_link_and_leased_is_maintained_once() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    sandbox.shim(&widgets, &["pack-refs"]);
+    let link = sandbox.at("widgets-link");
+    symlink(&widgets, &link).unwrap();
+    sandbox.register(link.to_str().unwrap());
+
+    let out = sandbox.maintenance(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), maintained(&[&link]));
+}
