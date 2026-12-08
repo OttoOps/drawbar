@@ -1629,7 +1629,7 @@ class CargoLaneSccacheTest(LaneHarness):
         tools.mkdir()
         for d in ("/bin", "/usr/bin"):
             for exe in Path(d).iterdir():
-                if exe.name != "sccache" and not (tools / exe.name).exists():
+                if exe.name != "sccache" and not os.path.lexists(tools / exe.name):
                     (tools / exe.name).symlink_to(exe)
         line = self.sccache_line(PATH=f"{self.shim_bin}:{self.fake}:{tools}")
         self.assertEqual(line, "sccache stats: sccache not installed")
