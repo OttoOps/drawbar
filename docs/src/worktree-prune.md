@@ -183,8 +183,9 @@ To find the worktrees that hold a branch, prune reads the main worktree's
 `rebase-merge/update-refs`, `rebase-apply/head-name` and `BISECT_START` files
 in each administrative directory. A reftable repository keeps a worktree's branch in its reftable and
 writes `refs/heads/.invalid` in the `HEAD` file, so prune asks git which branch
-that `HEAD` names. If any of these cannot be read, no branch in that repository
-is deleted.
+that `HEAD` names. When one of these names a symbolic branch, the branch it
+points at is held too, even if the symbolic branch now dangles. If any of these
+cannot be read, no branch in that repository is deleted.
 
 If the lease stays held, a worktree list or branch list fails, or a deletion
 fails, the line says `branches not checked` or `failed branch` and why, and
