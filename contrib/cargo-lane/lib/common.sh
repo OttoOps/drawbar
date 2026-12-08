@@ -41,6 +41,8 @@ cl_defaults() {
   pool_stopped_retire_days=13
   pool_start_reserve=60
   pool_wait=600
+  pool_resume_window_hours=168
+  pool_resume_min_runs=5
   snapshot_base=rust-base
   golden_repos=""
   scope=auto
@@ -84,7 +86,7 @@ cl_read_config() {
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
       offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
       local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_days|pool_stopped_retire_days|\
-      pool_start_reserve|pool_wait|seed_target|seed_timeout)
+      pool_start_reserve|pool_wait|pool_resume_window_hours|pool_resume_min_runs|seed_target|seed_timeout)
         if [ "$mode" = tighten ] && ! cl_config_tightens "$key" "$value"; then
           if [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ]; then
             cl_say "ignoring $key=$value from $file: an agent session's config can only tighten $CL_MACHINE_CONFIG ($key=${!key})"
@@ -129,7 +131,8 @@ cl_config_tightens() {
 
 cl_pool_numbers() {
   local key min value
-  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_days:1 pool_stopped_retire_days:1 pool_start_reserve:0 pool_wait:0 seed_timeout:1; do
+  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_days:1 pool_stopped_retire_days:1 pool_start_reserve:0 pool_wait:0 \
+      pool_resume_window_hours:0 pool_resume_min_runs:1 seed_timeout:1; do
     min=${key#*:} key=${key%:*} value=${!key}
     if [[ $value =~ ^[0-9]{1,9}$ ]] && [ "$((10#$value))" -ge "$min" ]; then
       printf -v "$key" '%d' "$((10#$value))"
@@ -554,7 +557,7 @@ cl_run_marker() {
 
 cl_run_reset() {
   local k
-  for k in where path sandbox snapshot cargo_start cargo_end; do cl_run_note "$k" ""; done
+  for k in where path sandbox snapshot resume_check cargo_start cargo_end; do cl_run_note "$k" ""; done
 }
 
 cl_run_child() {
@@ -619,7 +622,7 @@ cl_run_record() {
   fi
   [ -z "${F[cargo_start]:-}" ] || ready=$(( F[cargo_start] - F[t0] ))
   [ -z "${F[cargo_start]:-}" ] || [ -z "${F[cargo_end]:-}" ] || took=$(( F[cargo_end] - F[cargo_start] ))
-  for k in where path sandbox snapshot boat_failure; do
+  for k in where path sandbox snapshot resume_check boat_failure; do
     [ -z "${F[$k]:-}" ] || extra+=",\"$k\":${F[$k]}"
   done
   [ -z "$sig" ] || extra+=",\"signal\":\"$sig\""

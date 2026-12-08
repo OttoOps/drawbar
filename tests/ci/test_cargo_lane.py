@@ -179,7 +179,8 @@ case $1 in
   limits)
     used=$(cat "$FAKE_LOG/starts.used" 2>/dev/null || echo 0)
     echo '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"used":'"$used"',"remaining":'"$(( ${FAKE_STARTS_LEFT:-500} - used ))"'},"hour":{"remaining":'"${FAKE_HOUR_LEFT:-100}"'},"minute":{"remaining":10}}}' ;;
-  snapshots) echo '{"named":[{"name":"golden-drawbar"}],"saved":[]}' ;;
+  snapshots)
+    if [ -n "${FAKE_NO_GOLDEN:-}" ]; then echo '{"named":[],"saved":[]}'; else echo '{"named":[{"name":"golden-drawbar"}],"saved":[]}'; fi ;;
   new)
     [ -n "${FAKE_NEW_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_NEW_ERROR\"}"; exit 1; }
     want=--name found=""; name=$(after "$@")
@@ -228,7 +229,9 @@ case $1 in
       [ -n "$ok" ] || { echo "refused: untrusted caller" >&2; exit 77; }
     fi
     box "$2" '.state = "stopped" | .stoppedAt = (now | todate)' ;;
-  delete) rm -f "$boxes/$2" ;;
+  delete)
+    [ -z "${FAKE_DELETE_FAILS:-}" ] || exit 1
+    rm -f "$boxes/$2" ;;
   ssh)
     id=$2; shift 3
     mkdir -p "$FAKE_LOG/home-$id"
@@ -3263,6 +3266,157 @@ class CargoLanePoolTest(LaneHarness):
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["where"], run["path"], run["outcome"]), ("boat", "resumed", "done"))
         self.assertNotIn("snapshot", run)
+
+    def record_starts(self, resumed: int, golden: int, *, resumed_ms: int = 120_000, golden_ms: int = 40_000,
+                      age: float = 3600, repo: str = "drawbar") -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
+        with open(self.state / "runs.jsonl", "a") as f:
+            for i, (path, ms) in enumerate([("resumed", resumed_ms)] * resumed + [("golden", golden_ms)] * golden):
+                f.write(json.dumps({"t": t, "run": f"seeded-{path}-{i}-{repo}-{age}", "cmd": "test", "outcome": "done",
+                                    "exit": 0, "where": "boat", "path": path,
+                                    "sandbox": f"pool-cargo-{repo}-0{i % 9 + 1}", "ready_ms": ms + i,
+                                    "cargo_ms": 1000}) + "\n")
+
+    def test_a_slower_resume_creates_from_golden_in_a_free_slot(self) -> None:
+        seeded = self.seed("01", "stopped")
+        self.record_starts(5, 5)
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("creating from golden instead of resuming", r.stderr)
+        self.assertEqual(self.boat_calls("resume"), [])
+        (new,) = self.boat_calls("new")
+        self.assertIn("--from golden-drawbar", new)
+        self.assertIn("--name pool-cargo-drawbar-02", new)
+        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], seeded)
+        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "stopped")
+        offload = self.offloads()[-1]
+        self.assertEqual((offload["sandbox"], offload["via"], offload["start"]), ("pool-cargo-drawbar-02", "created", True))
+        check = offload["resume_check"]
+        self.assertEqual((check["choice"], check["reason"], check["resumed_runs"], check["golden_runs"]),
+                         ("golden", "resumes slower", 5, 5))
+        self.assertEqual((check["resumed_p50_ms"], check["golden_p50_ms"], check["hours"]), (120_002, 40_007, 168))
+        run = self.runs()[-1]
+        self.assertEqual((run["path"], run["resume_check"]), ("golden", check))
+
+    def test_a_pool_of_stopped_slots_replaces_the_least_recently_used(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_max="OttoOps/drawbar:2")
+        now = time.time()
+        recent = self.seed("01", "stopped", last_use=now - 100)
+        oldest = self.seed("02", "stopped", last_use=now - 1000)
+        self.record_starts(6, 5)
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("resume"), [])
+        self.assertEqual(self.boat_calls("delete"), [f"delete {oldest} --yes --json"])
+        (new,) = self.boat_calls("new")
+        self.assertIn("--name pool-cargo-drawbar-02 --json", new)
+        self.assertIn("--from golden-drawbar", new)
+        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], recent)
+        self.assertNotEqual(self.boxes()["pool-cargo-drawbar-02"]["id"], oldest)
+        self.assertEqual((self.log / "starts.used").read_text().strip(), "1")
+        offload = self.offloads()[-1]
+        self.assertEqual((offload["sandbox"], offload["via"], offload["resume_check"]["choice"]),
+                         ("pool-cargo-drawbar-02", "created", "golden"))
+        record = json.loads((self.state / "pool" / "drawbar" / "02.json").read_text())
+        self.assertEqual(record["id"], self.boxes()["pool-cargo-drawbar-02"]["id"])
+        self.assertNotIn("retire", record)
+
+    def test_a_full_pool_of_slots_marked_for_deletion_creates_in_a_freed_number(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_max="OttoOps/drawbar:2")
+        retired = self.seed("01", "stopped")
+        record = self.state / "pool" / "drawbar" / "01.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "retire": True}))
+        foreign = self.seed("02", "stopped")
+        record = self.state / "pool" / "drawbar" / "02.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "slug": "acme/widgets"}))
+        self.record_starts(5, 5)
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.boat_calls("resume"), [])
+        self.assertEqual(sorted(self.boat_calls("delete")), sorted([f"delete {retired} --yes --json", f"delete {foreign} --yes --json"]))
+        (new,) = self.boat_calls("new")
+        self.assertIn("--from golden-drawbar", new)
+        offload = self.offloads()[-1]
+        self.assertEqual((offload["via"], offload["resume_check"]["choice"]), ("created", "golden"))
+
+    def test_a_failed_replacement_delete_resumes_the_slot(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_max="OttoOps/drawbar:1")
+        seeded = self.seed("01", "stopped")
+        self.record_starts(5, 5)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_DELETE_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("resuming it instead", r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.boat_calls("delete"), [f"delete {seeded} --yes --json"])
+        self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 7200 --json"])
+        self.assertEqual(self.boat_calls("new"), [])
+        offload = self.offloads()[-1]
+        self.assertEqual((offload["sandbox"], offload["via"], offload["resume_check"]["choice"]),
+                         ("pool-cargo-drawbar-01", "resumed", "golden"))
+        record = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
+        self.assertEqual(record["id"], seeded)
+        self.assertNotIn("retire", record)
+
+    def test_too_few_or_faster_resumes_keep_resuming(self) -> None:
+        cases = {
+            "too few resumes": (dict(resumed=4, golden=9), {}, "fewer than 5 runs of each"),
+            "too few creates": (dict(resumed=9, golden=4), {}, "fewer than 5 runs of each"),
+            "resumes faster": (dict(resumed=5, golden=5, resumed_ms=30_000), {}, "resumes not slower"),
+            "resumes as fast": (dict(resumed=5, golden=5, resumed_ms=40_000), {}, "resumes not slower"),
+            "outside the window": (dict(resumed=5, golden=5, age=169 * 3600), {}, "fewer than 5 runs of each"),
+            "another repository": (dict(resumed=5, golden=5, repo="inspan"), {}, "fewer than 5 runs of each"),
+            "no golden snapshot": (dict(resumed=5, golden=5), {"FAKE_NO_GOLDEN": "1"}, "no golden snapshot"),
+        }
+        for name, (records, env, reason) in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.log / "boxes", ignore_errors=True)
+                shutil.rmtree(self.state, ignore_errors=True)
+                (self.log / "boat.calls").unlink(missing_ok=True)
+                seeded = self.seed("01", "stopped")
+                self.record_starts(**records)
+                r = self.cargo("test", CLAUDECODE="1", **env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 7200 --json"])
+                self.assertEqual(self.boat_calls("new") + self.boat_calls("delete"), [])
+                offload = self.offloads()[-1]
+                self.assertEqual((offload["via"], offload["resume_check"]["choice"], offload["resume_check"]["reason"]),
+                                 ("resumed", "resume", reason))
+                self.assertEqual(self.runs()[-1]["resume_check"], offload["resume_check"])
+
+    def test_a_zero_window_turns_the_comparison_off(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_resume_window_hours="0")
+        seeded = self.seed("01", "stopped")
+        self.record_starts(5, 5)
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 7200 --json"])
+        self.assertNotIn("resume_check", self.offloads()[-1])
+        self.assertNotIn("resume_check", self.runs()[-1])
+
+    def test_golden_first_keeps_the_start_reserve(self) -> None:
+        for size in ("1", "2"):
+            with self.subTest(pool_max=size):
+                self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                                pool_max=f"OttoOps/drawbar:{size}")
+                shutil.rmtree(self.log / "boxes", ignore_errors=True)
+                shutil.rmtree(self.state, ignore_errors=True)
+                (self.log / "boat.calls").unlink(missing_ok=True)
+                (self.log / "cargo.calls").unlink(missing_ok=True)
+                seeded = self.seed("01", "stopped")
+                self.record_starts(5, 5)
+                r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="60")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.calls("cargo"), ["test"])
+                self.assertEqual(self.boat_calls("resume") + self.boat_calls("new") + self.boat_calls("delete"), [])
+                self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], seeded)
+                self.assertIn("no free boat start (60 left today, pool_start_reserve=60)", self.decisions()[-1]["reason"])
 
     def test_an_unreadable_result_is_logged_with_the_local_fallback(self) -> None:
         self.seed("01", "running")

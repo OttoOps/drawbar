@@ -43,11 +43,17 @@ offload_ttl=3600
 # sets the size for repositories not listed (default 4). A run takes a running slot first, then
 # resumes a stopped one, then creates one, and resumes or creates only while boat has more than
 # pool_start_reserve starts left today. With every usable slot busy it waits up to pool_wait seconds.
+# When the repository's runs.jsonl records of the last pool_resume_window_hours hold at least
+# pool_resume_min_runs resumes and as many golden creates, and resumes took longer to start cargo
+# (median ready_ms), a run creates from golden-<repo> instead of resuming: in a free slot number, or
+# in the number of the least recently used stopped slot, which it deletes first. pool_resume_window_hours=0
+# always resumes.
 # Slots are created with an auto-stop of pool_ttl seconds, and each run resets it to offload_ttl.
 # The pool reaper (cargo-lane pool reap, every minute from cargo-lane-pool.timer) stops a running slot
 # nobody holds after pool_hot_idle seconds idle, and deletes a stopped slot created more than
 # pool_retire_days ago or stopped for more than pool_stopped_retire_days. Keep pool_stopped_retire_days
-# under 14: boat keeps a stopped sandbox's data for 14 days.
+# under 14: boat keeps a stopped sandbox's data for 14 days. A slow resume does not need a shorter
+# pool_stopped_retire_days: a run replaces the stopped slot itself (ADR 0028).
 pool=auto
 pool_max=OttoOps/inspan:12 OttoOps/drawbar:8
 pool_ttl=7200
@@ -56,6 +62,8 @@ pool_wait=600
 pool_hot_idle=180
 pool_retire_days=7
 pool_stopped_retire_days=13
+pool_resume_window_hours=168
+pool_resume_min_runs=5
 
 # Agent runs that stay local (below the thresholds, or boat cannot start a sandbox) run at most
 # local_slots at a time; the rest wait up to local_slot_wait seconds, then exit 75.
