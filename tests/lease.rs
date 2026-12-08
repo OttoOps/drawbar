@@ -259,6 +259,9 @@ fn a_tight_umask_still_makes_a_usable_private_log() {
     let log = sb.at("home/.local/state/drawbar/events.jsonl");
     assert_eq!(fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::metadata(log.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    let registry = log.parent().unwrap().join("repositories");
+    assert_eq!(fs::metadata(&registry).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::read_dir(&registry).unwrap().count(), 1);
     assert_eq!(events(&sb).len(), 1);
 }
 
