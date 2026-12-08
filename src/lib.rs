@@ -9,6 +9,7 @@ pub mod build_git;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod events;
 pub mod fsmonitor;
 #[cfg(target_os = "linux")]
 pub mod gc_daemons;

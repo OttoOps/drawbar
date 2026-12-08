@@ -189,6 +189,91 @@ fn an_unreadable_lock_file_stops_git_with_exit_75() {
     assert_eq!(sb.log(), ["rev-parse"], "git ran without the lease");
 }
 
+fn events(sb: &Sandbox) -> Vec<serde_json::Value> {
+    let log = fs::read_to_string(sb.at("home/.local/state/drawbar/events.jsonl")).unwrap_or_default();
+    log.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+#[test]
+fn a_lease_wait_that_runs_out_is_logged_without_the_command_line() {
+    let sb = Sandbox::new();
+    let real = sb.fake_git("");
+    let _held = try_lock(&sb.lock()).unwrap();
+    let url = "https://acme:hunter2@example.com/acme/widgets.git";
+    let out = sb.git(&real).args(["fetch", url]).env("DRAWBAR_LEASE_WAIT", "0").output().unwrap();
+    assert_eq!(out.status.code(), Some(TIMED_OUT), "{out:?}");
+    let log = sb.at("home/.local/state/drawbar/events.jsonl");
+    let raw = fs::read_to_string(&log).unwrap();
+    assert!(!raw.contains("hunter2") && !raw.contains("example.com"), "{raw}");
+    assert_eq!(fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(log.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    let records = events(&sb);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record["src"], "shim");
+    assert_eq!(record["event"], "lease");
+    assert_eq!(record["repo"], sb.at("common").display().to_string());
+    assert_eq!(record["cmd"], "fetch");
+    assert_eq!(record["outcome"], "timed-out");
+    assert_eq!(record["exit"], TIMED_OUT);
+    assert_eq!(record["limit_secs"], 0);
+}
+
+#[test]
+fn only_a_slow_lease_wait_is_logged() {
+    let sb = Sandbox::new();
+    let real = sb.fake_git("");
+    assert!(sb.git(&real).arg("fetch").status().unwrap().success());
+    assert!(events(&sb).is_empty());
+
+    let held = try_lock(&sb.lock()).unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(400));
+        drop(held);
+    });
+    let out = sb.git(&real).args(["pull", "--rebase"]).env("XDG_STATE_HOME", sb.at("state")).output().unwrap();
+    release.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let raw = fs::read_to_string(sb.at("state/drawbar/events.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!((records[0]["cmd"].as_str(), records[0]["outcome"].as_str()), (Some("pull"), Some("acquired")));
+    assert!(records[0]["wait_ms"].as_u64().unwrap() >= 300, "{records:?}");
+    assert!(records[0].get("exit").is_none());
+}
+
+#[test]
+fn a_tight_umask_still_makes_a_usable_private_log() {
+    let sb = Sandbox::new();
+    let real = sb.fake_git("");
+    let _held = try_lock(&sb.lock()).unwrap();
+    let mut sh = Command::new("/bin/sh");
+    sh.args(["-c", "umask 177; exec \"$0\" fetch"]).arg(sb.at("bin/git")).env_clear();
+    for (name, value) in sb.git(&real).get_envs() {
+        if let Some(value) = value {
+            sh.env(name, value);
+        }
+    }
+    let out = sh.env("DRAWBAR_LEASE_WAIT", "0").current_dir(&sb.0).output().unwrap();
+    assert_eq!(out.status.code(), Some(TIMED_OUT), "{out:?}");
+    let log = sb.at("home/.local/state/drawbar/events.jsonl");
+    assert_eq!(fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(log.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(events(&sb).len(), 1);
+}
+
+#[test]
+fn a_log_that_cannot_be_written_changes_nothing_for_git() {
+    let sb = Sandbox::new();
+    let real = sb.fake_git("");
+    fs::create_dir_all(sb.at("home/.local")).unwrap();
+    fs::write(sb.at("home/.local/state"), "not a directory").unwrap();
+    let _held = try_lock(&sb.lock()).unwrap();
+    let out = sb.git(&real).arg("fetch").env("DRAWBAR_LEASE_WAIT", "0").output().unwrap();
+    assert_eq!(out.status.code(), Some(TIMED_OUT), "{out:?}");
+    assert_eq!(text(&out.stderr).lines().count(), 1, "{out:?}");
+}
+
 #[test]
 fn lease_wait_comes_from_the_environment_then_the_config() {
     let sb = Sandbox::new();

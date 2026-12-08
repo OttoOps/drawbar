@@ -196,17 +196,8 @@ pub fn send(socket: &Path, request: &Request, timeout: Duration) -> io::Result<R
 ///
 /// What [`send`] returns, or [`io::ErrorKind::InvalidData`] for an empty answer.
 pub fn probe(socket: &Path, timeout: Duration) -> io::Result<u8> {
-    let request = Request {
-        git: PathBuf::new(),
-        cwd: PathBuf::new(),
-        umask: 0o022,
-        args: Vec::new(),
-        env: Vec::new(),
-        wait_secs: None,
-        cwd_id: None,
-    };
     let mut stream = open(socket, timeout)?;
-    write_frame(&mut stream, &request.encode())?;
+    write_frame(&mut stream, &Request::probe().encode())?;
     let answer = read_frame(&mut stream, MAX_RESPONSE)?;
     let version = *answer.first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "an empty answer"))?;
     if version == VERSION {
@@ -333,6 +324,26 @@ pub fn read_frame(input: &mut impl Read, max: u32) -> io::Result<Vec<u8>> {
 }
 
 impl Request {
+    /// The request [`probe`] sends: no git, no directory and no arguments.
+    #[must_use]
+    pub fn probe() -> Self {
+        Self {
+            git: PathBuf::new(),
+            cwd: PathBuf::new(),
+            umask: 0o022,
+            args: Vec::new(),
+            env: Vec::new(),
+            wait_secs: None,
+            cwd_id: None,
+        }
+    }
+
+    /// Whether this is a [`probe`]'s request, which asks for no fetch.
+    #[must_use]
+    pub fn is_probe(&self) -> bool {
+        self.git.as_os_str().is_empty() && self.cwd.as_os_str().is_empty() && self.args.is_empty()
+    }
+
     /// The request payload.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
