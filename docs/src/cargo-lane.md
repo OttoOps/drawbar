@@ -138,6 +138,37 @@ run. `contention` skips it, and `cargo-lane status` lists it under
 `stranded sccache` instead of `running`. `sccache --stop-server` clears one,
 and the next build starts the unit.
 
+#### What the cache holds
+
+`cargo-lane status` prints an `sccache stats:` line with the hit rate, the
+hits, misses and requests sccache could not cache, and the cache's size
+against its limit. The counts cover the time since the server started, so
+they start again after each idle exit. When nothing listens on
+`SCCACHE_SERVER_PORT` (default 4226), the line says the server is not running,
+and `cargo-lane status` does not run `sccache`, which keeps it from starting a
+server in your shell's cgroup. A missing `sccache` or `jq`, or stats that
+cannot be read, each get a line that says so.
+
+sccache caches library crates built without incremental compilation. In a
+cargo build those are the dependency crates. These compiles never reach the
+cache:
+
+- workspace members, which the dev and test profiles build with
+  `-C incremental` (`incremental` among sccache's non-cacheable reasons);
+- build scripts and other binaries (`crate-type`).
+
+A build with a warm `target` directory compiles only those, so a server that
+has seen only such builds reports no hits and every request non-cacheable.
+That is the expected result for a warm `target`, not a broken wrapper.
+
+Each worktree has its own `target`, and the cache key of a crate that reads
+its build script's `OUT_DIR` includes that path. Such a crate misses in every
+new worktree, and so do the crates built on it. In drawbar these are
+`serde_core` and, through it, `serde_json`, `serde_spanned`, `toml` and
+`toml_datetime`. In a second drawbar worktree, the first local `cargo test`
+took 20 of its 25 cacheable dependency crates from the cache. The 5 misses were
+the crates listed above.
+
 ## The local mutants lane
 
 Every local `cargo mutants` run takes an exclusive `flock` on
@@ -458,7 +489,7 @@ The shim finds the real `cargo` further down `PATH`, skipping any copy of
 itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` passes every call straight
 through. Each routing decision is appended to
 `~/.local/state/cargo-lane/decisions.jsonl`, and `cargo-lane status` shows the
-last ten with the current lane holder and load.
+last ten with the current lane holder, the load and the sccache hit rate.
 
 ## Configuration
 
