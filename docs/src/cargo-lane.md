@@ -355,7 +355,10 @@ adds a daily `cargo-lane-golden.timer` for the repositories in
 `mutants-nightly.yml` grades the whole crate in 8 shards on `ubuntu-latest`
 every night and on demand. When it finishes, it posts a `mutants/full` commit
 status on the commit. A boat run of the whole crate on a clean checkout of a
-pushed commit posts the same status. The nightly run checks for it first and
+pushed commit posts the same status only when it tests every mutant. A run with
+`--check`, `--list` or `--list-files` posts none, and neither does a run
+narrowed with `--in-diff`, `--file`, `--re`, `--exclude`, `--exclude-re`,
+`--package` or `--shard`, in long, short or alias form. The nightly run checks for it first and
 skips a commit that is already graded, so one commit is never graded twice.
 To grade a pushed branch for free:
 

@@ -751,6 +751,9 @@ class CargoLaneTest(LaneHarness):
     def posted(self) -> bool:
         return any("statuses/" in c for c in self.calls("gh"))
 
+    def reset_calls(self) -> None:
+        (self.log / "gh.calls").unlink(missing_ok=True)
+
     def test_remote_grading_merges_shards_and_posts_the_commit_status(self) -> None:
         r = self.remote("--", "--timeout", "60")
         self.assertEqual(r.returncode, 2, r.stderr)
@@ -768,6 +771,31 @@ class CargoLaneTest(LaneHarness):
         r = self.remote("--", "-p", "drawbar")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertFalse(self.posted())
+
+    def test_untested_or_scoped_runs_post_no_status(self) -> None:
+        for args in (
+            ["--check"], ["--list"], ["--list-files"], ["--timeout", "60", "--check"],
+            ["--file=src/lib.rs"], ["-fsrc/lib.rs"], ["-vf", "src/lib.rs"], ["--re", "f"],
+            ["-Ff"], ["--exclude-re=f"], ["-E", "f"], ["--package=drawbar"], ["--shard=0/2"],
+            ["--regex", "f"], ["--examine-regex=f"], ["--examine-re", "f"], ["--exclude-regex=f"],
+        ):
+            with self.subTest(args=args):
+                self.reset_calls()
+                r = self.remote("--", *args)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertFalse(self.posted())
+
+    def test_unscoped_runs_with_lookalike_flags_post_the_status(self) -> None:
+        for args in (
+            ["--sharding", "slice"], ["--features", "x"], ["--release-notes"], ["--exclude-dirs"],
+            ["-j2"], ["-Lf"], ["--", "--check", "-p", "drawbar"],
+            ["-C", "--package", "-C", "drawbar"], ["--cargo-test-arg", "--check"], ["-vC", "-p"],
+        ):
+            with self.subTest(args=args):
+                self.reset_calls()
+                r = self.remote("--", *args)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertTrue(self.posted())
 
     def test_untracked_files_block_the_status(self) -> None:
         (self.repo / "src" / "new.rs").write_text("pub fn g() {}\n")
