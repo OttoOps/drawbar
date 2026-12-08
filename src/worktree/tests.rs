@@ -98,14 +98,17 @@ fn parses_the_audit_action_and_its_options() {
     assert_eq!(args(&["tidy"]), Err("unknown worktree action 'tidy'".to_owned()));
     assert_eq!(args(&["audit", "--all"]), Err("unknown argument '--all'".to_owned()));
     assert_eq!(args(&["audit", "--apply"]), Err("unknown argument '--apply'".to_owned()));
+    assert_eq!(args(&["audit", "--branches"]), Err("unknown argument '--branches'".to_owned()));
 }
 
 #[test]
 fn parses_the_prune_action_and_its_options() {
     let prune = args(&["prune"]).unwrap();
     assert_eq!((prune.action, prune.apply, prune.merged, prune.allow), (Action::Prune, false, false, Allow::default()));
-    let full = args(&["prune", "--apply", "--merged", "--allow", "dirty", "--allow=locked", "/srv/acme"]).unwrap();
-    assert!(full.apply && full.merged);
+    assert!(!prune.branches);
+    let full = args(&["prune", "--apply", "--merged", "--branches", "--allow", "dirty", "--allow=locked", "/srv/acme"])
+        .unwrap();
+    assert!(full.apply && full.merged && full.branches);
     assert_eq!(full.allow, Allow { dirty: true, locked: true, ..Allow::default() });
     assert_eq!(full.repos, [PathBuf::from("/srv/acme")]);
     assert!(!args(&["prune", "-n"]).unwrap().apply);

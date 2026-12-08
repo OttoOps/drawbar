@@ -95,7 +95,7 @@ With `--apply`, prune works through each worktree it would remove:
    It passes `--force` only for a worktree the audit found dirty under
    `--allow dirty`, so git's own check still refuses one that turned dirty in
    the meantime. Prune never deletes a directory itself, and it never deletes
-   a branch.
+   a branch; only `--branches` does, below.
 6. It stops any `fsmonitor` daemon that started in the worktree while it was
    being removed, now that its working tree or git directory is gone. If one
    cannot be stopped, the line says `removed ..., but` and why, the worktree
@@ -120,10 +120,82 @@ Each line says what happened: `would remove`, `removed` (with any daemon it
 stopped), `skipped` (with the reasons), or `failed` (with git's error). The
 last line counts the removals.
 
+## Deleting branches whose upstream is gone
+
+`--branches` adds a pass over each repository's local branches, after its
+worktrees. It looks at every branch whose upstream is a remote-tracking branch
+that is gone, as after the remote branch was deleted when its pull request
+merged and a `git fetch --prune` removed it. Branches with no upstream, with a
+live upstream, or with a local branch as upstream are left alone and not
+listed. Prune reads upstreams from the repository's shared config, so a branch
+whose upstream is set only in one worktree's own config
+(`extensions.worktreeConfig`) is left alone too, and so is a symbolic branch
+that points at another one.
+
+```console
+$ drawbar worktree prune --merged --branches
+/home/acme/src/widgets (base origin/main)
+  would remove /home/acme/wt/widgets-cache (feat/cache, merged, 1.2 GiB)
+  skipped /home/acme/wt/widgets-ui: dirty (2 changed, 1 untracked)
+  would delete branch feat/cache (merged, upstream origin/feat/cache gone)
+  would delete branch fix/typo (patch-merged, upstream origin/fix/typo gone)
+  skipped branch feat/ui: checked out in /home/acme/wt/widgets-ui
+  skipped branch spike/idea: unpushed 2, not merged (unmerged 2)
+
+dry run: would remove 1 of 2 worktrees and delete 2 of 4 branches; pass --apply to do it
+```
+
+A branch is deleted only when all of these hold. No `--allow` lifts any of
+them:
+
+| Skip | Why |
+|---|---|
+| `checked out in <path>` | A worktree, the main one included, has it checked out. In a bare repository, `HEAD` names it. |
+| `being rebased in a worktree` | A worktree is in the middle of rebasing it, or of a `rebase --update-refs` that moves it when it finishes. |
+| `being bisected in a worktree` | A worktree started a bisect from it. |
+| `unpushed N` | `N` of its commits are on no remote, counted as the audit counts them: with a remote default branch, a commit whose change that branch already holds is not counted. |
+| `not merged` | Its tip is not `merged` or `patch-merged` into the default branch. For a branch, `patch-merged` is stricter than in the audit: `git cherry` ignores whitespace when it matches a commit with its copy, so prune also compares each patch byte for byte, less its `index` lines and hunk line numbers. A commit whose copy differs only in whitespace counts as unmerged and unpushed. |
+| `it is the default branch` | It is the default branch, or the local branch of the remote default branch. |
+| `unchecked` | Git failed while checking it. |
+
+A branch checked out in a worktree that this run removes is no longer checked
+out once the worktree is gone, so with `--apply` prune deletes it in the same
+run. A dry run counts it the same way.
+
+With `--apply`, the pass takes the repository's lease and holds it until the
+last branch is checked and deleted. It lists the worktrees and branches again
+under the lease, then deletes each branch with
+`git update-ref --no-deref -d refs/heads/<branch> <tip>`, so git refuses a branch that
+moved after prune checked it. A `checkout`, `switch` or `worktree add` takes no
+lease, so prune reads every worktree's `HEAD` again after the deletion. If a
+worktree took the branch up meanwhile, prune creates the branch again at the
+same tip and reports it as skipped, though the branch's reflog does not come
+back. A checkout that reads the branch before the deletion and writes its
+`HEAD` after prune's second read is not seen, as with `git branch -D`.
+
+Prune leaves each deleted branch's `branch.<name>` config section, such as its
+upstream, in place. Another process could create a branch of the same name and
+write that section between the deletion and a removal, and prune would delete
+the new branch's settings.
+
+To find the worktrees that hold a branch, prune reads the main worktree's
+`HEAD`, `git worktree list`, and the `HEAD`, `rebase-merge/head-name`,
+`rebase-merge/update-refs`, `rebase-apply/head-name` and `BISECT_START` files
+in each administrative directory. A reftable repository keeps a worktree's branch in its reftable and
+writes `refs/heads/.invalid` in the `HEAD` file, so prune asks git which branch
+that `HEAD` names. If any of these cannot be read, no branch in that repository
+is deleted.
+
+If the lease stays held, a worktree list or branch list fails, or a deletion
+fails, the line says `branches not checked` or `failed branch` and why, and
+prune exits `1`. A signal stops the pass before the next deletion.
+
 ## Exit status
 
 Prune exits `0` when every repository was read and every removal it tried
 worked, `1` when a repository could not be read, a daemon could not be
-stopped, the lease stayed held, a removal failed, no real git resolves, or the config file was
-ignored, and `2` for a bad argument. When a signal stops it, prune dies of that signal. A skipped worktree is not a failure. When
-the config file is ignored, prune removes nothing, even with `--apply`.
+stopped, the lease stayed held, a removal or branch deletion failed, no real
+git resolves, or the config file was ignored, and `2` for a bad argument. When
+a signal stops it, prune dies of that signal. A skipped worktree or branch is
+not a failure. When the config file is ignored, prune removes and deletes
+nothing, even with `--apply`.

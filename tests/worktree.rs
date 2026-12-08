@@ -1200,3 +1200,325 @@ fn an_ignored_config_makes_prune_remove_nothing() {
     assert!(stdout(&out).contains("dry run: would remove"), "{}", stdout(&out));
     assert_eq!(sb.listed(&main).len(), 8);
 }
+
+/// Adds to `widgets` the branches whose upstream is gone: `feat/done`, merged with no worktree;
+/// `feat/ahead`, merged and then given a commit no remote holds; `feat/held`, merged and checked out
+/// in the dirty worktree `wt/held`; and `feat/bisected`, merged and bisected in the locked worktree
+/// `wt/bisected`.
+fn gone_branches(sb: &Sandbox, main: &Path) {
+    let gone = |name: &str, worktree: &str, commits: usize| {
+        let dir = sb.at(worktree);
+        sb.git(main, &["worktree", "add", "-q", "-b", name, &s(&dir)]);
+        for i in 0..commits {
+            sb.commit(&dir, &format!("{}-{i}.txt", name.replace('/', "-")), "done\n");
+        }
+        sb.git(&dir, &["push", "-q", "-u", "origin", name]);
+        sb.git(main, &["merge", "-q", "--ff-only", name]);
+        sb.git(main, &["push", "-q", "origin", "main", &format!(":{name}")]);
+        dir
+    };
+    let done = gone("feat/done", "scratch/done", 1);
+    sb.git(main, &["worktree", "remove", &s(&done)]);
+    let ahead = gone("feat/ahead", "scratch/ahead", 1);
+    sb.commit(&ahead, "ahead.txt", "local only\n");
+    sb.git(main, &["worktree", "remove", &s(&ahead)]);
+    let held = gone("feat/held", "wt/held", 1);
+    fs::write(held.join("notes.txt"), "scratch\n").unwrap();
+    let bisected = gone("feat/bisected", "wt/bisected", 3);
+    sb.git(&bisected, &["bisect", "start", "HEAD", "HEAD~2"]);
+    sb.git(main, &["worktree", "lock", &s(&bisected)]);
+    sb.git(main, &["fetch", "-q", "--prune", "origin"]);
+}
+
+fn has_branch(sb: &Sandbox, main: &Path, name: &str) -> bool {
+    let out = sb.command(GIT, main).args(["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")]).output();
+    out.unwrap().status.success()
+}
+
+fn branch_line<'a>(text: &'a str, name: &str) -> &'a str {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(&format!(" branch {name} ")) || l.contains(&format!(" branch {name}:")))
+        .collect();
+    assert_eq!(lines.len(), 1, "expected one line for branch {name} in {text}");
+    lines[0].trim_start()
+}
+
+#[test]
+fn prune_branches_is_a_dry_run_by_default() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let text = sb.pruned(&["--branches", main.to_str().unwrap()]);
+    for name in ["done", "ahead", "held", "bisected", "rebased"] {
+        assert!(has_branch(&sb, &main, &format!("feat/{name}")), "a dry run deletes nothing: {text}");
+    }
+    assert!(!text.contains("branch feat/merged"), "its upstream is not gone: {text}");
+    assert_eq!(
+        branch_line(&text, "feat/done"),
+        "would delete branch feat/done (merged, upstream origin/feat/done gone)"
+    );
+    assert!(branch_line(&text, "feat/ahead").ends_with(": unpushed 1, not merged (unmerged 1)"), "{text}");
+    let held = format!("skipped branch feat/held: checked out in {}", sb.at("wt/held").display());
+    assert_eq!(branch_line(&text, "feat/held"), held);
+    assert_eq!(branch_line(&text, "feat/bisected"), "skipped branch feat/bisected: being bisected in a worktree");
+    if cfg!(target_os = "linux") {
+        let rebased = branch_line(&text, "feat/rebased");
+        assert_eq!(rebased, "would delete branch feat/rebased (patch-merged, upstream origin/feat/rebased gone)");
+        assert!(text.ends_with("would remove 5 of 10 worktrees and delete 2 of 5 branches; pass --apply to do it\n"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_branches_deletes_only_merged_pushed_branches_no_worktree_holds() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let heads = |name: &str| sb.git(&main, &["rev-parse", &format!("refs/heads/{name}")]);
+    let kept: Vec<(&str, String)> =
+        ["feat/ahead", "feat/held", "feat/bisected", "feat/merged", "main"].map(|b| (b, heads(b))).into();
+    let text = sb.pruned(&["--apply", "--branches", main.to_str().unwrap()]);
+    let done = branch_line(&text, "feat/done");
+    assert!(
+        done.starts_with("deleted branch feat/done (was ")
+            && done.ends_with(", merged, upstream origin/feat/done gone)")
+    );
+    assert!(branch_line(&text, "feat/rebased").starts_with("deleted branch feat/rebased "), "{text}");
+    assert!(line_for(&text, &sb.at("wt/rebased")).trim_start().starts_with("removed "), "{text}");
+    assert!(!has_branch(&sb, &main, "feat/done") && !has_branch(&sb, &main, "feat/rebased"));
+    assert_eq!(sb.git(&main, &["config", "branch.feat/done.remote"]), "origin\n", "its config stays");
+    for (name, head) in &kept {
+        assert_eq!(&heads(name), head, "{name} is kept: {text}");
+    }
+    assert!(branch_line(&text, "feat/ahead").ends_with(": unpushed 1, not merged (unmerged 1)"), "{text}");
+    assert!(branch_line(&text, "feat/held").starts_with("skipped branch feat/held: checked out in "), "{text}");
+    assert!(text.ends_with("\nremoved 5 of 10 worktrees, deleted 2 of 5 branches\n"), "{text}");
+}
+
+#[test]
+fn prune_branches_never_deletes_the_branch_checked_out_in_the_main_worktree() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    sb.git(&main, &["switch", "-q", "feat/done"]);
+    let text = sb.pruned(&["--apply", "--branches", main.to_str().unwrap()]);
+    let line = format!("skipped branch feat/done: checked out in {}", main.display());
+    assert_eq!(branch_line(&text, "feat/done"), line);
+    assert!(has_branch(&sb, &main, "feat/done"));
+}
+
+/// Runs `prune --apply --branches` on `main` through a git that first runs `action` in the shell
+/// whenever its arguments match the `case` pattern `when`.
+fn prune_through(sb: &Sandbox, main: &Path, when: &str, action: &str) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+    let wrapper = sb.at("hooked-git");
+    let script = format!("#!/bin/sh\ncase \"$*\" in {when}) {action};; esac\nexec {GIT} \"$@\"\n");
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    sb.command(DRAWBAR, &sb.0)
+        .env("DRAWBAR_REAL_GIT", &wrapper)
+        .args(["worktree", "prune", "--apply", "--branches"])
+        .arg(main)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn prune_branches_refuses_a_branch_that_moved_after_the_check() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let moved = sb.git(&main, &["rev-parse", "main~1"]);
+    let action = format!("{GIT} -C {} update-ref refs/heads/feat/done {}", main.display(), moved.trim());
+    let out = prune_through(&sb, &main, "*\"update-ref --no-deref -m\"*refs/heads/feat/done*", &action);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(branch_line(&text, "feat/done").starts_with("failed branch feat/done: "), "{text}");
+    assert_eq!(sb.git(&main, &["rev-parse", "refs/heads/feat/done"]), moved);
+}
+
+#[test]
+fn prune_branches_restores_a_branch_a_worktree_took_up_during_its_deletion() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let tip = sb.git(&main, &["rev-parse", "refs/heads/feat/done"]);
+    let late = sb.at("wt/late");
+    let action = format!("{GIT} -C {} worktree add -q {} feat/done", main.display(), late.display());
+    let out = prune_through(&sb, &main, "*\"update-ref --no-deref -m\"*\" -d refs/heads/feat/done \"*", &action);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let line = format!(
+        "skipped branch feat/done: checked out in {} while prune deleted it, so prune created it again",
+        late.display()
+    );
+    assert_eq!(branch_line(&text, "feat/done"), line);
+    assert_eq!(sb.git(&main, &["rev-parse", "refs/heads/feat/done"]), tip);
+    assert_eq!(sb.git(&late, &["symbolic-ref", "HEAD"]), "refs/heads/feat/done\n");
+    assert_eq!(sb.git(&main, &["config", "branch.feat/done.remote"]), "origin\n", "its config stays");
+}
+
+#[test]
+fn prune_branches_restores_a_branch_a_reftable_worktree_switched_to_during_its_deletion() {
+    let sb = Sandbox::new();
+    fs::write(sb.at("home/.gitconfig"), "[init]\n\tdefaultRefFormat = reftable\n").unwrap();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    if sb.git(&main, &["rev-parse", "--show-ref-format"]) != "reftable\n" {
+        eprintln!("skipped: this git has no reftable support");
+        return;
+    }
+    let tip = sb.git(&main, &["rev-parse", "refs/heads/feat/done"]);
+    let locked = sb.at("wt/locked");
+    let action = format!("{GIT} -C {} switch -q feat/done", locked.display());
+    let out = prune_through(&sb, &main, "*\"update-ref --no-deref -m\"*\" -d refs/heads/feat/done \"*", &action);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let line = format!(
+        "skipped branch feat/done: checked out in {} while prune deleted it, so prune created it again",
+        locked.display()
+    );
+    assert_eq!(branch_line(&text, "feat/done"), line);
+    assert_eq!(sb.git(&main, &["rev-parse", "refs/heads/feat/done"]), tip);
+}
+
+#[test]
+fn prune_branches_keeps_a_branch_a_paused_rebase_will_update() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let tip = sb.git(&main, &["rev-parse", "refs/heads/feat/done"]);
+    let stacked = sb.at("wt/stacked");
+    sb.git(&main, &["worktree", "add", "-q", "--lock", "-b", "feat/stacked", &s(&stacked), "feat/done"]);
+    sb.commit(&stacked, "stacked.txt", "stacked\n");
+    let rebase = sb
+        .command(GIT, &stacked)
+        .args(["rebase", "--update-refs", "--no-ff", "--exec", "false", "feat/done~1"])
+        .output()
+        .unwrap();
+    let state = stacked.join(sb.git(&stacked, &["rev-parse", "--git-path", "rebase-merge/update-refs"]).trim());
+    if !fs::read_to_string(&state).is_ok_and(|refs| refs.contains("refs/heads/feat/done\n")) {
+        eprintln!("skipped: this git pauses no rebase --update-refs: {rebase:?}");
+        return;
+    }
+    let text = sb.pruned(&["--apply", "--branches", main.to_str().unwrap()]);
+    assert_eq!(branch_line(&text, "feat/done"), "skipped branch feat/done: being rebased in a worktree");
+    assert_eq!(sb.git(&main, &["rev-parse", "refs/heads/feat/done"]), tip);
+}
+
+#[test]
+fn prune_branches_keeps_a_branch_whose_change_the_default_branch_holds_only_up_to_whitespace() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let spaced = sb.at("scratch/spaced");
+    sb.git(&main, &["worktree", "add", "-q", "-b", "feat/spaced", &s(&spaced)]);
+    sb.commit(&spaced, "spaced.py", "if ok:\n    run()\n");
+    sb.git(&spaced, &["push", "-q", "-u", "origin", "feat/spaced"]);
+    sb.git(&main, &["worktree", "remove", &s(&spaced)]);
+    sb.commit(&main, "spaced.py", "if ok:\n  run()\n");
+    sb.git(&main, &["push", "-q", "origin", "main", ":feat/spaced"]);
+    sb.git(&main, &["fetch", "-q", "--prune", "origin"]);
+    let cherry = sb.git(&main, &["cherry", "origin/main", "feat/spaced"]);
+    assert!(cherry.starts_with("- "), "git cherry matches it up to whitespace: {cherry}");
+    let text = sb.pruned(&["--apply", "--branches", main.to_str().unwrap()]);
+    let line = branch_line(&text, "feat/spaced");
+    assert_eq!(line, "skipped branch feat/spaced: unpushed 1, not merged (unmerged 1)");
+    assert!(has_branch(&sb, &main, "feat/spaced"));
+}
+
+#[test]
+fn prune_branches_deletes_nothing_when_a_worktree_head_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let head = main.join(".git/worktrees/held/HEAD");
+    fs::set_permissions(&head, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&head).is_ok() {
+        eprintln!("skipped: this user reads files without read permission");
+        return;
+    }
+    let out = sb.prune(&["--apply", "--branches", main.to_str().unwrap()]);
+    fs::set_permissions(&head, fs::Permissions::from_mode(0o644)).unwrap();
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(&format!("  branches not checked: cannot read {}: ", head.display())), "{text}");
+    for name in ["done", "held", "rebased"] {
+        assert!(has_branch(&sb, &main, &format!("feat/{name}")), "feat/{name} is kept: {text}");
+    }
+}
+
+#[test]
+fn prune_branches_works_from_a_linked_worktree_root_it_removes() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let root = sb.at("wt/rebased");
+    let text = sb.pruned(&["--apply", "--branches", root.to_str().unwrap()]);
+    if cfg!(target_os = "linux") {
+        assert!(!root.exists(), "{text}");
+        assert!(branch_line(&text, "feat/rebased").starts_with("deleted branch feat/rebased "), "{text}");
+        assert!(!has_branch(&sb, &main, "feat/rebased"));
+    }
+    assert!(branch_line(&text, "feat/done").starts_with("deleted branch feat/done "), "{text}");
+}
+
+#[test]
+fn prune_branches_never_follows_a_symbolic_branch() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    sb.git(&main, &["symbolic-ref", "refs/heads/alias", "refs/heads/feat/done"]);
+    sb.git(&main, &["config", "branch.alias.remote", "origin"]);
+    sb.git(&main, &["config", "branch.alias.merge", "refs/heads/alias"]);
+    let text = sb.pruned(&["--apply", "--branches", main.to_str().unwrap()]);
+    assert!(!text.contains("branch alias"), "{text}");
+    assert_eq!(sb.git(&main, &["symbolic-ref", "refs/heads/alias"]), "refs/heads/feat/done\n");
+}
+
+#[test]
+fn prune_branches_reads_upstreams_only_from_the_shared_config() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    sb.git(&main, &["config", "extensions.worktreeConfig", "true"]);
+    sb.git(&main, &["config", "--remove-section", "branch.feat/done"]);
+    sb.git(&main, &["config", "--worktree", "branch.feat/done.remote", "origin"]);
+    sb.git(&main, &["config", "--worktree", "branch.feat/done.merge", "refs/heads/feat/done"]);
+    let tracked = sb.git(&main, &["for-each-ref", "--format=%(upstream:track)", "refs/heads/feat/done"]);
+    assert_eq!(tracked, "[gone]\n", "git sees the worktree's upstream");
+    let text = sb.pruned(&["--apply", "--branches", main.to_str().unwrap()]);
+    assert!(!text.contains("branch feat/done"), "{text}");
+    assert!(has_branch(&sb, &main, "feat/done"));
+}
+
+#[test]
+fn prune_branches_keeps_a_bisected_branch_whose_name_starts_with_refs() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let dir = sb.at("wt/topic");
+    sb.git(&main, &["worktree", "add", "-q", "-b", "refs/topic", &s(&dir)]);
+    for i in 0..3 {
+        sb.commit(&dir, &format!("topic-{i}.txt"), "done\n");
+    }
+    sb.git(&dir, &["push", "-q", "-u", "origin", "refs/heads/refs/topic"]);
+    sb.git(&main, &["merge", "-q", "--ff-only", "refs/heads/refs/topic"]);
+    sb.git(&main, &["push", "-q", "origin", "main", ":refs/heads/refs/topic"]);
+    sb.git(&main, &["fetch", "-q", "--prune", "origin"]);
+    sb.git(&dir, &["bisect", "start", "HEAD", "HEAD~2"]);
+    sb.git(&main, &["worktree", "lock", &s(&dir)]);
+    let text = sb.pruned(&["--apply", "--branches", main.to_str().unwrap()]);
+    assert_eq!(branch_line(&text, "refs/topic"), "skipped branch refs/topic: being bisected in a worktree");
+    assert!(has_branch(&sb, &main, "refs/topic"));
+}
+
+#[test]
+fn prune_without_branches_deletes_no_branch() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let text = sb.pruned(&["--apply", main.to_str().unwrap()]);
+    assert!(!text.contains(" branch "), "{text}");
+    assert!(has_branch(&sb, &main, "feat/done") && has_branch(&sb, &main, "feat/rebased"));
+}

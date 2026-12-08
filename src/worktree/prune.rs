@@ -16,6 +16,9 @@
 //! repository, `git worktree prune` clears stale administrative files, unless it would drop a
 //! worktree prune kept. A termination signal goes on to the git child, and prune stops once that
 //! child exits, still holding the lease until then.
+//!
+//! `--branches` adds a pass over each repository's local branches after its worktrees: see
+//! [`branches`].
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -34,6 +37,8 @@ use crate::resolve::RealGit;
 
 pub use super::Allow;
 
+pub mod branches;
+
 /// What `drawbar worktree prune` was asked to do.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Prune {
@@ -45,6 +50,8 @@ pub struct Prune {
     pub allow: Allow,
     /// How long to wait for a repository's lease.
     pub wait: Duration,
+    /// Also delete the local branches whose upstream is gone and whose work is merged.
+    pub branches: bool,
 }
 
 /// Why prune keeps the audited worktree, or nothing when it may remove it.
@@ -118,6 +125,7 @@ pub fn run(git: &Git, real: &RealGit, roots: &[Root], prune: &Prune) -> Finish {
     let report = audit(git, roots);
     let mut failed = false;
     let (mut total, mut removed, mut broken) = (0usize, 0usize, 0usize);
+    let mut branched = branches::Tally::default();
     let mut stopped = None;
     'repos: for (i, root) in report.repositories.iter().enumerate() {
         if i > 0 {
@@ -136,9 +144,9 @@ pub fn run(git: &Git, real: &RealGit, roots: &[Root], prune: &Prune) -> Finish {
         println!("{}", printable(&format!("{} ({base})", repo.main.display())));
         if audits.is_empty() {
             println!("  no linked worktrees");
-            continue;
         }
         let mut removed_here = false;
+        let mut removing = Vec::new();
         for planned in audits {
             if let Some(signo) = stop.as_ref().and_then(Interrupt::pending) {
                 stopped = Some(signo);
@@ -157,7 +165,10 @@ pub fn run(git: &Git, real: &RealGit, roots: &[Root], prune: &Prune) -> Finish {
                 Outcome::WouldRemove
             };
             match &outcome {
-                Outcome::WouldRemove => removed += 1,
+                Outcome::WouldRemove => {
+                    removed += 1;
+                    removing.push(planned.entry.path.clone());
+                }
                 Outcome::Removed(_) => {
                     removed += 1;
                     removed_here = true;
@@ -186,15 +197,47 @@ pub fn run(git: &Git, real: &RealGit, roots: &[Root], prune: &Prune) -> Finish {
                 }
             }
         }
+        if prune.branches {
+            if let Some(signo) = stop.as_ref().and_then(Interrupt::pending) {
+                stopped = Some(signo);
+                break 'repos;
+            }
+            let pass = branches::run(git, repo, &removing, stop.as_ref().map(|stop| (stop, prune.wait)));
+            branched.total += pass.total;
+            branched.deleted += pass.deleted;
+            branched.failed += pass.failed;
+            if pass.failed > 0 {
+                failed = true;
+            }
+            if pass.stopped.is_some() {
+                stopped = pass.stopped;
+                break 'repos;
+            }
+        }
     }
     if !report.repositories.is_empty() {
         println!();
     }
-    if prune.apply {
-        let failures = if broken > 0 { format!(", {broken} failed") } else { String::new() };
-        println!("removed {removed} of {total} worktrees{failures}");
-    } else {
-        println!("dry run: would remove {removed} of {total} worktrees; pass --apply to remove them");
+    let deleted = (branched.deleted, branched.total);
+    match (prune.apply, prune.branches) {
+        (true, branches) => {
+            let mut done = format!("removed {removed} of {total} worktrees");
+            if branches {
+                let _ = write!(done, ", deleted {} of {} branches", deleted.0, deleted.1);
+            }
+            let broken = broken + branched.failed;
+            if broken > 0 {
+                let _ = write!(done, ", {broken} failed");
+            }
+            println!("{done}");
+        }
+        (false, false) => {
+            println!("dry run: would remove {removed} of {total} worktrees; pass --apply to remove them");
+        }
+        (false, true) => println!(
+            "dry run: would remove {removed} of {total} worktrees and delete {} of {} branches; pass --apply to do it",
+            deleted.0, deleted.1
+        ),
     }
     if let Some(signo) = stopped.or_else(|| stop.as_ref().and_then(Interrupt::pending)) {
         eprintln!("drawbar: worktree prune stopped by signal {signo}");
