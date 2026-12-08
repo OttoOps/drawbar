@@ -51,7 +51,8 @@ repository and detects one already recorded.
 - The shim writes to it, and `drawbar worktree` and `drawbar status` read it,
   only when it is a directory, not a link, that this user owns and that group
   and others cannot open, and when no other user can change a directory above
-  it, as named or as resolved: the rule the release cache follows. Otherwise
+  it, as named, as resolved, or at any link it resolves through: the rule the
+  release cache follows, extended to each link's target. Otherwise
   another user could add a repository for `prune` to act on, or read the
   paths of the user's repositories.
 - Before a leased command waits for the lease, the shim canonicalizes the

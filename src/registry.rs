@@ -135,7 +135,24 @@ pub fn trusted(dir: &Path) -> Result<(), String> {
     }
     let resolved = fs::canonicalize(dir).map_err(|err| format!("cannot resolve {}: {err}", dir.display()))?;
     for above in [dir, resolved.as_path()].into_iter().filter_map(Path::parent) {
-        guarded(above, "XDG_STATE_HOME")?;
+        guarded_through_links(above, 0)?;
+    }
+    Ok(())
+}
+
+/// Runs [`guarded`] on `path`, then again on the target of every symbolic link among its
+/// directories, so no step of its resolution is a directory or link another user can change.
+fn guarded_through_links(path: &Path, depth: u8) -> Result<(), String> {
+    if depth > 40 {
+        return Err(format!("cannot resolve {}: too many levels of symbolic links", path.display()));
+    }
+    guarded(path, "XDG_STATE_HOME")?;
+    for hop in path.ancestors().filter(|hop| !hop.as_os_str().is_empty()) {
+        let meta = fs::symlink_metadata(hop).map_err(|err| format!("cannot check {}: {err}", hop.display()))?;
+        if meta.is_symlink() {
+            let target = fs::read_link(hop).map_err(|err| format!("cannot resolve {}: {err}", hop.display()))?;
+            guarded_through_links(&hop.parent().unwrap_or(Path::new("/")).join(target), depth + 1)?;
+        }
     }
     Ok(())
 }
@@ -306,6 +323,21 @@ mod tests {
         assert!(recorded(&root.join("linked")).is_err());
         assert!(record(&root.join("linked"), &widgets).is_err());
         assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+
+        let open_hop = root.join("open-hop");
+        fs::create_dir_all(&open_hop).unwrap();
+        let private = root.join("private");
+        fs::create_dir_all(private.join("drawbar")).unwrap();
+        fs::set_permissions(private.join("drawbar"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&private, open_hop.join("hop")).unwrap();
+        symlink(open_hop.join("hop"), root.join("state")).unwrap();
+        fs::set_permissions(&open_hop, fs::Permissions::from_mode(0o777)).unwrap();
+        let through = root.join("state/drawbar");
+        assert!(recorded(&through).unwrap_err().contains("another user can change"));
+        assert!(record(&through, &widgets).is_err());
+        assert_eq!(fs::read_dir(private.join("drawbar")).unwrap().count(), 0);
+        fs::set_permissions(&open_hop, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(recorded(&through).unwrap(), Vec::new());
 
         let shared = root.join("shared");
         fs::create_dir_all(shared.join("registry")).unwrap();
