@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/OttoOps/drawbar/compare/v0.17.0...v0.18.0) - 2026-12-08
+
+### Added
+
+- prune local branches whose upstream is gone
+- *(cargo-lane)* seed new worktree target by reflink
+
+### Other
+
+- match the version before a dot in releases
+- *(cargo-lane)* document target seeding
+
 ## [0.17.0](https://github.com/OttoOps/drawbar/compare/v0.16.0...v0.17.0) - 2026-12-08
 
 ### Added
