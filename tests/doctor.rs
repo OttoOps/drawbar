@@ -544,6 +544,16 @@ fn a_leased_repository_registered_by_a_subdirectory_is_covered() {
     let (code, report, text) = sb.report(&[]);
     assert_eq!(code, Some(0), "{text}");
     assert_eq!(check(&report, "repos.maintenance")["level"], "ok");
+
+    sb.git(&["config", "--global", "--unset-all", "maintenance.repo"]);
+    symlink(gadgets.join("docs"), sb.at("docs-alias")).unwrap();
+    sb.git(&["config", "--global", "--add", "maintenance.repo", sb.at("docs-alias").to_str().unwrap()]);
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "repos.maintenance")["level"], "ok");
+
+    fs::remove_dir(gadgets.join("docs")).unwrap();
+    assert_problem(&sb, &[], "repos.maintenance", "fail", "maintenance register");
 }
 
 #[test]
