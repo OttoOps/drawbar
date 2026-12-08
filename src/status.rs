@@ -6,7 +6,8 @@
 //! is reported with its reason instead of the shim's stderr warning. It asks a listening
 //! `drawbard` which protocol it speaks with a request every daemon refuses without running anything.
 //! It names a newer release only from the release cache that `drawbar update` and the maintenance
-//! timer write, and never looks one up.
+//! timer write, and never looks one up. It counts the last day's fetches, requests and lease waits
+//! from the event log, read as [`summary::read`] says.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -17,6 +18,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::config::{self, Config, FsmonitorMode, Location};
+use crate::events::{self, summary};
 use crate::fsmonitor::{self, Decision, Globals, Judgment, MIN_GIT, Repo};
 use crate::install::{self, DRAWBARD, Layout, Slot};
 use crate::lease::{LEGACY_WAIT_ENV, WAIT_ENV};
@@ -40,8 +42,10 @@ is drawbar, the real git the shim runs and its version, the real-git resolve
 cache, the config file and the settings in force, whether drawbard listens
 and which protocol it speaks, and whether the repository in the current
 directory gets core.fsmonitor. When the release cache that drawbar update and
-the maintenance timer keep names a newer release, it says so. Status changes
-nothing and never reaches the network.
+the maintenance timer keep names a newer release, it says so. From the event
+log it counts the last day's drawbard fetches run and requests served, and the
+lease waits logged with their p50 and p95. Status changes nothing and never
+reaches the network.
 
 Options:
   --json      Print one JSON object instead of text
@@ -67,6 +71,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut status = Status::gather(var, cwd.as_deref());
     status.update =
         Version::parse(status.version).and_then(|running| update::cached_update(var, running, releases::now()));
+    status.events = Some(summary::read(events::path(var).as_deref(), releases::now()));
     if options.json {
         output::print_json(&status.to_json());
     } else {
@@ -83,6 +88,9 @@ pub struct Status {
     /// A newer release the release cache names, from [`update::cached_update`]. Only `drawbar
     /// status` looks it up; [`Status::gather`] leaves it `None`, so doctor never reads the cache.
     pub update: Option<Version>,
+    /// The last day's counters from the event log. Only `drawbar status` reads them; [`Status::gather`]
+    /// leaves them `None`, so doctor never reads the log.
+    pub events: Option<summary::Report>,
     /// The install layout, or why it could not be worked out.
     pub install: Result<Install, String>,
     /// The resolved real git, or why none resolves.
@@ -352,6 +360,7 @@ impl Status {
         Self {
             version: crate::version(),
             update: None,
+            events: None,
             drawbard: DrawbardReport::gather(&var, layout.as_ref().ok()),
             install: layout.map(|layout| Install::gather(&layout)),
             real_git,
@@ -382,6 +391,7 @@ impl Status {
             "env": self.env.iter().map(|(name, value)| (name.to_string(), json!(value.to_string_lossy()))).collect::<serde_json::Map<_, _>>(),
             "fsmonitor": self.repo.to_json(&self.config.settings),
             "drawbard": self.drawbard.to_json(),
+            "events": self.events.as_ref().map(events_json),
         })
     }
 
@@ -436,7 +446,51 @@ impl Status {
         self.repo.render(&self.config.settings, &mut out);
         out.push_str("\ndrawbard\n");
         self.drawbard.render(&mut out);
+        if let Some(report) = &self.events {
+            out.push_str("\nevents, last 24 hours\n");
+            render_events(report, &mut out);
+        }
         out
+    }
+}
+
+fn events_json(report: &summary::Report) -> Value {
+    let counts = &report.counts;
+    let percentiles = counts.lease_wait_percentile(50).zip(counts.lease_wait_percentile(95));
+    json!({
+        "path": report.path.as_deref().map(output::path),
+        "state": report.state_name(),
+        "error": report.error,
+        "window_secs": summary::WINDOW_SECS,
+        "fetches_run": counts.fetches_run,
+        "requests_served": counts.requests_served,
+        "lease_waits": counts.lease_waits.len(),
+        "lease_wait_ms": percentiles.map(|(p50, p95)| json!({ "p50": p50, "p95": p95 })),
+    })
+}
+
+fn render_events(report: &summary::Report, out: &mut String) {
+    let state = match (report.state_name(), &report.error) {
+        ("disabled", _) => "no data: neither XDG_STATE_HOME nor HOME is an absolute path".to_owned(),
+        ("missing", _) => "no data: nothing has been logged yet".to_owned(),
+        ("unreadable", Some(err)) => format!("no data: cannot read it: {err}"),
+        (_, Some(err)) => format!("partly read: cannot read {err}"),
+        _ => "read".to_owned(),
+    };
+    match &report.path {
+        Some(path) => line(out, &format!("{}: {state}", path.display())),
+        None => line(out, &state),
+    }
+    if report.files_read == 0 {
+        return;
+    }
+    let counts = &report.counts;
+    line(out, &format!("drawbard: {} fetches run for {} requests served", counts.fetches_run, counts.requests_served));
+    match counts.lease_wait_percentile(50).zip(counts.lease_wait_percentile(95)) {
+        Some((p50, p95)) => {
+            line(out, &format!("lease waits: {} logged, p50 {p50} ms, p95 {p95} ms", counts.lease_waits.len()))
+        }
+        None => line(out, "lease waits: none logged"),
     }
 }
 

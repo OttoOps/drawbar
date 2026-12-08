@@ -56,7 +56,9 @@ The record has the common fields `t`, `v`, `src` (`shim`), `pid` and `event`
 The record names no other argument, so a remote URL with a token in it never
 reaches the log. The log is private to you and bounded at about 8 MiB, and a
 write that fails is skipped without changing git's output or exit status, as
-[Running drawbard](drawbard.md#the-event-log) describes.
+[Running drawbard](drawbard.md#the-event-log) describes. `drawbar status`
+reports the p50 and p95 of the last day's logged lease waits
+([Status and doctor](status-and-doctor.md#checking-an-install)).
 
 ## Fetches through drawbard
 

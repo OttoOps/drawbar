@@ -182,7 +182,9 @@ The probe that `drawbar status` and `drawbar doctor` send, and a connection
 that closes before a whole request arrives, leave no record. Every request
 drawbard answers is one `fetch`, `joined`, `reused` or `lease` record, so the
 count of those is the requests it served. The fetches it ran are the `fetch`
-records and the `fallback` records with an `ms`.
+records and the `fallback` records with an `ms`. `drawbar status` shows both
+counts for the last day, with the p50 and p95 of the lease waits the log holds
+([Status and doctor](status-and-doctor.md#checking-an-install)).
 
 Records carry no command-line arguments, remote URLs, environment values or
 file contents: a request's only paths in the log are its repository's common
@@ -202,7 +204,8 @@ fits, so a reader skips any line that is not JSON. See
 ## Checking it
 
 `drawbar status` reports the socket, whether drawbard answers and in which
-protocol, and whether the unit is installed. `drawbar doctor` reports the
+protocol, and whether the unit is installed. From the event log it counts the
+last day's fetches run and requests served, and the lease waits. `drawbar doctor` reports the
 same as its `drawbard.daemon` check: it warns when the unit is installed but
 nothing listens, when a socket is there but nothing answers, when the shim will
 not use the socket because it is not private to you, and when the daemon
