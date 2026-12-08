@@ -103,7 +103,9 @@ times, process IDs, a repository's common directory, a git command name,
 durations, exit statuses and short reason names, never arguments, remote URLs,
 environment values or file contents. The directory is `0700` and the file
 `0600` whatever the umask; a link, a file with a second hard link, or a
-directory or file another user owns, is never written to. The file is rotated
+directory or file another user owns, is never written to, and nothing is
+made, changed or written below a directory another user owns or can write to
+without the sticky bit. The file is rotated
 to `events.jsonl.1` at 4 MiB, and records are dropped while it cannot be. A
 failed write is skipped and never changes what git does.
 
