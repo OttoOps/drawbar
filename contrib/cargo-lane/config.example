@@ -46,7 +46,8 @@ offload_ttl=3600
 # Slots are created with an auto-stop of pool_ttl seconds, and each run resets it to offload_ttl.
 # The pool reaper (cargo-lane pool reap, every minute from cargo-lane-pool.timer) stops a running slot
 # nobody holds after pool_hot_idle seconds idle, and deletes a stopped slot created more than
-# pool_retire_days ago or stopped for more than 13 days.
+# pool_retire_days ago or stopped for more than pool_stopped_retire_days. Keep pool_stopped_retire_days
+# under 14: boat keeps a stopped sandbox's data for 14 days.
 pool=auto
 pool_max=OttoOps/inspan:12 OttoOps/drawbar:8
 pool_ttl=7200
@@ -54,6 +55,7 @@ pool_start_reserve=60
 pool_wait=600
 pool_hot_idle=180
 pool_retire_days=7
+pool_stopped_retire_days=13
 
 # Agent runs that stay local (below the thresholds, or boat cannot start a sandbox) run at most
 # local_slots at a time; the rest wait up to local_slot_wait seconds, then exit 75.

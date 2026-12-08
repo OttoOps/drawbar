@@ -2096,6 +2096,20 @@ class CargoLanePoolTest(LaneHarness):
         self.assertFalse((slot / "02.json").exists())
         self.assertTrue((slot / "03.json").exists())
 
+    def test_the_stopped_retirement_period_is_configurable(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_stopped_retire_days="3")
+        now = time.time()
+        day = 86400.0
+        stale = self.seed("01", "stopped", created=now - 5 * day, stopped=now - 4 * day)
+        self.seed("02", "stopped", created=now - 5 * day, stopped=now - 2 * day)
+        r = self.cargo_lane("pool", "status")
+        self.assertIn("retire after 7 days, or 3 days stopped", r.stdout)
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [f"delete {stale} --yes --json"])
+        self.assertEqual(sorted(self.boxes()), ["pool-cargo-drawbar-02"])
+
     def test_the_reaper_drops_state_boat_no_longer_lists(self) -> None:
         now = time.time()
         self.seed("01", "running", created=now - 60)
@@ -2281,12 +2295,14 @@ class CargoLanePoolTest(LaneHarness):
         for value in ("", "soon", "-1", "0", "9999999999999999999"):
             with self.subTest(pool_retire_days=value):
                 self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto",
-                                pool_retire_days=value, pool_hot_idle="", pool_ttl="x", pool_wait="1e3",
-                                pool_start_reserve=" ")
+                                pool_retire_days=value, pool_stopped_retire_days=value, pool_hot_idle="",
+                                pool_ttl="x", pool_wait="1e3", pool_start_reserve=" ")
                 r = self.cargo_lane("pool", "status")
-                self.assertIn("hot idle 180 s  retire after 7 days", r.stdout)
+                self.assertIn("hot idle 180 s  retire after 7 days, or 13 days stopped", r.stdout)
                 self.assertIn("pool_start_reserve=60", r.stdout)
                 self.assertIn(f"pool_retire_days needs a whole number of at least 1, not '{value}'", r.stderr)
+                self.assertIn(f"pool_stopped_retire_days needs a whole number of at least 1, not '{value}'",
+                              r.stderr)
                 self.assertIn("pool_ttl needs a whole number", r.stderr)
                 r = self.cargo_lane("pool", "reap")
                 self.assertEqual(r.returncode, 0, r.stderr)

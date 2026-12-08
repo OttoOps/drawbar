@@ -37,6 +37,7 @@ cl_defaults() {
   pool_hot_idle=180
   pool_ttl=7200
   pool_retire_days=7
+  pool_stopped_retire_days=13
   pool_start_reserve=60
   pool_wait=600
   snapshot_base=rust-base
@@ -79,7 +80,7 @@ cl_read_config() {
       mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_remote_start_reserve|mutants_seconds_per_mutant|\
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
       offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
-      local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_days|\
+      local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_days|pool_stopped_retire_days|\
       pool_start_reserve|pool_wait)
         if [ "$mode" = tighten ] && ! cl_config_tightens "$key" "$value"; then
           if [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ]; then
@@ -122,7 +123,7 @@ cl_config_tightens() {
 
 cl_pool_numbers() {
   local key min value
-  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_days:1 pool_start_reserve:0 pool_wait:0; do
+  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_days:1 pool_stopped_retire_days:1 pool_start_reserve:0 pool_wait:0; do
     min=${key#*:} key=${key%:*} value=${!key}
     if [[ $value =~ ^[0-9]{1,9}$ ]] && [ "$((10#$value))" -ge "$min" ]; then
       printf -v "$key" '%d' "$((10#$value))"
