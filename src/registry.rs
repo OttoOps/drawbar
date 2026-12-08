@@ -17,10 +17,10 @@
 //! ([`discoverable`]) when `worktree.roots` is unset.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, Metadata};
+use std::fs::{self, DirBuilder, Metadata, Permissions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -108,13 +108,26 @@ pub fn record(dir: &Path, common_dir: &Path) -> io::Result<()> {
     let target = common_dir.canonicalize()?;
     let name = link_name(&target, &fs::metadata(&target)?)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "the file system keeps no birth time"))?;
-    if fs::symlink_metadata(dir).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
+    make_private(dir)?;
     trusted(dir).map_err(io::Error::other)?;
     match symlink(&target, dir.join(name)) {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         other => other,
+    }
+}
+
+/// Creates `dir` and each missing directory above it as `0700`, whatever the umask.
+fn make_private(dir: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dir).is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        make_private(parent)?;
+    }
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => fs::set_permissions(dir, Permissions::from_mode(0o700)),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
