@@ -1601,6 +1601,20 @@ class CargoLaneSccacheTest(LaneHarness):
                          "sccache stats: 50% hit rate (1 hits, 1 misses, 2 not cacheable) since the server started"
                          " or its stats were zeroed; cache 1 of 10 GiB")
 
+    def test_status_over_an_abstract_unix_socket(self) -> None:
+        abstract = "\\x00cargo-lane-test"
+        self.fake_sccache({
+            "stats": {"cache_hits": {"counts": {"Rust": 3}}, "cache_misses": {"counts": {"Rust": 1}},
+                      "requests_not_cacheable": 0, "compile_requests": 4},
+            "cache_size": 1073741824, "max_cache_size": None,
+        })
+        self.assertEqual(self.sccache_line(SCCACHE_SERVER_UDS=abstract),
+                         "sccache stats: 75% hit rate (3 hits, 1 misses, 0 not cacheable) since the server started"
+                         " or its stats were zeroed; cache 1 GiB")
+        self.fake_sccache({"stats": {"compile_requests": 0}, "cache_size": None})
+        self.assertEqual(self.sccache_line(SCCACHE_SERVER_UDS=abstract),
+                         "sccache stats: server not running; its stats start with the next build that uses it")
+
     def test_status_survives_unreadable_stats(self) -> None:
         write_exe(self.fake / "sccache", "#!/usr/bin/env bash\necho 'not json'\n")
         line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.listening_port()))

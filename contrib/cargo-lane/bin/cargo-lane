@@ -359,7 +359,10 @@ sccache_stats() {
   command -v sccache >/dev/null 2>&1 || { echo "sccache not installed"; return; }
   local stopped="server not running; its stats start with the next build that uses it"
   if [ -n "${SCCACHE_SERVER_UDS:-}" ]; then
-    [ -S "$SCCACHE_SERVER_UDS" ] || { echo "$stopped"; return; }
+    case $SCCACHE_SERVER_UDS in
+      '\x00'*) ;;
+      *) [ -S "$SCCACHE_SERVER_UDS" ] || { echo "$stopped"; return; } ;;
+    esac
   elif ! timeout 2 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' _ "${SCCACHE_SERVER_PORT:-4226}" 2>/dev/null; then
     echo "$stopped"; return
   fi
