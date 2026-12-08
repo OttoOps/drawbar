@@ -138,6 +138,23 @@ impl Sandbox {
         fs::write(self.at("go"), "").unwrap();
     }
 
+    /// The event log's records, once it holds `count`. drawbard appends each after its answer.
+    fn events(&self, count: usize) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = fs::read_to_string(self.at("home/.local/state/drawbar/events.jsonl")).unwrap_or_default();
+            if log.lines().count() >= count {
+                return log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            }
+            assert!(Instant::now() < deadline, "the event log has {} records, not {count}: {log}", log.lines().count());
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn common_dir(&self) -> String {
+        self.at("clone/.git").canonicalize().unwrap().display().to_string()
+    }
+
     fn config(&self, toml: &str) {
         let file = self.at("home/.config/drawbar/config.toml");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -280,6 +297,50 @@ fn equivalent_fetches_share_one_fetch_per_directory() {
 }
 
 #[test]
+fn each_answer_is_logged_once_and_a_fetch_counts_its_waiters() {
+    let sb = Sandbox::new();
+    let _daemon = sb.daemon();
+    let requests = (0..4)
+        .map(|_| {
+            let mut request = sb.request("clone", &["fetch", "origin"]);
+            request.env.push(("GIT_ASKPASS_TOKEN".into(), "hunter2".into()));
+            request
+        })
+        .collect();
+    sb.race(requests);
+    let records = sb.events(4);
+    assert_eq!(records.len(), 4, "{records:?}");
+    let fetch: Vec<_> = records.iter().filter(|r| r["event"] == "fetch").collect();
+    assert_eq!(fetch.len(), 1, "{records:?}");
+    assert_eq!(records.iter().filter(|r| r["event"] == "joined").count(), 3, "{records:?}");
+    for record in &records {
+        assert_eq!((record["src"].as_str(), record["repo"].as_str()), (Some("drawbard"), Some(&*sb.common_dir())));
+        assert_eq!(record["exit"], 0);
+    }
+    assert_eq!(fetch[0]["waiters"], 4);
+    assert!(fetch[0]["ms"].as_u64().unwrap() >= 1000, "{fetch:?}");
+    assert!(fetch[0]["lease_wait_ms"].as_u64().unwrap() < 1000, "{fetch:?}");
+    let raw = fs::read_to_string(sb.at("home/.local/state/drawbar/events.jsonl")).unwrap();
+    assert!(!raw.contains("hunter2") && !raw.contains("origin"), "{raw}");
+    let log = sb.at("home/.local/state/drawbar/events.jsonl");
+    assert_eq!(fs::metadata(log).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_reused_result_is_logged_as_reused() {
+    let sb = Sandbox::new();
+    sb.go();
+    sb.config("[drawbard]\ncoalesce_ttl_secs = 60\n");
+    let _daemon = sb.daemon();
+    let request = sb.request("clone", &["fetch", "origin"]);
+    assert!(!done(&sb.send(&request)).1);
+    assert!(done(&sb.send(&request)).1);
+    let events: Vec<_> = sb.events(2).iter().map(|r| (r["event"].clone(), r["repo"].clone())).collect();
+    let repo = serde_json::Value::from(sb.common_dir());
+    assert_eq!(events, [("fetch".into(), repo.clone()), ("reused".into(), repo)]);
+}
+
+#[test]
 fn a_failed_fetch_hands_its_status_and_stderr_to_every_caller() {
     let sb = Sandbox::new();
     let _daemon = sb.daemon();
@@ -368,9 +429,17 @@ fn the_fetch_runs_under_the_per_repo_lease() {
     let stderr = String::from_utf8_lossy(stderr);
     assert!(stderr.contains("gave up after 1s") && stderr.contains(&lock.display().to_string()), "{stderr}");
     assert_eq!(sb.fetches(), 0);
+    let lease = &sb.events(1)[0];
+    assert_eq!((lease["event"].as_str(), lease["outcome"].as_str()), (Some("lease"), Some("timed-out")));
+    assert_eq!(
+        (lease["exit"].as_i64(), lease["limit_secs"].as_u64(), lease["waiters"].as_u64()),
+        (Some(75), Some(1), Some(1))
+    );
+    assert!(lease["wait_ms"].as_u64().unwrap() >= 1000, "{lease}");
     drop(held);
     assert_eq!(done(&sb.send(&request)).0, Status::Exited(0));
     assert_eq!(sb.fetches(), 1);
+    assert_eq!(sb.events(2)[1]["event"], "fetch");
 }
 
 #[test]
@@ -501,6 +570,26 @@ fn it_refuses_what_it_does_not_run() {
     stream.read_to_end(&mut reply).unwrap();
     assert!(String::from_utf8_lossy(&reply).contains("over"), "{reply:?}");
     assert_eq!(sb.fetches(), 0);
+    drop(UnixStream::connect(sb.socket()).unwrap());
+    protocol::probe(&sb.socket(), WAIT).unwrap();
+    let mut events: Vec<_> = sb
+        .events(9)
+        .iter()
+        .map(|r| format!("{} {}", r["event"].as_str().unwrap(), r["reason"].as_str().unwrap()))
+        .collect();
+    events.sort();
+    let expected = [
+        "fallback git-failed",
+        "fallback git-is-shim",
+        "fallback no-repository",
+        "refused bad-request",
+        "refused bad-request",
+        "refused git-not-absolute",
+        "refused not-a-fetch",
+        "refused not-a-fetch",
+        "refused reads-stdin",
+    ];
+    assert_eq!(events, expected);
 }
 
 #[test]
@@ -576,6 +665,10 @@ fn a_directory_another_user_could_replace_is_refused() {
     fs::set_permissions(sb.at("open"), fs::Permissions::from_mode(0o1777)).unwrap();
     assert!(!refused(&sb.send(&sb.request("open/repo", &["fetch", "origin"]))).contains("another user"));
     assert_eq!(sb.fetches(), 0);
+    let records = sb.events(2);
+    assert_eq!(records[0]["reason"], "cwd-not-private");
+    let raw = fs::read_to_string(sb.at("home/.local/state/drawbar/events.jsonl")).unwrap();
+    assert!(!raw.contains(&sb.dir.display().to_string()), "{raw}");
 }
 
 /// Stops the fsmonitor daemons a test may have started in its sandbox's worktrees, which leave the

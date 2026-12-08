@@ -10,6 +10,7 @@ fn outcome(code: i32, stderr: &str) -> Result<Outcome, String> {
         stderr: stderr.as_bytes().to_vec(),
         start: Some(view.clone()),
         state: Some(State { view, written: None }),
+        took: None,
     })
 }
 
@@ -284,4 +285,44 @@ fn a_fetch_runs_with_detaching_and_fsmonitor_off_after_the_callers_own_config() 
             "origin"
         ])
     );
+}
+
+#[test]
+fn every_reason_has_a_name_in_the_log_and_no_path_reaches_it() {
+    let too_much = format!("the fetch wrote more than {MAX_OUTPUT} bytes of output");
+    let reasons = [
+        "the git path is not absolute",
+        "the working directory is not absolute",
+        "the command is not a git fetch",
+        "the fetch reads its standard input",
+        "another user could replace the working directory: other users can write to /srv/acme",
+        "cannot read the request: frame of 9 bytes is over 4",
+        "the git path is the drawbar shim, not the real git",
+        "the working directory is no longer the caller's",
+        "cannot resolve /srv/acme/widgets/.git: No such file or directory",
+        "git cannot name the repository",
+        "git cannot read the config",
+        "cannot run git: No such file or directory",
+        "the repository changed while drawbard waited for its lease",
+        &too_much,
+        NO_OUTCOME,
+    ];
+    let codes: Vec<_> = reasons.iter().map(|reason| reason_code(reason)).collect();
+    assert_eq!(codes, REASONS.map(|(_, code)| code));
+    assert_eq!(reason_code("/srv/acme is something new"), "other");
+    let (_, record) = refused("another user could replace the working directory: /srv/acme".to_owned());
+    assert!(!record.unwrap().to_string().contains("/srv/acme"));
+}
+
+#[test]
+fn an_answer_the_caller_never_got_is_logged_as_a_fallback() {
+    let served = events::record(SRC, "joined", serde_json::json!({ "repo": "/srv/acme.git", "exit": 0 }));
+    assert_eq!(undelivered(served.clone(), true), served);
+    let lost = undelivered(served, false);
+    assert_eq!(
+        (lost["event"].as_str(), lost["reason"].as_str(), lost["repo"].as_str()),
+        (Some("fallback"), Some("undelivered"), Some("/srv/acme.git"))
+    );
+    let refusal = events::record(SRC, "refused", serde_json::json!({ "reason": "not-a-fetch" }));
+    assert_eq!(undelivered(refusal.clone(), false), refusal);
 }

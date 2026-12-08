@@ -11,6 +11,9 @@
 //!
 //! The daemon refuses anything it does not run, and the caller then runs its own fetch under the
 //! lease. See ADR 0014.
+//!
+//! After each answer it appends one record to the [`events`] log: the fetch it ran, the fetch it
+//! joined or reused, its lease wait that ran out, or why it refused the request or gave no answer.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -25,6 +28,7 @@ use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +36,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -40,7 +45,7 @@ use crate::config::{self, Config};
 use crate::lease::{self, AcquireError};
 use crate::protocol::{self, MAX_REQUEST, Request, Response, Status};
 use crate::resolve::{self, DEPTH_ENV};
-use crate::{args, shim};
+use crate::{args, events, shim};
 
 /// The lock file beside the socket that keeps a second daemon from taking it over.
 pub const LOCK_FILE: &str = "drawbard.lock";
@@ -91,7 +96,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
     };
     eprintln!("drawbard: listening on {}", socket.display());
-    server.serve(Arc::new(Daemon::new(&settings)))
+    let daemon = Daemon { events: events::path(|name| env::var_os(name)), ..Daemon::new(&settings) };
+    server.serve(Arc::new(daemon))
 }
 
 /// The bound socket and the lock that makes this daemon its only owner.
@@ -291,6 +297,21 @@ pub struct Outcome {
     /// The repository as the fetch left it, which a later request must still find to reuse the
     /// result. `None` for a result that is never reused.
     pub state: Option<State>,
+    /// Where the fetch's runner spent its time, for the event log. `None` when nothing was timed.
+    pub took: Option<Took>,
+}
+
+/// Where a fetch's runner spent its time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Took {
+    /// The repository's common directory.
+    pub repo: PathBuf,
+    /// How long the runner waited for the lease.
+    pub lease_wait: Duration,
+    /// The longest it was allowed to wait.
+    pub limit: Duration,
+    /// How long git ran, or, when the lease was not taken, `timed-out` or `error`.
+    pub ran: Result<Duration, &'static str>,
 }
 
 /// What a fetch's result depends on beyond the request: the `FETCH_HEAD` it writes, the effective
@@ -332,6 +353,7 @@ enum Slot {
 struct Flight {
     result: Mutex<Option<Answer>>,
     ready: Condvar,
+    joiners: AtomicUsize,
 }
 
 impl Flight {
@@ -357,6 +379,21 @@ enum Place {
     Cached(Arc<Outcome>),
 }
 
+/// How a request was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Served {
+    /// This request's own fetch, with the number of requests it answered while it ran, this one
+    /// included.
+    Ran {
+        /// Callers that waited on this fetch, the one that ran it included.
+        waiters: usize,
+    },
+    /// Another caller's fetch that was running when this request arrived.
+    Joined,
+    /// A finished fetch's result, still current within the TTL.
+    Reused,
+}
+
 impl<K: Hash + Eq + Clone> Table<K> {
     /// A table that keeps successful results for `ttl` after they finish; zero keeps none.
     #[must_use]
@@ -376,23 +413,35 @@ impl<K: Hash + Eq + Clone> Table<K> {
         joinable: impl Fn(&Outcome) -> bool,
         fetch: impl FnOnce() -> Result<Outcome, String>,
     ) -> (Answer, bool) {
+        let (answer, served) = self.serve(key, fresh, joinable, fetch);
+        (answer, !matches!(served, Served::Ran { .. }))
+    }
+
+    /// [`Table::run`], saying how the answer was served.
+    pub fn serve(
+        &self,
+        key: K,
+        fresh: impl Fn(&Outcome) -> bool,
+        joinable: impl Fn(&Outcome) -> bool,
+        fetch: impl FnOnce() -> Result<Outcome, String>,
+    ) -> (Answer, Served) {
         let flight = loop {
             match self.place(&key, &fresh) {
-                Place::Cached(outcome) => return (Ok(outcome), true),
+                Place::Cached(outcome) => return (Ok(outcome), Served::Reused),
                 Place::Join(flight) => {
                     let answer = flight.wait();
                     if answer.as_ref().is_ok_and(|outcome| !joinable(outcome)) {
                         continue;
                     }
-                    return (answer, true);
+                    return (answer, Served::Joined);
                 }
                 Place::Lead(flight) => break flight,
             }
         };
         let mut lead = Lead { table: self, key: Some(key), flight };
         let answer = fetch().map(Arc::new);
-        lead.finish(answer.clone());
-        (answer, false)
+        let joiners = lead.finish(answer.clone());
+        (answer, Served::Ran { waiters: joiners + 1 })
     }
 
     /// Seats `key`. A finished result is checked with `fresh` outside the table's lock, because the
@@ -409,7 +458,10 @@ impl<K: Hash + Eq + Clone> Table<K> {
                 seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, outcome))
             };
             let outcome = match slots.get(key) {
-                Some(Slot::Running(flight)) => return Place::Join(Arc::clone(flight)),
+                Some(Slot::Running(flight)) => {
+                    flight.joiners.fetch_add(1, Ordering::Relaxed);
+                    return Place::Join(Arc::clone(flight));
+                }
                 Some(Slot::Done(outcome, _)) if same(&checked, outcome) => return Place::Cached(Arc::clone(outcome)),
                 Some(Slot::Done(outcome, _)) if !same(&stale, outcome) => Arc::clone(outcome),
                 _ => {
@@ -435,8 +487,10 @@ struct Lead<'a, K: Hash + Eq> {
 }
 
 impl<K: Hash + Eq> Lead<'_, K> {
-    fn finish(&mut self, result: Answer) {
-        let Some(key) = self.key.take() else { return };
+    /// Settles the flight with `result` and returns how many callers joined it. The count is read
+    /// once the flight has left the table, so no caller can join it after.
+    fn finish(&mut self, result: Answer) -> usize {
+        let Some(key) = self.key.take() else { return 0 };
         let mut slots = lock(&self.table.slots);
         let ours = matches!(slots.get(&key), Some(Slot::Running(flight)) if Arc::ptr_eq(flight, &self.flight));
         if ours {
@@ -449,8 +503,10 @@ impl<K: Hash + Eq> Lead<'_, K> {
                 }
             }
         }
+        let joiners = self.flight.joiners.load(Ordering::Relaxed);
         drop(slots);
         self.flight.settle(result);
+        joiners
     }
 }
 
@@ -501,10 +557,11 @@ pub fn git_env(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-/// The daemon's state: its settings and the single-flight table.
+/// The daemon's state: its settings, the single-flight table, and the event log it appends to.
 pub struct Daemon {
     table: Table<Key>,
     lease_secs: u64,
+    events: Option<PathBuf>,
 }
 
 impl Daemon {
@@ -514,50 +571,84 @@ impl Daemon {
         Self {
             table: Table::new(Duration::from_secs(settings.drawbard.coalesce_ttl_secs)),
             lease_secs: settings.lease.timeout_secs,
+            events: None,
         }
     }
 
+    /// Answers one connection, then appends its record to the event log, so the caller never waits
+    /// on the write. A [`protocol::probe`], and a connection that closes before a whole request
+    /// arrives, ask for no fetch and leave no record. An answer that cannot be written to the caller
+    /// served no one, so its record becomes a `fallback`.
     fn handle(&self, mut stream: UnixStream) {
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-        let request = protocol::read_frame(&mut stream, MAX_REQUEST)
-            .and_then(|payload| Ok(Request::decode(&payload)?))
-            .map_err(|err| format!("cannot read the request: {err}"));
-        let response = match request {
-            Ok(request) => self.answer(&request),
-            Err(reason) => Response::Refused { reason },
+        let request = protocol::read_frame(&mut stream, MAX_REQUEST).and_then(|payload| Ok(Request::decode(&payload)?));
+        let (response, record) = match request {
+            Ok(request) if request.is_probe() => (self.answer(&request), None),
+            Ok(request) => self.serve(&request),
+            Err(err) => {
+                let (response, record) = refused(format!("cannot read the request: {err}"));
+                (response, record.filter(|_| err.kind() != io::ErrorKind::UnexpectedEof))
+            }
         };
-        let _ = protocol::write_frame(&mut stream, &response.encode());
+        let delivered = protocol::write_frame(&mut stream, &response.encode()).is_ok();
+        if let (Some(log), Some(record)) = (&self.events, record) {
+            events::append(log, &undelivered(record, delivered));
+        }
     }
 
     /// Runs or joins the fetch `request` asks for.
     #[must_use]
     pub fn answer(&self, request: &Request) -> Response {
+        self.serve(request).0
+    }
+
+    /// Runs or joins the fetch `request` asks for, and returns the answer with its event-log record.
+    #[must_use]
+    pub fn serve(&self, request: &Request) -> (Response, Option<Value>) {
         if let Err(reason) = check(request).and_then(|()| only_mine(&request.cwd)) {
-            return Response::Refused { reason };
+            return refused(reason);
         }
         let request = &Request { env: git_env(&request.env), ..request.clone() };
-        let (answer, joined) = self.table.run(
+        let mut ran = None;
+        let (answer, served) = self.table.serve(
             Key::of(request),
             |done| still_current(request, done),
             |done| still_as_found(request, done),
-            || self.fetch(request),
+            || self.fetch(request, &mut ran),
         );
         match answer {
-            Ok(outcome) => Response::Done {
-                status: outcome.status,
-                joined,
-                stdout: outcome.stdout.clone(),
-                stderr: outcome.stderr.clone(),
-            },
-            Err(reason) => Response::Refused { reason },
+            Ok(outcome) => {
+                let record = served_record(&outcome, served);
+                let response = Response::Done {
+                    status: outcome.status,
+                    joined: !matches!(served, Served::Ran { .. }),
+                    stdout: outcome.stdout.clone(),
+                    stderr: outcome.stderr.clone(),
+                };
+                (response, Some(record))
+            }
+            Err(reason) => {
+                let mut record = events::record(SRC, "fallback", json!({ "reason": reason_code(&reason) }));
+                if let (Some(outcome), Served::Ran { waiters }) = (ran, served) {
+                    let ran = served_record(&outcome, served);
+                    for field in ["repo", "ms", "lease_wait_ms", "exit", "signal"] {
+                        if let Some(value) = ran.get(field) {
+                            record[field] = value.clone();
+                        }
+                    }
+                    record["waiters"] = json!(waiters);
+                }
+                (Response::Refused { reason }, Some(record))
+            }
         }
     }
 
     /// Runs the request's fetch under the repository's lease, reading the repository before it and,
     /// with a TTL, after it while still holding the lease. A repository that changed during the
-    /// fetch leaves a result that is never reused.
-    fn fetch(&self, request: &Request) -> Result<Outcome, String> {
+    /// fetch leaves a result that is never reused. Once git has run, `ran` holds its outcome
+    /// without the output, even when the fetch then has no answer for its callers.
+    fn fetch(&self, request: &Request, ran: &mut Option<Outcome>) -> Result<Outcome, String> {
         if resolve::is_drawbar_binary(&request.git) {
             return Err("the git path is the drawbar shim, not the real git".to_owned());
         }
@@ -576,19 +667,24 @@ impl Daemon {
             ),
         };
         let lock = common_dir.join(lease::LOCK_FILE);
-        let held = match acquire(&lock, wait) {
+        let asked = Instant::now();
+        let acquired = acquire(&lock, wait);
+        let took = |ran| Some(Took { repo: common_dir.clone(), lease_wait: asked.elapsed(), limit: wait, ran });
+        let held = match acquired {
             Ok(held) => held,
             Err(err) => {
-                let line = match err {
-                    AcquireError::TimedOut => lease::timeout_diagnostic(&lock, wait),
-                    AcquireError::Io(err) => lease::io_diagnostic(&lock, &err),
+                let (line, why) = match err {
+                    AcquireError::TimedOut => (lease::timeout_diagnostic(&lock, wait), "timed-out"),
+                    AcquireError::Io(err) => (lease::io_diagnostic(&lock, &err), "error"),
                 };
                 stderr.extend_from_slice(line.as_bytes());
                 stderr.push(b'\n');
                 let status = Status::Exited(i32::from(lease::TIMED_OUT));
-                return Ok(Outcome { status, stdout: Vec::new(), stderr, start: None, state: None });
+                let took = took(Err(why));
+                return Ok(Outcome { status, stdout: Vec::new(), stderr, start: None, state: None, took });
             }
         };
+        let lease_wait = asked.elapsed();
         if real_path(path_query(request, COMMON_DIR)?)? != common_dir {
             return Err("the repository changed while drawbard waited for its lease".to_owned());
         }
@@ -596,7 +692,9 @@ impl Daemon {
         let mut cmd = command(request);
         cmd.args(fetch_args(&request.args));
         same_dir(request)?;
+        let started = Instant::now();
         let output = capture(&mut cmd, request.umask, true).map_err(|err| format!("cannot run git: {err}"))?;
+        let ran_for = started.elapsed();
         let state = if self.table.ttl.is_zero() {
             None
         } else {
@@ -606,12 +704,96 @@ impl Daemon {
             })
         };
         drop(held);
+        let took = Some(Took { repo: common_dir, lease_wait, limit: wait, ran: Ok(ran_for) });
+        let status = status_of(output.status);
+        *ran = Some(Outcome { status, stdout: Vec::new(), stderr: Vec::new(), start: None, state: None, took });
         if output.stdout.len() + output.stderr.len() + stderr.len() > MAX_OUTPUT {
             return Err(format!("the fetch wrote more than {MAX_OUTPUT} bytes of output"));
         }
         stderr.extend_from_slice(&output.stderr);
-        Ok(Outcome { status: status_of(output.status), stdout: output.stdout, stderr, start: Some(start), state })
+        let took = ran.as_ref().and_then(|ran| ran.took.clone());
+        Ok(Outcome { status, stdout: output.stdout, stderr, start: Some(start), state, took })
     }
+}
+
+/// The `src` of drawbard's event-log records.
+const SRC: &str = "drawbard";
+
+/// A refusal and its event-log record.
+fn refused(reason: String) -> (Response, Option<Value>) {
+    let record = events::record(SRC, "refused", json!({ "reason": reason_code(&reason) }));
+    (Response::Refused { reason }, Some(record))
+}
+
+/// The event log's name for each reason drawbard refuses a request or has no answer for it, by
+/// how the reason starts. The log records the name, never the reason, which can hold a path.
+pub const REASONS: [(&str, &str); 15] = [
+    ("the git path is not absolute", "git-not-absolute"),
+    ("the working directory is not absolute", "cwd-not-absolute"),
+    ("the command is not a git fetch", "not-a-fetch"),
+    ("the fetch reads its standard input", "reads-stdin"),
+    ("another user could replace the working directory", "cwd-not-private"),
+    ("cannot read the request", "bad-request"),
+    ("the git path is the drawbar shim", "git-is-shim"),
+    ("the working directory is no longer the caller's", "cwd-replaced"),
+    ("cannot resolve", "unresolvable-path"),
+    ("git cannot name the repository", "no-repository"),
+    ("git cannot read the config", "unreadable-config"),
+    ("cannot run git", "git-failed"),
+    ("the repository changed while drawbard waited", "repository-changed"),
+    ("the fetch wrote more than", "output-too-large"),
+    (NO_OUTCOME, "no-outcome"),
+];
+
+/// The event log's name for `reason`, or `other`.
+#[must_use]
+pub fn reason_code(reason: &str) -> &'static str {
+    REASONS.iter().find(|(start, _)| reason.starts_with(start)).map_or("other", |(_, code)| code)
+}
+
+/// `record` as it stands once the answer was or was not written to the caller: a request served
+/// with an answer that never arrived becomes a `fallback`, because the caller runs its own fetch.
+fn undelivered(mut record: Value, delivered: bool) -> Value {
+    let served = ["fetch", "joined", "reused", "lease"].iter().any(|event| record["event"] == *event);
+    if !delivered && served {
+        record["event"] = json!("fallback");
+        record["reason"] = json!("undelivered");
+    }
+    record
+}
+
+/// The event-log record for a request answered with `outcome`: `fetch` for a fetch it ran, `lease`
+/// for a lease wait that ran out before one, and `joined` or `reused` for another caller's fetch.
+fn served_record(outcome: &Outcome, served: Served) -> Value {
+    let repo = outcome.took.as_ref().map(|took| took.repo.to_string_lossy().into_owned());
+    let mut fields = json!({ "repo": repo });
+    match outcome.status {
+        Status::Exited(code) => fields["exit"] = json!(code),
+        Status::Signaled(signo) => fields["signal"] = json!(signo),
+    }
+    let event = match (served, &outcome.took) {
+        (Served::Joined, _) => "joined",
+        (Served::Reused, _) => "reused",
+        (Served::Ran { waiters }, took) => {
+            fields["waiters"] = json!(waiters);
+            match took {
+                Some(Took { lease_wait, limit, ran: Err(why), .. }) => {
+                    fields["cmd"] = json!("fetch");
+                    fields["wait_ms"] = json!(events::millis(*lease_wait));
+                    fields["limit_secs"] = json!(limit.as_secs());
+                    fields["outcome"] = json!(why);
+                    "lease"
+                }
+                Some(Took { lease_wait, ran: Ok(ran), .. }) => {
+                    fields["ms"] = json!(events::millis(*ran));
+                    fields["lease_wait_ms"] = json!(events::millis(*lease_wait));
+                    "fetch"
+                }
+                None => "fetch",
+            }
+        }
+    };
+    events::record(SRC, event, fields)
 }
 
 /// Largest stdout and stderr together that fit in a response.

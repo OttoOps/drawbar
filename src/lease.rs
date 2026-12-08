@@ -20,7 +20,9 @@ use rustix::fs::{FlockOperation, Mode, RawMode, Timespec, Timestamps, UTIME_NOW,
 use rustix::io::Errno;
 use rustix::process::umask;
 
-use crate::shim;
+use serde_json::{Value, json};
+
+use crate::{events, shim};
 
 /// Lock file name inside the repository's common directory.
 pub const LOCK_FILE: &str = "drawbar-lease.lock";
@@ -31,6 +33,9 @@ pub const LEGACY_WAIT_ENV: &str = "AGENT_GIT_LEASE_WAIT";
 /// Exit status when the lease was not taken, because it stayed held past the wait or the lock file
 /// could not be opened or locked: `EX_TEMPFAIL` from `sysexits.h`.
 pub const TIMED_OUT: u8 = 75;
+/// The shortest lease wait the shim records in the event log. A wait that ends without the lease is
+/// recorded whatever its length.
+pub const SLOW_WAIT: Duration = Duration::from_millis(100);
 
 /// The lock file for the repository that `context` (the caller's `-C`, `-c`, `--git-dir`,
 /// `--work-tree`, `--bare` and `--config-env`, in order) selects, or `None` when git cannot name
@@ -193,6 +198,34 @@ fn lock(file: &File, operation: FlockOperation) -> Result<(), Errno> {
     }
 }
 
+/// The event-log record for a wait of `waited` on the lease `lock`, allowed `limit`, by the command
+/// `cmd`, that ended with `failed` or with the lease.
+#[must_use]
+pub fn wait_record(
+    src: &str,
+    lock: &Path,
+    cmd: Option<&str>,
+    waited: Duration,
+    limit: Duration,
+    failed: Option<&AcquireError>,
+) -> Value {
+    let mut fields = json!({
+        "repo": lock.parent().unwrap_or(lock).to_string_lossy(),
+        "cmd": cmd,
+        "wait_ms": events::millis(waited),
+        "limit_secs": limit.as_secs(),
+        "outcome": match failed {
+            None => "acquired",
+            Some(AcquireError::TimedOut) => "timed-out",
+            Some(AcquireError::Io(_)) => "error",
+        },
+    });
+    if failed.is_some() {
+        fields["exit"] = json!(TIMED_OUT);
+    }
+    events::record(src, "lease", fields)
+}
+
 /// The stderr line for a lease that stayed held past the wait.
 #[must_use]
 pub fn timeout_diagnostic(path: &Path, wait: Duration) -> String {
@@ -327,6 +360,26 @@ mod tests {
     fn acquire_reports_a_missing_directory() {
         let path = scratch("missing").with_file_name("no-such-dir").join(LOCK_FILE);
         assert!(matches!(acquire(&path, Duration::ZERO), Err(AcquireError::Io(_))));
+    }
+
+    #[test]
+    fn wait_records_name_the_repository_and_exit_75_when_the_lease_was_not_taken() {
+        let lock = Path::new("/srv/acme/widgets.git/drawbar-lease.lock");
+        let ok = wait_record("shim", lock, Some("fetch"), Duration::from_millis(1500), Duration::from_secs(120), None);
+        assert_eq!(ok["event"], "lease");
+        assert_eq!(ok["repo"], "/srv/acme/widgets.git");
+        assert_eq!(ok["cmd"], "fetch");
+        assert_eq!(ok["wait_ms"], 1500);
+        assert_eq!(ok["limit_secs"], 120);
+        assert_eq!(ok["outcome"], "acquired");
+        assert!(ok.get("exit").is_none());
+        let late = wait_record("shim", lock, None, Duration::ZERO, Duration::ZERO, Some(&AcquireError::TimedOut));
+        assert_eq!(
+            (late["outcome"].as_str(), late["exit"].as_u64(), late["cmd"].is_null()),
+            (Some("timed-out"), Some(75), true)
+        );
+        let broken = AcquireError::Io(io::Error::other("acme"));
+        assert_eq!(wait_record("shim", lock, None, Duration::ZERO, Duration::ZERO, Some(&broken))["outcome"], "error");
     }
 
     #[test]

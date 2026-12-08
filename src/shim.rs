@@ -18,6 +18,10 @@
 //! A leased `git fetch` first asks `drawbard` to run it ([`coalesce`]), holding no lease while it
 //! waits, and replays the answer. With no daemon, or any answer but a fetch's result, it runs its own
 //! fetch under the lease.
+//!
+//! A lease wait of [`lease::SLOW_WAIT`] or more, or one that ends without the lease, appends one
+//! record to the [`events`] log, never while the shim holds the lease: after git exits and the
+//! lease is released, or before the shim exits 75. A faster wait writes nothing.
 
 mod coalesce;
 
@@ -30,6 +34,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Instant;
 
 use rustix::io::Errno;
 use rustix::process::{
@@ -41,7 +46,7 @@ use crate::args::{self, Invocation};
 use crate::lease::{self, AcquireError};
 use crate::protocol::Status;
 use crate::resolve::{self, DEPTH_ENV, REAL_GIT_ENV, ResolveError};
-use crate::{config, fsmonitor};
+use crate::{config, events, fsmonitor};
 
 /// Environment variable that turns the auto-GC guard off with `0` and on with any other value.
 pub const GC_AUTO_GUARD_ENV: &str = "DRAWBAR_GC_AUTO_GUARD";
@@ -77,6 +82,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         args::Lease::Unleased => None,
     };
     let fetch = invocation.name().is_some_and(|name| name == "fetch");
+    let name = lock.as_ref().and(invocation.name()).map(|name| event_name(name).to_owned());
     let args = git_args(fsmonitor::inject(&settings.fsmonitor, real.version, args), guard, lock.is_some());
     let Some(lock) = lock else { return exec(&mut command(&real.path, args, depth)) };
     let wait = lease::wait(|name| env::var_os(name), || settings.lease.timeout_secs, |line| eprintln!("{line}"));
@@ -89,17 +95,39 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some(coalesce::Delegated::Declined) | None => lock,
     };
     let mut cmd = command(&real.path, args, depth);
-    match lease::acquire(&lock, wait) {
-        Ok(held) => supervise(&mut cmd, held),
+    let asked = Instant::now();
+    let acquired = lease::acquire(&lock, wait);
+    let waited = asked.elapsed();
+    let record = (acquired.is_err() || waited >= lease::SLOW_WAIT)
+        .then(|| lease::wait_record("shim", &lock, name.as_deref(), waited, wait, acquired.as_ref().err()));
+    match acquired {
+        Ok(held) => supervise(&mut cmd, held, || log_event(record)),
         Err(AcquireError::TimedOut) => {
+            log_event(record);
             eprintln!("{}", lease::timeout_diagnostic(&lock, wait));
             ExitCode::from(lease::TIMED_OUT)
         }
         Err(AcquireError::Io(err)) => {
+            log_event(record);
             eprintln!("{}", lease::io_diagnostic(&lock, &err));
             ExitCode::from(lease::TIMED_OUT)
         }
     }
+}
+
+fn log_event(record: Option<serde_json::Value>) {
+    if let (Some(record), Some(log)) = (record, events::path(|name| env::var_os(name))) {
+        events::append(&log, &record);
+    }
+}
+
+/// The subcommand name as the event log records it: the name itself when it is a short run of
+/// letters, digits, `-` and `_`, as every git command and alias name is, else `other`, so nothing
+/// that could carry a URL or a secret reaches the log.
+fn event_name(name: &OsStr) -> &str {
+    name.to_str()
+        .filter(|name| name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .unwrap_or("other")
 }
 
 /// Whether the auto-GC guard applies to this command at all: every command but an explicit `gc` or
@@ -148,18 +176,25 @@ fn start_failed(cmd: &Command, err: &io::Error) -> ExitCode {
 }
 
 /// Runs `cmd` as a child while `lease` stays held, forwarding [`FORWARDED`] signals to it. Releases
-/// the lease once the child exits, then returns its exit code or dies of the signal that killed it.
-pub fn supervise(cmd: &mut Command, lease: File) -> ExitCode {
+/// the lease once the child exits and runs `released`, then returns its exit code or dies of the
+/// signal that killed it.
+pub fn supervise(cmd: &mut Command, lease: File, released: impl FnOnce()) -> ExitCode {
     let mut signals = match Signals::new(FORWARDED.map(Signal::as_raw)) {
         Ok(signals) => signals,
         Err(err) => {
+            drop(lease);
+            released();
             eprintln!("drawbar: cannot forward signals to git: {err}");
             return ExitCode::from(EXEC_FAILED);
         }
     };
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => return start_failed(cmd, &err),
+        Err(err) => {
+            drop(lease);
+            released();
+            return start_failed(cmd, &err);
+        }
     };
     let pid = Pid::from_child(&child);
     let handle = signals.handle();
@@ -184,6 +219,7 @@ pub fn supervise(cmd: &mut Command, lease: File) -> ExitCode {
     handle.close();
     let status = child.wait();
     drop(lease);
+    released();
     match status {
         Ok(status) => {
             exit_with(status.code().map_or_else(|| Status::Signaled(status.signal().unwrap_or(0)), Status::Exited))
@@ -298,6 +334,15 @@ mod tests {
             assert!(!gc_auto_guard(value.map(OsStr::new), || false), "{value:?}");
         }
         assert!(!gc_auto_guard(Some(OsStr::new("0")), || unreachable!()));
+    }
+
+    #[test]
+    fn event_names_keep_only_plain_command_names() {
+        assert_eq!(event_name(OsStr::new("fetch")), "fetch");
+        assert_eq!(event_name(OsStr::new("my-alias_2")), "my-alias_2");
+        assert_eq!(event_name(OsStr::new("https://user:token@example.com/acme/widgets")), "other");
+        assert_eq!(event_name(OsStr::new("a b")), "other");
+        assert_eq!(event_name(OsStr::new(&"x".repeat(65))), "other");
     }
 
     #[test]
