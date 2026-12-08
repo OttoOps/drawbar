@@ -40,6 +40,10 @@ drawbard
   /run/user/1000/drawbar/drawbard.sock: running, protocol 2
   /home/acme/.config/systemd/user/drawbard.service: installed
 
+maintenance
+  /home/acme/src/widgets: maintained 37m ago
+  /home/acme/src/gadgets: not maintained yet
+
 events, last 24 hours
   /home/acme/.local/state/drawbar/events.jsonl: read
   drawbard: 14 fetches run for 52 requests served
@@ -83,6 +87,11 @@ Each section of the report answers one question:
   and in which protocol, and whether `drawbard.service` is installed, is a
   file drawbar did not write, or cannot be read. See
   [Running drawbard](drawbard.md).
+- `maintenance` lists the repositories an hourly `drawbar maintenance` covers,
+  in the order it runs them, and how long ago a run last finished in each, from
+  the `drawbar-maintenance.stamp` it leaves there. It says why a source of that
+  list could not be read. See
+  [Scheduled maintenance](scheduled-maintenance.md#checking-what-it-covers).
 - `events, last 24 hours` counts what the [event log](drawbard.md#the-event-log)
   holds for the last day: the fetches drawbard ran, the requests it served,
   and the lease waits logged, with their p50 and p95.
@@ -116,8 +125,12 @@ and monitoring, with the newer release in `update_available`, or `null`. Its
 `unreadable`, or `disabled` when neither `XDG_STATE_HOME` nor `HOME` is an
 absolute path), any `error`, the `window_secs` it covers (`86400`),
 `fetches_run`, `requests_served`, the number of `lease_waits`, and
-`lease_wait_ms` with its `p50` and `p95`, or `null` when no wait was logged. Status takes the real git from a fresh resolve cache, the way
-the shim does, and otherwise runs each candidate git with `--version`. It never
+`lease_wait_ms` with its `p50` and `p95`, or `null` when no wait was logged.
+Its `maintenance` object holds `repos`, each with its `path` and
+`last_maintained` in seconds since the epoch, or `null`, and `problems`, the
+lines saying why a source could not be read. Status takes the real git from a fresh resolve cache, the way
+the shim does, and otherwise runs each candidate git with `--version`. It has
+the real git read `maintenance.repo` with `git config`. It never
 writes the resolve cache, the release cache, the event log, or any other file, and never
 reaches the network. It asks a listening drawbard only
 for its protocol, with a request every daemon refuses before it runs anything,
@@ -147,6 +160,8 @@ ok    gitconfig.ref-format: init.defaultRefFormat is files
 ok    gitconfig.fsmonitor: the global and system git config do not turn core.fsmonitor on
 ok    repos.relative-worktrees: none of 3 configured repositories enables it
 ok    repos.lease-lock: the lease is free in 3 of 3 configured repositories
+fail  repos.maintenance: the shim holds back automatic GC in /home/acme/src/gadgets, and drawbar maintenance does not cover it, so nothing repacks it
+      fix: run `git -C /home/acme/src/gadgets maintenance register`
 warn  systemd.path: acme-orchestrator.service gets PATH from the user manager without /home/acme/.local/bin, so git run by name in it skips the shim
       fix: run `systemctl --user edit acme-orchestrator.service`, add `Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"` under [Service], then run `systemctl --user restart acme-orchestrator.service`
 ok    daemons.fsmonitor: 4 git fsmonitor--daemon processes use 38.2 MiB RSS and 61004 inotify watches: 4 watching a repository that qualifies
@@ -154,7 +169,7 @@ ok    daemons.inotify: 63117 of 524288 inotify watches (fs.inotify.max_user_watc
 warn  drawbard.daemon: drawbard on /run/user/1000/drawbar/drawbard.sock speaks protocol 1, not this drawbar's 2, so it refuses every fetch and each takes the lease
       fix: restart drawbard so it runs this drawbar: run `systemctl --user restart drawbard.service`
 
-unhealthy: 2 failed, 2 warned
+unhealthy: 3 failed, 2 warned
 ```
 
 | Check | Level | Problem it reports |
@@ -169,6 +184,7 @@ unhealthy: 2 failed, 2 warned
 | `gitconfig.fsmonitor` | warn | The global or system git config, or a file it includes, turns `core.fsmonitor` on for every repository. |
 | `repos.relative-worktrees` | warn | A configured repository sets `extensions.relativeWorktrees` to any value, and a git older than 2.48 is installed as the `git` in a `PATH` directory, as `/usr/bin/git`, or as the real git. |
 | `repos.lease-lock` | fail, or warn | This user cannot open a repository's `drawbar-lease.lock`, so every leased git there exits `75`. A process that has held the lease for at least the lease wait is a warning. |
+| `repos.maintenance` | fail | The shim holds back automatic GC, and a repository it has taken a lease in is not among the repositories `drawbar maintenance` covers, so nothing does that housekeeping there. One line per repository. It passes when `DRAWBAR_GC_AUTO_GUARD=0` or `lease.suppress_auto_gc = false` turns the guard off. |
 | `systemd.path` | warn | A systemd user service that runs git has no `~/.local/bin` on the `PATH` it runs with, or has `/usr/bin` ahead of it, or runs a git other than the shim by its path, so its git skips the shim. Linux only. |
 | `daemons.fsmonitor` | warn | A `git fsmonitor--daemon` is orphaned, excluded, or below the tracked-file threshold, so `drawbar gc-daemons` would stop it. The message counts the daemons, their total RSS and their inotify watches. Linux only. |
 | `daemons.inotify` | warn | The user's inotify watches reach 70% of `fs.inotify.max_user_watches`, early enough to act before editors and file watchers start to fail. The message names the three repositories whose fsmonitor daemons hold the most watches, with their counts. Linux only. |

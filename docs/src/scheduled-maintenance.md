@@ -9,7 +9,8 @@ in those clones, and this command does it instead.
 With no paths, it covers, in this order and each once:
 
 1. every repository in git's `maintenance.repo` registry, the list
-   `git maintenance register` adds to;
+   `git maintenance register` adds to, with a relative value taken from your
+   home directory, where the timer runs;
 2. every repository the shim has taken a lease in that has a linked worktree,
    from the shim's record in `$XDG_STATE_HOME/drawbar/repositories`, or
    `~/.local/state/drawbar/repositories` when `XDG_STATE_HOME` is unset or not
@@ -31,6 +32,31 @@ other user can change a directory above it, because maintenance runs git in
 each repository it lists. When it is not, or git cannot read
 `maintenance.repo`, or drawbar ignores the config file, `drawbar maintenance`
 says why, still covers the other sources, and exits `1`.
+
+## Checking what it covers
+
+`drawbar status` lists the repositories an hourly run covers, from the same
+sources in the same order, with how long ago a run last finished in each:
+
+```console
+$ drawbar status
+...
+maintenance
+  /home/acme/src/widgets: maintained 37m ago
+  /home/acme/src/gadgets: not maintained yet
+```
+
+A run that finishes in a repository sets the modification time of
+`drawbar-maintenance.stamp` in its git directory, beside
+`drawbar-lease.lock`. It never follows a link at that name. When the stamp
+cannot be written, the run says so and still counts as maintained.
+
+`drawbar doctor` fails `repos.maintenance` for each repository the shim has
+taken a lease in, and so holds back automatic GC in, that the list leaves out,
+such as a clone with no linked worktree. Its fix registers the repository with
+`git -C <repo> maintenance register`. See
+[Status and doctor](status-and-doctor.md) and
+[ADR 0029](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0029-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md).
 
 ## Each run
 
@@ -85,6 +111,7 @@ binary their services run, reports the error, and removes them all on the next
 uninstall. `DRAWBAR_SYSTEMCTL` names a `systemctl` other
 than the one on `PATH`. See
 [ADR 0009](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0009-scheduled-maintenance-through-the-shim.md),
-[ADR 0025](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0025-maintain-the-leased-repositories-with-linked-worktrees.md)
+[ADR 0025](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0025-maintain-the-leased-repositories-with-linked-worktrees.md),
+[ADR 0026](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0026-remove-the-leased-repository-record-on-uninstall.md)
 and
-[ADR 0026](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0026-remove-the-leased-repository-record-on-uninstall.md).
+[ADR 0029](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0029-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md).

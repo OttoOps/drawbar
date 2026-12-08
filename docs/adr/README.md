@@ -94,3 +94,4 @@ the code.
 | [0026](0026-remove-the-leased-repository-record-on-uninstall.md) | Remove the leased-repository record on uninstall, and recheck it before maintenance | Accepted; supersedes the last consequence of 0024 and parts of 0025 | 2026-12-08 |
 | [0027](0027-seed-a-new-worktrees-target-by-reflink-from-a-sibling.md) | Seed a new worktree's target by reflink from a sibling worktree | Accepted | 2026-12-08 |
 | [0028](0028-prefer-a-golden-create-over-a-slower-resume.md) | Prefer a golden create over a slower resume | Accepted; supersedes the acquire order of 0019 | 2026-12-08 |
+| [0029](0029-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md) | Check maintenance coverage in doctor, and stamp each run in the repository | Accepted | 2026-12-08 |

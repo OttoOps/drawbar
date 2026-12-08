@@ -151,7 +151,7 @@ mode `0644` less the umask. It opens the file with `O_NOFOLLOW` and
 never followed and a FIFO there is never waited on. A stamp it cannot set is
 reported and does not fail the run. `drawbar status` reads only the stamp's
 modification time, and only when it is a regular file
-([ADR 0027](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0027-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md)).
+([ADR 0029](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0029-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md)).
 
 ## Stopping fsmonitor daemons
 
