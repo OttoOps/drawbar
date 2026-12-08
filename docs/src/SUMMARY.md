@@ -12,6 +12,7 @@
 - [Building Git](building-git.md)
 - [Stopping fsmonitor daemons](fsmonitor-daemons.md)
 - [Auditing worktrees](worktree-audit.md)
+- [Pruning worktrees](worktree-prune.md)
 - [Scheduled maintenance](scheduled-maintenance.md)
 - [Status and doctor](status-and-doctor.md)
 - [Measuring shim overhead](bench.md)

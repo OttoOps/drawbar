@@ -66,6 +66,21 @@ impl Sandbox {
         self.command(DRAWBAR, &self.0).args(["worktree", "audit"]).args(args).output().unwrap()
     }
 
+    fn prune(&self, args: &[&str]) -> Output {
+        self.command(DRAWBAR, &self.0).args(["worktree", "prune"]).args(args).output().unwrap()
+    }
+
+    fn pruned(&self, args: &[&str]) -> String {
+        let out = self.prune(args);
+        assert!(out.status.success(), "prune failed: {}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+        stdout(&out)
+    }
+
+    fn listed(&self, main: &Path) -> Vec<PathBuf> {
+        let out = self.git(main, &["worktree", "list", "--porcelain"]);
+        out.lines().filter_map(|l| l.strip_prefix("worktree ")).skip(1).map(PathBuf::from).collect()
+    }
+
     fn json(&self, args: &[&str]) -> Value {
         let out = self.audit(&[&["--json"], args].concat());
         assert!(out.status.success(), "audit failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -148,6 +163,19 @@ fn noise(len: usize) -> Vec<u8> {
             state.to_le_bytes()[0]
         })
         .collect()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn line_for<'a>(text: &'a str, path: &Path) -> &'a str {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(&format!(" {} ", path.display())) || l.contains(&format!(" {}:", path.display())))
+        .collect();
+    assert_eq!(lines.len(), 1, "expected one line for {} in {text}", path.display());
+    lines[0]
 }
 
 fn s(path: &Path) -> String {
@@ -390,7 +418,7 @@ fn an_ignored_config_fails_the_audit() {
 #[test]
 fn prints_help_and_refuses_bad_arguments() {
     let sb = Sandbox::new();
-    for args in [&["worktree", "--help"][..], &["worktree", "audit", "-h"]] {
+    for args in [&["worktree", "--help"][..], &["worktree", "audit", "-h"], &["worktree", "prune", "--help"]] {
         let out = sb.command(DRAWBAR, &sb.0).args(args).output().unwrap();
         assert!(out.status.success());
         assert!(String::from_utf8(out.stdout).unwrap().starts_with("Usage: drawbar worktree audit"));
@@ -399,6 +427,10 @@ fn prints_help_and_refuses_bad_arguments() {
         (&["worktree"][..], "missing worktree action"),
         (&["worktree", "tidy"], "unknown worktree action 'tidy'"),
         (&["worktree", "audit", "--all"], "unknown argument '--all'"),
+        (&["worktree", "audit", "--apply"], "unknown argument '--apply'"),
+        (&["worktree", "prune", "--json"], "unknown argument '--json'"),
+        (&["worktree", "prune", "-n", "--apply"], "--dry-run and --apply cannot be combined"),
+        (&["worktree", "prune", "--allow", "unchecked"], "unchecked worktrees cannot be allowed"),
     ] {
         let out = sb.command(DRAWBAR, &sb.0).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -655,4 +687,377 @@ fn a_size_that_could_not_be_read_whole_is_unchecked() {
     let entry = worktree(&report, &sb.at("wt/artifacts"));
     assert_eq!(entry["size_complete"], false, "{entry:#}");
     assert!(warnings(entry).contains(&"unchecked"), "{entry:#}");
+}
+
+#[cfg(target_os = "linux")]
+const KEPT: [&str; 3] = ["dirty", "locked", "unpushed"];
+const CLEAN: [&str; 5] = ["artifacts", "detached", "merged", "missing", "rebased"];
+
+#[test]
+fn prune_is_a_dry_run_by_default() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let before = sb.listed(&main);
+    let text = sb.pruned(&[main.to_str().unwrap()]);
+    let dry = sb.pruned(&["--dry-run", main.to_str().unwrap()]);
+    assert_eq!(dry, text);
+    assert_eq!(sb.listed(&main), before, "a dry run removes nothing");
+    assert!(sb.at("wt/merged").is_dir());
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    assert!(text.starts_with(&format!("{} (base origin/main)\n", main.display())), "{text}");
+    for name in CLEAN {
+        let line = line_for(&text, &sb.at(&format!("wt/{name}")));
+        assert!(line.trim_start().starts_with("would remove "), "{name}: {text}");
+    }
+    assert!(line_for(&text, &sb.at("wt/merged")).contains("(feat/merged, merged, "), "{text}");
+    assert!(line_for(&text, &sb.at("wt/dirty")).ends_with(": dirty (1 changed, 1 untracked)"), "{text}");
+    assert!(line_for(&text, &sb.at("wt/unpushed")).ends_with(": unpushed 1"), "{text}");
+    assert!(line_for(&text, &sb.at("wt/locked")).ends_with(": locked (agent busy)"), "{text}");
+    assert!(text.ends_with("\ndry run: would remove 5 of 8 worktrees; pass --apply to remove them\n"), "{text}");
+
+    let merged = sb.pruned(&["--merged", main.to_str().unwrap()]);
+    let unpushed = line_for(&merged, &sb.at("wt/unpushed"));
+    assert!(unpushed.ends_with(": unpushed 1, not merged (unmerged 1)"), "{merged}");
+}
+
+#[cfg(target_os = "linux")]
+fn start_daemon(sb: &Sandbox, dir: &Path) -> Option<u32> {
+    let out = sb.command(GIT, dir).args(["fsmonitor--daemon", "start"]).output().unwrap();
+    if !out.status.success() {
+        eprintln!("skipped the daemon check: {GIT} cannot start fsmonitor--daemon");
+        return None;
+    }
+    let ipc = PathBuf::from(sb.git(dir, &["rev-parse", "--absolute-git-dir"]).trim()).join("fsmonitor--daemon.ipc");
+    let net = fs::read_to_string("/proc/net/unix").unwrap();
+    let inode = net
+        .lines()
+        .find(|l| l.ends_with(&format!(" {}", ipc.display())))
+        .map(|l| l.split_whitespace().nth(6).unwrap().to_owned());
+    let inode = inode.unwrap_or_else(|| panic!("no socket at {}", ipc.display()));
+    let socket = format!("socket:[{inode}]");
+    let holder = || {
+        fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let fds = fs::read_dir(entry.path().join("fd")).ok()?;
+            fds.flatten()
+                .any(|fd| fs::read_link(fd.path()).is_ok_and(|t| t.as_os_str() == socket.as_str()))
+                .then_some(pid)
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(pid) = holder() {
+            return Some(pid);
+        }
+        assert!(std::time::Instant::now() < deadline, "no process holds the daemon socket");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_daemon(pid: u32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.windows(17).any(|w| w == b"fsmonitor--daemon"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_removes_merged_worktrees_after_stopping_their_daemon() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let unpushed_head = sb.git(&sb.at("wt/unpushed"), &["rev-parse", "HEAD"]);
+    let daemon = start_daemon(&sb, &sb.at("wt/merged"));
+    let out = sb.prune(&["--apply", "--merged", main.to_str().unwrap()]);
+    let alive = daemon.filter(|&pid| is_daemon(pid));
+    if let Some(pid) = alive {
+        let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
+    }
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    for name in CLEAN {
+        let line = line_for(&text, &sb.at(&format!("wt/{name}")));
+        assert!(line.trim_start().starts_with("removed "), "{name}: {text}");
+        assert!(sb.at(&format!("wt/{name}")).symlink_metadata().is_err(), "{name} is gone");
+    }
+    if let Some(pid) = daemon {
+        assert_eq!(alive, None, "the daemon still runs: {text}");
+        let line = line_for(&text, &sb.at("wt/merged"));
+        assert!(line.ends_with(&format!("; stopped fsmonitor daemon {pid}")), "{text}");
+    }
+    assert!(text.ends_with("\nremoved 5 of 8 worktrees\n"), "{text}");
+    let kept: Vec<PathBuf> = KEPT.iter().map(|name| sb.at(&format!("wt/{name}"))).collect();
+    assert_eq!(sb.listed(&main), kept);
+    assert!(!main.join(".git/worktrees/merged").exists());
+    assert_eq!(fs::read_to_string(sb.at("wt/dirty/README.md")).unwrap(), "widgets, edited\n");
+    assert!(sb.at("wt/dirty/notes.txt").is_file());
+    assert_eq!(sb.git(&sb.at("wt/unpushed"), &["rev-parse", "HEAD"]), unpushed_head);
+    sb.git(&main, &["rev-parse", "--verify", "-q", "refs/heads/feat/merged"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_stops_a_daemon_that_started_just_before_removal() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    if start_daemon(&sb, &sb.at("wt/rebased")).is_none() {
+        return;
+    }
+    sb.git(&sb.at("wt/rebased"), &["fsmonitor--daemon", "stop"]);
+    let wrapper = sb.at("late-git");
+    let script = format!(
+        "#!/bin/sh\nfor last; do :; done\ncase \"$*\" in *\"worktree remove\"*) {GIT} -C \"$last\" fsmonitor--daemon start >/dev/null 2>&1;; esac\nexec {GIT} \"$@\"\n"
+    );
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = sb
+        .command(DRAWBAR, &sb.0)
+        .env("DRAWBAR_REAL_GIT", &wrapper)
+        .args(["worktree", "prune", "--apply", "--merged"])
+        .arg(&main)
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    let left = daemons(&sb);
+    for pid in &left {
+        let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
+    }
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let line = line_for(&text, &sb.at("wt/rebased"));
+    assert!(line.trim_start().starts_with("removed ") && line.contains("stopped fsmonitor daemon"), "{text}");
+    assert!(left.is_empty(), "daemons outlived their worktrees: {left:?}\n{text}");
+}
+
+#[cfg(target_os = "linux")]
+fn daemons(sb: &Sandbox) -> Vec<u32> {
+    let home = format!("HOME={}", sb.at("home").display());
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|&pid| is_daemon(pid))
+        .filter(|pid| {
+            fs::read(format!("/proc/{pid}/environ"))
+                .is_ok_and(|env| env.split(|&b| b == 0).any(|v| v == home.as_bytes()))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_allow_lifts_only_the_named_skip() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let text = sb.pruned(&["--apply", "--allow", "dirty", main.to_str().unwrap()]);
+    assert!(line_for(&text, &sb.at("wt/dirty")).trim_start().starts_with("removed "), "{text}");
+    assert!(!sb.at("wt/dirty").exists());
+    assert!(line_for(&text, &sb.at("wt/unpushed")).ends_with(": unpushed 1"), "{text}");
+    assert!(line_for(&text, &sb.at("wt/locked")).ends_with(": locked (agent busy)"), "{text}");
+
+    let head = sb.git(&sb.at("wt/unpushed"), &["rev-parse", "HEAD"]);
+    let text = sb.pruned(&["--apply", "--allow=unpushed", "--allow", "locked", main.to_str().unwrap()]);
+    assert!(line_for(&text, &sb.at("wt/unpushed")).trim_start().starts_with("removed "), "{text}");
+    assert!(line_for(&text, &sb.at("wt/locked")).trim_start().starts_with("removed "), "{text}");
+    assert!(sb.listed(&main).is_empty());
+    assert_eq!(sb.git(&main, &["rev-parse", "refs/heads/feat/unpushed"]), head, "the branch keeps its commit");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_keeps_a_worktree_with_a_session() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let mut child = Command::new("/bin/sleep").arg("30").current_dir(sb.at("wt/merged")).spawn().unwrap();
+    let out = sb.prune(&["--apply", main.to_str().unwrap()]);
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    let line = line_for(&text, &sb.at("wt/merged"));
+    assert!(line.ends_with(&format!(": session (pid {})", child.id())), "{text}");
+    assert!(sb.at("wt/merged/merged.txt").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_keeps_a_worktree_that_holds_another_repository() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    sb.git(&main, &["worktree", "add", "-q", "-b", "feat/inner", "../wt/artifacts/target/inner"]);
+    let inner = sb.at("wt/artifacts/target/inner");
+    sb.commit(&inner, "inner.txt", "inner work\n");
+    let vendor = sb.at("wt/merged/target/vendor");
+    fs::create_dir_all(&vendor).unwrap();
+    sb.git(&vendor, &["init", "-q", "-b", "main"]);
+    fs::write(vendor.join("notes.txt"), "not in any root\n").unwrap();
+    let backup = sb.at("wt/rebased/target/backup.git");
+    sb.git(&sb.0, &["clone", "-q", "--bare", main.to_str().unwrap(), backup.to_str().unwrap()]);
+    let text = sb.pruned(&["--apply", "--allow", "dirty", main.to_str().unwrap()]);
+    let artifacts = line_for(&text, &sb.at("wt/artifacts"));
+    assert!(artifacts.ends_with(": another repository or filesystem is inside it at target/inner"), "{text}");
+    let merged = line_for(&text, &sb.at("wt/merged"));
+    assert!(merged.ends_with(": another repository or filesystem is inside it at target/vendor"), "{text}");
+    assert!(line_for(&text, &inner).ends_with(": unpushed 1"), "{text}");
+    assert!(inner.join("inner.txt").is_file());
+    assert!(vendor.join("notes.txt").is_file());
+    let rebased = line_for(&text, &sb.at("wt/rebased"));
+    assert!(rebased.ends_with(": another repository or filesystem is inside it at target/backup.git"), "{text}");
+    assert!(backup.join("HEAD").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_keeps_a_worktree_with_a_bind_mount_inside() {
+    let sb = Sandbox::new();
+    if !sb.command("/usr/bin/unshare", &sb.0).args(["-rm", "true"]).status().is_ok_and(|s| s.success()) {
+        eprintln!("skipped: unprivileged mount namespaces are not available");
+        return;
+    }
+    let main = sb.widgets();
+    let mount = sb.at("wt/merged/target/mnt");
+    fs::create_dir_all(&mount).unwrap();
+    fs::create_dir_all(sb.at("keep")).unwrap();
+    fs::write(sb.at("keep/precious.txt"), "same filesystem\n").unwrap();
+    let script = "mount --bind \"$1\" \"$2\" && exec \"$3\" worktree prune --apply \"$4\"";
+    let out = sb
+        .command("/usr/bin/unshare", &sb.0)
+        .args(["-rm", "sh", "-c", script, "sh"])
+        .args([sb.at("keep"), mount, PathBuf::from(DRAWBAR), main])
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let line = line_for(&text, &sb.at("wt/merged"));
+    assert!(line.ends_with(": another repository or filesystem is inside it at target/mnt"), "{text}");
+    assert_eq!(fs::read_to_string(sb.at("keep/precious.txt")).unwrap(), "same filesystem\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_allow_locked_still_refuses_a_worktree_that_turned_dirty() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let wrapper = sb.at("late-git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\ncase \"$*\" in *\"worktree remove\"*) echo late > \"$last/late.txt\";; esac\nexec {GIT} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = sb
+        .command(DRAWBAR, &sb.0)
+        .env("DRAWBAR_REAL_GIT", &wrapper)
+        .args(["worktree", "prune", "--apply", "--allow", "locked"])
+        .arg(&main)
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let line = line_for(&text, &sb.at("wt/locked"));
+    assert!(line.trim_start().starts_with("failed ") && line.ends_with("; locked it again"), "{text}");
+    assert_eq!(fs::read_to_string(sb.at("wt/locked/late.txt")).unwrap(), "late\n");
+    let listed = sb.git(&main, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains("locked agent busy"), "{listed}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_waits_for_the_repository_lease() {
+    use rustix::fs::{FlockOperation, flock};
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let lock = fs::File::create(main.join(".git/drawbar-lease.lock")).unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+    let out = sb
+        .command(DRAWBAR, &sb.0)
+        .env("DRAWBAR_LEASE_WAIT", "0")
+        .args(["worktree", "prune", "--apply"])
+        .arg(&main)
+        .output()
+        .unwrap();
+    drop(lock);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(line_for(&text, &sb.at("wt/merged")).trim_start().starts_with("failed "), "{text}");
+    assert!(sb.at("wt/merged/merged.txt").is_file());
+    assert_eq!(sb.listed(&main).len(), 8);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_keeps_the_lease_until_git_exits_after_a_signal() {
+    use rustix::fs::{FlockOperation, flock};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let started = sb.at("started");
+    let wrapper = sb.at("slow-git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *\"worktree remove\"*) trap '' TERM; touch {}; sleep 2;; esac\nexec {GIT} \"$@\"\n",
+            started.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = sb
+        .command(DRAWBAR, &sb.0)
+        .env("DRAWBAR_REAL_GIT", &wrapper)
+        .args(["worktree", "prune", "--apply"])
+        .arg(&main)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !started.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started.exists(), "git worktree remove never started");
+    Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let lock = fs::File::open(main.join(".git/drawbar-lease.lock")).unwrap();
+    let held = flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err();
+    let status = child.wait().unwrap();
+    assert!(held, "the lease was free while git still removed the worktree");
+    assert_eq!(status.signal(), Some(15), "{status:?}");
+    assert_eq!(sb.listed(&main).len(), 7, "prune went on after the signal");
+}
+
+#[test]
+fn prune_never_removes_a_worktree_it_cannot_vouch_for() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    fs::rename(sb.at("wt/dirty"), sb.at("wt/swap")).unwrap();
+    fs::rename(sb.at("wt/unpushed"), sb.at("wt/dirty")).unwrap();
+    fs::rename(sb.at("wt/swap"), sb.at("wt/unpushed")).unwrap();
+    let all = ["--apply", "--allow", "dirty", "--allow", "unpushed", "--allow", "locked", "--allow", "session"];
+    let text = sb.pruned(&[&all[..], &[main.to_str().unwrap()]].concat());
+    for name in ["dirty", "unpushed"] {
+        let line = line_for(&text, &sb.at(&format!("wt/{name}")));
+        assert!(line.trim_start().starts_with("skipped ") && line.contains("unchecked"), "{name}: {text}");
+    }
+    assert!(sb.at("wt/dirty/unpushed.txt").is_file());
+    assert!(sb.at("wt/unpushed/notes.txt").is_file());
+    if !cfg!(target_os = "linux") {
+        assert_eq!(sb.listed(&main).len(), 8, "no process list means nothing is removed: {text}");
+    }
+}
+
+#[test]
+fn an_ignored_config_makes_prune_remove_nothing() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    sb.config("[worktree]\nroots = [\"relative/repo\"]\n");
+    let out = sb.prune(&["--apply", main.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("worktree prune removes nothing"), "{out:?}");
+    assert!(stdout(&out).contains("dry run: would remove"), "{}", stdout(&out));
+    assert_eq!(sb.listed(&main).len(), 8);
 }

@@ -1,5 +1,6 @@
 //! `drawbar worktree audit`: list the linked worktrees of the repositories in `worktree.roots`, with
-//! what a cleanup needs to know about each one.
+//! what a cleanup needs to know about each one. `drawbar worktree prune` acts on that audit: see
+//! [`prune`].
 //!
 //! Discovery runs `git worktree list --porcelain -z` with the resolved real git in each root, so a
 //! root can be any worktree of its repository, and repositories reached from two roots count once.
@@ -28,12 +29,16 @@ use std::process::{Command, ExitCode, Stdio};
 use serde_json::{Value, json};
 
 use crate::config::{self, Location};
+use crate::lease;
 use crate::maintenance::LOCATION_VARS;
 use crate::output;
+use crate::protocol::Status;
 use crate::resolve::{self, CacheState, RealGit, ResolveError, Resolver};
 use crate::shim;
 
 pub mod disk;
+pub mod interrupt;
+pub mod prune;
 pub mod sessions;
 
 pub use disk::{ARTIFACT_DIRS, Artifact, Disk};
@@ -59,33 +64,90 @@ pub const TABLE_ARTIFACTS: usize = 3;
 /// The subcommand's help text.
 pub const USAGE: &str = "\
 Usage: drawbar worktree audit [--json] [<repo>...]
+       drawbar worktree prune [--dry-run | --apply] [--merged] [--allow <skip>]... [<repo>...]
 
-Lists the linked worktrees of each repository in worktree.roots, or of the
-repositories named on the command line, with the branch's merge status against
-the default branch, uncommitted changes, unpushed commits, lock and session
-markers, the size on disk, and the largest untracked target/, node_modules/
-and .venv/ directories. Audit changes nothing.
+audit lists the linked worktrees of each repository in worktree.roots, or of
+the repositories named on the command line, with the branch's merge status
+against the default branch, uncommitted changes, unpushed commits, lock and
+session markers, the size on disk, and the largest untracked target/,
+node_modules/ and .venv/ directories. Audit changes nothing.
+
+prune removes the linked worktrees audit finds clean: no uncommitted changes,
+no unpushed commits, no lock, no session, and nothing it could not check. It
+stops each one's fsmonitor daemon, then runs git worktree remove and git
+worktree prune. Without --apply it only prints what it would remove.
 
 Options:
-  --json      Print one JSON object instead of a table
-  -h, --help  Print this help message
+  --json          Print one JSON object instead of a table (audit)
+  -n, --dry-run   Print what prune would remove and change nothing (the default)
+  --apply         Remove the worktrees prune would remove
+  --merged        Only remove worktrees whose branch the default branch holds
+  --allow <skip>  Remove worktrees prune would skip for this reason: dirty,
+                  unpushed, locked or session; repeat for more than one
+  -h, --help      Print this help message
 
-Exit status: 0 when every repository was read; 1 when one could not be read,
-no real git resolves, or the config file was ignored; 2 for a bad argument.";
+Exit status: 0 when every repository was read and every removal worked; 1 when
+one could not be read or removed, no real git resolves, or the config file was
+ignored; 2 for a bad argument.";
+
+/// What `drawbar worktree` does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Action {
+    /// `audit`: report.
+    #[default]
+    Audit,
+    /// `prune`: remove clean worktrees.
+    Prune,
+}
+
+/// Warnings `prune --allow` overrides. `unchecked` has no override.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Allow {
+    /// `--allow dirty`: remove a worktree with uncommitted changes, with `git worktree remove --force`.
+    pub dirty: bool,
+    /// `--allow unpushed`: remove a worktree with commits no remote holds.
+    pub unpushed: bool,
+    /// `--allow locked`: remove a locked worktree, with `git worktree remove --force --force`.
+    pub locked: bool,
+    /// `--allow session`: remove a worktree that processes are working in.
+    pub session: bool,
+}
+
+impl Allow {
+    fn set(&mut self, name: &str) -> Result<(), String> {
+        match name {
+            "dirty" => self.dirty = true,
+            "unpushed" => self.unpushed = true,
+            "locked" => self.locked = true,
+            "session" => self.session = true,
+            "unchecked" => return Err("unchecked worktrees cannot be allowed".to_owned()),
+            other => return Err(format!("unknown --allow value '{other}' (dirty, unpushed, locked or session)")),
+        }
+        Ok(())
+    }
+}
 
 /// Parsed `worktree` arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
+    /// `audit` or `prune`.
+    pub action: Action,
     /// `--json`.
     pub json: bool,
     /// `-h` or `--help`.
     pub help: bool,
+    /// `--apply`.
+    pub apply: bool,
+    /// `--merged`.
+    pub merged: bool,
+    /// `--allow`.
+    pub allow: Allow,
     /// Repositories named on the command line, made absolute.
     pub repos: Vec<PathBuf>,
 }
 
 impl Options {
-    /// Parses the arguments after `worktree`: the `audit` action, then its options and paths.
+    /// Parses the arguments after `worktree`: the action, then its options and paths.
     ///
     /// # Errors
     ///
@@ -95,6 +157,7 @@ impl Options {
         let mut out = Self::default();
         match args.next().as_deref().map(OsStr::to_string_lossy).as_deref() {
             Some("audit") => {}
+            Some("prune") => out.action = Action::Prune,
             Some("-h" | "--help") => {
                 out.help = true;
                 return Ok(out);
@@ -102,12 +165,24 @@ impl Options {
             Some(other) => return Err(format!("unknown worktree action '{other}'")),
             None => return Err("missing worktree action".to_owned()),
         }
+        let prune = out.action == Action::Prune;
         let mut paths_only = false;
-        for arg in args {
+        let mut dry_run = false;
+        while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--") if !paths_only => paths_only = true,
-                Some("--json") if !paths_only => out.json = true,
+                Some("--json") if !paths_only && !prune => out.json = true,
                 Some("-h" | "--help") if !paths_only => out.help = true,
+                Some("-n" | "--dry-run") if !paths_only && prune => dry_run = true,
+                Some("--apply") if !paths_only && prune => out.apply = true,
+                Some("--merged") if !paths_only && prune => out.merged = true,
+                Some("--allow") if !paths_only && prune => {
+                    let value = args.next().ok_or_else(|| "--allow needs a value".to_owned())?;
+                    out.allow.set(&value.to_string_lossy())?;
+                }
+                Some(flag) if !paths_only && prune && flag.starts_with("--allow=") => {
+                    out.allow.set(&flag["--allow=".len()..])?;
+                }
                 Some(flag) if !paths_only && flag.starts_with('-') => {
                     return Err(format!("unknown argument '{flag}'"));
                 }
@@ -117,6 +192,9 @@ impl Options {
                     out.repos.push(path);
                 }
             }
+        }
+        if dry_run && out.apply {
+            return Err("--dry-run and --apply cannot be combined".to_owned());
         }
         Ok(out)
     }
@@ -145,17 +223,32 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         if options.json {
             output::print_json(&json!({ "roots": [], "repositories": [] }));
         } else {
-            println!("drawbar: no repositories to audit; set worktree.roots in the config file or name them");
+            let verb = if options.action == Action::Prune { "prune" } else { "audit" };
+            println!("drawbar: no repositories to {verb}; set worktree.roots in the config file or name them");
         }
         return ExitCode::from(if ignored { FAILED } else { 0 });
     }
-    let git = match real_git() {
-        Ok(found) => Git::new(found.path),
+    let found = match real_git() {
+        Ok(found) => found,
         Err(err) => {
             eprintln!("drawbar: {}", shim::diagnostic(&err));
             return ExitCode::from(FAILED);
         }
     };
+    let git = Git::new(found.path.clone());
+    if options.action == Action::Prune {
+        if ignored && options.apply {
+            eprintln!("drawbar: worktree prune removes nothing while the config file is ignored");
+        }
+        let wait =
+            lease::wait(|name| std::env::var_os(name), || settings.lease.timeout_secs, |line| eprintln!("{line}"));
+        let plan =
+            prune::Prune { apply: options.apply && !ignored, merged: options.merged, allow: options.allow, wait };
+        return match prune::run(&git, &found, &roots, &plan) {
+            prune::Finish::Done(failed) => ExitCode::from(if ignored || failed { FAILED } else { 0 }),
+            prune::Finish::Stopped(signo) => shim::exit_with(Status::Signaled(signo)),
+        };
+    }
     let report = audit(&git, &roots);
     if options.json {
         output::print_json(&report.to_json());
@@ -234,11 +327,13 @@ impl Git {
     /// When git cannot start or exits with another status; the message carries git's first
     /// stderr line.
     pub fn run<S: AsRef<OsStr>>(&self, dir: &Path, args: &[S], ok: &[i32]) -> Result<(i32, Vec<u8>), String> {
-        let out = self
-            .command(dir)
-            .args(args)
-            .output()
-            .map_err(|err| format!("cannot run {}: {err}", self.path.display()))?;
+        let child =
+            self.command(dir).args(args).spawn().map_err(|err| format!("cannot run {}: {err}", self.path.display()))?;
+        let out = {
+            let _tracked = interrupt::track(&child);
+            child.wait_with_output()
+        }
+        .map_err(|err| format!("cannot wait for {}: {err}", self.path.display()))?;
         match out.status.code() {
             Some(code) if ok.contains(&code) => Ok((code, out.stdout)),
             _ => {

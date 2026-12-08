@@ -26,6 +26,8 @@ a bare repository. A repository reached from two roots is listed once.
 Repositories named on the command line, as in
 `drawbar worktree audit ~/src/widgets`, replace the configured roots for that
 run. The main worktree is never listed, since it is not a cleanup candidate.
+To remove the worktrees the audit finds clean, see
+[Pruning worktrees](worktree-prune.md).
 
 ## Columns
 

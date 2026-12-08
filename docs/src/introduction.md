@@ -55,6 +55,7 @@ clone:
 - [Building Git](building-git.md): build a real git of 2.55 or newer.
 - [Stopping fsmonitor daemons](fsmonitor-daemons.md): `drawbar gc-daemons`.
 - [Auditing worktrees](worktree-audit.md): `drawbar worktree audit`.
+- [Pruning worktrees](worktree-prune.md): `drawbar worktree prune`.
 - [Scheduled maintenance](scheduled-maintenance.md): `drawbar maintenance` and the systemd timers.
 - [Status and doctor](status-and-doctor.md): check an install and its health.
 - [Measuring shim overhead](bench.md): time what the shim adds to each git call.

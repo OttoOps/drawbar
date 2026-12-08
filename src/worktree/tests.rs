@@ -95,8 +95,26 @@ fn parses_the_audit_action_and_its_options() {
     );
     assert_eq!(args(&["audit", "--", "--json"]).map(|o| o.json), Ok(false));
     assert_eq!(args(&[]), Err("missing worktree action".to_owned()));
-    assert_eq!(args(&["prune"]), Err("unknown worktree action 'prune'".to_owned()));
+    assert_eq!(args(&["tidy"]), Err("unknown worktree action 'tidy'".to_owned()));
     assert_eq!(args(&["audit", "--all"]), Err("unknown argument '--all'".to_owned()));
+    assert_eq!(args(&["audit", "--apply"]), Err("unknown argument '--apply'".to_owned()));
+}
+
+#[test]
+fn parses_the_prune_action_and_its_options() {
+    let prune = args(&["prune"]).unwrap();
+    assert_eq!((prune.action, prune.apply, prune.merged, prune.allow), (Action::Prune, false, false, Allow::default()));
+    let full = args(&["prune", "--apply", "--merged", "--allow", "dirty", "--allow=locked", "/srv/acme"]).unwrap();
+    assert!(full.apply && full.merged);
+    assert_eq!(full.allow, Allow { dirty: true, locked: true, ..Allow::default() });
+    assert_eq!(full.repos, [PathBuf::from("/srv/acme")]);
+    assert!(!args(&["prune", "-n"]).unwrap().apply);
+    assert_eq!(args(&["prune", "--dry-run", "--apply"]), Err("--dry-run and --apply cannot be combined".to_owned()));
+    assert_eq!(args(&["prune", "--json"]), Err("unknown argument '--json'".to_owned()));
+    assert_eq!(args(&["prune", "--allow"]), Err("--allow needs a value".to_owned()));
+    assert_eq!(args(&["prune", "--allow", "unchecked"]), Err("unchecked worktrees cannot be allowed".to_owned()));
+    assert!(args(&["prune", "--allow=missing"]).unwrap_err().starts_with("unknown --allow value 'missing'"));
+    assert_eq!(args(&["prune", "--", "--apply"]).map(|o| o.apply), Ok(false));
 }
 
 #[test]
@@ -164,6 +182,22 @@ fn measures_artifacts_largest_first_without_nesting() {
     assert!(disk.artifacts[1].bytes >= 32 * 1024, "{disk:?}");
     assert!(disk.bytes >= disk.artifacts[0].bytes + disk.artifacts[1].bytes);
     assert!(disk.complete);
+}
+
+#[test]
+fn a_bare_repository_inside_is_foreign() {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("drawbar-wt-bare-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["target/backup.git/objects", "target/backup.git/refs", "src/HEAD-notes", "docs/refs"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("target/backup.git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join("docs/HEAD"), b"not a repository\n").unwrap();
+    let disk = Disk::measure(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(disk.foreign, [PathBuf::from("target/backup.git")]);
 }
 
 #[test]

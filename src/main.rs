@@ -43,7 +43,7 @@ fn main() -> ExitCode {
                    uninstall   Remove what install added and put back what it replaced\n  \
                    update      Install the latest release in place, or check for one with --check (alias: upgrade)\n  \
                    version     Print version information\n  \
-                   worktree    Audit the linked worktrees of the configured repositories\n  \
+                   worktree    Audit linked worktrees, and prune the clean ones\n  \
                    help        Print this help message",
                 drawbar::version()
             );
