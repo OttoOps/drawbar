@@ -39,6 +39,11 @@ fsmonitor
 drawbard
   /run/user/1000/drawbar/drawbard.sock: running, protocol 2
   /home/acme/.config/systemd/user/drawbard.service: installed
+
+events, last 24 hours
+  /home/acme/.local/state/drawbar/events.jsonl: read
+  drawbard: 14 fetches run for 52 requests served
+  lease waits: 17 logged, p50 180 ms, p95 4210 ms
 ```
 
 When the release cache names a newer drawbar, a line under the version says
@@ -78,11 +83,42 @@ Each section of the report answers one question:
   and in which protocol, and whether `drawbard.service` is installed, is a
   file drawbar did not write, or cannot be read. See
   [Running drawbard](drawbard.md).
+- `events, last 24 hours` counts what the [event log](drawbard.md#the-event-log)
+  holds for the last day: the fetches drawbard ran, the requests it served,
+  and the lease waits logged, with their p50 and p95.
+
+The event counts follow the log's records. The fetches run are drawbard's
+`fetch` records and its `fallback` records with an `ms`, and the requests
+served are its `fetch`, `joined`, `reused` and `lease` records, so more
+requests than fetches means drawbard coalesced them. A lease wait is the
+`lease_wait_ms` of each fetch drawbard ran and the `wait_ms` of every `lease`
+record, drawbard's and the shim's. The shim logs only waits of 100 milliseconds
+or more and waits that end without the lease
+([Per-repo lease](per-repo-lease.md#the-event-log)), so a git command that
+found the lease free adds no wait, and the percentiles describe the waits the
+log holds. A percentile is the logged wait at that rank, rounded up, such as
+the 10th of 20 waits for p50 and the 19th for p95.
+
+Status reads `events.jsonl` and the rotated `events.jsonl.1`, each only when it
+is your own regular file below directories no other user can change, and at
+most its last 5 MiB, without following a link or waiting on a pipe. It skips a
+line that is not JSON, a record whose `v` is not `1`, and a record older than
+24 hours or dated later than now. It reads the rotated file before and after the
+live one, so a log that rotates once while status reads it is neither missed
+nor counted twice. A log that is missing, or one it cannot read, is no data: the section
+says why, and status still prints the rest of the report and exits `0`. When it
+reads one file but not the other, it counts the one it read and says it read
+the log only in part.
 
 `drawbar status --json` prints the same report as one JSON object, for scripts
-and monitoring, with the newer release in `update_available`, or `null`. Status takes the real git from a fresh resolve cache, the way
+and monitoring, with the newer release in `update_available`, or `null`. Its
+`events` object holds the log's `path`, its `state` (`read`, `missing`,
+`unreadable`, or `disabled` when neither `XDG_STATE_HOME` nor `HOME` is an
+absolute path), any `error`, the `window_secs` it covers (`86400`),
+`fetches_run`, `requests_served`, the number of `lease_waits`, and
+`lease_wait_ms` with its `p50` and `p95`, or `null` when no wait was logged. Status takes the real git from a fresh resolve cache, the way
 the shim does, and otherwise runs each candidate git with `--version`. It never
-writes the resolve cache, the release cache, or any other file, and never
+writes the resolve cache, the release cache, the event log, or any other file, and never
 reaches the network. It asks a listening drawbard only
 for its protocol, with a request every daemon refuses before it runs anything,
 and waits at most 2 seconds for the answer. It exits `0` once the report is

@@ -29,6 +29,8 @@ use serde_json::{Map, Value, json};
 
 use crate::protocol::trusted_dir;
 
+pub mod summary;
+
 /// The log's path below the state directory.
 pub const FILE: &str = "drawbar/events.jsonl";
 /// The size at which the log is rotated to [`ROTATED`].

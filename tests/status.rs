@@ -540,3 +540,141 @@ fn says_nothing_about_updates_without_a_fresh_newer_cached_release() {
         assert!(name != "missing" || !release_cache(&sb).exists(), "status wrote the release cache");
     }
 }
+
+fn event_log(sb: &Sandbox) -> PathBuf {
+    sb.home(".local/state/drawbar/events.jsonl")
+}
+
+fn private_parents(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    for dir in path.ancestors().skip(1).take_while(|dir| dir.starts_with(&tmp) && *dir != tmp) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+fn write_log(path: &Path, lines: &[String]) {
+    private_parents(path);
+    fs::write(path, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[test]
+fn counts_fetches_requests_and_lease_waits_from_the_last_day_of_the_event_log() {
+    let sb = Sandbox::new();
+    let t = now() - 60;
+    let old = now() - 2 * 24 * 60 * 60;
+    let record = |t: u64, src: &str, event: &str, rest: &str| {
+        format!(r#"{{"t":{t},"v":1,"src":"{src}","pid":7,"event":"{event}"{rest}}}"#)
+    };
+    write_log(
+        &PathBuf::from(format!("{}.1", event_log(&sb).display())),
+        &[
+            record(
+                t,
+                "drawbard",
+                "fetch",
+                r#","repo":"/srv/acme.git","waiters":2,"ms":800,"lease_wait_ms":30,"exit":0"#,
+            ),
+            record(old, "drawbard", "fetch", r#","ms":800,"lease_wait_ms":99999,"exit":0"#),
+        ],
+    );
+    write_log(
+        &event_log(&sb),
+        &[
+            record(t, "drawbard", "joined", r#","repo":"/srv/acme.git","exit":0"#),
+            record(t, "drawbard", "reused", r#","repo":"/srv/acme.git","exit":0"#),
+            "not json".to_owned(),
+            record(t, "drawbard", "fallback", r#","reason":"repository-changed","ms":5,"lease_wait_ms":200"#),
+            record(t, "drawbard", "fallback", r#","reason":"undelivered""#),
+            record(t, "drawbard", "refused", r#","reason":"not-a-fetch""#),
+            record(t, "drawbard", "lease", r#","cmd":"fetch","wait_ms":120000,"outcome":"timed-out","exit":75"#),
+            record(t, "shim", "lease", r#","cmd":"gc","wait_ms":150,"outcome":"acquired""#),
+            format!(r#"{{"t":{t},"v":2,"src":"drawbard","event":"joined"}}"#),
+            r#"{"t":1,"v":1,"src":"drawbard","event":"fet"#.to_owned(),
+        ],
+    );
+
+    let events = &sb.json()["events"];
+    assert_eq!(events["path"], s(&event_log(&sb)));
+    assert_eq!(events["state"], "read");
+    assert_eq!(events["error"], Value::Null);
+    assert_eq!(events["window_secs"], 86400);
+    assert_eq!(events["fetches_run"], 2);
+    assert_eq!(events["requests_served"], 4);
+    assert_eq!(events["lease_waits"], 4);
+    assert_eq!(events["lease_wait_ms"], serde_json::json!({"p50": 150, "p95": 120000}));
+
+    let text = sb.text();
+    for expected in [
+        "events, last 24 hours".to_owned(),
+        format!("{}: read", event_log(&sb).display()),
+        "drawbard: 2 fetches run for 4 requests served".to_owned(),
+        "lease waits: 4 logged, p50 150 ms, p95 120000 ms".to_owned(),
+    ] {
+        assert!(text.contains(&expected), "missing {expected:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn a_missing_or_empty_event_log_is_no_data_and_is_not_created() {
+    let sb = Sandbox::new();
+    let events = &sb.json()["events"];
+    assert_eq!(events["state"], "missing");
+    assert_eq!((events["fetches_run"].as_u64(), events["requests_served"].as_u64()), (Some(0), Some(0)));
+    assert_eq!((events["lease_waits"].as_u64(), &events["lease_wait_ms"]), (Some(0), &Value::Null));
+    assert!(sb.text().contains(&format!("{}: no data: nothing has been logged yet", event_log(&sb).display())));
+    assert!(!sb.home(".local/state").exists(), "status made the state directory");
+
+    write_log(&event_log(&sb), &[]);
+    let events = &sb.json()["events"];
+    assert_eq!(events["state"], "read");
+    assert_eq!((events["fetches_run"].as_u64(), events["requests_served"].as_u64()), (Some(0), Some(0)));
+    assert_eq!(events["lease_wait_ms"], Value::Null);
+    assert!(sb.text().contains("lease waits: none logged"));
+}
+
+#[test]
+fn an_event_log_that_cannot_be_read_is_no_data_and_does_not_hang_status() {
+    let sb = Sandbox::new();
+    let log = event_log(&sb);
+    private_parents(&log);
+    assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());
+    let events = &sb.json()["events"];
+    assert_eq!(events["state"], "unreadable");
+    assert_eq!(events["requests_served"], 0);
+    assert!(events["error"].as_str().unwrap().contains("not this user's regular file"));
+    assert!(sb.text().contains(&format!("{}: no data: cannot read it: ", log.display())));
+
+    fs::remove_file(&log).unwrap();
+    let elsewhere = sb.at("elsewhere.jsonl");
+    write_log(&elsewhere, &[format!(r#"{{"t":{},"v":1,"src":"drawbard","event":"joined"}}"#, now())]);
+    symlink(&elsewhere, &log).unwrap();
+    let events = &sb.json()["events"];
+    assert_eq!((events["state"].as_str(), events["requests_served"].as_u64()), (Some("unreadable"), Some(0)));
+
+    fs::remove_file(&log).unwrap();
+    write_log(&log, &[format!(r#"{{"t":{},"v":1,"src":"drawbard","event":"joined"}}"#, now())]);
+    fs::set_permissions(sb.home(".local/state"), fs::Permissions::from_mode(0o777)).unwrap();
+    let events = &sb.json()["events"];
+    assert_eq!((events["state"].as_str(), events["requests_served"].as_u64()), (Some("unreadable"), Some(0)));
+    assert!(events["error"].as_str().unwrap().contains("other users can write to"));
+}
+
+#[test]
+fn a_rotated_log_still_counts_when_the_live_one_cannot_be_read() {
+    let sb = Sandbox::new();
+    let log = event_log(&sb);
+    write_log(
+        &PathBuf::from(format!("{}.1", log.display())),
+        &[format!(r#"{{"t":{},"v":1,"src":"drawbard","event":"joined"}}"#, now())],
+    );
+    fs::create_dir(&log).unwrap();
+    let events = &sb.json()["events"];
+    assert_eq!((events["state"].as_str(), events["requests_served"].as_u64()), (Some("read"), Some(1)));
+    assert!(events["error"].as_str().unwrap().starts_with(&s(&log)));
+    assert!(sb.text().contains(&format!("{}: partly read: cannot read {}", log.display(), log.display())));
+}
