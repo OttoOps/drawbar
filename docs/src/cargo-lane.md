@@ -121,7 +121,9 @@ fails to start and the build starts its own server as before. The wrapper is `RU
 or `build.rustc-workspace-wrapper` in the nearest `.cargo/config` or
 `.cargo/config.toml`, or in `$CARGO_HOME`'s, with their `include` files read
 in cargo's order; a `--config` flag on the command line is not read.
-An unscoped build does not start the unit.
+An unscoped build, or one whose `scope_slice` is not `cargo-lane.slice`, does
+not start the unit, so the server it starts stays in that build's scope and
+slice.
 
 The unit's server reads its settings from sccache's config file and the user
 manager's environment, so an `SCCACHE_*` variable exported in the shell that
