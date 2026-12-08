@@ -17,6 +17,10 @@
 //! so the daemon runs the copy just installed. Uninstall stops and disables them, removes the units,
 //! and removes drawbard's socket directory once no daemon holds its lock. Every `systemctl` call
 //! goes through [`SYSTEMCTL_ENV`], so tests never reach the real one.
+//!
+//! Uninstall also removes the shim's [`registry`] of leased repositories, the list `drawbar
+//! maintenance` adds to git's `maintenance.repo`. drawbar never writes `maintenance.repo`, so the
+//! user's own entries there stay.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -29,8 +33,8 @@ use std::process::{Command, ExitCode, Stdio};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 
 use crate::daemon::LOCK_FILE;
-use crate::protocol;
 use crate::resolve::Resolver;
+use crate::{protocol, registry};
 
 /// Exit status when install or uninstall was refused or failed.
 pub const FAILED: u8 = 1;
@@ -109,8 +113,9 @@ Usage: drawbar uninstall
 Removes the links and the binary copy that drawbar install made, puts back
 anything install replaced, removes the init.defaultRefFormat setting install
 added, stops, disables and removes the systemd user units install --timers
-and --drawbard wrote, and removes $XDG_RUNTIME_DIR/drawbar once no drawbard
-holds it.
+and --drawbard wrote, removes $XDG_RUNTIME_DIR/drawbar once no drawbard
+holds it, and removes the shim's record of the repositories it leased in,
+leaving git's own maintenance.repo entries alone.
 
 Options:
   -h, --help  Print this help message
@@ -198,6 +203,8 @@ pub struct Layout {
     pub systemctl: OsString,
     /// drawbard's socket, below `XDG_RUNTIME_DIR`, when that is set to an absolute path.
     pub socket: Option<PathBuf>,
+    /// The shim's [`registry`] of leased repositories.
+    pub registry: Option<PathBuf>,
 }
 
 impl Layout {
@@ -214,6 +221,7 @@ impl Layout {
             units: config_home.unwrap_or_else(|| home.join(".config")).join("systemd/user"),
             systemctl: env(SYSTEMCTL_ENV).unwrap_or_else(|| OsString::from("systemctl")),
             socket: protocol::socket_path(&env),
+            registry: registry::dir_from_lookup(&env),
             bin: home.join(".local/bin"),
             binary: opt.join("drawbar"),
             displaced: opt.join("displaced"),
@@ -948,9 +956,39 @@ pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
     }
     results.push(remove_ref_format(layout));
     if !units_left {
+        results.push(remove_registry(layout));
         results.push(remove_install_dir(layout));
     }
     results
+}
+
+/// Removes the links in the shim's [`registry`] of leased repositories, then the directory unless
+/// something else is in it. A registry that is not [`registry::trusted`] is left alone.
+fn remove_registry(layout: &Layout) -> Result<(), String> {
+    let Some(dir) = layout.registry.as_deref() else { return Ok(()) };
+    if fs::symlink_metadata(dir).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    registry::trusted(dir)?;
+    let failed = |path: &Path, err: io::Error| format!("cannot remove {}: {err}", path.display());
+    for entry in fs::read_dir(dir).map_err(|err| failed(dir, err))? {
+        let entry = entry.map_err(|err| failed(dir, err))?;
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            match fs::remove_file(entry.path()) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(failed(&entry.path(), err)),
+                _ => {}
+            }
+        }
+    }
+    match fs::remove_dir(dir) {
+        Ok(()) => println!("drawbar: removed {}", dir.display()),
+        Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            println!("drawbar: kept {}: it still holds other entries", dir.display());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(failed(dir, err)),
+    }
+    Ok(())
 }
 
 /// Removes drawbard's socket directory, its socket and its lock file, unless a daemon still holds
