@@ -145,8 +145,12 @@ includes, turns `core.fsmonitor` on for every repository. A repository that
 uses an fsmonitor hook such as Watchman belongs in `exclude`, because the
 shim's flags override its own `core.fsmonitor` and `core.untrackedCache`.
 
-`daemons.inotify` warns when the user's inotify watches reach 90% of
-`fs.inotify.max_user_watches`.
+`daemons.inotify` warns when the user's inotify watches reach 70% of
+`fs.inotify.max_user_watches`, before the limit makes editors and dev-server
+file watchers fail. The warning names the three repositories whose fsmonitor
+daemons hold the most watches. Stop a daemon you do not need with
+`git fsmonitor--daemon stop` in its repository, or keep it from coming back
+with `fsmonitor.exclude`.
 
 See [Stopping fsmonitor daemons](fsmonitor-daemons.md) and
 [Which repositories get fsmonitor](fsmonitor-scoping.md).
