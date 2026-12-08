@@ -20,12 +20,12 @@ suppress_auto_gc = true    # run agent calls with -c gc.auto=0
 coalesce_ttl_secs = 0      # seconds a successful fetch also answers later equivalent fetches
 
 [worktree]
-roots = []                 # repositories whose linked worktrees `drawbar worktree audit` lists
+roots = []                 # repositories whose linked worktrees `drawbar worktree` audits and prunes
 ```
 
 Paths in `include`, `exclude` and `roots` are absolute or start with `~/`.
 `roots` is read only by `drawbar worktree`; see
-[Auditing worktrees](worktree-audit.md).
+[Auditing worktrees](worktree-audit.md) and [Pruning worktrees](worktree-prune.md).
 
 `coalesce_ttl_secs` is read by `drawbar daemon` when it starts, so restart
 drawbard after you change it (`systemctl --user restart drawbard.service`; see

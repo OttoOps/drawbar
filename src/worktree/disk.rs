@@ -35,6 +35,9 @@ pub struct Disk {
     pub complete: bool,
     /// Its build-artifact directories, largest first.
     pub artifacts: Vec<Artifact>,
+    /// Directories in it, relative to it, that hold another repository's `.git` or are another
+    /// filesystem's mount point. Removing the worktree would delete what is in them.
+    pub foreign: Vec<PathBuf>,
 }
 
 impl Disk {
@@ -42,18 +45,18 @@ impl Disk {
     #[must_use]
     pub fn measure(root: &Path) -> Self {
         let Ok(meta) = fs::symlink_metadata(root) else {
-            return Self { bytes: 0, complete: false, artifacts: Vec::new() };
+            return Self { bytes: 0, complete: false, artifacts: Vec::new(), foreign: Vec::new() };
         };
-        let mut walk = Walk { dev: meta.dev(), seen: HashSet::new(), complete: true };
+        let mut walk = Walk { dev: meta.dev(), seen: HashSet::new(), complete: true, foreign: Vec::new() };
         let mut bytes = walk.allocated(&meta);
         let mut artifacts = Vec::new();
         let mut stack = vec![PathBuf::new()];
         while let Some(rel) = stack.pop() {
             for (name, meta) in walk.entries(&root.join(&rel)) {
-                if meta.is_dir() && meta.dev() != walk.dev {
+                let child = rel.join(&name);
+                if !walk.own(rel.as_os_str().is_empty(), &name, &meta, &root.join(&child)) {
                     continue;
                 }
-                let child = rel.join(&name);
                 if !meta.is_dir() {
                     bytes += walk.allocated(&meta);
                 } else if ARTIFACT_DIRS.iter().any(|a| name == *a) {
@@ -67,17 +70,45 @@ impl Disk {
             }
         }
         artifacts.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
-        Self { bytes, complete: walk.complete, artifacts }
+        let mut foreign: Vec<PathBuf> =
+            walk.foreign.iter().map(|p| p.strip_prefix(root).unwrap_or(p).to_path_buf()).collect();
+        foreign.sort();
+        foreign.dedup();
+        Self { bytes, complete: walk.complete, artifacts, foreign }
     }
+}
+
+fn bare(dir: &Path) -> bool {
+    dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
 struct Walk {
     dev: u64,
     seen: HashSet<(u64, u64)>,
     complete: bool,
+    foreign: Vec<PathBuf>,
 }
 
 impl Walk {
+    /// Whether the entry at `path` is walked. A `.git` other than the worktree's own, the one at
+    /// its `top`, marks its directory as another repository, and so does a `HEAD` file beside
+    /// `objects` and `refs` directories, a bare repository. A directory on another filesystem is
+    /// not walked and is marked itself.
+    fn own(&mut self, top: bool, name: &OsStr, meta: &Metadata, path: &Path) -> bool {
+        let dir = path.parent().unwrap_or(path);
+        if name == ".git" && !top {
+            self.foreign.push(dir.to_path_buf());
+        }
+        if name == "HEAD" && !meta.is_dir() && dir.file_name() != Some(OsStr::new(".git")) && bare(dir) {
+            self.foreign.push(dir.to_path_buf());
+        }
+        if meta.is_dir() && meta.dev() != self.dev {
+            self.foreign.push(path.to_path_buf());
+            return false;
+        }
+        true
+    }
+
     fn entries(&mut self, dir: &Path) -> Vec<(OsString, Metadata)> {
         let Ok(read) = fs::read_dir(dir) else {
             self.complete = false;
@@ -105,7 +136,7 @@ impl Walk {
         let mut stack = vec![dir.to_path_buf()];
         while let Some(dir) = stack.pop() {
             for (name, meta) in self.entries(&dir) {
-                if meta.is_dir() && meta.dev() != self.dev {
+                if !self.own(false, &name, &meta, &dir.join(&name)) {
                     continue;
                 }
                 bytes += self.allocated(&meta);

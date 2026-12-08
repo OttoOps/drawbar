@@ -197,7 +197,7 @@ pub fn supervise(cmd: &mut Command, lease: File) -> ExitCode {
 
 /// Exits the way `status` says git did: its exit code, or death by the same signal with no core
 /// dump. A signal this process cannot die of falls back to `128 + signo`.
-fn exit_with(status: Status) -> ExitCode {
+pub fn exit_with(status: Status) -> ExitCode {
     let signo = match status {
         Status::Exited(code) => return ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX)),
         Status::Signaled(signo) => signo,
