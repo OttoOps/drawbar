@@ -5,7 +5,8 @@
 //! Appending never fails the caller: every error is ignored, and nothing is written when neither
 //! `XDG_STATE_HOME` nor `HOME` is an absolute path. The directory is `0700` and the file `0600`,
 //! both owned by the user, whatever the caller's umask, which is never changed; a directory or file owned by anyone else, a
-//! link in place of either, or a file with more than one link, is never written to. Once the file
+//! link in place of either, a file with more than one link, or a directory below one that another
+//! user could change, is never written to or changed. Once the file
 //! reaches [`MAX_BYTES`] it is renamed to `events.jsonl.1`, replacing the one before, and a record
 //! that finds the file full and cannot rotate it is dropped, so the log never holds more than about
 //! twice that. Each record is one `write`; one that is cut short, as on a full disk, is ended with a
@@ -25,6 +26,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{geteuid, getpid};
 use serde_json::{Map, Value, json};
+
+use crate::protocol::trusted_dir;
 
 /// The log's path below the state directory.
 pub const FILE: &str = "drawbar/events.jsonl";
@@ -107,9 +110,14 @@ pub fn try_append(path: &Path, record: &Value) -> io::Result<()> {
 }
 
 /// Creates `dir`, and each missing directory above it, as `0700`; refuses one that is a link, not
-/// a directory, or another user's; and sets one with any other mode to `0700`.
+/// a directory, or another user's, or one below a directory another user could change; and sets
+/// one with any other mode to `0700`.
 fn private_dir(dir: &Path) -> io::Result<()> {
-    make_dir(dir)?;
+    make_dir(dir.parent().ok_or_else(|| io::Error::other("the log directory has no parent"))?)?;
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+        _ => {}
+    }
     let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.uid() != geteuid().as_raw() {
         return Err(io::Error::other("the log directory is not this user's"));
@@ -120,18 +128,16 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Creates `dir` and any missing directory above it, each set to `0700` as it is made, so the
-/// umask cannot leave one the user cannot enter.
+/// Makes sure no other user can replace `dir` or any directory above it, creating each missing
+/// one as `0700` below the nearest one that is already there and passes [`trusted_dir`].
 fn make_dir(dir: &Path) -> io::Result<()> {
     if fs::symlink_metadata(dir).is_ok() {
-        return Ok(());
+        return trusted_dir(dir).map_err(io::Error::other);
     }
-    if let Some(parent) = dir.parent() {
-        make_dir(parent)?;
-    }
+    make_dir(dir.parent().ok_or_else(|| io::Error::other("no directory to make the log in"))?)?;
     match DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => fs::set_permissions(dir, Permissions::from_mode(0o700)),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => trusted_dir(dir).map_err(io::Error::other),
         Err(err) => Err(err),
     }
 }
@@ -194,6 +200,7 @@ mod tests {
                 .join(format!("drawbar-events-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
             Self(dir)
         }
     }
@@ -330,6 +337,20 @@ mod tests {
         std::os::unix::fs::symlink(&real, dir.0.join("state/drawbar")).unwrap();
         assert!(try_append(&dir.0.join("state").join(FILE), &json!({})).is_err());
         assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_log_below_a_directory_another_user_could_change_is_not_written() {
+        let dir = Dir::new("open-parent");
+        let open = dir.0.join("open");
+        fs::create_dir_all(open.join("state/drawbar")).unwrap();
+        fs::set_permissions(open.join("state/drawbar"), Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&open, Permissions::from_mode(0o777)).unwrap();
+        assert!(try_append(&open.join("state").join(FILE), &json!({})).is_err());
+        assert!(try_append(&open.join("new").join(FILE), &json!({})).is_err());
+        assert!(!open.join("state").join(FILE).exists());
+        assert!(!open.join("new").exists());
+        assert_eq!(fs::metadata(open.join("state/drawbar")).unwrap().mode() & 0o777, 0o755);
     }
 
     #[test]

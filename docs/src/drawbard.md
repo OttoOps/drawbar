@@ -189,7 +189,9 @@ file contents: a request's only paths in the log are its repository's common
 directory. The directory is `0700` and the file `0600` whatever the writer's
 umask, and a directory or file found with any other mode is set to it. Nothing
 is written to a link, to a file with a second hard link, or to a directory or
-file another user owns. When the file reaches 4 MiB, the next writer renames it
+file another user owns, and nothing is made, changed or written below a
+directory another user owns or can write to without the sticky bit, so no one
+else can swap a path the writer is about to change. When the file reaches 4 MiB, the next writer renames it
 to `events.jsonl.1`, replacing the one before; while it cannot, records are
 dropped, so the log stays under about 8 MiB. A write that fails, for example on
 a full disk or with `HOME` unset, is skipped and changes nothing for the fetch.

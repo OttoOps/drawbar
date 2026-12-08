@@ -70,7 +70,11 @@ cargo-lane already uses for `decisions.jsonl`.
   otherwise, a file before it is opened, so no umask leaves one the user
   cannot use. The writer never changes the process umask, which drawbard holds
   a lock around for every git it starts. A link, a file with more than one hard
-  link, or one owned by another user, is not written to.
+  link, or one owned by another user, is not written to. Before it makes or
+  changes anything, the writer checks every directory above the log with the
+  same rule as drawbard's socket directory: none may belong to another user, or
+  be writable by others without the sticky bit, so no one else can replace a
+  path between the check and the change.
 - At 4 MiB the file is renamed to `events.jsonl.1`, replacing the previous one,
   under a non-blocking `flock` so only one writer rotates it. A record that
   finds the file full and cannot rotate it is dropped.
