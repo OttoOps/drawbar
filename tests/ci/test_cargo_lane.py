@@ -1558,7 +1558,7 @@ class CargoLaneSccacheTest(LaneHarness):
             "cache_size": 3 * 1073741824 // 2, "max_cache_size": 10 * 1073741824,
         })
         line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.listening_port()))
-        self.assertEqual(line, "sccache stats: 80% hit rate (20 hits, 5 misses, 31 not cacheable) since the server started;"
+        self.assertEqual(line, "sccache stats: 80% hit rate (20 hits, 5 misses, 31 not cacheable) since the server started or its stats were zeroed;"
                                " cache 1.5 of 10 GiB")
         self.assertEqual(self.calls("sccache"), ["--show-stats --stats-format=json"])
 
@@ -1568,7 +1568,7 @@ class CargoLaneSccacheTest(LaneHarness):
             "cache_size": None, "max_cache_size": None,
         })
         line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.listening_port()))
-        self.assertEqual(line, "sccache stats: no hit rate (0 hits, 0 misses, 6 not cacheable) since the server started;"
+        self.assertEqual(line, "sccache stats: no hit rate (0 hits, 0 misses, 6 not cacheable) since the server started or its stats were zeroed;"
                                " cache size unknown")
 
     def test_status_does_not_start_a_stopped_server(self) -> None:
@@ -1576,6 +1576,30 @@ class CargoLaneSccacheTest(LaneHarness):
         line = self.sccache_line(SCCACHE_SERVER_PORT=str(self.free_port()))
         self.assertEqual(line, "sccache stats: server not running; its stats start with the next build that uses it")
         self.assertEqual(self.calls("sccache"), [])
+
+    def test_status_over_a_unix_socket(self) -> None:
+        sock_path = self.tmp / "sccache.sock"
+        self.fake_sccache({
+            "stats": {"cache_hits": {"counts": {}}, "cache_misses": {"counts": {}}, "requests_not_cacheable": 0,
+                      "compile_requests": 0},
+            "cache_size": None, "max_cache_size": 10 * 1073741824,
+        })
+        stopped = "sccache stats: server not running; its stats start with the next build that uses it"
+        self.assertEqual(self.sccache_line(SCCACHE_SERVER_UDS=str(sock_path)), stopped)
+        self.assertEqual(self.calls("sccache"), [])
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(str(sock_path))
+        self.addCleanup(server.close)
+        self.assertEqual(self.sccache_line(SCCACHE_SERVER_UDS=str(sock_path)), stopped)
+        self.assertEqual(self.calls("sccache"), ["--show-stats --stats-format=json"])
+        self.fake_sccache({
+            "stats": {"cache_hits": {"counts": {"Rust": 1}}, "cache_misses": {"counts": {"Rust": 1}},
+                      "requests_not_cacheable": 2, "compile_requests": 4},
+            "cache_size": 1073741824, "max_cache_size": 10 * 1073741824,
+        })
+        self.assertEqual(self.sccache_line(SCCACHE_SERVER_UDS=str(sock_path)),
+                         "sccache stats: 50% hit rate (1 hits, 1 misses, 2 not cacheable) since the server started"
+                         " or its stats were zeroed; cache 1 of 10 GiB")
 
     def test_status_survives_unreadable_stats(self) -> None:
         write_exe(self.fake / "sccache", "#!/usr/bin/env bash\necho 'not json'\n")

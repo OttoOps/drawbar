@@ -357,22 +357,26 @@ golden() {
 sccache_stats() {
   local json
   command -v sccache >/dev/null 2>&1 || { echo "sccache not installed"; return; }
-  if [ -z "${SCCACHE_SERVER_UDS:-}" ] \
-     && ! timeout 2 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' _ "${SCCACHE_SERVER_PORT:-4226}" 2>/dev/null; then
-    echo "server not running; its stats start with the next build that uses it"; return
+  local stopped="server not running; its stats start with the next build that uses it"
+  if [ -n "${SCCACHE_SERVER_UDS:-}" ]; then
+    [ -S "$SCCACHE_SERVER_UDS" ] || { echo "$stopped"; return; }
+  elif ! timeout 2 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' _ "${SCCACHE_SERVER_PORT:-4226}" 2>/dev/null; then
+    echo "$stopped"; return
   fi
   command -v jq >/dev/null 2>&1 || { echo "server running; install jq to read its stats"; return; }
   json=$(timeout 10 sccache --show-stats --stats-format=json 2>/dev/null) \
     || { echo "server running, but sccache --show-stats failed"; return; }
-  jq -r '
+  jq -r --arg stopped "$stopped" --arg uds "${SCCACHE_SERVER_UDS:-}" '
     def total: [.[]?] | add // 0;
+    if $uds != "" and .cache_size == null and (.stats.compile_requests // 0) == 0 then $stopped else
     def gib: . / 1073741824 * 10 | round / 10 | tostring;
     (.stats.cache_hits.counts | total) as $hits
     | (.stats.cache_misses.counts | total) as $misses
     | "\(if $hits + $misses > 0 then "\($hits * 100 / ($hits + $misses) | round)%" else "no" end) hit rate"
-      + " (\($hits) hits, \($misses) misses, \(.stats.requests_not_cacheable // 0) not cacheable) since the server started"
+      + " (\($hits) hits, \($misses) misses, \(.stats.requests_not_cacheable // 0) not cacheable) since the server started or its stats were zeroed"
       + "; cache " + if .cache_size == null then "size unknown"
-        else (.cache_size | gib) + (if .max_cache_size then " of \(.max_cache_size | gib)" else "" end) + " GiB" end' \
+        else (.cache_size | gib) + (if .max_cache_size then " of \(.max_cache_size | gib)" else "" end) + " GiB" end
+    end' \
     <<<"$json" 2>/dev/null \
     || echo "server running, but its stats could not be read"
 }
