@@ -24,7 +24,8 @@ absolute path. Unleased commands record nothing, and a recording that fails
 never stops git
 ([ADR 0024](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0024-record-leased-repositories-as-symlinks-for-worktree-discovery.md)).
 The registry is used only when it is a directory that only you can open, under
-directories no other user can change. Each entry records the repository's
+directories no other user can change, including every directory and link its
+path resolves through. Each entry records the repository's
 directory identity (device, inode and birth time) as well as its path, and a
 recorded repository is audited only while its path still has that identity and
 it has a linked worktree. A repository whose common directory is its main worktree's `.git` is audited from that worktree, as a configured root would be. The audit checks the identity again after reading the
