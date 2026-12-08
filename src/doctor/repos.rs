@@ -51,7 +51,7 @@ pub fn configured(ctx: &Context<'_>) -> (Vec<Configured>, Vec<String>) {
             out.push(Configured { path, source, common_dir });
         }
     };
-    match ctx.real_git().map(|git| maintenance::registered_with(&git.path)) {
+    match ctx.real_git().map(|git| maintenance::registered_from_home(&git.path, ctx.var)) {
         Some(Ok(paths)) => {
             for path in paths.into_iter().filter_map(|p| std::path::absolute(p).ok()) {
                 let common = common_dir_at(&path);
@@ -85,6 +85,13 @@ pub fn common_dir_at(path: &Path) -> Option<PathBuf> {
         return None;
     };
     git_dir.is_dir().then(|| common_dir_of(&git_dir))
+}
+
+/// The common directory of the repository that holds `path`: the first of `path` and the
+/// directories above it that [`common_dir_at`] finds one for, as git finds the repository it runs in.
+#[must_use]
+pub fn enclosing_common_dir(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(common_dir_at)
 }
 
 /// The common directory of `git_dir`: where its `commondir` file points, else itself.
@@ -128,7 +135,7 @@ fn maintained(ctx: &Context<'_>) -> Vec<Check> {
         .maintenance
         .repos
         .iter()
-        .filter_map(|entry| common_dir_at(&entry.repo.path)?.canonicalize().ok())
+        .filter_map(|entry| enclosing_common_dir(&entry.repo.path)?.canonicalize().ok())
         .collect();
     let uncovered: Vec<PathBuf> =
         leased.into_iter().map(|(common_dir, _)| common_dir).filter(|dir| !covered.contains(dir)).collect();

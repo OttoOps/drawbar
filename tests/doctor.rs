@@ -535,6 +535,29 @@ fn a_leased_repository_maintenance_does_not_cover_fails_until_it_is_registered()
 }
 
 #[test]
+fn a_leased_repository_registered_by_a_subdirectory_is_covered() {
+    let sb = Sandbox::healthy();
+    let gadgets = sb.leased_repo("src/gadgets", false);
+    fs::create_dir_all(gadgets.join("docs")).unwrap();
+    sb.git(&["config", "--global", "--add", "maintenance.repo", gadgets.join("docs").to_str().unwrap()]);
+
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "repos.maintenance")["level"], "ok");
+}
+
+#[test]
+fn a_relative_registry_entry_is_taken_from_home_by_every_repository_check() {
+    let sb = Sandbox::healthy();
+    sb.git(&["init", "-q", sb.home("widgets").to_str().unwrap()]);
+    sb.git(&["config", "--global", "--add", "maintenance.repo", "widgets"]);
+
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "repos.lease-lock")["message"], "the lease is free in 1 of 1 configured repositories");
+}
+
+#[test]
 fn an_ignored_config_file_fails() {
     let sb = Sandbox::healthy();
     let path = sb.home(".config/drawbar/config.toml");
