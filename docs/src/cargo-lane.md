@@ -147,9 +147,9 @@ against its limit. The counts cover the time since the server started or
 exit. When nothing listens on `SCCACHE_SERVER_PORT` (default 4226), the line
 says the server is not running, and `cargo-lane status` does not run
 `sccache`, which keeps it from starting a server in your shell's cgroup. With
-`SCCACHE_SERVER_UDS` set, a missing socket means the same, and so does a
-socket whose stats come back empty, which is what sccache reports when nothing
-answers on it. A missing `sccache` or `jq`, or stats that cannot be read, each
+`SCCACHE_SERVER_UDS` set, a missing socket file means the same, and so does
+a socket file or an abstract `\x00` address whose stats come back empty,
+which is what sccache reports when nothing answers on it. A missing `sccache` or `jq`, or stats that cannot be read, each
 get a line that says so.
 
 sccache caches library crates built without incremental compilation. In a
