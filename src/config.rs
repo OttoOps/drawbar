@@ -21,6 +21,8 @@ pub const CONFIG_FILE: &str = "drawbar/config.toml";
 pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 /// Default `fsmonitor.min_tracked_files`.
 pub const DEFAULT_MIN_TRACKED_FILES: u64 = 3000;
+/// Default `fsmonitor.idle_hours`.
+pub const DEFAULT_IDLE_HOURS: u64 = 12;
 /// Default `lease.timeout_secs`.
 pub const DEFAULT_LEASE_TIMEOUT_SECS: u64 = 120;
 
@@ -62,6 +64,9 @@ pub struct Fsmonitor {
     pub include: Vec<PathBuf>,
     /// `fsmonitor.exclude`: absolute repository paths that never qualify, `~/` already expanded.
     pub exclude: Vec<PathBuf>,
+    /// `fsmonitor.idle_hours`: the hours without git activity after which `drawbar gc-daemons` stops
+    /// a daemon. `0` never stops one for idleness.
+    pub idle_hours: u64,
 }
 
 impl Default for Fsmonitor {
@@ -71,6 +76,7 @@ impl Default for Fsmonitor {
             min_tracked_files: DEFAULT_MIN_TRACKED_FILES,
             include: Vec::new(),
             exclude: Vec::new(),
+            idle_hours: DEFAULT_IDLE_HOURS,
         }
     }
 }
@@ -285,6 +291,7 @@ fn parse_fsmonitor(table: &Table, home: Option<&Path>, out: &mut Fsmonitor) -> R
             "min_tracked_files" => out.min_tracked_files = count(&key, value)?,
             "include" => out.include = paths(&key, value, home)?,
             "exclude" => out.exclude = paths(&key, value, home)?,
+            "idle_hours" => out.idle_hours = count(&key, value)?,
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }

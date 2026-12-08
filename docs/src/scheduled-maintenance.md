@@ -30,7 +30,7 @@ skips the shim.
 | Service | Runs | Timer | Schedule |
 |---|---|---|---|
 | `drawbar-maintenance.service` | `drawbar maintenance --check-updates` | `drawbar-maintenance.timer` | Hourly, up to 10 minutes late |
-| `drawbar-gc-daemons.service` | `drawbar gc-daemons` | `drawbar-gc-daemons.timer` | Daily, up to 30 minutes late |
+| `drawbar-gc-daemons.service` | `drawbar gc-daemons` | `drawbar-gc-daemons.timer` | Hourly, up to 5 minutes late |
 
 Both services set `LimitNOFILE=1048576` and put `%h/.local/bin` first on
 `PATH`. Both timers are persistent, so a run missed while the machine was off

@@ -18,8 +18,18 @@
 //! - `excluded`: an `exclude` entry covers its repository, or `mode` is `never`.
 //! - `below-threshold`: `auto` mode, no `include` entry, and fewer index entries than
 //!   `min_tracked_files`.
-//! - `kept`: the shim's rules still qualify the repository, or its index cannot be read.
+//! - `idle`: the shim's rules still qualify the repository, but its git dir has seen no git
+//!   activity for `idle_hours`. The next git command there that wants `fsmonitor` starts a new
+//!   daemon.
+//! - `kept`: the shim's rules still qualify the repository, or its index cannot be read, and it
+//!   saw git activity within `idle_hours`, `idle_hours` is `0`, or its git dir cannot be read.
 //! - `unknown`: its repository cannot be told; it is never stopped.
+//!
+//! Git activity is the newest modification time of the daemon's own git dir, its `index`, its
+//! `HEAD`, and its [`COOKIE_DIR`]. Every query a daemon answers creates and removes a cookie file in
+//! the cookie dir, read-only `--no-optional-locks` queries included, and every command that writes
+//! the index or moves `HEAD` renames a lock file into the git dir, so each one moves one of those
+//! modification times.
 //!
 //! The verdicts come from [`fsmonitor::judge`], the rules the shim applies. A daemon in a repository
 //! that still exists is stopped with `git fsmonitor--daemon stop` run by the resolved real git. An
@@ -34,7 +44,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::args;
 use crate::config::{self, Fsmonitor, Location};
@@ -44,6 +54,8 @@ use crate::shim;
 
 /// The socket name a daemon binds in the git dir it serves.
 pub const IPC_NAME: &str = "fsmonitor--daemon.ipc";
+/// The directory below the git dir where a daemon creates and removes a cookie file for each query.
+pub const COOKIE_DIR: &str = "fsmonitor--daemon/cookies";
 /// Exit status when a daemon could not be stopped, `/proc` could not be read, or the config file
 /// was ignored.
 pub const FAILED: u8 = 1;
@@ -59,7 +71,8 @@ pub const USAGE: &str = "\
 Usage: drawbar gc-daemons [--dry-run] [<path>...]
 
 Lists your running `git fsmonitor--daemon` processes, one line each, and stops
-the ones that are orphaned, excluded, or below the tracked-file threshold.
+the ones that are orphaned, excluded, below the tracked-file threshold, or idle
+for fsmonitor.idle_hours.
 
 Options:
   -n, --dry-run   List the daemons and stop nothing
@@ -103,12 +116,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     let mut git = Lazy::default();
     let mut failed = ignored;
+    let now = SystemTime::now();
     for daemon in daemons {
         let place = locate(&daemon);
         if !options.covers(&place) {
             continue;
         }
-        let verdict = classify(&settings, &place);
+        let verdict = classify(&settings, &place, now);
         let outcome = if !verdict.stops() {
             Outcome::LeftRunning
         } else if options.dry_run || ignored {
@@ -579,6 +593,13 @@ pub enum Verdict {
         /// `min_tracked_files`.
         min: u64,
     },
+    /// The repository qualifies, but has seen no git activity for `hours`, at least `limit`.
+    Idle {
+        /// Whole hours since the last git activity.
+        hours: u64,
+        /// `idle_hours`.
+        limit: u64,
+    },
     /// The repository still qualifies, or its index cannot be read.
     Kept,
     /// Its repository cannot be told.
@@ -589,7 +610,7 @@ impl Verdict {
     /// Whether the daemon is stopped.
     #[must_use]
     pub fn stops(self) -> bool {
-        matches!(self, Self::Orphaned(_) | Self::Excluded { .. } | Self::BelowThreshold { .. })
+        matches!(self, Self::Orphaned(_) | Self::Excluded { .. } | Self::BelowThreshold { .. } | Self::Idle { .. })
     }
 }
 
@@ -599,15 +620,16 @@ impl fmt::Display for Verdict {
             Self::Orphaned(_) => "orphaned",
             Self::Excluded { .. } => "excluded",
             Self::BelowThreshold { .. } => "below-threshold",
+            Self::Idle { .. } => "idle",
             Self::Kept => "kept",
             Self::Unknown => "unknown",
         })
     }
 }
 
-/// Judges the daemon at `place` with the shim's rules.
+/// Judges the daemon at `place` with the shim's rules, and its git activity against `now`.
 #[must_use]
-pub fn classify(settings: &Fsmonitor, place: &Place) -> Verdict {
+pub fn classify(settings: &Fsmonitor, place: &Place, now: SystemTime) -> Verdict {
     match place {
         Place::Unknown => Verdict::Unknown,
         Place::Gone { why, .. } => Verdict::Orphaned(*why),
@@ -615,9 +637,29 @@ pub fn classify(settings: &Fsmonitor, place: &Place) -> Verdict {
             Judgment::Never => Verdict::Excluded { by_mode: true },
             Judgment::Excluded => Verdict::Excluded { by_mode: false },
             Judgment::BelowThreshold { count } => Verdict::BelowThreshold { count, min: settings.min_tracked_files },
-            Judgment::NoIndex | Judgment::Qualifies => Verdict::Kept,
+            Judgment::NoIndex | Judgment::Qualifies => idle(settings.idle_hours, &repo.git_dir, now),
         },
     }
+}
+
+/// [`Verdict::Idle`] when `git_dir` has seen no git activity for `limit` hours before `now`,
+/// otherwise [`Verdict::Kept`]. A `limit` of `0`, an unreadable git dir, or activity after `now`
+/// keeps the daemon.
+fn idle(limit: u64, git_dir: &Path, now: SystemTime) -> Verdict {
+    let Some(last) = last_activity(git_dir).filter(|_| limit > 0) else { return Verdict::Kept };
+    let Ok(quiet) = now.duration_since(last) else { return Verdict::Kept };
+    let hours = quiet.as_secs() / 3600;
+    if hours >= limit { Verdict::Idle { hours, limit } } else { Verdict::Kept }
+}
+
+/// The newest modification time among `git_dir`, its `index`, its `HEAD` and its [`COOKIE_DIR`]: see
+/// the module docs.
+#[must_use]
+pub fn last_activity(git_dir: &Path) -> Option<SystemTime> {
+    [git_dir.to_path_buf(), git_dir.join("index"), git_dir.join("HEAD"), git_dir.join(COOKIE_DIR)]
+        .iter()
+        .filter_map(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+        .max()
 }
 
 /// What happened to a daemon.
@@ -661,6 +703,7 @@ pub fn line(pid: u32, place: &Place, verdict: Verdict, outcome: &Outcome) -> Str
         Verdict::Excluded { by_mode: true } => " (fsmonitor.mode is never)".to_owned(),
         Verdict::Excluded { by_mode: false } => " (fsmonitor.exclude)".to_owned(),
         Verdict::BelowThreshold { count, min } => format!(" ({count} tracked files, under {min})"),
+        Verdict::Idle { hours, limit } => format!(" (no git activity for {hours}h, idle_hours is {limit})"),
         Verdict::Unknown => " (cannot tell which repository it serves)".to_owned(),
         Verdict::Kept => String::new(),
     };

@@ -3,6 +3,7 @@
 //! `fs.inotify.max_user_watches`.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::{Check, Context};
 use crate::gc_daemons::{Proc, Verdict, classify, locate};
@@ -35,6 +36,7 @@ struct Tally {
     watching: usize,
     orphaned: usize,
     unneeded: usize,
+    idle: usize,
     unknown: usize,
 }
 
@@ -48,12 +50,14 @@ fn fsmonitor(ctx: &Context<'_>, proc: &Proc, root: &Path) -> (Check, Option<u64>
     }
     let settings = &ctx.settings().fsmonitor;
     let mut tally = Tally::default();
+    let now = SystemTime::now();
     let (mut rss, mut watches) = (0, 0);
     for daemon in &daemons {
-        match classify(settings, &locate(daemon)) {
+        match classify(settings, &locate(daemon), now) {
             Verdict::Kept => tally.watching += 1,
             Verdict::Orphaned(_) => tally.orphaned += 1,
             Verdict::Excluded { .. } | Verdict::BelowThreshold { .. } => tally.unneeded += 1,
+            Verdict::Idle { .. } => tally.idle += 1,
             Verdict::Unknown => tally.unknown += 1,
         }
         rss += proc.rss_kib(daemon.pid).unwrap_or(0);
@@ -63,6 +67,7 @@ fn fsmonitor(ctx: &Context<'_>, proc: &Proc, root: &Path) -> (Check, Option<u64>
         (tally.watching, "watching a repository that qualifies"),
         (tally.orphaned, "orphaned"),
         (tally.unneeded, "excluded or below the tracked-file threshold"),
+        (tally.idle, "idle for fsmonitor.idle_hours"),
         (tally.unknown, "serving a repository that cannot be told"),
     ];
     let shown: Vec<String> = parts.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();

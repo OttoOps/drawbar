@@ -535,6 +535,7 @@ impl ConfigReport {
                     "min_tracked_files": fsm.min_tracked_files,
                     "include": paths(&fsm.include),
                     "exclude": paths(&fsm.exclude),
+                    "idle_hours": fsm.idle_hours,
                 },
                 "lease": {
                     "timeout_secs": self.settings.lease.timeout_secs,
@@ -570,6 +571,7 @@ impl ConfigReport {
         line(out, &format!("fsmonitor.min_tracked_files = {}", fsm.min_tracked_files));
         line(out, &format!("fsmonitor.include = {}", paths(&fsm.include)));
         line(out, &format!("fsmonitor.exclude = {}", paths(&fsm.exclude)));
+        line(out, &format!("fsmonitor.idle_hours = {}", fsm.idle_hours));
         line(out, &format!("lease.timeout_secs = {}", self.settings.lease.timeout_secs));
         line(out, &format!("lease.suppress_auto_gc = {}", self.settings.lease.suppress_auto_gc));
         line(out, &format!("drawbard.coalesce_ttl_secs = {}", self.settings.drawbard.coalesce_ttl_secs));
