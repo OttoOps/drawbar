@@ -31,6 +31,33 @@ While a leased git runs, the shim waits on it and forwards `SIGTERM`,
 git's status, or dies of the same signal git died of. See
 [ADR 0005](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0005-spawn-and-wait-lease-with-signal-forwarding.md).
 
+## The event log
+
+A lease wait of 100 milliseconds or more, and every wait that ends without the
+lease, appends one line of JSON to `$XDG_STATE_HOME/drawbar/events.jsonl`, or
+`~/.local/state/drawbar/events.jsonl` when `XDG_STATE_HOME` is unset or not an
+absolute path. A faster wait writes nothing, so a command that finds the lease
+free pays nothing for the log. The shim writes the record after git exits and
+the lease is released, or, when it did not get the lease, before it exits
+`75`, so the write never holds the lease.
+
+The record has the common fields `t`, `v`, `src` (`shim`), `pid` and `event`
+(`lease`) that [Running drawbard](drawbard.md#the-event-log) describes, and:
+
+| Field | Value |
+| --- | --- |
+| `repo` | The repository's common directory, which holds `drawbar-lease.lock`. |
+| `cmd` | The git command, such as `fetch` or `gc`. A name that is not letters, digits, `-` and `_`, or is longer than 64 bytes, is logged as `other`. |
+| `wait_ms` | How long the shim waited, in whole milliseconds. |
+| `limit_secs` | The wait it was allowed. |
+| `outcome` | `acquired`, `timed-out` (the wait ran out), or `error` (the lock file could not be opened or locked). |
+| `exit` | `75` when the lease was not taken; absent when it was. |
+
+The record names no other argument, so a remote URL with a token in it never
+reaches the log. The log is private to you and bounded at about 8 MiB, and a
+write that fails is skipped without changing git's output or exit status, as
+[Running drawbard](drawbard.md#the-event-log) describes.
+
 ## Fetches through drawbard
 
 When `drawbard` ([Running drawbard](drawbard.md)) listens on

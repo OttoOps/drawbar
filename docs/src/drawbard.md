@@ -131,6 +131,72 @@ the daemon as `systemctl stop` does. Send the signal to the daemon's own PID: a
 signal to its process group also reaches the fetches it runs, and they die with
 it.
 
+## The event log
+
+drawbard appends one line of JSON to the event log for each request it
+answers, once it has written the answer to the caller, so the write never holds
+up a fetch.
+The log is `$XDG_STATE_HOME/drawbar/events.jsonl`, or
+`~/.local/state/drawbar/events.jsonl` when `XDG_STATE_HOME` is unset or not an
+absolute path, as drawbard's environment has it; the systemd unit gives it your
+`HOME`. The shim writes to the same file after a slow lease wait
+([Per-repo lease](per-repo-lease.md#the-event-log)).
+
+Every record has these fields:
+
+| Field | Value |
+| --- | --- |
+| `t` | Seconds since the Unix epoch when the record was written to the log. |
+| `v` | The record format, `1`. |
+| `src` | `drawbard`, or `shim` for the shim's records. |
+| `pid` | The writing process. |
+| `event` | What happened, below. |
+
+drawbard writes one of these events per request:
+
+| `event` | When | Other fields |
+| --- | --- | --- |
+| `fetch` | drawbard ran git for this request. | `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+| `joined` | The request shared a fetch another request was running. | `repo`, and `exit` or `signal` |
+| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | `repo`, and `exit` or `signal` |
+| `lease` | drawbard's wait for the lease ran out, or the lock file could not be locked, so git did not run and the caller exits `75`. | `repo`, `cmd`, `waiters`, `wait_ms`, `limit_secs`, `outcome` (`timed-out` or `error`), `exit` (`75`) |
+| `refused` | drawbard did not take the request, so the caller ran its own fetch under the lease. | `reason` |
+| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+
+- `repo` is the repository's common directory, the directory that holds its
+  lease lock file.
+- `waiters` counts the requests that waited on this fetch, the one that started
+  it included, as the fetch finished.
+- `ms` is how long git ran, `lease_wait_ms` and `wait_ms` how long drawbard
+  waited for the lease, and `limit_secs` the wait it was allowed, all in whole
+  units.
+- `exit` is git's exit status and `signal` the signal that killed it.
+- `reason` names why, without the paths drawbard's message to the caller can
+  hold: `git-not-absolute`, `cwd-not-absolute`, `not-a-fetch`, `reads-stdin`,
+  `cwd-not-private`, `bad-request`, `git-is-shim`, `cwd-replaced`,
+  `unresolvable-path`, `no-repository`, `unreadable-config`, `git-failed`,
+  `repository-changed`, `output-too-large`, `no-outcome`, `undelivered` (the
+  answer could not be written to the caller), or `other`.
+
+The probe that `drawbar status` and `drawbar doctor` send, and a connection
+that closes before a whole request arrives, leave no record. Every request
+drawbard answers is one `fetch`, `joined`, `reused` or `lease` record, so the
+count of those is the requests it served. The fetches it ran are the `fetch`
+records and the `fallback` records with an `ms`.
+
+Records carry no command-line arguments, remote URLs, environment values or
+file contents: a request's only paths in the log are its repository's common
+directory. The directory is `0700` and the file `0600` whatever the writer's
+umask, and a directory or file found with any other mode is set to it. Nothing
+is written to a link, to a file with a second hard link, or to a directory or
+file another user owns. When the file reaches 4 MiB, the next writer renames it
+to `events.jsonl.1`, replacing the one before; while it cannot, records are
+dropped, so the log stays under about 8 MiB. A write that fails, for example on
+a full disk or with `HOME` unset, is skipped and changes nothing for the fetch.
+A record cut short, as on a full disk, is ended with a newline when that still
+fits, so a reader skips any line that is not JSON. See
+[ADR 0023](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0023-record-lease-waits-and-drawbard-requests-in-a-private-event-log.md).
+
 ## Checking it
 
 `drawbar status` reports the socket, whether drawbard answers and in which
