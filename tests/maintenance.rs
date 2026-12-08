@@ -3,7 +3,8 @@
 mod fake_releases;
 
 use std::fs::{self, File, OpenOptions};
-use std::path::PathBuf;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,6 +12,7 @@ use rustix::fs::{FlockOperation, flock};
 
 const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
 const LOCK: &str = ".git/drawbar-lease.lock";
+const REGISTRY: &str = "home/.local/state/drawbar/repositories";
 
 struct Sandbox(PathBuf);
 
@@ -21,6 +23,11 @@ impl Sandbox {
         let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("home")).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        for sub in ["", "home"] {
+            fs::set_permissions(dir.join(sub), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(DRAWBAR, dir.join("bin/git")).unwrap();
         Self(dir)
     }
 
@@ -36,6 +43,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.at("home/.config"))
             .env("XDG_CACHE_HOME", self.at("cache"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", &self.0)
             .current_dir(&self.0)
             .stdin(Stdio::null());
         cmd
@@ -55,6 +63,29 @@ impl Sandbox {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> Output {
+        let out = self.command("/usr/bin/git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out
+    }
+
+    /// A repository with one commit and a linked worktree at `worktree`.
+    fn repo_with_worktree(&self, rel: &str, worktree: &str) -> PathBuf {
+        let repo = self.repo(rel);
+        let ident = ["-c", "user.name=Acme", "-c", "user.email=acme@example.com"];
+        self.git(&repo, &[&ident[..], &["commit", "-q", "--allow-empty", "-m", "start"]].concat());
+        self.git(&repo, &["worktree", "add", "-q", "-b", "side", self.at(worktree).to_str().unwrap()]);
+        repo
+    }
+
+    /// `git` through the shim, from `dir`.
+    fn shim(&self, dir: &Path, args: &[&str]) -> Output {
+        let mut cmd = self.command(self.at("bin/git").to_str().unwrap());
+        let out = cmd.env("DRAWBAR_REAL_GIT", "/usr/bin/git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "shim {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out
     }
 
     fn maintenance(&self, args: &[&str]) -> Output {
@@ -213,4 +244,103 @@ fn a_failed_release_lookup_does_not_fail_maintenance() {
     );
     let cache = fs::read_to_string(sandbox.at("cache/drawbar/releases.json")).unwrap();
     assert!(!cache.contains("latest"), "{cache}");
+}
+
+fn maintained(repos: &[&PathBuf]) -> String {
+    repos.iter().map(|repo| format!("drawbar: maintained {}\n", repo.display())).collect()
+}
+
+#[test]
+fn a_leased_repository_with_worktrees_is_maintained_once_without_registering() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    fs::create_dir_all(sandbox.at("widgets-side/src")).unwrap();
+    sandbox.shim(&sandbox.at("widgets-side/src"), &["pack-refs"]);
+    sandbox.shim(&widgets, &["prune"]);
+
+    let out = sandbox.maintenance(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), maintained(&[&widgets]));
+    let git_registry =
+        sandbox.command("/usr/bin/git").args(["config", "--global", "--get-all", "maintenance.repo"]).output().unwrap();
+    assert!(git_registry.stdout.is_empty());
+}
+
+#[test]
+fn a_leased_bare_repository_with_worktrees_is_maintained_in_its_own_directory() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    let bare = sandbox.at("widgets.git");
+    let out = sandbox.command("/usr/bin/git").args(["clone", "-q", "--bare"]).arg(&widgets).arg(&bare).output();
+    assert!(out.unwrap().status.success());
+    sandbox.git(&bare, &["worktree", "add", "-q", sandbox.at("bare-side").to_str().unwrap(), "side"]);
+    sandbox.shim(&sandbox.at("bare-side"), &["pack-refs"]);
+
+    let out = sandbox.maintenance(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), maintained(&[&bare]));
+}
+
+#[test]
+fn neither_a_repository_without_worktrees_nor_an_unleased_call_is_maintained() {
+    let sandbox = Sandbox::new();
+    let plain = sandbox.repo("plain");
+    sandbox.shim(&plain, &["pack-refs"]);
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    sandbox.shim(&widgets, &["status", "--porcelain"]);
+
+    let out = sandbox.maintenance(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "drawbar: no repositories are registered for maintenance\n");
+}
+
+#[test]
+fn maintenance_prunes_stale_worktrees_and_skips_removed_repositories() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    let gadgets = sandbox.repo_with_worktree("gadgets", "gadgets-side");
+    sandbox.shim(&widgets, &["pack-refs"]);
+    sandbox.shim(&gadgets, &["pack-refs"]);
+    fs::remove_dir_all(sandbox.at("widgets-side")).unwrap();
+    fs::remove_dir_all(&gadgets).unwrap();
+    assert!(widgets.join(".git/worktrees/widgets-side").is_dir());
+
+    let out = sandbox.maintenance(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), maintained(&[&widgets]));
+    assert!(!widgets.join(".git/worktrees").exists());
+}
+
+#[test]
+fn leased_repositories_are_maintained_with_worktree_roots_set_and_each_once() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    let gadgets = sandbox.repo("gadgets");
+    let gizmos = sandbox.repo("home/gizmos");
+    sandbox.shim(&widgets, &["pack-refs"]);
+    sandbox.register(gadgets.to_str().unwrap());
+    sandbox.register(gizmos.to_str().unwrap());
+    let config = sandbox.at("home/.config/drawbar/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[worktree]\nroots = [\"~/gizmos\"]\n").unwrap();
+
+    let out = sandbox.maintenance(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), maintained(&[&gadgets, &gizmos, &widgets]));
+}
+
+#[test]
+fn a_registry_other_users_could_change_fails_the_run_but_not_the_other_repositories() {
+    let sandbox = Sandbox::new();
+    let widgets = sandbox.repo_with_worktree("widgets", "widgets-side");
+    let gadgets = sandbox.repo("gadgets");
+    sandbox.shim(&widgets, &["pack-refs"]);
+    sandbox.register(gadgets.to_str().unwrap());
+    fs::set_permissions(sandbox.at(REGISTRY), fs::Permissions::from_mode(0o777)).unwrap();
+
+    let out = sandbox.maintenance(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is not a directory only this user can open"), "{stderr}");
+    assert_eq!(stdout(&out), maintained(&[&gadgets]));
 }
