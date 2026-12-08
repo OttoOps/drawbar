@@ -25,13 +25,16 @@ coalesce_ttl_secs = 0      # seconds a successful fetch also answers later equiv
 ```
 
 Paths in `include`, `exclude` and `roots` are absolute or start with `~/`.
-`roots` is read only by `drawbar worktree`; see
+`roots` is read by `drawbar worktree`; see
 [Auditing worktrees](worktree-audit.md) and [Pruning worktrees](worktree-prune.md).
+`drawbar maintenance` also covers each root; see
+[Scheduled maintenance](scheduled-maintenance.md).
 When the file does not set `roots`, `drawbar worktree` covers the repositories
 the shim has taken a lease in that have linked worktrees, which the shim
 records in `$XDG_STATE_HOME/drawbar/repositories`
 (`~/.local/state/drawbar/repositories` when `XDG_STATE_HOME` is unset or not an
-absolute path). Setting `roots`, even to `[]`, turns that discovery off.
+absolute path). Setting `roots`, even to `[]`, turns that discovery off for
+`drawbar worktree`. `drawbar maintenance` covers those repositories either way.
 `drawbar status` shows the roots in force and where they came from.
 
 `idle_hours` decides which daemons `drawbar gc-daemons` stops as idle, and

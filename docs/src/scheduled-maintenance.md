@@ -1,22 +1,52 @@
 # Scheduled maintenance
 
-`drawbar maintenance` runs `git maintenance run --auto` in every repository in
-git's `maintenance.repo` registry, the list `git maintenance register` adds
-to. Each run goes through the shim, so it takes the repository's lease and
-waits its turn behind agents fetching in the same clone:
+`drawbar maintenance` keeps the repositories agents work in tidy. The shim
+runs agent git with `-c gc.auto=0`, so git's automatic housekeeping never runs
+in those clones, and this command does it instead.
+
+## Which repositories
+
+With no paths, it covers, in this order and each once:
+
+1. every repository in git's `maintenance.repo` registry, the list
+   `git maintenance register` adds to;
+2. every repository the shim has taken a lease in that has a linked worktree,
+   from the shim's record in `$XDG_STATE_HOME/drawbar/repositories`, or
+   `~/.local/state/drawbar/repositories` when `XDG_STATE_HOME` is unset or not
+   an absolute path;
+3. every path in `worktree.roots` from the config file.
+
+The shim records a repository the first time it takes a lease there, for a
+fetch, pull, prune or other leased command, so a clone with a linked worktree
+is maintained without `git maintenance register`, and drawbar never writes
+git's `maintenance.repo`. A clone with no linked worktree still needs
+`git maintenance register` or a `worktree.roots` entry. `drawbar worktree`
+reads the same record; see [Auditing worktrees](worktree-audit.md).
+A repository whose directory is gone, or was replaced, is skipped.
+
+drawbar reads that record only while its directory is private to you and no
+other user can change a directory above it, because maintenance runs git in
+each repository it lists. When it is not, `drawbar maintenance` says why,
+still covers the other repositories, and exits `1`.
+
+## Each run
+
+Each repository runs `git worktree prune`, which drops the entries of linked
+worktrees whose directories are gone, then `git maintenance run --auto`. Both
+go through the shim, so they take the repository's lease and wait their turn
+behind agents fetching in the same clone:
 
 ```console
-$ git -C ~/src/widgets maintenance register
 $ drawbar maintenance
 drawbar: maintained /home/acme/src/widgets
 drawbar: skipped /home/acme/src/old-clone: not a directory
 ```
 
-Paths after the command replace the registry, as in
-`drawbar maintenance ~/src/widgets`. A registered path that is not a directory
+Paths after the command replace all three sources, as in
+`drawbar maintenance ~/src/widgets`. A listed path that is not a directory
 is skipped. A repository whose run fails, including one that could not get
 the lease within the wait, is reported, and the rest still run. The command
-exits `0` when nothing failed, `1` when a run failed or the registry could not
+exits `0` when nothing failed, `1` when a run failed or a registry could not
 be read, and `2` for a bad argument.
 
 Plain `git maintenance start` never takes the lease, because git's own
@@ -51,4 +81,6 @@ When `systemctl` fails, it keeps the files, along with the links and the
 binary their services run, reports the error, and removes them all on the next
 uninstall. `DRAWBAR_SYSTEMCTL` names a `systemctl` other
 than the one on `PATH`. See
-[ADR 0009](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0009-scheduled-maintenance-through-the-shim.md).
+[ADR 0009](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0009-scheduled-maintenance-through-the-shim.md)
+and
+[ADR 0025](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0025-maintain-the-leased-repositories-with-linked-worktrees.md).
