@@ -142,12 +142,15 @@ and the next build starts the unit.
 
 `cargo-lane status` prints an `sccache stats:` line with the hit rate, the
 hits, misses and requests sccache could not cache, and the cache's size
-against its limit. The counts cover the time since the server started, so
-they start again after each idle exit. When nothing listens on
-`SCCACHE_SERVER_PORT` (default 4226), the line says the server is not running,
-and `cargo-lane status` does not run `sccache`, which keeps it from starting a
-server in your shell's cgroup. A missing `sccache` or `jq`, or stats that
-cannot be read, each get a line that says so.
+against its limit. The counts cover the time since the server started or
+`sccache --zero-stats` last cleared them, so they start again after each idle
+exit. When nothing listens on `SCCACHE_SERVER_PORT` (default 4226), the line
+says the server is not running, and `cargo-lane status` does not run
+`sccache`, which keeps it from starting a server in your shell's cgroup. With
+`SCCACHE_SERVER_UDS` set, a missing socket means the same, and so does a
+socket whose stats come back empty, which is what sccache reports when nothing
+answers on it. A missing `sccache` or `jq`, or stats that cannot be read, each
+get a line that says so.
 
 sccache caches library crates built without incremental compilation. In a
 cargo build those are the dependency crates. These compiles never reach the
