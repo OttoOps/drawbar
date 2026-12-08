@@ -29,7 +29,7 @@ clone:
 - **Compiled dual-mode binary (`drawbar` / `git`):** invoked via a
   `~/.local/bin/git` symlink, it acts as a sub-millisecond shim; invoked as
   `drawbar`, it runs management commands (`install`, `uninstall`, `build-git`,
-  `gc-daemons`, `maintenance`, `status`, `doctor`, and `bench`).
+  `gc-daemons`, `maintenance`, `status`, `doctor`, `bench`, and `worktree`).
 - **Per-repo lease (`flock`):** serializes shared-state commands (`fetch`,
   `pull`, `gc`, `maintenance`, `repack`, `pack-refs`, `prune`,
   `remote prune`, `remote update`, `worktree prune`) on
@@ -54,6 +54,7 @@ clone:
 - [Per-repo lease](per-repo-lease.md): which commands take the lease and what happens when it times out.
 - [Building Git](building-git.md): build a real git of 2.55 or newer.
 - [Stopping fsmonitor daemons](fsmonitor-daemons.md): `drawbar gc-daemons`.
+- [Auditing worktrees](worktree-audit.md): `drawbar worktree audit`.
 - [Scheduled maintenance](scheduled-maintenance.md): `drawbar maintenance` and the systemd timers.
 - [Status and doctor](status-and-doctor.md): check an install and its health.
 - [Measuring shim overhead](bench.md): time what the shim adds to each git call.

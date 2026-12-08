@@ -21,6 +21,7 @@ pub mod resolve;
 pub mod shim;
 pub mod status;
 pub mod update;
+pub mod worktree;
 
 /// Returns the crate version string.
 #[must_use]
