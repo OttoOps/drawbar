@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import pwd
 import shutil
 import signal
 import socket
@@ -1723,7 +1724,17 @@ for a in "$@"; do
 done
 if [ -n "$reflink" ] && [ -n "${FAKE_NO_REFLINK:-}" ]; then echo "cp: failed to clone: Operation not supported" >&2; exit 1; fi
 if [ -n "$reflink" ] && [ -n "${FAKE_CP_FAIL:-}" ] && [ "$1" = -a ]; then mkdir -p "${@: -1}/partial"; exit 1; fi
+if [ -n "${FAKE_CP_OPEN:-}" ] && [ "$1" = -a ]; then REAL_CP "${args[@]}" && chmod o+w "${@: -1}/$FAKE_CP_OPEN"; exit; fi
 exec REAL_CP "${args[@]}"
+"""
+
+FAKE_SEED_GETENT = r"""#!/usr/bin/env bash
+[ -n "${FAKE_GROUP_MEMBERS+x}" ] || exec REAL_GETENT "$@"
+case $1 in
+  group) printf 'crew:x:%s:%s\n' "$2" "$FAKE_GROUP_MEMBERS" ;;
+  passwd) [ -z "${FAKE_PASSWD_FAIL:-}" ] || exit 2 ;;
+  *) exit 2 ;;
+esac
 """
 
 FAKE_SEED_TOUCH = r"""#!/usr/bin/env bash
@@ -1749,6 +1760,7 @@ class CargoLaneSeedTest(LaneHarness):
         write_exe(self.seed_bin / "cp", FAKE_SEED_CP.replace("REAL_CP", str(shutil.which("cp"))))
         write_exe(self.seed_bin / "stat", FAKE_SEED_STAT.replace("REAL_STAT", str(shutil.which("stat"))))
         write_exe(self.seed_bin / "touch", FAKE_SEED_TOUCH.replace("REAL_TOUCH", str(shutil.which("touch"))))
+        write_exe(self.seed_bin / "getent", FAKE_SEED_GETENT.replace("REAL_GETENT", str(shutil.which("getent"))))
         (self.repo / "Cargo.toml").write_text('[package]\nname = "widgets"\nversion = "0.1.0"\n')
         self.git("add", "Cargo.toml")
         self.git("commit", "-q", "-m", "manifest")
@@ -2081,6 +2093,109 @@ class CargoLaneSeedTest(LaneHarness):
         tree = self.worktree("wt-fresh")
         self.build(tree, FAKE_FOREIGN=str(theirs / "target"))
         self.assertEqual(self.marker(tree), "wt-mine")
+
+    def assert_cold(self, tree: Path, reason: str = "writable by another user") -> None:
+        self.assertFalse((tree / "target").exists())
+        self.assertEqual(self.seeds()[-1]["decision"], "seed-skipped")
+        self.assertIn(reason, str(self.seeds()[-1]["reason"]))
+        self.assertEqual(self.leftovers(tree), [])
+
+    def test_a_tree_writable_by_a_shared_group_is_not_a_source(self) -> None:
+        sib = self.sibling("wt-a")
+        for path in (sib / "target" / "debug" / "marker", sib / "target" / "debug" / "deps", sib, self.tmp):
+            with self.subTest(path=path.name):
+                mode = path.stat().st_mode
+                path.chmod(mode | stat.S_IWGRP)
+                try:
+                    tree = self.worktree(f"wt-fresh-{path.name}")
+                    self.build(tree, FAKE_GROUP_MEMBERS=f"{pwd.getpwuid(os.getuid()).pw_name},mallory")
+                    self.assert_cold(tree)
+                finally:
+                    path.chmod(mode)
+
+    def test_a_group_writable_tree_is_a_source_when_the_group_is_yours_alone(self) -> None:
+        sib = self.sibling("wt-a")
+        for path in (sib / "target" / "debug" / "marker", sib):
+            path.chmod(path.stat().st_mode | stat.S_IWGRP)
+        tree = self.worktree("wt-fresh")
+        self.build(tree, FAKE_GROUP_MEMBERS=pwd.getpwuid(os.getuid()).pw_name)
+        self.assertEqual(self.marker(tree), "wt-a")
+        self.assertTrue(os.stat(tree / "target" / "debug" / "marker").st_mode & stat.S_IWGRP)
+
+    def test_a_group_is_shared_when_the_user_list_cannot_be_read(self) -> None:
+        sib = self.sibling("wt-a")
+        marker = sib / "target" / "debug" / "marker"
+        marker.chmod(marker.stat().st_mode | stat.S_IWGRP)
+        tree = self.worktree("wt-fresh")
+        self.build(tree, FAKE_GROUP_MEMBERS="", FAKE_PASSWD_FAIL="1")
+        self.assert_cold(tree)
+
+    def test_a_symlink_out_of_the_tree_is_not_seeded(self) -> None:
+        sib = self.sibling("wt-a")
+        outside = self.tmp / "proc_macro.so"
+        outside.write_text("x")
+        deps = sib / "target" / "debug" / "deps"
+        (deps / "libinner.so").write_text("x")
+        (deps / "libin.so").symlink_to("libinner.so")
+        (deps / "libout.so").symlink_to(outside)
+        tree = self.worktree("wt-outside")
+        self.build(tree)
+        self.assert_cold(tree)
+        (deps / "libout.so").unlink()
+        tree = self.worktree("wt-inside")
+        self.build(tree)
+        self.assertEqual(self.marker(tree), "wt-a")
+
+    def test_a_tree_writable_by_others_is_not_a_source(self) -> None:
+        sib = self.sibling("wt-a")
+        for path in (sib / "target" / "debug" / "marker", sib / "target", sib):
+            with self.subTest(path=path.name):
+                mode = path.stat().st_mode
+                path.chmod(mode | stat.S_IWOTH)
+                try:
+                    tree = self.worktree(f"wt-fresh-{path.name}")
+                    self.build(tree)
+                    self.assert_cold(tree)
+                finally:
+                    path.chmod(mode)
+
+    def test_a_sticky_world_writable_parent_is_allowed(self) -> None:
+        shared = self.tmp / "shared"
+        shared.mkdir()
+        shared.chmod(0o1777)
+        self.git("worktree", "add", "-q", "--detach", str(shared / "wt-a"))
+        target = shared / "wt-a" / "target"
+        shutil.copytree(self.sibling("wt-donor") / "target", target)
+        (target / "debug" / "marker").write_text("wt-a")
+        stamp = time.time() - 3600
+        for d in sorted([target, *target.rglob("*")], reverse=True):
+            os.utime(d, (stamp, stamp))
+        shutil.rmtree(self.tmp / "wt-donor" / "target")
+        tree = self.worktree("wt-fresh")
+        self.build(tree)
+        self.assertEqual(self.marker(tree), "wt-a")
+
+    @unittest.skipUnless(shutil.which("setfacl"), "needs setfacl")
+    def test_a_tree_another_user_can_write_through_an_acl_is_not_a_source(self) -> None:
+        sib = self.sibling("wt-a")
+        other = os.getuid() + 4242
+        for path, grant in ((sib / "target" / "debug" / "marker", "rw"), (sib / "target" / "debug", "rwx"), (sib, "rwx")):
+            with self.subTest(path=path.name):
+                r = subprocess.run(["setfacl", "-m", f"u:{other}:{grant}", str(path)], capture_output=True, text=True)
+                if r.returncode != 0:
+                    self.skipTest(f"no ACL support here: {r.stderr.strip()}")
+                try:
+                    tree = self.worktree(f"wt-fresh-{path.name}")
+                    self.build(tree, FAKE_GROUP_MEMBERS="")
+                    self.assert_cold(tree)
+                finally:
+                    subprocess.run(["setfacl", "-b", str(path)], check=True)
+
+    def test_a_copy_writable_by_others_is_not_published(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, FAKE_CP_OPEN="debug/marker")
+        self.assert_cold(tree, "the copy of")
 
     def test_another_repositorys_tree_is_not_a_source(self) -> None:
         stale = self.sibling("wt-stale")

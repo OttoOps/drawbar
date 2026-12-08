@@ -214,6 +214,17 @@ top three levels, that:
   `git rev-parse --git-common-dir` is this one's, so a stale entry whose path
   now holds another repository is skipped;
 - is owned by you, as is its worktree;
+- is writable by no other user, and neither is any directory on its path.
+  Every file and directory in the tree is owned by you or root and has no write bit
+  for others; a directory on its path is owned by you or root and has no
+  write bit for others unless it is sticky, as `/tmp` is. A group write bit
+  passes only when the group holds no one but you: no other member, and no
+  other user with it as primary group (`getent group` and `getent passwd`),
+  and the entry has no ACL (`ls -l` shows no `+`). An ACL that lets someone
+  else write always shows as a group write bit, so this covers ACL grants.
+  A group whose user list cannot be read counts as shared. A symlink in the
+  tree must point inside it. A source that fails this is passed over for
+  the next one;
 - was built by the same toolchain: its `.rustc_info.json` holds the
   `rustc -vV` output of the `rustc` this run uses (`RUSTC`, `build.rustc` or
   `rustc`, run through `rustup run <toolchain>` when the command names a
@@ -231,8 +242,9 @@ still running then is stopped and the run goes on unseeded. Ctrl-C, a TERM
 or a HUP during the seed stops the seed and the run. cargo-lane reflinks one small file first; when the filesystem cannot reflink
 it (ext4, tmpfs, or a sibling on another filesystem), nothing is copied. The
 copy goes into a hidden `.cargo-lane-seed.*` directory beside `target/` and
-is renamed into place only once it is complete and the worktree's files are
-touched, and never over a `target/` that appeared meanwhile, even an empty
+is renamed into place only once it is complete, the worktree's files are
+touched, and the copy and its path pass the same write check as the source,
+and never over a `target/` that appeared meanwhile, even an empty
 one. A failed copy, a stopped seed or a lost race leaves nothing behind
 that the next seed does not clear: each seed directory holds a
 `.cargo-lane-seed` marker file, locked for as long as its seed runs, and a
