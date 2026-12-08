@@ -182,10 +182,35 @@ summary=$(jq -r '"caught \(.caught), missed \(.missed), timeout \(.timeout), unv
 printf '%s on boat (%s x %s) in %d min, $%s\n' "$summary" "$shards" "$type" $(( ($(date +%s)-t0)/60 )) "$dollars" | tee "$out/summary.txt" >&2
 [ -s "$out/remote-errors.txt" ] && cat "$out/remote-errors.txt" >&2
 
+untested_or_scoped() {
+  local a s i skip=0
+  for a in "$@"; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case $a in
+      --) return 1 ;;
+      --cargo-arg|--cargo-test-arg) skip=1 ;;
+      --check|--list|--list-files|--help|--version) return 0 ;;
+      --in-diff|--in-diff=*|--file|--file=*|--exclude|--exclude=*|--package|--package=*|--shard|--shard=*) return 0 ;;
+      --re|--re=*|--regex|--regex=*|--examine-regex|--examine-regex=*|--examine-re|--examine-re=*) return 0 ;;
+      --exclude-re|--exclude-re=*|--exclude-regex|--exclude-regex=*) return 0 ;;
+      --Zmutate-file|--Zmutate-file=*|--completions|--completions=*|--emit-schema|--emit-schema=*) return 0 ;;
+      --*) ;;
+      -?*)
+        s=${a#-}
+        for ((i = 0; i < ${#s}; i++)); do
+          case ${s:i:1} in
+            D|f|F|e|E|p|h) return 0 ;;
+            v|V) ;;
+            C) [ $((i + 1)) = "${#s}" ] && skip=1; break ;;
+            *) break ;;
+          esac
+        done ;;
+    esac
+  done
+  return 1
+}
 scoped=0
-for a in "${margs[@]}"; do
-  case $a in --in-diff*|-D*|--file*|-f*|--re*|-F*|--exclude*|-e*|-E*|--package*|-p*|--shard*) scoped=1 ;; esac
-done
+untested_or_scoped "${margs[@]}" && scoped=1
 now_clean=$(git -C "$top" status --porcelain 2>/dev/null | grep -v -E '^\?\? (.*/)?mutants\.out(\.old)?/$' || true)
 if [ "$scoped" = 0 ] && [ "$status_post" = auto ] && [ ! -s "$out/remote-errors.txt" ] && command -v gh >/dev/null 2>&1 \
    && case $code in 0|2|3) true ;; *) false ;; esac \
