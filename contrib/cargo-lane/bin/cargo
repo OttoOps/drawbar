@@ -29,6 +29,7 @@ case $sub in
   mutants|test|t|nextest|clippy)
     exec "$(dirname "$self")/cargo-lane" route "$real" "$sub" "$@" ;;
   build|b|check|c|bench|doc|d|rustc|rustdoc|install|fix|llvm-cov|udeps|miri)
+    cl_run_begin "$sub"
     cl_load_config
     cl_scope_exec "$sub" "$real" "$@" ;;
 esac

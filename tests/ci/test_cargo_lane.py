@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -98,7 +99,9 @@ case $1 in
     echo '{"event":"ready","id":"bx_fake"}' ;;
   info) echo '{"sandbox":{"hydrated":true,"state":"running"}}' ;;
   ssh)
-    if [[ "$*" == *"tar czf -"* ]]; then
+    if [[ "$*" == *cargo-lane-started* ]]; then
+      [ -z "${FAKE_NOT_STARTED:-}" ] || exit 1
+    elif [[ "$*" == *"tar czf -"* ]]; then
       t=$(mktemp -d); mkdir -p "$t/mutants.out"
       printf '{"total_mutants":2,"caught":1,"missed":1,"timeout":0,"unviable":0,"success":0,"outcomes":[{"summary":"Success"}]}' > "$t/mutants.out/outcomes.json"
       echo "src/lib.rs:1: replace f" > "$t/mutants.out/missed.txt"
@@ -113,7 +116,9 @@ case $1 in
       *" --status "*)
         [ -z "${FAKE_LOCK_PROBE:-}" ] || { sleep 3; flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.status"
         echo '{"running":false,"exitCode":'"${FAKE_SHARD_EXIT:-2}"'}' ;;
-      *) echo '{"type":"stdout","data":"ran on boat\n"}'; exit "${FAKE_REMOTE_EXIT:-0}" ;;
+      *)
+        [ -z "${FAKE_EXEC_HOLD:-}" ] || { echo started >> "$FAKE_LOG/exec.held"; sleep "$FAKE_EXEC_HOLD" >/dev/null 2>&1; }
+        echo '{"type":"stdout","data":"ran on boat\n"}'; exit "${FAKE_REMOTE_EXIT:-0}" ;;
     esac ;;
   usage) echo '{"dollars":0.01}' ;;
   list)
@@ -138,6 +143,8 @@ exit 1
 FAKE_MUTANTS_REMOTE = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG/mutants-remote.calls"
 [ "${FAKE_REMOTE_EXIT:-2}" = 75 ] && exit 75
+f=$CARGO_LANE_STATE/runs.d/$CARGO_LANE_RUN_ID
+[ ! -e "$f" ] || printf 'cargo_start\t%s\n' "$(date +%s%3N)" >> "$f"
 while [ $# -gt 0 ]; do [ "$1" = --root ] && root=$2; shift; done
 mkdir -p "$root/mutants.out"
 printf '{"total_mutants":100,"caught":99,"missed":1,"timeout":0,"unviable":0,"success":0,"outcomes":[{"summary":"Success"}],"graded_on":"boat"}' > "$root/mutants.out/outcomes.json"
@@ -313,6 +320,7 @@ class LaneHarness(unittest.TestCase):
             k: v
             for k, v in os.environ.items()
             if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_OVERRIDE_REPORTED",
+                         "CARGO_LANE_RUN_ID", "CARGO_LANE_RUN_PID", "CARGO_LANE_RUN_T0", "CARGO_LANE_RUN_CMD",
                          "CARGO_HOME", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         }
         env.update(
@@ -339,6 +347,20 @@ class LaneHarness(unittest.TestCase):
     def decisions(self) -> list[dict[str, object]]:
         path = self.state / "decisions.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def runs(self) -> list[dict[str, object]]:
+        path = self.state / "runs.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def assert_runs_complete(self) -> list[dict[str, object]]:
+        runs = self.runs()
+        ids = [r["run"] for r in runs]
+        self.assertEqual(len(ids), len(set(ids)), runs)
+        logged = {d["run"] for d in self.decisions() if "run" in d}
+        self.assertEqual(logged, set(ids), (self.decisions(), runs))
+        left = list((self.state / "runs.d").glob("*")) if (self.state / "runs.d").exists() else []
+        self.assertEqual(left, [])
+        return runs
 
 
 
@@ -543,7 +565,7 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("ran on boat", r.stdout)
         self.assertEqual(self.calls("cargo"), [])
-        self.assertIn("cd ~/drawbar/src && cargo test --locked", (self.log / "boat.exec").read_text())
+        self.assertIn("cd ~/drawbar/src && command -v cargo >/dev/null && : > ~/.cargo-lane-started && cargo test --locked", (self.log / "boat.exec").read_text())
         packed = subprocess.run(
             ["tar", "tzf", str(self.log / "upload.tar.gz")], capture_output=True, text=True, check=True
         ).stdout.split()
@@ -1386,10 +1408,11 @@ class CargoLaneSccacheTest(LaneHarness):
         self.assertIn(f"stranded sccache, not counted as runs: {stranded}", out)
         running = next(line for line in out.splitlines() if line.startswith("running:"))
         self.assertNotIn(stranded, running)
+        before = self.calls("boat")
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.decisions()[-1]["decision"], "local")
-        self.assertEqual(self.calls("boat"), [])
+        self.assertEqual(self.calls("boat"), before)
 
     def test_a_scope_with_another_live_process_still_counts(self) -> None:
         self.quiet_except_scopes()
@@ -2747,10 +2770,379 @@ class CargoLanePoolTest(LaneHarness):
                 self.assertEqual(len(self.boxes()), 8)
                 self.assertEqual(self.offloads()[-1]["via"], "running")
 
+    def test_each_pool_run_logs_its_slot_path_and_timings(self) -> None:
+        for _ in range(2):
+            r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
+            self.assertEqual(r.returncode, 101, r.stderr)
+        first, second = self.assert_runs_complete()
+        self.assertEqual((first["where"], first["path"], first["snapshot"], first["sandbox"]),
+                         ("boat", "golden", "golden-drawbar", "pool-cargo-drawbar-01"))
+        self.assertEqual((second["where"], second["path"]), ("boat", "running"))
+        for run in (first, second):
+            self.assertEqual((run["cmd"], run["outcome"], run["exit"]), ("test", "done", 101))
+            self.assertGreaterEqual(run["ready_ms"], 0)
+            self.assertGreaterEqual(run["cargo_ms"], 0)
+        offloads = self.offloads()
+        self.assertEqual([d["run"] for d in offloads], [first["run"], second["run"]])
+
+    def test_a_resumed_slot_is_logged_as_resumed(self) -> None:
+        self.seed("01", "stopped")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["path"], run["outcome"]), ("boat", "resumed", "done"))
+        self.assertNotIn("snapshot", run)
+
+    def test_an_unreadable_result_is_logged_with_the_local_fallback(self) -> None:
+        self.seed("01", "running")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_EXEC_REJECT="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["path"], run["outcome"], run["exit"]), ("local", "local", "done", 0))
+        self.assertIn("cargo's result could not be read", run["boat_failure"])
+        self.assertNotIn("sandbox", run)
+        self.assertNotIn("snapshot", run)
+
+    def test_a_failure_to_pack_is_logged_with_the_local_fallback(self) -> None:
+        write_exe(self.fake / "tar", "#!/usr/bin/env bash\nexit 1\n")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual(run["where"], "local")
+        self.assertIn("could not pack", run["boat_failure"])
+
+    def test_cancelling_a_pool_run_writes_its_completion(self) -> None:
+        run = subprocess.Popen(["cargo", "test"], cwd=self.repo, env=self.env(CLAUDECODE="1", FAKE_HOLD="30"),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and not list(self.log.glob("home-*/.cargo-lane/runs/*")):
+                time.sleep(0.1)
+            time.sleep(0.3)
+            run.terminate()
+            run.wait(timeout=20)
+        finally:
+            run.kill()
+            run.communicate()
+        (done,) = self.assert_runs_complete()
+        self.assertEqual((done["outcome"], done["signal"], done["where"], done["path"]),
+                         ("cancelled", "TERM", "boat", "golden"))
+        self.assertEqual(done["exit"], 130)
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_a_direct_boat_cargo_run_logs_its_completion(self) -> None:
+        r = subprocess.run(["boat-cargo", "--", "test", "--locked"], cwd=self.repo, env=self.env(),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["cmd"], run["where"], run["path"]), ("test", "boat", "golden"))
+
+    def test_status_shows_the_boat_starts_left(self) -> None:
+        (self.log / "starts.used").write_text("7\n")
+        r = self.cargo_lane("status", FAKE_HOUR_LEFT="40")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("boat starts left: 493 today, 40 this hour, 10 this minute; 433 before pool_start_reserve=60",
+                      r.stdout)
+
     def test_pool_status_reports_an_unreadable_list(self) -> None:
         r = self.cargo_lane("pool", "status", FAKE_LIST_BAD="1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("slots: unknown", r.stdout)
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
+class CargoLaneRunLogTest(LaneHarness):
+    def test_a_local_run_logs_where_it_ran_and_how_it_ended(self) -> None:
+        r = self.cargo("test", FAKE_EXIT="101")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["cmd"], run["outcome"], run["exit"], run["where"], run["path"]),
+                         ("test", "done", 101, "local", "local"))
+        self.assertEqual(run["run"], self.decisions()[-1]["run"])
+        self.assertIsInstance(run["ready_ms"], int)
+        self.assertIsInstance(run["cargo_ms"], int)
+
+    def test_a_one_shot_boat_run_logs_its_path(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["path"], run["snapshot"], run["exit"]), ("boat", "one-shot", "rust-base", 101))
+
+    def test_no_starts_left_is_logged_with_the_local_run(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["outcome"]), ("local", "done"))
+        self.assertEqual(run["boat_failure"], "boat has no sandbox starts left until 2026-12-04T22:56:19Z")
+
+    def test_a_one_shot_exec_that_never_started_cargo_is_an_error(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="255", FAKE_NOT_STARTED="1")
+        self.assertEqual(r.returncode, 255, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["outcome"], run["where"], run["path"], run["ready_ms"], run["cargo_ms"]),
+                         ("error", "boat", "one-shot", None, None))
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
+        self.assertEqual((self.runs()[-1]["outcome"], self.runs()[-1]["exit"]), ("done", 101))
+
+    def test_a_mutants_run_boat_cannot_start_keeps_the_reason(self) -> None:
+        r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_BOAT_NO_STARTS="1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["outcome"]), ("local", "done"))
+        self.assertEqual(run["boat_failure"], "boat has no sandbox starts left until 2026-12-04T22:56:19Z")
+
+    def test_a_completion_that_cannot_be_written_is_kept_for_later(self) -> None:
+        self.state.mkdir(parents=True)
+        (self.state / "runs.jsonl").mkdir()
+        r = self.cargo("test", FAKE_EXIT="101")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        (left,) = list((self.state / "runs.d").glob("*"))
+        self.assertTrue(left.name.endswith(".final.101.none"), left.name)
+        (self.state / "runs.jsonl").rmdir()
+        abandoned = self.state / "runs.d" / "999999999-7.done.999999999"
+        abandoned.write_text('owner\t999999999\nt0\t1\ncmd\t"test"\n')
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        runs = {run["run"]: run for run in self.runs()}
+        self.assertEqual(list((self.state / "runs.d").glob("*")), [])
+        run_id = left.name.split(".")[0]
+        self.assertEqual((runs[run_id]["outcome"], runs[run_id]["exit"]), ("done", 101))
+        self.assertEqual(self.decisions()[-1]["run"], run_id)
+        self.assertEqual(len(self.runs()), 2)
+        self.assertEqual((runs["999999999-7"]["outcome"], runs["999999999-7"]["exit"]), ("error", None))
+
+    def test_a_claim_left_after_its_record_is_not_replayed(self) -> None:
+        r = self.cargo("test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.runs()
+        (self.state / "runs.d" / f"{run['run']}.done.999999999").write_text('owner\t1\nt0\t1\ncmd\t"test"\n')
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.assert_runs_complete(), [run])
+
+    def test_a_torn_record_does_not_count_as_written(self) -> None:
+        pending = self.state / "runs.d"
+        pending.mkdir(parents=True)
+        (self.state / "runs.jsonl").write_text('{"t":"x","pid":1,"cwd":"/w","run":"999999999-9","cmd":"te')
+        (pending / "999999999-9.done.999999999").write_text(
+            'owner\t999999999\nt0\t1\ncmd\t"test"\nwhere\t"local"\npath\t"local"\ncargo_start\t5\ncargo_end\t9\n'
+        )
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = (self.state / "runs.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        run = json.loads(lines[-1])
+        self.assertRegex(r.stdout, r"local/local +1 runs")
+        self.assertEqual((run["run"], run["where"], run["ready_ms"], run["cargo_ms"]), ("999999999-9", "local", 4, 4))
+        self.assertEqual(list(pending.glob("*")), [])
+
+    def test_a_state_directory_named_like_a_claim_keeps_the_run_id(self) -> None:
+        self.state = self.tmp / "segment.done.name" / "state"
+        r = self.cargo("test", CARGO_LANE_STATE=str(self.state))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_runs_complete()
+
+    def test_a_pool_off_boat_failure_falls_back_with_its_reason(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NEW_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["path"]), ("local", "local"))
+        self.assertEqual(run["boat_failure"], "could not start a sandbox")
+        self.assertNotIn("snapshot", run)
+
+    def test_a_run_that_finds_no_slot_is_logged_as_busy(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", local_slots="1", local_slot_wait="0")
+        self.state.mkdir(parents=True, exist_ok=True)
+        held = os.open(self.state / "local-slot.1.lock", os.O_WRONLY | os.O_CREAT)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
+        finally:
+            os.close(held)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["outcome"], run["exit"], run["ready_ms"], run["cargo_ms"]), ("busy", 75, None, None))
+        self.assertNotIn("where", run)
+
+    def test_cancelling_a_local_run_writes_its_completion(self) -> None:
+        pidfile = self.log / "cargo.pid"
+        write_exe(self.fake / "cargo", "#!/usr/bin/env bash\necho $$ > \"$FAKE_LOG/cargo.pid\"\nexec sleep 30\n")
+        for sig, name, code in ((signal.SIGTERM, "TERM", 143), (signal.SIGINT, "INT", 130), (signal.SIGHUP, "HUP", 129)):
+            with self.subTest(signal=name):
+                pidfile.unlink(missing_ok=True)
+                run = subprocess.Popen(["cargo", "test"], cwd=self.repo, env=self.env(),
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic() + 20
+                    while not pidfile.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    child = int(pidfile.read_text())
+                    run.send_signal(sig)
+                    run.wait(timeout=10)
+                    self.assertFalse(Path(f"/proc/{child}").exists(), "cargo outlived its cancelled wrapper")
+                finally:
+                    run.kill()
+                    run.communicate()
+                self.assertEqual((self.runs()[-1]["outcome"], self.runs()[-1]["signal"], self.runs()[-1]["exit"]),
+                                 ("cancelled", name, code))
+        self.assert_runs_complete()
+
+    def test_mutants_runs_log_their_outcome(self) -> None:
+        write_exe(self.lane / "bin" / "mutants-remote", FAKE_MUTANTS_REMOTE)
+        self.assertEqual(self.cargo("mutants", "--file", "src/lib.rs").returncode, 2)
+        self.assertEqual(self.cargo("mutants", "--file", "src/lib.rs").returncode, 2)
+        self.assertEqual(self.cargo("mutants", FAKE_MUTANTS="100").returncode, 2)
+        self.assertEqual(self.cargo("mutants", FAKE_MUTANTS="100", FAKE_REMOTE_EXIT="75", CARGO_LANE_FORCE="1").returncode, 2)
+        self.set_config(mutants_seconds_per_mutant="drawbar=45")
+        self.assertEqual(self.cargo("mutants", FAKE_MUTANTS="2000", CARGO_LANE_FORCE="1").returncode, 75)
+        runs = self.assert_runs_complete()
+        self.assertEqual([(r["outcome"], r.get("where"), r.get("path"), r["exit"]) for r in runs], [
+            ("done", "local", "local", 2),
+            ("cached", "cache", "cache", 2),
+            ("done", "boat", "shards", 2),
+            ("done", "local", "local", 2),
+            ("refused", None, None, 75),
+        ])
+        self.assertEqual(runs[3]["boat_failure"], "boat run failed before grading")
+
+    def test_sharded_mutants_time_cargo_from_the_first_shard(self) -> None:
+        r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_GH_OK="1", FAKE_NEW_SLEEP="1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["outcome"], run["where"], run["path"]), ("done", "boat", "shards"))
+        self.assertGreaterEqual(run["ready_ms"], 1000)
+
+    def test_sharded_mutants_keep_the_exact_boat_failure(self) -> None:
+        write_exe(self.fake / "tar", "#!/usr/bin/env bash\nexit 1\n")
+        r = self.cargo("mutants", FAKE_MUTANTS="100")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["path"]), ("local", "local"))
+        self.assertIn("could not pack", run["boat_failure"])
+
+    def test_only_the_run_owner_opens_its_facts_file(self) -> None:
+        self.state.mkdir(parents=True)
+        script = f'. {self.lane}/lib/common.sh; cl_run_note where \'"boat"\''
+        env = self.env(CARGO_LANE_RUN_ID="1-1", CARGO_LANE_RUN_PID="1", CARGO_LANE_RUN_T0="0")
+        subprocess.run(["bash", "-c", script], env=env, check=True)
+        self.assertFalse((self.state / "runs.d" / "1-1").exists())
+
+    def test_cancelling_a_one_shot_run_does_not_wait_for_boat_exec(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        run = subprocess.Popen(["cargo", "test"], cwd=self.repo, env=self.env(CLAUDECODE="1", FAKE_EXEC_HOLD="30"),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and not (self.log / "exec.held").exists():
+                time.sleep(0.05)
+            started = time.monotonic()
+            run.terminate()
+            run.wait(timeout=10)
+            self.assertLess(time.monotonic() - started, 5)
+        finally:
+            run.kill()
+            run.communicate()
+        (done,) = self.assert_runs_complete()
+        self.assertEqual((done["outcome"], done["signal"], done["path"]), ("cancelled", "TERM", "one-shot"))
+        self.assertIn("list --all --json", self.calls("boat"))
+
+    def test_a_scope_that_cannot_start_cargo_is_an_error(self) -> None:
+        r = self.cargo("test", FAKE_SYSTEMD_DOWN="1")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["outcome"], run["where"], run["ready_ms"], run["cargo_ms"]), ("error", "local", None, None))
+
+    def test_status_counts_a_run_killed_before_cargo_started_as_lost(self) -> None:
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        pending = self.state / "runs.d"
+        pending.mkdir(parents=True)
+        (pending / f"{dead.pid}-1").write_text(f'owner\t{dead.pid}\nt0\t1000\ncmd\t"test"\ndecisions\ttrue\n')
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.runs()
+        self.assertEqual((run["outcome"], run["ready_ms"]), ("lost", None))
+
+    def test_a_scoped_build_writes_no_run_records(self) -> None:
+        r = self.cargo("build")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.decisions(), [])
+        self.assertEqual(self.runs(), [])
+        self.assertNotIn("CARGO_LANE_RUN_ID", (self.log / "cargo.env").read_text())
+
+    def test_an_unscoped_build_completes_the_run_it_logged(self) -> None:
+        runtime = self.tmp / "run"
+        runtime.mkdir()
+        r = self.cargo("build", CARGO_LANE_SYSTEMD="", XDG_RUNTIME_DIR=str(runtime), FAKE_EXIT="3")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["cmd"], run["outcome"], run["exit"], run["where"]), ("build", "done", 3, "local"))
+
+    def test_status_counts_a_run_whose_owner_died_as_lost(self) -> None:
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        pending = self.state / "runs.d"
+        pending.mkdir(parents=True)
+        (pending / f"{dead.pid}-1").write_text(
+            f'owner\t{dead.pid}\nt0\t1000\ncmd\t"test"\ncwd\t"/w"\ndecisions\ttrue\nwhere\t"boat"\n'
+            'path\t"running"\ncargo_start\t3000\n'
+        )
+        (pending / f"{os.getpid()}-2").write_text(f'owner\t{os.getpid()}\nt0\t1000\ncmd\t"test"\n')
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.runs()
+        self.assertEqual((run["run"], run["outcome"], run["exit"], run["ready_ms"], run["cargo_ms"]),
+                         (f"{dead.pid}-1", "lost", None, 2000, None))
+        self.assertTrue((pending / f"{os.getpid()}-2").exists())
+
+    def test_status_prints_per_path_percentiles_for_the_last_day(self) -> None:
+        self.state.mkdir(parents=True)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 86400))
+        rows = [{"t": now, "run": f"r{i}", "cmd": "test", "outcome": "done", "exit": 0, "where": "boat",
+                 "path": "running", "ready_ms": i * 1000, "cargo_ms": i * 10000} for i in range(1, 11)]
+        rows.append({"t": now, "run": "c", "cmd": "test", "outcome": "cancelled", "exit": 143, "where": "local",
+                     "path": "local", "ready_ms": 500, "cargo_ms": None, "boat_failure": "could not pack /w"})
+        rows.append({"t": old, "run": "o", "cmd": "test", "outcome": "done", "exit": 0, "where": "boat",
+                     "path": "created", "ready_ms": 1, "cargo_ms": 1})
+        (self.state / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows) + '{"t":"trunc')
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertIn("runs in the last day (seconds, p50/p90):", lines)
+        boat = next(line for line in lines if line.strip().startswith("boat/running"))
+        self.assertRegex(boat, r"10 runs +ready 5/9 +cargo 50/90 +10 done")
+        local = next(line for line in lines if line.strip().startswith("local/local"))
+        self.assertRegex(local, r"1 runs +ready 0\.5/0\.5 +cargo -/- +1 cancelled")
+        self.assertIn("    1 x could not pack /w", lines)
+        self.assertFalse(any("created" in line for line in lines))
+
+    def test_status_degrades_without_boat_limits(self) -> None:
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(FAKE_BOAT_DOWN="1"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("boat starts left: unknown (boat limits failed)", r.stdout)
+        self.assertIn("runs in the last day: none", r.stdout)
+        (self.fake / "boat").unlink()
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("boat starts left: unknown (boat CLI not found)", r.stdout)
+        write_exe(self.fake / "boat", "#!/usr/bin/env bash\necho '{\"canStart\":true}'\n")
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertIn("boat starts left: unknown (boat limits gave no daily start count)", r.stdout)
 
 
 def group_alive(pgid: int) -> bool:

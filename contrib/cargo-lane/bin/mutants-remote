@@ -28,6 +28,11 @@ wt=$(cd "$wt" && pwd -P) || exit 2
 top=$(cd "$wt" && git rev-parse --show-toplevel) || exit 2
 slug=$(cl_repo_slug "$top") || slug=local/$(basename "$top")
 repo=${slug##*/}
+infra() {
+  [ -z "$1" ] || cl_say "$1"
+  cl_run_note boat_failure "$(cl_json "${1:-$CL_WHY}")"
+  exit 75
+}
 root=${root:-$top}
 from=${from:-$(cl_snapshot_for "$slug")}
 run=cargo-lane-mutants-$repo-$(date +%s)-$$
@@ -35,10 +40,9 @@ mkdir -p "$CL_STATE"
 
 exec 8>"$CL_STATE/mutants-remote-$repo.lock"
 if ! flock -n 8; then
-  cl_say "a remote mutants run for $repo is already in progress; not starting another"
-  exit 75
+  infra "a remote mutants run for $repo is already in progress; not starting another"
 fi
-if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || exit 75; fi
+if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || infra ""; fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/$run.XXXX")
 launched="" startfd=""
 release_starts() { [ -z "$startfd" ] || exec {startfd}>&-; startfd=""; }
@@ -61,7 +65,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+trap 'trap "" INT TERM HUP; exit 130' INT TERM HUP
 
 remote_args=()
 diff_local=""
@@ -85,7 +89,7 @@ printf -v qrel '%q' "$rel"
 sha=$(git -C "$top" rev-parse HEAD 2>/dev/null)
 clean_at_start=$(git -C "$top" status --porcelain 2>/dev/null | grep -v -E '^\?\? (.*/)?mutants\.out(\.old)?/$' || true)
 
-cl_tar_worktree "$top" "$work/src.tar.gz" || { cl_say "could not pack $top"; exit 75; }
+cl_tar_worktree "$top" "$work/src.tar.gz" || infra "could not pack $top"
 quoted=$(printf '%q ' "${remote_args[@]}")
 cl_say "grading $slug on $shards x $type from snapshot $from ($(du -h "$work/src.tar.gz" | cut -f1) of source)"
 t0=$(date +%s)
@@ -100,6 +104,7 @@ shard() {
   { [ "$rc" = 0 ] && cl_wait_hydrated "$id" >/dev/null; } || { echo infra > "$d/failed"; return; }
   if ! boat ssh "$id" -- "mkdir -p ~/src && tar xzf - -C ~/src" < "$work/src.tar.gz" >/dev/null; then echo infra > "$d/failed"; return; fi
   [ -n "$diff_local" ] && boat ssh "$id" -- "cat > ~/in.diff" < "$diff_local" >/dev/null
+  ! mkdir "$work/started" 2>/dev/null || cl_run_note cargo_start "$(cl_ms)"
   pid=$(boat exec "$id" --detach -- "export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/src/$qrel && cargo mutants $quoted --shard $k/$shards -j 1 -o ~/m" | jq -r .pid)
   [ -n "$pid" ] && [ "$pid" != null ] || { echo infra > "$d/failed"; return; }
   local fails=0 deadline=$(( $(date +%s) + mutants_remote_ttl ))
@@ -125,18 +130,17 @@ shard() {
 }
 
 case $mutants_remote_start_reserve in
-  ''|*[!0-9]*) cl_say "mutants_remote_start_reserve needs a whole number, not '$mutants_remote_start_reserve'; not starting sandboxes"; exit 75 ;;
+  ''|*[!0-9]*) infra "mutants_remote_start_reserve needs a whole number, not '$mutants_remote_start_reserve'; not starting sandboxes" ;;
 esac
 mkdir -p "$CL_STATE/pool"
-{ exec {startfd}>"$CL_STATE/pool/starts.lock"; } 2>/dev/null || { cl_say "cannot open the boat start lock in $CL_STATE/pool"; exit 75; }
-flock -w 60 "$startfd" || { cl_say "another run held the boat start lock for 60 s; not starting sandboxes"; exit 75; }
-lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed; not starting sandboxes"; exit 75; }
-cl_limits_ready "$lim" || exit 75
+{ exec {startfd}>"$CL_STATE/pool/starts.lock"; } 2>/dev/null || infra "cannot open the boat start lock in $CL_STATE/pool"
+flock -w 60 "$startfd" || infra "another run held the boat start lock for 60 s; not starting sandboxes"
+lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || infra "boat limits failed; not starting sandboxes"
+cl_limits_ready "$lim" || infra ""
 left=$(jq -r '.starts.day.remaining // 0' <<<"$lim" 2>/dev/null)
 [[ $left =~ ^[0-9]+$ ]] || left=0
 if ! awk -v l="$left" -v r="$mutants_remote_start_reserve" -v n="$shards" 'BEGIN{exit !(l + 0 >= r + n)}'; then
-  cl_say "$left boat starts left today; mutants-remote starts a sandbox only while more than mutants_remote_start_reserve=$mutants_remote_start_reserve remain, and needs $shards; not starting sandboxes"
-  exit 75
+  infra "$left boat starts left today; mutants-remote starts a sandbox only while more than mutants_remote_start_reserve=$mutants_remote_start_reserve remain, and needs $shards; not starting sandboxes"
 fi
 
 launched=1
@@ -145,8 +149,7 @@ release_starts
 wait
 
 if compgen -G "$work/shard-*/failed" >/dev/null && ! compgen -G "$work/shard-*/mutants.out/outcomes.json" >/dev/null; then
-  cl_say "no shard produced a result; boat failed before grading"
-  exit 75
+  infra "no shard produced a result; boat failed before grading"
 fi
 
 out=$root/mutants.out

@@ -5,6 +5,7 @@
 CL_STATE=${CARGO_LANE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/cargo-lane}
 CL_MACHINE_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/cargo-lane/config
 CL_CONFIG=${CARGO_LANE_CONFIG:-$CL_MACHINE_CONFIG}
+CL_RUN_MARK=()
 
 cl_defaults() {
   mutants_lane_memory_max=12G
@@ -149,10 +150,11 @@ cl_scope_exec() {
   export CARGO_LANE_ACTIVE=1
   if cl_scope_ok; then
     cl_sccache_server
-    exec systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "$@"
+    cl_run_marker
+    cl_run_exec systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "${CL_RUN_MARK[@]}" "$@"
   fi
   cl_log_unscoped "$name"
-  exec "$@"
+  cl_run_exec "$@"
 }
 
 cl_log_unscoped() {
@@ -291,8 +293,192 @@ cl_say() { printf 'cargo-lane: %s\n' "$*" >&2; }
 
 cl_log() {
   mkdir -p "$CL_STATE" 2>/dev/null || return 0
-  local now; now=$(date -u +%FT%TZ)
-  printf '{"t":"%s","pid":%d,"cwd":%s,%s}\n' "$now" "$$" "$(cl_json "$PWD")" "$*" >> "$CL_STATE/decisions.jsonl" 2>/dev/null || true
+  local now run=""; now=$(date -u +%FT%TZ)
+  if [ -n "${CARGO_LANE_RUN_ID:-}" ]; then
+    run="\"run\":$(cl_json "$CARGO_LANE_RUN_ID"),"
+    cl_run_note decisions true
+  fi
+  printf '{"t":"%s","pid":%d,"cwd":%s,%s%s}\n' "$now" "$$" "$(cl_json "$PWD")" "$run" "$*" >> "$CL_STATE/decisions.jsonl" 2>/dev/null || true
+}
+
+cl_ms() {
+  local t=${EPOCHREALTIME//[!0-9]/}
+  printf '%s\n' "$((10#$t / 1000))"
+}
+
+cl_run_begin() {
+  CARGO_LANE_RUN_ID=$$-${EPOCHREALTIME//[!0-9]/}
+  CARGO_LANE_RUN_PID=$$
+  CARGO_LANE_RUN_T0=$(cl_ms)
+  CARGO_LANE_RUN_CMD=$1
+  export CARGO_LANE_RUN_ID CARGO_LANE_RUN_PID CARGO_LANE_RUN_T0 CARGO_LANE_RUN_CMD
+  CL_RUN_OWNER=1 CL_RUN_SIGNAL="" CL_RUN_CHILD=""
+  trap cl_run_end EXIT
+  trap 'cl_run_signal TERM 143' TERM
+  trap 'cl_run_signal HUP 129' HUP
+  trap 'cl_run_signal INT 130' INT
+}
+
+cl_run_joined() {
+  [ -n "${CARGO_LANE_RUN_ID:-}" ] && [ "${CARGO_LANE_RUN_PID:-}" = "$PPID" ]
+}
+
+cl_run_forget() {
+  trap - EXIT TERM HUP INT
+  unset CARGO_LANE_RUN_ID CARGO_LANE_RUN_PID CARGO_LANE_RUN_T0 CARGO_LANE_RUN_CMD CL_RUN_OWNER
+}
+
+cl_run_signal() {
+  CL_RUN_SIGNAL=$1
+  if [ -n "$CL_RUN_CHILD" ] && kill -0 "$CL_RUN_CHILD" 2>/dev/null; then
+    kill -"$1" "$CL_RUN_CHILD" 2>/dev/null
+    return 0
+  fi
+  exit "$2"
+}
+
+cl_run_file() { printf '%s\n' "$CL_STATE/runs.d/$CARGO_LANE_RUN_ID"; }
+
+cl_run_note() {
+  [ -n "${CARGO_LANE_RUN_ID:-}" ] || return 0
+  local f
+  f=$(cl_run_file)
+  if [ ! -e "$f" ]; then
+    [ "${CARGO_LANE_RUN_PID:-}" = "$$" ] || return 0
+    mkdir -p "$CL_STATE/runs.d" 2>/dev/null || return 0
+    printf 'owner\t%s\nt0\t%s\ncmd\t%s\ncwd\t%s\n' "${CARGO_LANE_RUN_PID:-$$}" "${CARGO_LANE_RUN_T0:-$(cl_ms)}" \
+      "$(cl_json "${CARGO_LANE_RUN_CMD:-}")" "$(cl_json "$PWD")" >> "$f" 2>/dev/null || return 0
+  fi
+  printf '%s\t%s\n' "$1" "$2" >> "$f" 2>/dev/null || true
+}
+
+cl_run_get() {
+  [ -n "${CARGO_LANE_RUN_ID:-}" ] || return 0
+  awk -F'\t' -v k="$1" '$1 == k { v = $2 } END { printf "%s", v }' "$(cl_run_file)" 2>/dev/null
+}
+
+cl_run_has() { [ -n "$(cl_run_get "$1")" ]; }
+
+cl_run_marker() {
+  CL_RUN_MARK=()
+  [ -n "${CL_RUN_OWNER:-}" ] && [ -e "$(cl_run_file)" ] || return 0
+  local mark='f=$1; shift; t=${EPOCHREALTIME//[!0-9]/}; [ ! -e "$f" ] || printf "cargo_start\t%s\n" "$((10#$t / 1000))" >> "$f"; exec "$@"'
+  CL_RUN_MARK=(bash -c "$mark" cargo-lane-start "$(cl_run_file)")
+}
+
+cl_run_reset() {
+  local k
+  for k in where path sandbox snapshot cargo_start cargo_end; do cl_run_note "$k" ""; done
+}
+
+cl_run_child() {
+  local code late
+  ( trap - INT QUIT; exec "$@" ) 8>&- 0<&0 &
+  CL_RUN_CHILD=$!
+  while :; do
+    wait "$CL_RUN_CHILD"
+    code=$?
+    kill -0 "$CL_RUN_CHILD" 2>/dev/null && continue
+    wait "$CL_RUN_CHILD" 2>/dev/null
+    late=$?
+    [ "$late" = 127 ] || code=$late
+    break
+  done
+  CL_RUN_CHILD=""
+  return "$code"
+}
+
+cl_run_local() {
+  local code
+  cl_run_note where '"local"'
+  cl_run_note path '"local"'
+  [ "${#CL_RUN_MARK[@]}" -gt 0 ] || cl_run_note cargo_start "$(cl_ms)"
+  CL_RUN_MARK=()
+  cl_run_child "$@"
+  code=$?
+  ! cl_run_has cargo_start || cl_run_note cargo_end "$(cl_ms)"
+  return "$code"
+}
+
+cl_run_exec() {
+  if [ -z "${CL_RUN_OWNER:-}" ] || [ ! -e "$(cl_run_file)" ]; then
+    cl_run_forget
+    exec "$@"
+  fi
+  cl_run_local "$@"
+  exit $?
+}
+
+cl_run_end() {
+  local code=$?
+  [ -n "${CL_RUN_OWNER:-}" ] || return 0
+  CL_RUN_OWNER=""
+  cl_run_record "$(cl_run_file)" "$code" "$CL_RUN_SIGNAL"
+  cl_run_reap_lost
+}
+
+cl_run_record() {
+  local f=$1 code=$2 sig=$3 abandoned=${4:-} dir name claim outcome k v ready="" took="" extra=""
+  local -A F=()
+  dir=${f%/*} name=${f##*/}
+  name=${name%%.*}
+  claim=$dir/$name.done.$$
+  mv -f "$f" "$claim" 2>/dev/null || return 0
+  while IFS=$'\t' read -r k v; do [ -n "$k" ] && F[$k]=$v; done < "$claim"
+  if [ -n "$sig" ]; then outcome=cancelled
+  elif [ -n "${F[outcome]:-}" ]; then outcome=${F[outcome]//\"/}
+  elif [ -n "${F[cargo_end]:-}" ]; then outcome="done"
+  elif [ -n "${F[cargo_start]:-}" ] || [ -n "$abandoned" ]; then outcome=lost
+  else outcome=error
+  fi
+  [ -z "${F[cargo_start]:-}" ] || ready=$(( F[cargo_start] - F[t0] ))
+  [ -z "${F[cargo_start]:-}" ] || [ -z "${F[cargo_end]:-}" ] || took=$(( F[cargo_end] - F[cargo_start] ))
+  for k in where path sandbox snapshot boat_failure; do
+    [ -z "${F[$k]:-}" ] || extra+=",\"$k\":${F[$k]}"
+  done
+  [ -z "$sig" ] || extra+=",\"signal\":\"$sig\""
+  local lead=""
+  [ ! -s "$CL_STATE/runs.jsonl" ] || [ -z "$(tail -c 1 "$CL_STATE/runs.jsonl" 2>/dev/null)" ] || lead=$'\n'
+  if mkdir -p "$CL_STATE" 2>/dev/null && printf '%s{"t":"%s","pid":%d,"cwd":%s,"run":%s,"cmd":%s,"outcome":"%s","exit":%s%s,"ready_ms":%s,"cargo_ms":%s}\n' \
+      "$lead" "$(date -u +%FT%TZ)" "${F[owner]:-0}" "${F[cwd]:-null}" "$(cl_json "$name")" "${F[cmd]:-null}" "$outcome" \
+      "${code:-null}" "$extra" "${ready:-null}" "${took:-null}" >> "$CL_STATE/runs.jsonl" 2>/dev/null; then
+    rm -f "$claim"
+  else
+    mv -f "$claim" "$dir/$name.final.${code:-null}.${sig:-none}" 2>/dev/null
+  fi
+}
+
+cl_run_reap_lost() {
+  local f n owner claimer final abandoned
+  for f in "$CL_STATE"/runs.d/*; do
+    [ -f "$f" ] || continue
+    n=${f##*/} abandoned=""
+    case $n in
+      *.final.*)
+        final=${n#*.final.}
+        [[ $final =~ ^([0-9]+|null)\.([A-Z]+|none)$ ]] || continue
+        [ "${BASH_REMATCH[2]}" != none ] || BASH_REMATCH[2]=""
+        cl_run_record "$f" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+        continue ;;
+      *.done.*)
+        claimer=${n##*.done.}
+        [[ $claimer =~ ^[0-9]+$ ]] || continue
+        ! kill -0 "$claimer" 2>/dev/null || continue
+        if grep -qE "^\{.*\"run\":\"${n%%.*}\",.*\}$" "$CL_STATE/runs.jsonl" 2>/dev/null; then
+          rm -f "$f"
+          continue
+        fi ;;
+      *)
+        owner=$(sed -n '1s/^owner\t//p' "$f" 2>/dev/null)
+        if ! [[ $owner =~ ^[0-9]+$ ]]; then
+          [ -z "$(find "$f" -mmin +60 2>/dev/null)" ] || rm -f "$f"
+          continue
+        fi
+        if kill -0 "$owner" 2>/dev/null && [ -z "$(find "$f" -mmin +2880 2>/dev/null)" ]; then continue; fi
+        abandoned=1 ;;
+    esac
+    cl_run_record "$f" null "" "$abandoned"
+  done
 }
 
 cl_json() {
@@ -365,24 +551,29 @@ cl_github_slug() {
 }
 
 cl_boat_ready() {
-  command -v boat >/dev/null 2>&1 || { cl_say "boat CLI not found"; return 1; }
-  command -v jq >/dev/null 2>&1 || { cl_say "jq not found"; return 1; }
+  command -v boat >/dev/null 2>&1 || { cl_why "boat CLI not found"; return 1; }
+  command -v jq >/dev/null 2>&1 || { cl_why "jq not found"; return 1; }
   local lim
-  lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { cl_say "boat limits failed (signed out or API down)"; return 1; }
+  lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { cl_why "boat limits failed (signed out or API down)"; return 1; }
   cl_limits_ready "$lim"
 }
 
 cl_limits_ready() {
   local lim=$1 left
-  jq -e '.canStart == true' >/dev/null <<<"$lim" || { cl_say "boat says no sandbox can start now: $(jq -r '.startBlockedReason // .blockedReason // "unknown"' <<<"$lim")"; return 1; }
+  jq -e '.canStart == true' >/dev/null <<<"$lim" || { cl_why "boat says no sandbox can start now: $(jq -r '.startBlockedReason // .blockedReason // "unknown"' <<<"$lim")"; return 1; }
   jq -e '.startWindowFull == null and (.starts.day.remaining // 1) > 0' >/dev/null <<<"$lim" || {
-    cl_say "boat has no sandbox starts left until $(jq -r '.startWindowFull.freesAt // "later"' <<<"$lim")"; return 1; }
+    cl_why "boat has no sandbox starts left until $(jq -r '.startWindowFull.freesAt // "later"' <<<"$lim")"; return 1; }
   left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
   if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
-    cl_say "only ${left} included boat hours left (min_plan_hours=$min_plan_hours); not starting sandboxes"
+    cl_why "only ${left} included boat hours left (min_plan_hours=$min_plan_hours); not starting sandboxes"
     return 1
   fi
   return 0
+}
+
+cl_why() {
+  CL_WHY=$*
+  cl_say "$*"
 }
 
 cl_start_allowed() {

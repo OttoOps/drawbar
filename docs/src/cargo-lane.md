@@ -339,7 +339,7 @@ When boat fails:
   of that run, such as one that cleared its environment.
 
 Each pool offload in `decisions.jsonl` has `"decision":"offload"` with its
-`cmd`, `reason` and `repo`, and names its `sandbox`, how it got it (`via`:
+`run`, `cmd`, `reason` and `repo`, and names its `sandbox`, how it got it (`via`:
 `running`, `resumed` or `created`), whether it was budgeted as a `start` (a
 resume boat serves on the same machine may not be charged), and how many
 seconds it `waited`. cargo-lane logs a one-shot run with the pool on as
@@ -495,6 +495,47 @@ itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` passes every call straight
 through. Each routing decision is appended to
 `~/.local/state/cargo-lane/decisions.jsonl`, and `cargo-lane status` shows the
 last ten with the current lane holder, the load and the sccache hit rate.
+
+## The run log
+
+Each routed run (`test`, `nextest`, `clippy` and `mutants`, and a direct
+`boat-cargo` call) gets a run id. Every record it adds to `decisions.jsonl`
+carries the id as `run`, and when the run ends, one completion record with the
+same `run` is appended to `~/.local/state/cargo-lane/runs.jsonl`. A build that
+logs a decision, such as `unscoped`, gets a completion record too; a build
+that logs nothing gets neither. The reaper's records carry no `run`.
+
+| Field | Meaning |
+|---|---|
+| `cmd` | The cargo subcommand. |
+| `outcome` | `done` (cargo ran and exited; a `systemd-run` scope or one-shot `boat exec` that fails before cargo starts is `error`), `cancelled` (the run got `TERM`, `HUP` or `INT`), `busy` (no local slot or mutants lane), `refused` (over the mutants cost cap and hard max), `cached` (a reused mutants result), `error` (cargo never started), or `lost` (see below). |
+| `exit` | The run's exit status. |
+| `where` | `local`, `boat` or `cache`. |
+| `path` | `local`; on boat a pool slot that was `running`, `resumed`, or newly created from the repository's golden snapshot (`golden`) or from `snapshot_base` (`created`); a fresh sandbox deleted afterwards (`one-shot`); or `shards` for sharded mutants grading. |
+| `ready_ms` | Milliseconds from the shim's call until cargo started, including slot waits, packing, syncing and any failed boat attempt. |
+| `cargo_ms` | Milliseconds cargo ran. On boat it is the whole `boat exec` that runs cargo, so connecting to the sandbox counts here and not in `ready_ms`; for `shards` it runs from the first shard's `cargo mutants` start to the end of grading, so packing and starting sandboxes count in `ready_ms`. |
+| `sandbox`, `snapshot` | The pool slot, and the snapshot a new sandbox started from. |
+| `boat_failure` | Why boat could not serve the run, such as `could not pack ...`, `boat exec ... cargo's result could not be read`, or `boat has no sandbox starts left until ...`; `where` then says where it ran instead. |
+| `signal` | The signal that cancelled the run. |
+
+The process that started the run waits for cargo, or for `boat-cargo`, and
+passes `TERM`, `HUP` and `INT` on to it, so a cancel, a fallback to local and a
+refusal each still end with a completion record. Facts gathered on the way
+live in `~/.local/state/cargo-lane/runs.d/<run>` until then. A run whose
+process was killed outright (`SIGKILL`) leaves that file behind; the next routed run
+to finish, or `cargo-lane status`, turns it into a `lost` record once its
+process is gone, or after two days. A completion record that cannot be
+appended, for example on a full disk, stays in `runs.d` with its exit status,
+and the same sweep writes it later.
+
+`cargo-lane status` prints, for the runs that ended in the last day, each
+`where/path` with its run count, the p50 and p90 of `ready_ms` and `cargo_ms`
+in seconds, and its outcomes, then how often each `boat_failure` happened. It
+also prints the boat sandbox starts left today, this hour and this minute from
+`boat limits --json`, and how many of today's are left before
+`pool_start_reserve`. Reusing pool slots is what keeps runs under that limit.
+When `boat` is not installed, `boat limits` fails, or its answer has no daily
+start count, the line says `unknown` and why.
 
 ## Configuration
 
