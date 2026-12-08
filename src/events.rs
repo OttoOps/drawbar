@@ -13,8 +13,8 @@
 //! newline when possible, so a reader skips the one line that is not JSON.
 //!
 //! Records hold only what is listed in `docs/src/drawbard.md`: times, process ids, repository
-//! paths, a subcommand name, durations, exit statuses and drawbard's reason names. They
-//! carry no arguments, remote URLs, environment values or file contents.
+//! paths, a subcommand name, durations, exit statuses, drawbard's reason names and its keyed ids of
+//! requests. They carry no arguments, remote URLs, environment values or file contents.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
