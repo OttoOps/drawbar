@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/OttoOps/drawbar/compare/v0.12.0...v0.13.0) - 2026-12-08
+
+### Added
+
+- add drawbar worktree prune
+
+### Fixed
+
+- *(daemon)* set core.fsmonitor empty, not false
+- *(daemon)* start no git that outlives a fetch
+
+### Other
+
+- skip the daemon check on git without fsmonitor
+- tighten ADR 0020 and the lease page wording
+- record why drawbard fetches start no daemon
+
 ## [0.12.0](https://github.com/OttoOps/drawbar/compare/v0.11.2...v0.12.0) - 2026-12-08
 
 ### Added
