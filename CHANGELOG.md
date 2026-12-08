@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/OttoOps/drawbar/compare/v0.16.0...v0.17.0) - 2026-12-08
+
+### Added
+
+- uninstall removes leased-repo record
+- *(cargo-lane)* log run outcomes and timings
+- count coalesce and lease waits in status
+- maintain leased repos with worktrees
+
+### Fixed
+
+- recheck identity and read sources apart
+
+### Other
+
+- add ADR 0026 for uninstall and rechecks
+- add ADR 0025 for leased-repo maintenance
+
 ## [0.16.0](https://github.com/OttoOps/drawbar/compare/v0.15.0...v0.16.0) - 2026-12-08
 
 ### Added
