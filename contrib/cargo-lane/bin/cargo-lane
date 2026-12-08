@@ -369,9 +369,10 @@ sccache_stats() {
   command -v jq >/dev/null 2>&1 || { echo "server running; install jq to read its stats"; return; }
   json=$(timeout 10 sccache --show-stats --stats-format=json 2>/dev/null) \
     || { echo "server running, but sccache --show-stats failed"; return; }
-  jq -r --arg stopped "$stopped" --arg uds "${SCCACHE_SERVER_UDS:-}" '
+  jq -r --arg uds "${SCCACHE_SERVER_UDS:-}" '
     def total: [.[]?] | add // 0;
-    if $uds != "" and .cache_size == null and (.stats.compile_requests // 0) == 0 then $stopped else
+    if $uds != "" and .cache_size == null and (.stats.compile_requests // 0) == 0
+    then "no compiles yet, or the server is not running" else
     def gib: . / 1073741824 * 10 | round / 10 | tostring;
     (.stats.cache_hits.counts | total) as $hits
     | (.stats.cache_misses.counts | total) as $misses
