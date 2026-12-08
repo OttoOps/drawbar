@@ -504,6 +504,32 @@ fn a_merge_commit_with_its_own_changes_is_unmerged_and_unpushed() {
 }
 
 #[test]
+fn changes_inside_an_ignored_submodule_still_make_it_dirty() {
+    let sb = Sandbox::new();
+    let lib = sb.at("lib");
+    fs::create_dir_all(&lib).unwrap();
+    sb.git(&lib, &["init", "-q", "-b", "main"]);
+    sb.commit(&lib, "README.md", "lib\n");
+    let main = sb.at("solo");
+    fs::create_dir_all(&main).unwrap();
+    sb.git(&main, &["init", "-q", "-b", "main"]);
+    sb.commit(&main, "README.md", "solo\n");
+    sb.git(&main, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.to_str().unwrap(), "lib"]);
+    sb.git(&main, &["config", "-f", ".gitmodules", "submodule.lib.ignore", "all"]);
+    sb.git(&main, &["config", "diff.ignoreSubmodules", "all"]);
+    sb.git(&main, &["add", ".gitmodules"]);
+    sb.git(&main, &["commit", "-q", "-m", "add lib"]);
+    sb.git(&main, &["worktree", "add", "-q", "-b", "feat/sub", "../solo-sub"]);
+    let linked = sb.at("solo-sub");
+    sb.git(&linked, &["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]);
+    fs::write(linked.join("lib/README.md"), "changed\n").unwrap();
+    let report = sb.json(&[main.to_str().unwrap()]);
+    let entry = worktree(&report, &linked);
+    assert_eq!(entry["changes"]["tracked"], 1, "{entry:#}");
+    assert!(warnings(entry).contains(&"dirty"), "{entry:#}");
+}
+
+#[test]
 fn the_upstream_comes_from_the_worktree_config() {
     let sb = Sandbox::new();
     let main = sb.widgets();
@@ -555,6 +581,7 @@ fn control_characters_in_paths_cannot_break_the_table() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS refuses file names that are not UTF-8")]
 fn paths_that_are_not_utf8_are_still_worktrees() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;

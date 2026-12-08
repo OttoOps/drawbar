@@ -708,8 +708,14 @@ impl Audit {
             },
         };
         let changes = if present {
-            keep(&mut errors, git.read(&entry.path, &["status", "--porcelain=v1", "-z", "--untracked-files=normal"]))
-                .map(|out| parse_status(&out))
+            keep(
+                &mut errors,
+                git.read(
+                    &entry.path,
+                    &["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"],
+                ),
+            )
+            .map(|out| parse_status(&out))
         } else {
             None
         };
