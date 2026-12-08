@@ -482,6 +482,60 @@ fn uninstall_with_nothing_installed_succeeds() {
     assert_eq!(sandbox.snapshot(), before);
 }
 
+/// The shim's registry of leased repositories, made private under a home only this user can change.
+fn leased_registry(sandbox: &Sandbox) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let registry = sandbox.home(".local/state/drawbar/repositories");
+    fs::create_dir_all(sandbox.home(".local/state")).unwrap();
+    for dir in [sandbox.root.clone(), sandbox.home(""), sandbox.home(".local"), sandbox.home(".local/state")] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(&registry).unwrap();
+    symlink("/srv/acme/gadgets/.git", registry.join("0123456789abcdef-1-2-3")).unwrap();
+    registry
+}
+
+#[test]
+fn uninstall_removes_the_leased_repositories_and_keeps_gits_maintenance_repo() {
+    let sandbox = Sandbox::with_local_dirs();
+    let registry = leased_registry(&sandbox);
+    sandbox.ok(&["install"]);
+    let added = sandbox.git_config(".gitconfig", &["--add", "maintenance.repo", "/srv/acme/widgets"]);
+    assert!(added.status.success());
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains(&format!("drawbar: removed {}\n", registry.display())), "{out}");
+    assert!(registry.symlink_metadata().is_err());
+    assert!(registry.parent().unwrap().is_dir());
+    let kept = sandbox.git_config(".gitconfig", &["--get-all", "maintenance.repo"]);
+    assert_eq!(String::from_utf8_lossy(&kept.stdout), "/srv/acme/widgets\n");
+}
+
+#[test]
+fn uninstall_keeps_a_leased_registry_that_holds_other_files() {
+    let sandbox = Sandbox::with_local_dirs();
+    let registry = leased_registry(&sandbox);
+    fs::write(registry.join("notes"), "mine").unwrap();
+    sandbox.ok(&["install"]);
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains(&format!("drawbar: kept {}: it still holds other entries\n", registry.display())), "{out}");
+    let left: Vec<_> = fs::read_dir(&registry).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["notes"]);
+}
+
+#[test]
+fn uninstall_leaves_a_leased_registry_other_users_could_change() {
+    let sandbox = Sandbox::with_local_dirs();
+    let registry = leased_registry(&sandbox);
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o777)).unwrap();
+    sandbox.ok(&["install"]);
+
+    let err = sandbox.refused(&["uninstall"]);
+    assert!(err.contains("is not a directory only this user can open"), "{err}");
+    assert_eq!(fs::read_dir(&registry).unwrap().count(), 1);
+}
+
 #[test]
 fn bad_arguments_exit_two_and_help_exits_zero() {
     let sandbox = Sandbox::new();

@@ -79,7 +79,9 @@ cached `~/.local/bin/git` path.
 [Scheduled maintenance](scheduled-maintenance.md), and `--drawbard` the
 `drawbard.service` unit described in [Running drawbard](drawbard.md). Uninstall
 stops and removes them, along with drawbard's socket directory. Both are Linux
-only.
+only. Uninstall also removes the shim's record of the repositories it leased
+in (see [Scheduled maintenance](scheduled-maintenance.md)) and leaves git's
+`maintenance.repo` entries alone, since drawbar never writes them.
 
 Both commands exit `0` on success, `1` when they refuse or a step fails, and
 `2` for a bad argument. See
