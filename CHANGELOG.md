@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/OttoOps/drawbar/compare/v0.15.0...v0.16.0) - 2026-12-08
+
+### Added
+
+- discover worktree roots when unset
+- record lease waits and drawbard fetches
+- *(doctor)* warn earlier on inotify use
+- *(cargo-lane)* show sccache stats in status
+
+### Fixed
+
+- make registry dirs 0700 under any umask
+- check each link hop above the registry
+- address Codex review on discovery
+- check event log ancestors before changes
+- *(cargo-lane)* say empty UDS stats are ambiguous
+- *(cargo-lane)* read stats over abstract sockets
+- *(cargo-lane)* detect a stopped sccache socket
+
+### Other
+
+- document the event log and add ADR 0023
+- *(cargo-lane)* skip dangling tool links
+
 ## [0.15.0](https://github.com/OttoOps/drawbar/compare/v0.14.2...v0.15.0) - 2026-12-08
 
 ### Added
