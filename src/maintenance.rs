@@ -10,13 +10,14 @@
 //! exec path and skip the shim.
 
 use std::ffi::OsString;
+use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use crate::config::{self, Worktree};
-use crate::registry;
+use crate::config::{self, Location, Worktree};
+use crate::registry::{self, Identity};
 use crate::resolve::Resolver;
 use crate::worktree::Roots;
 
@@ -120,23 +121,32 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     code
 }
 
-fn maintain_all(repos: Vec<PathBuf>) -> ExitCode {
+/// A repository to maintain, and for one found in the [`registry`] the identity its common
+/// directory was recorded with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Repo {
+    path: PathBuf,
+    identity: Option<Identity>,
+}
+
+fn maintain_all(paths: Vec<PathBuf>) -> ExitCode {
     let mut problems = 0;
-    let repos = if repos.is_empty() {
-        scheduled(|problem| {
-            eprintln!("drawbar: {problem}");
-            problems += 1;
-        })
+    let mut problem = |line: String| {
+        eprintln!("{line}");
+        problems += 1;
+    };
+    let repos = if paths.is_empty() {
+        scheduled(&mut problem)
     } else {
-        Ok(repos)
+        paths.into_iter().map(|path| Repo { path, identity: None }).collect()
     };
-    let repos = match repos.and_then(|repos| repos.iter().map(absolute).collect::<Result<Vec<_>, _>>()) {
-        Ok(repos) => dedup(repos),
-        Err(message) => {
-            eprintln!("drawbar: {message}");
-            return ExitCode::from(FAILED);
+    let repos = dedup(repos.into_iter().filter_map(|repo| match std::path::absolute(&repo.path) {
+        Ok(path) => Some(Repo { path, ..repo }),
+        Err(err) => {
+            problem(format!("drawbar: cannot resolve {}: {err}", repo.path.display()));
+            None
         }
-    };
+    }));
     if repos.is_empty() {
         println!("drawbar: no repositories are registered for maintenance");
         return if problems == 0 { ExitCode::SUCCESS } else { ExitCode::from(FAILED) };
@@ -153,19 +163,26 @@ fn maintain_all(repos: Vec<PathBuf>) -> ExitCode {
 }
 
 /// Every repository the hourly run covers: git's `maintenance.repo` registry, the leased
-/// repositories with linked worktrees in drawbar's [`registry`], then `worktree.roots`. Each
-/// problem reading drawbar's registry goes to `problem`, and the others are still covered.
-///
-/// # Errors
-///
-/// When git's registry cannot be read.
-fn scheduled(problem: impl FnMut(String)) -> Result<Vec<PathBuf>, String> {
-    let mut repos = registered()?;
+/// repositories with linked worktrees in drawbar's [`registry`], then `worktree.roots`. A source
+/// that cannot be read, or an ignored config file, goes to `problem` as a line, and the other
+/// sources are still covered.
+fn scheduled(problem: &mut impl FnMut(String)) -> Vec<Repo> {
+    let mut repos: Vec<Repo> = registered()
+        .unwrap_or_else(|message| {
+            problem(format!("drawbar: {message}"));
+            Vec::new()
+        })
+        .into_iter()
+        .map(|path| Repo { path, identity: None })
+        .collect();
     let discovered = Roots::of(&Worktree { roots: None }, registry::dir().as_deref());
-    repos.extend(discovered.paths());
-    discovered.problems.into_iter().for_each(problem);
-    repos.extend(config::load().worktree.roots.unwrap_or_default());
-    Ok(repos)
+    repos.extend(discovered.roots.into_iter().map(|root| Repo { path: root.path, identity: root.identity }));
+    for line in discovered.problems {
+        problem(format!("drawbar: {line}"));
+    }
+    let settings = config::load_at(&Location::from_env(), |line| problem(line.to_owned()));
+    repos.extend(settings.worktree.roots.unwrap_or_default().into_iter().map(|path| Repo { path, identity: None }));
+    repos
 }
 
 /// The repositories in git's `maintenance.repo` registry, read by the real git outside any
@@ -215,18 +232,26 @@ pub fn parse_registry(stdout: Vec<u8>) -> Vec<PathBuf> {
         .collect()
 }
 
-fn absolute(path: &PathBuf) -> Result<PathBuf, String> {
-    std::path::absolute(path).map_err(|err| format!("cannot resolve {}: {err}", path.display()))
-}
-
-fn dedup(repos: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::with_capacity(repos.len());
+/// `repos` in order, keeping the first of those that name the same directory once links are
+/// resolved.
+fn dedup(repos: impl IntoIterator<Item = Repo>) -> Vec<Repo> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out = Vec::new();
     for repo in repos {
-        if !out.contains(&repo) {
+        let key = repo.path.canonicalize().unwrap_or_else(|_| repo.path.clone());
+        if !seen.contains(&key) {
+            seen.push(key);
             out.push(repo);
         }
     }
     out
+}
+
+/// The common directory of the repository at `path`: its `.git` directory when it has one, else
+/// `path` itself, as for a bare repository.
+fn common_dir(path: &Path) -> PathBuf {
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() { dot_git } else { path.to_path_buf() }
 }
 
 /// The command that runs `git -C <repo> <args>` through the shim at `shim`.
@@ -240,9 +265,15 @@ pub fn command(shim: &Path, repo: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn maintain(shim: &Path, repo: &Path) -> bool {
+fn maintain(shim: &Path, Repo { path: repo, identity }: &Repo) -> bool {
     if !repo.is_dir() {
         println!("drawbar: skipped {}: not a directory", repo.display());
+        return true;
+    }
+    if identity
+        .is_some_and(|recorded| fs::metadata(common_dir(repo)).map_or(true, |meta| Identity::of(&meta) != recorded))
+    {
+        println!("drawbar: skipped {}: replaced since the shim leased in it", repo.display());
         return true;
     }
     for args in [&PRUNE_ARGS[..], &MAINTENANCE_ARGS[..]] {
