@@ -5,8 +5,6 @@
 # shellcheck source=pool.sh
 . "$here/../lib/pool.sh"
 
-PR_STOPPED_DAYS=13
-
 pool_rows() {
   PR_ROWS=""
   pool_boat_list || return 1
@@ -111,7 +109,7 @@ pool_reap_one() {
   elif [ "$kind" = stopped ]; then
     if [ -n "$created" ] && [ $((now - created)) -gt $((pool_retire_days * 86400)) ]; then
       why="created $(pool_dur $((now - created))) ago"
-    elif [ -n "$stopped" ] && [ $((now - stopped)) -gt $((PR_STOPPED_DAYS * 86400)) ]; then
+    elif [ -n "$stopped" ] && [ $((now - stopped)) -gt $((pool_stopped_retire_days * 86400)) ]; then
       why="stopped $(pool_dur $((now - stopped))) ago"
     fi
   fi
@@ -176,7 +174,7 @@ pool_reap() {
 pool_status() {
   local lim rc=0 repo nn id state created stopped now last held use idle seen=""
   now=$(date +%s)
-  echo "pool: $pool  max [$pool_max]  hot idle ${pool_hot_idle} s  retire after ${pool_retire_days} days"
+  echo "pool: $pool  max [$pool_max]  hot idle ${pool_hot_idle} s  retire after ${pool_retire_days} days, or ${pool_stopped_retire_days} days stopped"
   if lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) \
       && jq -e '.starts.day.remaining | numbers' >/dev/null 2>&1 <<<"$lim"; then
     jq -r --argjson r "$pool_start_reserve" \
