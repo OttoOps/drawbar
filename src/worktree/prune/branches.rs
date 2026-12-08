@@ -143,7 +143,8 @@ impl Use {
 /// The branches the worktrees of `repo` hold: the one each has checked out, from the main
 /// worktree's `HEAD`, `git worktree list` and the `HEAD` of each linked worktree's administrative
 /// directory, and the ones a rebase or bisect in any of them started from. A `HEAD` file that
-/// names the reftable placeholder `refs/heads/.invalid` is resolved through git.
+/// names the reftable placeholder `refs/heads/.invalid` is resolved through git, and a symbolic
+/// branch any of them names holds the branch it points at too.
 ///
 /// # Errors
 ///
@@ -216,7 +217,30 @@ pub fn in_use(git: &Git, repo: &Repository) -> Result<HashMap<String, Use>, Stri
             }
         }
     }
+    for (refname, using) in out.clone() {
+        let mut seen = HashSet::from([refname.clone()]);
+        let mut at = refname;
+        while at.starts_with("refs/heads/") {
+            let Some(target) = alias_target(git, &repo.root, &at)? else { break };
+            if !seen.insert(target.clone()) {
+                break;
+            }
+            out.entry(target.clone()).or_insert_with(|| using.clone());
+            at = target;
+        }
+    }
     Ok(out)
+}
+
+/// The ref the branch `refname` points at when it is a symbolic branch, dangling or not.
+///
+/// # Errors
+///
+/// When git fails.
+fn alias_target(git: &Git, dir: &Path, refname: &str) -> Result<Option<String>, String> {
+    let (code, out) = git.run(dir, &["symbolic-ref", "-q", refname], &[0, 1])?;
+    let target = String::from_utf8_lossy(&out).trim_end().to_owned();
+    Ok((code == 0 && !target.is_empty()).then_some(target))
 }
 
 /// The most `rebase-merge/update-refs` may hold: a ref name and two object names per branch.

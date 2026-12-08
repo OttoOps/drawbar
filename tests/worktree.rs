@@ -1478,6 +1478,27 @@ fn prune_branches_never_follows_a_symbolic_branch() {
 }
 
 #[test]
+fn prune_branches_restores_a_branch_a_worktree_took_up_through_a_symbolic_branch() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    let tip = sb.git(&main, &["rev-parse", "refs/heads/feat/done"]);
+    sb.git(&main, &["symbolic-ref", "refs/heads/alias", "refs/heads/feat/done"]);
+    let locked = sb.at("wt/locked");
+    sb.git(&locked, &["checkout", "-q", "--detach", "feat/done"]);
+    let action = format!("{GIT} -C {} symbolic-ref HEAD refs/heads/alias", locked.display());
+    let out = prune_through(&sb, &main, "*\"update-ref --no-deref -m\"*\" -d refs/heads/feat/done \"*", &action);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let line = format!(
+        "skipped branch feat/done: checked out in {} while prune deleted it, so prune created it again",
+        locked.display()
+    );
+    assert_eq!(branch_line(&text, "feat/done"), line);
+    assert_eq!(sb.git(&main, &["rev-parse", "refs/heads/feat/done"]), tip);
+}
+
+#[test]
 fn prune_branches_reads_upstreams_only_from_the_shared_config() {
     let sb = Sandbox::new();
     let main = sb.widgets();
