@@ -68,6 +68,13 @@ local_slot_wait=1800
 scope=auto
 scope_slice=cargo-lane.slice
 
+# Before a local run in a workspace with no target/, copy the newest sibling worktree's target/ of the
+# same repository, owner and toolchain with cp --reflink=always (btrfs, XFS); skipped where the
+# filesystem cannot reflink. seed_target=off turns it off. A seed still running after seed_timeout
+# seconds is dropped and the run goes on without it.
+seed_target=auto
+seed_timeout=120
+
 snapshot_base=rust-base
 golden_repos=OttoOps/drawbar OttoOps/inspan
 min_plan_hours=40
