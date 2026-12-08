@@ -59,6 +59,26 @@ waiting on it runs its own fetch under the lease. systemd's default,
 `KillMode=control-group`, would send `SIGTERM` to those fetches too, and every
 caller would fail with them.
 
+A fetch drawbard runs starts no git that outlives it, so a stop has nothing
+else of git's to kill. drawbard runs each fetch with
+`-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor=false`
+after the caller's own `-c` flags:
+
+- The auto maintenance a fetch starts runs in the foreground, under the lease,
+  as it does for a fetch the shim runs itself, even when the caller's `-c`
+  asks for it detached. When it has work to do, the caller gets its answer
+  once it finishes, and a stop waits for it as for the fetch.
+- The fetch starts no fsmonitor daemon, which a fetch would otherwise start
+  when it reads the index to look for submodules in a repository that
+  [fsmonitor scoping](fsmonitor-scoping.md) turns fsmonitor on for. The next
+  command you run that reads the index starts it in your own session.
+
+A process git starts to outlive the fetch for another reason, such as the
+`git credential-cache--daemon` that `credential.helper=cache` starts, or an
+`ssh` control master kept by `ControlPersist`, still ends with the service.
+Neither holds repository state. See
+[ADR 0020](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0020-start-no-git-that-outlives-a-drawbard-fetch.md).
+
 ### Uninstalling
 
 `drawbar uninstall` runs `systemctl --user disable --now drawbard.service`,
