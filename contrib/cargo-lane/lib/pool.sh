@@ -28,7 +28,7 @@ pool_init() {
   PL_REPO=$1 PL_SLUG=$2
   PL_DIR=$CL_STATE/pool/$PL_REPO
   PL_MAX=$(pool_slots_for "$PL_SLUG")
-  PL_FD="" PL_SFD="" PL_NN="" PL_ID="" PL_VIA="" PL_START=false PL_WAITED=0 PL_WHY="" PL_HYDRATED=false PL_HELD=()
+  PL_FD="" PL_SFD="" PL_NN="" PL_ID="" PL_VIA="" PL_FROM="" PL_START=false PL_WAITED=0 PL_WHY="" PL_HYDRATED=false PL_HELD=()
   declare -gA B_ID=() B_STATE=() B_HYD=() B_CREATED=()
   mkdir -p "$PL_DIR" 2>/dev/null && [ -w "$PL_DIR" ]
 }
@@ -291,7 +291,8 @@ pool_create() {
   name=$(pool_name "$nn")
   pool_json_set "$nn" --arg name "$name" --arg slug "$PL_SLUG" '.name = $name | .slug = $slug' || { PL_WHY="cannot record $name"; return 1; }
   err=$(mktemp "$PL_DIR/.new.XXXXXX")
-  out=$(timeout -k 10 600 boat new --from "$(cl_snapshot_for "$PL_SLUG")" --type large --ttl "$pool_ttl" --no-env --name "$name" --json 2>"$err")
+  PL_FROM=$(cl_snapshot_for "$PL_SLUG")
+  out=$(timeout -k 10 600 boat new --from "$PL_FROM" --type large --ttl "$pool_ttl" --no-env --name "$name" --json 2>"$err")
   rc=$?
   out=$out$'\n'$(cat "$err"); rm -f "$err"
   id=$(jq -Rr 'fromjson? | select(type == "object" and (.id | type) == "string") | .id' <<<"$out" 2>/dev/null | head -1)

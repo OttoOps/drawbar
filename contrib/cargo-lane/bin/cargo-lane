@@ -8,6 +8,7 @@ self=$(readlink -f "${BASH_SOURCE[0]}")
 here=$(dirname "$self")
 # shellcheck source=../lib/common.sh
 . "$here/../lib/common.sh"
+[ "${1:-}" != route ] || cl_run_begin "${3:-}"
 cl_load_config
 
 mutants_info_only() {
@@ -136,6 +137,7 @@ run_mutants_lane() {
     cl_say "the local mutants lane is busy (${holder:-unknown holder}); only one local cargo-mutants run at a time"
     cl_say "retry later, or narrow it with --in-diff/--file; whole-crate runs go to boat automatically"
     cl_log "\"cmd\":\"mutants\",\"decision\":\"lane-busy\""
+    cl_run_note outcome '"busy"'
     return 75
   fi
   printf 'pid %d since %s in %s\n' "$$" "$(date -u +%FT%TZ)" "$PWD" > "$CL_STATE/mutants.holder"
@@ -146,12 +148,14 @@ run_mutants_lane() {
     cl_sccache_server
     runner=(systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-mutants-$$"
             -p "MemoryMax=$mutants_lane_memory_max" -p MemorySwapMax=0 -p OOMPolicy=continue --)
+    cl_run_marker
+    runner+=("${CL_RUN_MARK[@]}")
   else
     cl_say "systemd-run --user --scope is unavailable; running without a memory cap"
     cl_log_unscoped mutants
   fi
   cl_say "local mutants lane: MemoryMax=$mutants_lane_memory_max, no swap, CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$mutants_lane_build_jobs}"
-  CARGO_LANE_ACTIVE=1 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$mutants_lane_build_jobs} "${runner[@]}" "$real" "${args[@]}"
+  cl_run_local env CARGO_LANE_ACTIVE=1 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$mutants_lane_build_jobs}" "${runner[@]}" "$real" "${args[@]}"
   local code=$?
   rm -f "$CL_STATE/mutants.holder"
   return $code
@@ -167,13 +171,16 @@ route_mutants() {
       m+=("$a")
     fi
   done
-  if mutants_info_only "${m[@]}"; then exec "$real" "$@"; fi
+  if mutants_info_only "${m[@]}"; then cl_run_exec "$real" "$@"; fi
   local top root count key="" code source
   top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
   root=$(mutants_output_root "${m[@]}")
   if [ -n "$top" ] && key=$(cache_key "$top" "$@"); then
     if cache_restore "$key" "$root"; then
       cl_log "\"cmd\":\"mutants\",\"decision\":\"cache\",\"key\":\"$key\""
+      cl_run_note outcome '"cached"'
+      cl_run_note where '"cache"'
+      cl_run_note path '"cache"'
       exit "$(cat "$CL_STATE/mutants-cache/$key/exit")"
     fi
   fi
@@ -202,21 +209,31 @@ route_mutants() {
       fi
       cl_say "or narrow the run with --in-diff, --file or --re"
       cl_log "\"cmd\":\"mutants\",\"decision\":\"refused\",\"mutants\":$count,\"est_dollars\":$est"
+      cl_run_note outcome '"refused"'
       exit 75
     fi
     cl_say "$count mutants would cost about \$$est on boat (cap \$$mutants_remote_max_dollars); using the local lane"
     mutants_remote=over-budget
   fi
 
-  if [ -n "$top" ] && [ ${#pre[@]} = 0 ] && [ "$count" -gt "$mutants_local_max" ] && [ "$mutants_remote" = auto ] && cl_boat_ready; then
+  local remote=""
+  if [ -n "$top" ] && [ ${#pre[@]} = 0 ] && [ "$count" -gt "$mutants_local_max" ] && [ "$mutants_remote" = auto ]; then
+    if cl_boat_ready; then remote=1; else cl_run_note boat_failure "$(cl_json "$CL_WHY")"; fi
+  fi
+  if [ -n "$remote" ]; then
     cl_say "$count mutants is more than mutants_local_max=$mutants_local_max: grading on boat, $shards x $mutants_remote_type (about \$$est)"
     cl_log "\"cmd\":\"mutants\",\"decision\":\"remote\",\"mutants\":$count,\"shards\":$shards,\"est_dollars\":$est"
-    CARGO_LANE_BOAT_READY=1 "$here/mutants-remote" --shards "$shards" --type "$mutants_remote_type" --root "$root" "$PWD" -- "${largs[@]}"
+    cl_run_note where '"boat"'
+    cl_run_note path '"shards"'
+    cl_run_child env CARGO_LANE_BOAT_READY=1 "$here/mutants-remote" --shards "$shards" --type "$mutants_remote_type" --root "$root" "$PWD" -- "${largs[@]}"
     code=$?
     source="boat, $shards shards"
     if [ "$code" = 75 ]; then
       cl_say "boat run failed before grading; falling back to the local lane"
+      cl_run_reset
+      cl_run_has boat_failure || cl_run_note boat_failure '"boat run failed before grading"'
     else
+      cl_run_note cargo_end "$(cl_ms)"
       cache_store "$key" "$root" "$code" "$source" "$top" "$@"
       exit "$code"
     fi
@@ -267,22 +284,14 @@ route_offload() {
     local why=$1; shift
     if ! cl_local_slot "$sub"; then
       cl_log "\"cmd\":\"$sub\",\"decision\":\"lane-busy\",\"reason\":$(cl_json "$why")"
+      cl_run_note outcome '"busy"'
       cl_say "no local slot freed up in ${local_slot_wait} s ($why); retry later"
       exit 75
     fi
     cl_log "\"cmd\":\"$sub\",\"decision\":\"local\",\"reason\":$(cl_json "$why")"
-    local child code
-    ( cl_scope_exec "$sub" "$real" "$@" ) 8>&- 0<&0 &
-    child=$!
-    trap 'kill -TERM "$child" 2>/dev/null' TERM HUP
-    trap 'kill -INT "$child" 2>/dev/null' INT
-    while :; do
-      wait "$child"
-      code=$?
-      kill -0 "$child" 2>/dev/null || break
-    done
-    exit "$code"
+    cl_scope_exec "$sub" "$real" "$@"
   }
+
   [ "$offload" = off ] && local_run "offload=off" "$@"
   if [ "$offload" != always ]; then
     cl_agent_session || local_run "not an agent session" "$@"
@@ -311,23 +320,29 @@ route_offload() {
   [ "$offload" = always ] && reason="offload=always"
   local code why infra=${CL_STATE}/boat-cargo.infra.$$
   if [ "$pool" = off ]; then
-    cl_boat_ready || queued_run "boat cannot start a sandbox" "$@"
+    if ! cl_boat_ready; then
+      cl_run_note boat_failure "$(cl_json "$CL_WHY")"
+      queued_run "boat cannot start a sandbox" "$@"
+    fi
     cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
     cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
-    CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
+    cl_run_child env CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
     code=$?
   else
     cl_say "this machine is busy ($reason): running 'cargo $sub' on boat instead"
-    CARGO_LANE_SUB=$sub CARGO_LANE_REASON=$reason "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
+    cl_run_note where '"boat"'
+    cl_run_child env CARGO_LANE_SUB="$sub" CARGO_LANE_REASON="$reason" "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
     code=$?
   fi
-  if [ "$code" = 75 ] && [ -f "$infra" ]; then
+  if [ "$code" = 75 ] && [ -f "$infra" ] && [ -z "$CL_RUN_SIGNAL" ]; then
     why="boat run failed before cargo started"
     [ "$pool" = off ] || why=$(cat "$infra" 2>/dev/null)
     rm -f "$infra"
     cl_say "boat run failed before cargo started; running locally"
+    cl_run_reset
     queued_run "${why:-boat run failed before cargo started}" "$@"
   fi
+  rm -f "$infra"
   exit "$code"
 }
 
@@ -372,7 +387,52 @@ status() {
     echo "slice: off (scope=$scope)"
   fi
   if contention; then echo "contention now: $reason"; else echo "contention now: none"; fi
+  boat_starts
+  cl_run_reap_lost
+  run_times
   echo "recent decisions:"; tail -n 10 "$CL_STATE/decisions.jsonl" 2>/dev/null || true
+}
+
+boat_starts() {
+  local lim line
+  command -v boat >/dev/null 2>&1 || { echo "boat starts left: unknown (boat CLI not found)"; return 0; }
+  command -v jq >/dev/null 2>&1 || { echo "boat starts left: unknown (jq not found)"; return 0; }
+  lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { echo "boat starts left: unknown (boat limits failed)"; return 0; }
+  line=$(jq -r --argjson r "$pool_start_reserve" '
+      .starts as $s
+      | if ($s.day.remaining | type) != "number" then "boat starts left: unknown (boat limits gave no daily start count)"
+        else "boat starts left: \($s.day.remaining) today"
+          + (if ($s.hour.remaining | type) == "number" then ", \($s.hour.remaining) this hour" else "" end)
+          + (if ($s.minute.remaining | type) == "number" then ", \($s.minute.remaining) this minute" else "" end)
+          + "; \([$s.day.remaining - $r, 0] | max) before pool_start_reserve=\($r)"
+          + (if .startWindowFull then " (no starts until \(.startWindowFull.freesAt // "later"))" else "" end)
+        end' <<<"$lim" 2>/dev/null) || line=""
+  echo "${line:-boat starts left: unknown (boat limits returned JSON cargo-lane cannot read)}"
+}
+
+run_times() {
+  local f=$CL_STATE/runs.jsonl since
+  [ -s "$f" ] || { echo "runs in the last day: none"; return 0; }
+  command -v jq >/dev/null 2>&1 || { echo "runs in the last day: unknown (jq not found)"; return 0; }
+  since=$(date -u -d '1 day ago' +%FT%TZ)
+  tail -n 50000 "$f" | jq -Rnr --arg since "$since" '
+    def pct($q): if length == 0 then null else sort | .[(length * $q | ceil) - 1] end;
+    def secs: if . == null then "-" else (. / 100 | round / 10 | tostring) end;
+    def pad($n): tostring | . + ([range([$n - length, 0] | max)] | map(" ") | join(""));
+    [inputs | fromjson? | objects | select((.t | type) == "string" and .t >= $since)]
+    | if length == 0 then "runs in the last day: none" else
+        "runs in the last day (seconds, p50/p90):",
+        (group_by([.where // "-", .path // "-"])[]
+          | [.[].ready_ms | numbers] as $r | [.[].cargo_ms | numbers] as $c
+          | "  " + ("\(.[0].where // "-")/\(.[0].path // "-")" | pad(14)) + ("\(length) runs" | pad(10))
+            + ("ready \($r | pct(0.5) | secs)/\($r | pct(0.9) | secs)" | pad(18))
+            + ("cargo \($c | pct(0.5) | secs)/\($c | pct(0.9) | secs)" | pad(18))
+            + (group_by(.outcome) | map("\(length) \(.[0].outcome)") | join(", "))),
+        ([.[] | select(.boat_failure) | .boat_failure] | group_by(.)
+          | if length == 0 then empty else
+              "  boat could not serve:", (sort_by(-length)[] | "    \(length) x \(.[0])")
+            end)
+      end'
 }
 
 case ${1:-} in
