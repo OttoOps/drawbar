@@ -25,3 +25,4 @@ them all and has the template.
 - [ADR 0016: drawbard serves only working directories no other user can change](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0016-serve-only-working-directories-no-other-user-can-change.md)
 - [ADR 0017: Run drawbard as a systemd user service that stops without killing its fetches](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0017-run-drawbard-as-a-user-service-that-stops-without-killing-fetches.md)
 - [ADR 0018: Update in place from a verified release, reusing install and the installed units](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0018-update-in-place-from-a-verified-release.md)
+- [ADR 0020: Start no git that outlives a drawbard fetch](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0020-start-no-git-that-outlives-a-drawbard-fetch.md)
