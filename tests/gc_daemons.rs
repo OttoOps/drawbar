@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
 
@@ -77,7 +77,7 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         if self.real_git.is_some() {
-            for name in ["small", "big"] {
+            for name in ["small", "big", "quiet", "busy"] {
                 if self.at(name).is_dir() {
                     let _ = self.git(&self.at(name), &["fsmonitor--daemon", "stop"]);
                 }
@@ -184,4 +184,60 @@ fn real_daemons_are_listed_then_stopped_by_verdict() {
     assert!(!is_daemon(small_pid) && !is_daemon(orphan_pid), "{text}");
     assert!(is_daemon(big_pid) && sb.watching(&big));
     assert_eq!(sb.drawbar(&["--dry-run", scope]).stdout.len(), big_line.len() + 1);
+}
+
+const COOKIES: &str = "fsmonitor--daemon/cookies";
+
+fn age(git_dir: &Path, by: Duration) {
+    let then = SystemTime::now() - by;
+    for path in [git_dir.to_path_buf(), git_dir.join("index"), git_dir.join("HEAD"), git_dir.join(COOKIES)] {
+        fs::File::open(&path).unwrap().set_modified(then).unwrap();
+    }
+}
+
+/// Runs only with `DRAWBAR_TEST_REAL_GIT` set to a real git `>= 2.55` that supports
+/// `fsmonitor--daemon`. Ages two repositories' git dirs past `idle_hours`, then runs a read-only
+/// `git --no-optional-locks status` in one of them. Checks that `gc-daemons` stops the other one's
+/// daemon, keeps the daemon the read-only query reached, and that the next `git status` in the idle
+/// repository starts a new daemon.
+#[test]
+fn an_idle_daemon_is_stopped_and_the_next_status_starts_another() {
+    let Some(real) = std::env::var_os("DRAWBAR_TEST_REAL_GIT") else {
+        eprintln!("skipped: DRAWBAR_TEST_REAL_GIT is unset");
+        return;
+    };
+    let mut sb = Sandbox::new();
+    sb.real_git = Some(PathBuf::from(real));
+    let quiet = sb.repo_with_daemon("quiet");
+    let busy = sb.repo_with_daemon("busy");
+    sb.config("[fsmonitor]\nmode = \"always\"\nidle_hours = 2\n");
+    age(&quiet.join(".git"), Duration::from_secs(3 * 3600 + 60));
+    age(&busy.join(".git"), Duration::from_secs(3 * 3600 + 60));
+    let read_only = ["--no-optional-locks", "-c", "core.fsmonitor=true", "status", "--short"];
+    assert!(sb.git(&busy, &read_only).status.success());
+    let scope = sb.root.to_str().unwrap();
+
+    let stopped = sb.drawbar(&[scope]);
+    assert!(stopped.status.success(), "{}", String::from_utf8_lossy(&stopped.stderr));
+    let text = stdout(&stopped);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    let quiet_line = line_for(&text, &quiet);
+    let expected = format!(" idle {} (no git activity for 3h, idle_hours is 2): stopped", quiet.display());
+    assert!(quiet_line.ends_with(&expected), "{quiet_line}");
+    let busy_line = line_for(&text, &busy);
+    assert!(busy_line.ends_with(&format!(" kept {}: left running", busy.display())), "{busy_line}");
+    let (quiet_pid, busy_pid) = (pid_of(quiet_line), pid_of(busy_line));
+    assert!(!is_daemon(quiet_pid) && !sb.watching(&quiet), "{text}");
+    assert!(is_daemon(busy_pid) && sb.watching(&busy), "{text}");
+
+    assert!(sb.git(&quiet, &["-c", "core.fsmonitor=true", "status", "--short"]).status.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sb.watching(&quiet) {
+        assert!(Instant::now() < deadline, "git status started no new daemon in {}", quiet.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let again = stdout(&sb.drawbar(&["--dry-run", scope]));
+    let restarted = line_for(&again, &quiet);
+    assert!(restarted.ends_with(&format!(" kept {}: left running", quiet.display())), "{again}");
+    assert_ne!(pid_of(restarted), quiet_pid);
 }

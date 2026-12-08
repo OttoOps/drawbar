@@ -64,7 +64,7 @@ install touches and how uninstall puts it back.
 | `drawbar install`, `uninstall` | [Put the shim on `PATH` and take it off again](https://ottoops.com/drawbar/installing.html), keeping every file it replaced. |
 | `drawbar update` | [Install the latest verified release in place](https://ottoops.com/drawbar/installing.html#updating), refreshing the units you have; `--check` only reports. |
 | `drawbar build-git` | [Build a git of 2.55 or newer](https://ottoops.com/drawbar/building-git.html) from a verified tarball. |
-| `drawbar gc-daemons` | [Stop orphaned or unneeded `fsmonitor` daemons](https://ottoops.com/drawbar/fsmonitor-daemons.html). Linux only. |
+| `drawbar gc-daemons` | [Stop orphaned, unneeded or idle `fsmonitor` daemons](https://ottoops.com/drawbar/fsmonitor-daemons.html). Linux only. |
 | `drawbar worktree audit` | [List linked worktrees](https://ottoops.com/drawbar/worktree-audit.html) across your repositories, with merge state, uncommitted and unpushed work, disk size and build artifacts. |
 | `drawbar worktree prune` | [Remove the linked worktrees the audit finds clean](https://ottoops.com/drawbar/worktree-prune.html), after stopping their `fsmonitor` daemons. A dry run unless you pass `--apply`. |
 | `drawbar maintenance` | [Run `git maintenance run --auto`](https://ottoops.com/drawbar/scheduled-maintenance.html) in each registered repository, under its lease. |

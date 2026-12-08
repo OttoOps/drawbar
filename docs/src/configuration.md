@@ -11,6 +11,7 @@ mode = "auto"              # "auto", "always" or "never"
 min_tracked_files = 3000   # index entries at which "auto" turns fsmonitor on
 include = []               # repository paths that always get fsmonitor
 exclude = []               # repository paths that never get it
+idle_hours = 12            # hours without git activity before gc-daemons stops a daemon; 0 never does
 
 [lease]
 timeout_secs = 120         # how long fetch, gc and the like wait for the lease
@@ -26,6 +27,10 @@ roots = []                 # repositories whose linked worktrees `drawbar worktr
 Paths in `include`, `exclude` and `roots` are absolute or start with `~/`.
 `roots` is read only by `drawbar worktree`; see
 [Auditing worktrees](worktree-audit.md) and [Pruning worktrees](worktree-prune.md).
+
+`idle_hours` decides which daemons `drawbar gc-daemons` stops as idle, and
+`drawbar doctor` counts the same idle daemons in `daemons.fsmonitor`; see
+[Idle daemons](fsmonitor-daemons.md#idle-daemons).
 
 `coalesce_ttl_secs` is read by `drawbar daemon` when it starts, so restart
 drawbard after you change it (`systemctl --user restart drawbard.service`; see

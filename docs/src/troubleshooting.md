@@ -133,9 +133,12 @@ See [Building Git](building-git.md).
 ## fsmonitor daemons keep running
 
 `daemons.fsmonitor` warns when a `git fsmonitor--daemon` is orphaned, excluded,
-or below the tracked-file threshold. `drawbar gc-daemons` stops those. A
+or below the tracked-file threshold. `drawbar gc-daemons` stops those, and the
+daemons idle for `fsmonitor.idle_hours` too. A
 repository that turns `core.fsmonitor` on in its own git config gets its daemon
-back the next time git runs there, so list it in `include` if you want it kept.
+back the next time git runs there, so list it in `include` if you want it kept
+below the tracked-file threshold. `include` does not keep an idle daemon; set
+`idle_hours = 0` for that.
 
 `gitconfig.fsmonitor` warns when the global or system git config, or a file it
 includes, turns `core.fsmonitor` on for every repository. A repository that

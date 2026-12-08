@@ -27,3 +27,4 @@ them all and has the template.
 - [ADR 0018: Update in place from a verified release, reusing install and the installed units](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0018-update-in-place-from-a-verified-release.md)
 - [ADR 0020: Start no git that outlives a drawbard fetch](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0020-start-no-git-that-outlives-a-drawbard-fetch.md)
 - [ADR 0021: Tell systemd when drawbard listens, so its start returns only then](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0021-tell-systemd-when-drawbard-listens.md)
+- [ADR 0022: Stop idle fsmonitor daemons, judged by their git dir's modification time](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0022-stop-idle-fsmonitor-daemons-by-git-dir-activity.md)

@@ -133,7 +133,7 @@ fn place_of(dir: &TempDir, fake: &Fake<'_>) -> Place {
 }
 
 fn verdict_of(dir: &TempDir, settings: &Fsmonitor, fake: &Fake<'_>) -> Verdict {
-    classify(settings, &place_of(dir, fake))
+    classify(settings, &place_of(dir, fake), SystemTime::now())
 }
 
 #[test]
@@ -277,7 +277,7 @@ fn a_relative_socket_falls_back_to_the_environment() {
     assert_eq!(place_of(&dir, &wrong_pwd), Place::Unknown);
     let no_root = Fake { root: None, ..by_pwd.clone() };
     assert_eq!(place_of(&dir, &no_root), Place::Unknown);
-    assert_eq!(classify(&Fsmonitor::default(), &Place::Unknown), Verdict::Unknown);
+    assert_eq!(classify(&Fsmonitor::default(), &Place::Unknown, SystemTime::now()), Verdict::Unknown);
     assert!(!Verdict::Unknown.stops() && !Verdict::Kept.stops());
 }
 
@@ -410,4 +410,80 @@ fn a_device_only_mismatch_matches_except_on_a_subvolume_root() {
     let mut daemon = dir.proc().daemon(1).unwrap();
     daemon.root = daemon.root.map(|root| FileId { dev: root.dev ^ 1, ..root });
     assert!(matches!(locate(&daemon), Place::Repo(found) if found.work_tree == repo));
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn set_mtime(path: &Path, at: SystemTime) {
+    fs::File::open(path).unwrap().set_modified(at).unwrap();
+}
+
+#[test]
+fn a_qualifying_daemon_with_no_git_activity_for_idle_hours_is_idle() {
+    let dir = TempDir::new();
+    let large = dir.repo("large", 5000);
+    let git_dir = large.join(".git");
+    let socket = ipc(&git_dir);
+    let fake = Fake { socket: Some(&socket), root: Some(&large), ..Fake::default() };
+    let place = place_of(&dir, &fake);
+    let last = last_activity(&git_dir).unwrap();
+    let auto = Fsmonitor::default();
+    assert_eq!(classify(&auto, &place, last + 11 * HOUR + Duration::from_secs(3599)), Verdict::Kept);
+    assert_eq!(classify(&auto, &place, last + 12 * HOUR), Verdict::Idle { hours: 12, limit: 12 });
+    assert_eq!(classify(&auto, &place, last + 40 * HOUR), Verdict::Idle { hours: 40, limit: 12 });
+    assert_eq!(classify(&auto, &place, last - HOUR), Verdict::Kept);
+    let never_idle = Fsmonitor { idle_hours: 0, ..Fsmonitor::default() };
+    assert_eq!(classify(&never_idle, &place, last + 1000 * HOUR), Verdict::Kept);
+    let excluded = Fsmonitor { exclude: vec![large.clone()], ..Fsmonitor::default() };
+    assert_eq!(classify(&excluded, &place, last + 40 * HOUR), Verdict::Excluded { by_mode: false });
+    assert!(Verdict::Idle { hours: 12, limit: 12 }.stops());
+}
+
+#[test]
+fn git_activity_is_the_newest_of_the_git_dir_its_index_head_and_cookie_dir() {
+    let dir = TempDir::new();
+    let repo = dir.repo("repo", 5000);
+    let git_dir = repo.join(".git");
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(git_dir.join(COOKIE_DIR)).unwrap();
+    let base = SystemTime::UNIX_EPOCH + 1_000_000 * HOUR;
+    for path in [&git_dir, &git_dir.join("index"), &git_dir.join("HEAD"), &git_dir.join(COOKIE_DIR)] {
+        set_mtime(path, base);
+    }
+    assert_eq!(last_activity(&git_dir), Some(base));
+    set_mtime(&git_dir.join(COOKIE_DIR), base + HOUR);
+    assert_eq!(last_activity(&git_dir), Some(base + HOUR));
+    set_mtime(&git_dir.join("HEAD"), base + 2 * HOUR);
+    assert_eq!(last_activity(&git_dir), Some(base + 2 * HOUR));
+    set_mtime(&git_dir.join("index"), base + 3 * HOUR);
+    assert_eq!(last_activity(&git_dir), Some(base + 3 * HOUR));
+    set_mtime(&git_dir, base + 5 * HOUR);
+    assert_eq!(last_activity(&git_dir), Some(base + 5 * HOUR));
+    assert_eq!(last_activity(&dir.at("missing/.git")), None);
+}
+
+#[test]
+fn a_linked_worktree_is_idle_by_its_own_admin_dir() {
+    let dir = TempDir::new();
+    dir.repo("main", 9000);
+    let wt = dir.worktree("main", "wt", 9000);
+    let admin = dir.at("main/.git/worktrees/wt");
+    let socket = ipc(&admin);
+    let fake = Fake { socket: Some(&socket), root: Some(&wt), ..Fake::default() };
+    let place = place_of(&dir, &fake);
+    let base = SystemTime::UNIX_EPOCH + 1_000_000 * HOUR;
+    for path in [&admin, &admin.join("index")] {
+        set_mtime(path, base);
+    }
+    set_mtime(&dir.at("main/.git"), base + 20 * HOUR);
+    assert_eq!(classify(&Fsmonitor::default(), &place, base + 21 * HOUR), Verdict::Idle { hours: 21, limit: 12 });
+}
+
+#[test]
+fn an_idle_line_names_the_quiet_hours_and_the_limit() {
+    let repo = Place::Repo(Repo { work_tree: "/src/w".into(), git_dir: "/src/w/.git".into(), index: "/i".into() });
+    assert_eq!(
+        line(7, &repo, Verdict::Idle { hours: 30, limit: 12 }, &Outcome::Stopped),
+        "7 idle /src/w (no git activity for 30h, idle_hours is 12): stopped"
+    );
 }

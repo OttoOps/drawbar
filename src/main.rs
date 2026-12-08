@@ -36,7 +36,7 @@ fn main() -> ExitCode {
                    build-git   Build Git from the official source tarball into ~/.local/opt\n  \
                    daemon      Run drawbard, which shares one git fetch among equivalent concurrent fetches\n  \
                    doctor      Check the install, PATH, git config and repositories, with a fix for each problem\n  \
-                   gc-daemons  Stop orphaned or unneeded git fsmonitor--daemon processes\n  \
+                   gc-daemons  Stop orphaned, unneeded or idle git fsmonitor--daemon processes\n  \
                    install     Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar\n  \
                    maintenance Run git maintenance in each registered repository under its lease\n  \
                    status      Report the install, the real git, the config and the current repo's fsmonitor\n  \

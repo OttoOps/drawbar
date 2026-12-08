@@ -67,6 +67,7 @@ fn defaults_match_the_documented_values() {
     let config = Config::default();
     assert_eq!(config.fsmonitor.mode, FsmonitorMode::Auto);
     assert_eq!(config.fsmonitor.min_tracked_files, 3000);
+    assert_eq!(config.fsmonitor.idle_hours, 12);
     assert!(config.fsmonitor.include.is_empty());
     assert!(config.fsmonitor.exclude.is_empty());
     assert_eq!(config.lease.timeout_secs, 120);
@@ -111,6 +112,7 @@ fn parses_every_key() {
         exclude = [
             "/srv/acme/scratch",
         ]
+        idle_hours = 3
 
         [lease]
         timeout_secs = 30
@@ -137,6 +139,7 @@ fn parses_every_key() {
                     PathBuf::from(HOME),
                 ],
                 exclude: vec![PathBuf::from("/srv/acme/scratch")],
+                idle_hours: 3,
             },
             lease: Lease { timeout_secs: 30, suppress_auto_gc: false },
             drawbard: Drawbard { coalesce_ttl_secs: 2 },
@@ -209,7 +212,9 @@ fn rejects_an_unknown_mode() {
 
 #[test]
 fn rejects_negative_or_non_integer_numbers() {
-    for key in ["fsmonitor.min_tracked_files", "lease.timeout_secs", "drawbard.coalesce_ttl_secs"] {
+    for key in
+        ["fsmonitor.min_tracked_files", "fsmonitor.idle_hours", "lease.timeout_secs", "drawbard.coalesce_ttl_secs"]
+    {
         for (value, shown) in [
             ("-1", "not -1"),
             ("1.5", "not 1.5"),

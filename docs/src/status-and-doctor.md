@@ -26,6 +26,7 @@ config
   fsmonitor.min_tracked_files = 3000
   fsmonitor.include = []
   fsmonitor.exclude = []
+  fsmonitor.idle_hours = 12
   lease.timeout_secs = 120
   lease.suppress_auto_gc = true
   drawbard.coalesce_ttl_secs = 0
@@ -170,7 +171,9 @@ The `daemons` checks find each `git fsmonitor--daemon` the way
 `drawbar gc-daemons` does and give it the same verdict, without stopping
 anything. A daemon is watching when its repository still qualifies, orphaned
 when its repository is gone, and unneeded when it is excluded or below the
-tracked-file threshold. RSS is each daemon's `VmRSS`. The inotify count is the
+tracked-file threshold. A daemon `gc-daemons` would stop as
+[idle](fsmonitor-daemons.md#idle-daemons) is counted as idle but does not warn,
+because the hourly `drawbar-gc-daemons.timer` stops it. RSS is each daemon's `VmRSS`. The inotify count is the
 sum of the `inotify wd:` lines in the fdinfo of every inotify descriptor the
 user's processes hold, the same per-user total the kernel holds against
 `fs.inotify.max_user_watches`. The count is an estimate: an inotify instance
