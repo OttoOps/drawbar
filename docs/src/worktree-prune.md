@@ -2,8 +2,9 @@
 
 `drawbar worktree prune` removes the linked worktrees that
 [`drawbar worktree audit`](worktree-audit.md) finds safe to remove. It reads
-the same repositories: those in `worktree.roots`, or the ones named on the
-command line.
+the same repositories: those in `worktree.roots`, the ones named on the
+command line, or, with `worktree.roots` unset, the leased repositories with
+linked worktrees that the audit discovers.
 
 ```console
 $ drawbar worktree prune --merged

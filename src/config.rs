@@ -108,8 +108,8 @@ pub struct Drawbard {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Worktree {
     /// `worktree.roots`: absolute repository paths whose linked worktrees `drawbar worktree`
-    /// covers, `~/` already expanded.
-    pub roots: Vec<PathBuf>,
+    /// covers, `~/` already expanded, or `None` when the file does not set it.
+    pub roots: Option<Vec<PathBuf>>,
 }
 
 /// Why a config file was ignored.
@@ -327,7 +327,7 @@ fn parse_worktree(table: &Table, home: Option<&Path>, out: &mut Worktree) -> Res
     for (name, value) in table {
         let key = format!("worktree.{name}");
         match name.as_str() {
-            "roots" => out.roots = paths(&key, value, home)?,
+            "roots" => out.roots = Some(paths(&key, value, home)?),
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }

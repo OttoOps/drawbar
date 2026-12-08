@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use super::interrupt::Interrupt;
 use super::{
-    Audit, Changes, Entry, Git, Merge, Presence, Repository, Warning, audit, discover, human, identity, printable,
-    same_checkout, sessions, short_ref,
+    Audit, Changes, Entry, Git, Merge, Presence, Repository, Root, Warning, audit, discover, human, identity,
+    printable, same_checkout, sessions, short_ref,
 };
 use crate::lease::{self, AcquireError};
 use crate::resolve::RealGit;
@@ -103,7 +103,7 @@ pub enum Finish {
 
 /// Plans and, with `apply`, carries out the prune of every root's repository. Prints one line per
 /// worktree.
-pub fn run(git: &Git, real: &RealGit, roots: &[PathBuf], prune: &Prune) -> Finish {
+pub fn run(git: &Git, real: &RealGit, roots: &[Root], prune: &Prune) -> Finish {
     let stop = if prune.apply {
         match Interrupt::start() {
             Ok(stop) => Some(stop),
@@ -253,7 +253,7 @@ fn remove(git: &Git, real: &RealGit, repo: &Repository, planned: &Audit, prune: 
         Err(err) => return Outcome::Failed(err),
     };
     let fresh = match discover(git, &repo.main) {
-        Ok(fresh) if fresh.common_dir == repo.common_dir => fresh,
+        Ok(fresh) if fresh.common_dir == repo.common_dir && fresh.identity == repo.identity => fresh,
         Ok(_) => return Outcome::Skipped(vec!["its repository changed since the plan".to_owned()]),
         Err(err) => return Outcome::Failed(format!("cannot list its repository's worktrees again: {err}")),
     };
@@ -380,6 +380,9 @@ fn changed(
 fn tidy(git: &Git, repo: &Repository, wait: Duration) -> Result<Option<String>, String> {
     let _lease = take_lease(&repo.common_dir, wait)?;
     let fresh = discover(git, &repo.main)?;
+    if fresh.common_dir != repo.common_dir || fresh.identity != repo.identity {
+        return Ok(Some("git worktree prune not run: its repository changed since the plan".to_owned()));
+    }
     if let Some(kept) = fresh.worktrees.iter().find(|e| e.prunable.is_some() && e.locked.is_none()) {
         return Ok(Some(format!("git worktree prune not run: it would also drop {}", kept.path.display())));
     }

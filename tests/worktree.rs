@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +20,9 @@ impl Sandbox {
         let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("home")).unwrap();
+        for private in [&dir, &dir.join("home")] {
+            fs::set_permissions(private, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Self(dir)
     }
 
@@ -403,6 +407,139 @@ fn says_when_there_is_nothing_to_audit() {
     assert!(out.status.success());
     assert!(String::from_utf8(out.stdout).unwrap().contains("no repositories to audit"));
     assert_eq!(sb.json(&[]), serde_json::json!({ "roots": [], "repositories": [] }));
+}
+
+/// A repository `name` with one commit, and a linked worktree `name-wt` when `linked`, whose
+/// repository the drawbar shim then takes a lease in.
+fn leased(sb: &Sandbox, name: &str, linked: bool) -> PathBuf {
+    let main = sb.at(name);
+    fs::create_dir_all(&main).unwrap();
+    sb.git(&main, &["init", "-q", "-b", "main"]);
+    sb.commit(&main, "README.md", "acme\n");
+    if linked {
+        sb.git(&main, &["worktree", "add", "-q", "-b", "feat/x", &s(&sb.at(&format!("{name}-wt")))]);
+    }
+    lease(sb, &main);
+    main
+}
+
+/// Runs a leased command through the drawbar shim in `dir`.
+fn lease(sb: &Sandbox, dir: &Path) {
+    let shim = sb.at("bin/git");
+    if !shim.exists() {
+        fs::create_dir_all(sb.at("bin")).unwrap();
+        std::os::unix::fs::symlink(DRAWBAR, &shim).unwrap();
+    }
+    let out = sb.command(shim.to_str().unwrap(), dir).args(["pack-refs", "--all"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn audits_the_leased_repositories_with_linked_worktrees_when_roots_is_unset() {
+    let sb = Sandbox::new();
+    let widgets = leased(&sb, "widgets", true);
+    leased(&sb, "gadgets", false);
+    lease(&sb, &sb.at("widgets-wt"));
+    let registry = sb.at("home/.local/state/drawbar/repositories");
+    assert_eq!(fs::read_dir(&registry).unwrap().count(), 2);
+
+    let report = sb.json(&[]);
+    assert_eq!(report["roots"], serde_json::json!([s(&widgets.join(".git"))]));
+    assert_eq!(report["repositories"].as_array().unwrap().len(), 1);
+    assert_eq!(report["repositories"][0]["path"], s(&widgets));
+    worktree(&report, &sb.at("widgets-wt"));
+
+    let plan = sb.pruned(&[]);
+    assert!(plan.contains(&s(&widgets)), "{plan}");
+
+    sb.config("[worktree]\nroots = []\n");
+    let out = sb.audit(&[]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("no repositories to audit: worktree.roots is empty"), "{}", stdout(&out));
+}
+
+#[test]
+fn a_repository_made_at_a_recorded_path_is_not_discovered_until_it_is_leased() {
+    let sb = Sandbox::new();
+    leased(&sb, "widgets", true);
+    fs::remove_dir_all(sb.at("widgets")).unwrap();
+    fs::remove_dir_all(sb.at("widgets-wt")).unwrap();
+    let out = sb.audit(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("no repository the shim has leased in has linked worktrees"), "{}", stdout(&out));
+
+    let main = sb.at("widgets");
+    fs::create_dir_all(&main).unwrap();
+    sb.git(&main, &["init", "-q", "-b", "main"]);
+    sb.commit(&main, "README.md", "another widgets\n");
+    sb.git(&main, &["worktree", "add", "-q", "-b", "feat/y", &s(&sb.at("widgets-wt"))]);
+    fs::write(main.join(".git/drawbar-lease.lock"), "").unwrap();
+    assert_eq!(sb.json(&[])["roots"], serde_json::json!([]));
+    assert!(!sb.pruned(&["--apply"]).contains("widgets"));
+    assert!(sb.at("widgets-wt").exists());
+
+    lease(&sb, &main);
+    assert_eq!(sb.json(&[])["roots"], serde_json::json!([s(&main.join(".git"))]));
+}
+
+#[test]
+fn a_recorded_repository_that_cannot_be_checked_fails_the_audit() {
+    let sb = Sandbox::new();
+    let widgets = leased(&sb, "widgets", true);
+    let gadgets = leased(&sb, "gadgets", true);
+    let worktrees = widgets.join(".git/worktrees");
+    fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o000)).unwrap();
+    let audit = sb.audit(&["--json"]);
+    let prune = sb.prune(&[]);
+    fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o755)).unwrap();
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    for out in [&audit, &prune] {
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&format!("cannot check {}", widgets.join(".git").display())), "{stderr}");
+    }
+    let report: Value = serde_json::from_slice(&audit.stdout).unwrap();
+    assert_eq!(report["roots"], serde_json::json!([s(&gadgets.join(".git"))]));
+    assert!(stdout(&prune).contains(&s(&gadgets)), "{}", stdout(&prune));
+}
+
+#[test]
+fn a_discovered_repository_replaced_after_discovery_is_not_audited() {
+    use drawbar::worktree::{Git, Root, Roots, audit};
+    let sb = Sandbox::new();
+    let widgets = leased(&sb, "widgets", true);
+    let registry = sb.at("home/.local/state/drawbar/repositories");
+    let roots = Roots::of(&drawbar::config::Worktree::default(), Some(&registry)).roots;
+    assert_eq!(roots.iter().map(|root| root.path.clone()).collect::<Vec<_>>(), [widgets.join(".git")]);
+    let git = Git::new(PathBuf::from(GIT));
+    assert!(!audit(&git, &roots).failed());
+
+    fs::create_dir_all(sb.at("keep")).unwrap();
+    fs::rename(&widgets, sb.at("keep/widgets")).unwrap();
+    fs::create_dir_all(&widgets).unwrap();
+    sb.git(&widgets, &["init", "-q", "-b", "main"]);
+    sb.commit(&widgets, "README.md", "another widgets\n");
+    sb.git(&widgets, &["worktree", "add", "-q", "-b", "feat/y", &s(&sb.at("other-wt"))]);
+
+    let report = audit(&git, &roots);
+    let Err(why) = &report.repositories[0].result else { panic!("{report:?}") };
+    assert!(why.contains("is no longer the repository drawbar leased in"), "{why}");
+    let named = [Root::named(widgets.clone())];
+    assert!(!audit(&git, &named).failed());
+}
+
+#[test]
+fn a_registry_another_user_could_change_is_not_read() {
+    let sb = Sandbox::new();
+    leased(&sb, "widgets", true);
+    let registry = sb.at("home/.local/state/drawbar/repositories");
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o777)).unwrap();
+    let out = sb.prune(&["--apply"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a directory only this user can open"));
+    assert!(sb.at("widgets-wt").exists());
 }
 
 #[test]

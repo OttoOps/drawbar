@@ -14,7 +14,29 @@ $ drawbar worktree audit
   /home/acme/wt/widgets-old    fix/old       merged        -          missing                         -
 ```
 
-Set the repositories in the [config file](configuration.md):
+With no config file, the audit covers the repositories that the drawbar shim
+has taken a lease in and that have linked worktrees. Before a leased command
+such as `git fetch`, `git pull` or `git gc` waits for the lease, the shim
+records its repository's common directory as a symlink in
+`$XDG_STATE_HOME/drawbar/repositories`, or
+`~/.local/state/drawbar/repositories` when `XDG_STATE_HOME` is unset or not an
+absolute path. Unleased commands record nothing, and a recording that fails
+never stops git
+([ADR 0024](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0024-record-leased-repositories-as-symlinks-for-worktree-discovery.md)).
+The registry is used only when it is a directory that only you can open, under
+directories no other user can change. Each entry records the repository's
+directory identity (device, inode and birth time) as well as its path, and a
+recorded repository is audited only while its path still has that identity and
+it has a linked worktree. The audit checks the identity again after reading the
+repository, and `drawbar worktree prune` checks it once more under the
+repository's lease before it removes anything. One that was removed is skipped, and so is a new
+repository made or moved later to the same path, until drawbar takes a lease in
+it. A repository on a file system that keeps no birth time, such as some network
+file systems, is not recorded; name it in `worktree.roots`.
+`drawbar status` lists the roots in force and whether they were discovered.
+
+To choose the repositories yourself, set them in the
+[config file](configuration.md), which turns discovery off:
 
 ```toml
 [worktree]
@@ -121,5 +143,6 @@ list, so every worktree is `unchecked`. The table escapes control characters
 in paths and reasons.
 
 It exits `0` when every repository was read, `1` when a root could not be
-read, no real git resolves, or the config file was ignored, and `2` for a bad
-argument. With no roots configured and none named, it says so and exits `0`.
+read, the list of leased repositories or one in it could not be read, no real git resolves,
+or the config file was ignored, and `2` for a bad argument. With no
+repositories to audit, it says why and exits `0`.

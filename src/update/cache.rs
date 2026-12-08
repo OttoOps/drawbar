@@ -77,7 +77,7 @@ pub fn peek(dir: &Path) -> Option<Value> {
     }
     let resolved = fs::canonicalize(dir).ok()?;
     for above in [dir, resolved.as_path()].into_iter().filter_map(Path::parent) {
-        guarded(above).ok()?;
+        guarded(above, "XDG_CACHE_HOME").ok()?;
     }
     let file =
         OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(dir.join(FILE)).ok()?;
@@ -164,7 +164,7 @@ pub fn private(dir: &Path) -> Result<(), String> {
     }
     let resolved = fs::canonicalize(dir).map_err(fail)?;
     for above in [dir, resolved.as_path()].into_iter().filter_map(Path::parent) {
-        guarded(above)?;
+        guarded(above, "XDG_CACHE_HOME")?;
     }
     let meta = fs::symlink_metadata(dir).map_err(fail)?;
     if !meta.is_dir() || meta.uid() != geteuid().as_raw() {
@@ -179,7 +179,14 @@ pub fn private(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn guarded(path: &Path) -> Result<(), String> {
+/// Checks that `path` and every directory above it belongs to this user or root, and that group and
+/// others can write none of them unless it is sticky. `var` names the variable that moves drawbar's
+/// files elsewhere.
+///
+/// # Errors
+///
+/// The first directory another user can change, or one that cannot be checked.
+pub fn guarded(path: &Path, var: &str) -> Result<(), String> {
     let me = geteuid().as_raw();
     for dir in path.ancestors().filter(|dir| !dir.as_os_str().is_empty()) {
         let meta = fs::symlink_metadata(dir).map_err(|err| format!("cannot check {}: {err}", dir.display()))?;
@@ -188,8 +195,8 @@ fn guarded(path: &Path) -> Result<(), String> {
         if (meta.uid() != 0 && meta.uid() != me) || (meta.is_dir() && shared && mode & 0o1000 == 0) {
             return Err(format!(
                 "another user can change {}, through its owner, group or other write access, so drawbar will not \
-                 keep its cache under it; remove that access with chmod, or set XDG_CACHE_HOME to a directory only \
-                 you and root can change",
+                 keep its files under it; remove that access with chmod, or set {var} to a directory only you and \
+                 root can change",
                 dir.display()
             ));
         }
