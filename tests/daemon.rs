@@ -548,6 +548,6 @@ fn a_fetch_leaves_no_fsmonitor_daemon_or_detached_maintenance_running() {
         eprintln!("skipped the fsmonitor daemon check: {REAL_GIT}'s own fetch starts no fsmonitor daemon");
     }
     let fetches = fs::read_to_string(sb.at("fetches")).unwrap();
-    let ours = "-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor=false fetch origin";
+    let ours = "-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor= fetch origin";
     assert!(fetches.contains(&format!("{} {ours}", caller.join(" "))), "{fetches}");
 }

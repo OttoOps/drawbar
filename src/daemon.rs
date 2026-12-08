@@ -586,9 +586,11 @@ const DRAIN: Duration = Duration::from_secs(1);
 const COMMON_DIR: &[&str] = &["rev-parse", "--git-common-dir"];
 /// Config that keeps a fetch from starting a git that outlives it in drawbard's service: auto
 /// maintenance stays attached, through `maintenance.autoDetach` from git 2.47 and `gc.autoDetach`
-/// before it, and reading the index starts no fsmonitor daemon.
+/// before it, and reading the index starts no fsmonitor daemon. `core.fsmonitor` is empty because
+/// git before 2.36 runs a non-empty value as a hook command found on the caller's `PATH`, and every
+/// git reads the empty value as off.
 const NOTHING_LEFT_RUNNING: [&str; 6] =
-    ["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false", "-c", "core.fsmonitor=false"];
+    ["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false", "-c", "core.fsmonitor="];
 
 /// The arguments drawbard runs a fetch with: the caller's, with [`NOTHING_LEFT_RUNNING`] just before
 /// the subcommand, after any `-c` of the caller's, so git keeps these values.

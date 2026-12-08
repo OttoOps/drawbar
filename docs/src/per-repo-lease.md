@@ -49,7 +49,7 @@ sends the lease wait it resolved with the request, so the daemon waits as long
 as the shim would have. Git sees the caller's environment as it is, except for
 `PWD`, `OLDPWD`, `SHLVL` and `_`, which the daemon leaves out of every git it
 starts and out of the comparison. The daemon runs the fetch with
-`-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor=false`
+`-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor=`
 after the caller's own flags, so it starts no git that outlives it, as
 [Running drawbard](drawbard.md#stopping) describes.
 

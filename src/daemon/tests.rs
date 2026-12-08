@@ -278,7 +278,7 @@ fn a_fetch_runs_with_detaching_and_fsmonitor_off_after_the_callers_own_config() 
             "-c",
             "gc.autoDetach=false",
             "-c",
-            "core.fsmonitor=false",
+            "core.fsmonitor=",
             "fetch",
             "--prune",
             "origin"
