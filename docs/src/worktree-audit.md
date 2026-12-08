@@ -111,7 +111,9 @@ rewrites an index nor starts an `fsmonitor` daemon, and it never fetches, not
 even the missing objects of a partial clone: merge and push states are as of
 your last fetch. It takes the real git from a fresh resolve cache, as
 `drawbar status` does, and otherwise resolves it without writing the cache. A worktree's upstream is read in the worktree, so
-per-worktree config applies. Session markers come from `/proc/<pid>/cwd`,
+per-worktree config applies. Changes inside a submodule count as changes even
+when `diff.ignoreSubmodules` or a submodule's `ignore` setting hides them from
+`git status`. Session markers come from `/proc/<pid>/cwd`,
 which shows only your own processes; on other platforms there is no process
 list, so every worktree is `unchecked`. The table escapes control characters
 in paths and reasons.
