@@ -543,6 +543,9 @@ impl ConfigReport {
                 "drawbard": {
                     "coalesce_ttl_secs": self.settings.drawbard.coalesce_ttl_secs,
                 },
+                "worktree": {
+                    "roots": paths(&self.settings.worktree.roots),
+                },
             },
         })
     }
@@ -570,6 +573,7 @@ impl ConfigReport {
         line(out, &format!("lease.timeout_secs = {}", self.settings.lease.timeout_secs));
         line(out, &format!("lease.suppress_auto_gc = {}", self.settings.lease.suppress_auto_gc));
         line(out, &format!("drawbard.coalesce_ttl_secs = {}", self.settings.drawbard.coalesce_ttl_secs));
+        line(out, &format!("worktree.roots = {}", paths(&self.settings.worktree.roots)));
     }
 }
 

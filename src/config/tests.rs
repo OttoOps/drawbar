@@ -72,6 +72,7 @@ fn defaults_match_the_documented_values() {
     assert_eq!(config.lease.timeout_secs, 120);
     assert!(config.lease.suppress_auto_gc);
     assert_eq!(config.drawbard.coalesce_ttl_secs, 0);
+    assert!(config.worktree.roots.is_empty());
 }
 
 #[test]
@@ -117,6 +118,9 @@ fn parses_every_key() {
 
         [drawbard]
         coalesce_ttl_secs = 2
+
+        [worktree]
+        roots = ["/srv/acme/widgets", "~/src/acme/gadgets"]
         "#,
     );
     let (config, lines) = load_warning(&location);
@@ -136,6 +140,9 @@ fn parses_every_key() {
             },
             lease: Lease { timeout_secs: 30, suppress_auto_gc: false },
             drawbard: Drawbard { coalesce_ttl_secs: 2 },
+            worktree: Worktree {
+                roots: vec![PathBuf::from("/srv/acme/widgets"), PathBuf::from("/home/acme/src/acme/gadgets")],
+            },
         }
     );
 }
@@ -232,6 +239,9 @@ fn rejects_wrong_types() {
         ("lease.suppress_auto_gc = \"yes\"", "lease.suppress_auto_gc", r#"must be true or false, not "yes""#),
         ("lease.suppress_auto_gc = 0", "lease.suppress_auto_gc", "not 0"),
         ("lease.timeout_secs = 1979-05-27", "lease.timeout_secs", "not 1979-05-27"),
+        ("worktree = 1", "worktree", "must be a table, not 1"),
+        ("worktree.roots = \"/srv/acme\"", "worktree.roots", r#"not "/srv/acme""#),
+        ("worktree.roots = [\"relative/repo\"]", "worktree.roots", r#"not "relative/repo""#),
     ];
     for (text, key, problem) in cases {
         assert_invalid(text, key, problem);
@@ -252,6 +262,7 @@ fn rejects_unknown_keys() {
         ("fsmonitor.min_tracked_file = 10", "fsmonitor.min_tracked_file"),
         ("lease.timeout = 10", "lease.timeout"),
         ("drawbard.ttl = 2", "drawbard.ttl"),
+        ("worktree.root = []", "worktree.root"),
         ("[maintenance]\nenabled = true", "maintenance"),
         ("mode = \"auto\"", "mode"),
     ] {

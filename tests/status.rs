@@ -269,7 +269,8 @@ fn reports_loaded_config_settings() {
     let sb = Sandbox::new();
     let path = sb.config(
         "[fsmonitor]\nmode = \"always\"\nmin_tracked_files = 10\ninclude = [\"~/src/acme\"]\n\
-         exclude = [\"/srv/widgets\"]\n\n[lease]\ntimeout_secs = 30\nsuppress_auto_gc = false\n",
+         exclude = [\"/srv/widgets\"]\n\n[lease]\ntimeout_secs = 30\nsuppress_auto_gc = false\n\n\
+         [worktree]\nroots = [\"~/src/acme\"]\n",
     );
     let report = sb.json();
     assert_eq!(report["config"]["path"], s(&path));
@@ -281,11 +282,13 @@ fn reports_loaded_config_settings() {
     assert_eq!(settings["fsmonitor"]["exclude"], serde_json::json!(["/srv/widgets"]));
     assert_eq!(settings["lease"]["timeout_secs"], 30);
     assert_eq!(settings["lease"]["suppress_auto_gc"], false);
+    assert_eq!(settings["worktree"]["roots"], serde_json::json!([s(&sb.home("src/acme"))]));
 
     let text = sb.text();
     assert!(text.contains(&format!("{}: loaded", path.display())), "{text}");
     assert!(text.contains("fsmonitor.exclude = [\"/srv/widgets\"]"), "{text}");
     assert!(text.contains("lease.timeout_secs = 30"), "{text}");
+    assert!(text.contains(&format!("worktree.roots = [{:?}]", s(&sb.home("src/acme")))), "{text}");
 }
 
 #[test]
