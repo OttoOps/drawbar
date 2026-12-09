@@ -46,6 +46,8 @@ Reports about these components belong here:
   that `drawbar install --timers` writes.
 - The `drawbard` user daemon (`drawbar daemon`), its Unix socket and protocol,
   and the `drawbard.service` unit that `drawbar install --drawbard` writes.
+- `drawbar worktree audit` and `drawbar worktree prune`, and the systemd user
+  units that `drawbar install --prune-worktrees` writes.
 - `deploy/install.sh` and `drawbar update`: their checksum and attestation
   checks and what they unpack and install.
 
@@ -62,10 +64,9 @@ In scope, for example:
   git another user chose.
 - A release archive that `deploy/install.sh` or `drawbar update` installs after
   its checksum or attestation check should have failed.
-
-Planned, so not yet in scope: the `drawbar worktree audit` and `prune` cleanup
-commands (Phase 3). They do not exist in a release. Once they ship, this policy
-will cover them. See the [roadmap](https://ottoops.com/drawbar/roadmap.html).
+- `drawbar worktree prune`, by hand or on its timer, removing a worktree or
+  deleting a branch its skip rules should have kept, or acting in a repository
+  another user could change.
 
 Out of scope here:
 

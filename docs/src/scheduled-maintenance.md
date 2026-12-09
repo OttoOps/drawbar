@@ -101,6 +101,10 @@ release at most once a day and caches it for `drawbar status`; a failed lookup
 is reported and does not fail the run. Change them with `systemctl --user edit <unit>`
 drop-ins, which install leaves alone.
 
+`--timers` leaves out the timer that removes merged worktrees, which
+`drawbar install --prune-worktrees` installs on its own; see
+[Pruning worktrees](worktree-prune.md#on-a-timer).
+
 Install refuses, and changes nothing, when a file at one of those names was
 not written by drawbar, the systemd user manager is not reachable, or
 `systemctl --user show -p FragmentPath` says systemd loads one of the units

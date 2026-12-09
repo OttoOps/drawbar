@@ -13,7 +13,7 @@ The script downloads `drawbar-<version>-<target>.tar.gz` and `SHA256SUMS`, stops
 before it changes anything when the archive's checksum does not match, and
 checks the build attestation with `gh attestation verify` when `gh` is signed
 in. It then runs `drawbar install` from the unpacked archive and passes it the
-`--force`, `--adopt-legacy`, `--timers` and `--drawbard` flags you gave the script. Linux gets the static musl build.
+`--force`, `--adopt-legacy`, `--timers`, `--drawbard` and `--prune-worktrees` flags you gave the script. Linux gets the static musl build.
 `--version vX.Y.Z` picks a release, `--target` picks a build, and
 `--archive <file> --sums <SHA256SUMS>` installs an archive already on disk.
 `DRAWBAR_RELEASES_URL` replaces the GitHub release URL, as an `https` URL or a
@@ -77,9 +77,10 @@ cached `~/.local/bin/git` path.
 
 `drawbar install --timers` also installs the systemd user units described in
 [Scheduled maintenance](scheduled-maintenance.md), and `--drawbard` the
-`drawbard.service` unit described in [Running drawbard](drawbard.md). Uninstall
-stops and removes them, along with drawbard's socket directory. Both are Linux
-only. Uninstall also removes the shim's record of the repositories it leased
+`drawbard.service` unit described in [Running drawbard](drawbard.md), and
+`--prune-worktrees` the daily timer that removes merged worktrees, described in
+[Pruning worktrees](worktree-prune.md#on-a-timer). Uninstall stops and removes
+them, along with drawbard's socket directory. All three are Linux only. Uninstall also removes the shim's record of the repositories it leased
 in (see [Scheduled maintenance](scheduled-maintenance.md)) and leaves git's
 `maintenance.repo` entries alone, since drawbar never writes them.
 
@@ -94,7 +95,7 @@ enables, disables, starts or stops one, so a timer you removed or disabled stays
 that way, and it leaves a unit drawbar did not write alone. It restarts a
 running `drawbard.service` only when systemd loads drawbar's own unit file with
 no drop-ins; otherwise it prints what to check and leaves the daemon running.
-Unlike `--timers` and `--drawbard`, it rewrites drawbar's file even when systemd
+Unlike `--timers`, `--drawbard` and `--prune-worktrees`, it rewrites drawbar's file even when systemd
 loads that unit from another file. `drawbar update` runs it for you.
 
 ## Updating

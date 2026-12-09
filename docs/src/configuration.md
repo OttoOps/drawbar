@@ -35,7 +35,9 @@ records in `$XDG_STATE_HOME/drawbar/repositories`
 (`~/.local/state/drawbar/repositories` when `XDG_STATE_HOME` is unset or not an
 absolute path). Setting `roots`, even to `[]`, turns that discovery off for
 `drawbar worktree`. `drawbar maintenance` covers those repositories either way.
-`drawbar status` shows the roots in force and where they came from.
+`drawbar status` shows the roots in force and where they came from. The
+worktree prune timer that `drawbar install --prune-worktrees` installs prunes
+the same repositories; see [Pruning worktrees](worktree-prune.md#on-a-timer).
 
 `idle_hours` decides which daemons `drawbar gc-daemons` stops as idle, and
 `drawbar doctor` counts the same idle daemons in `daemons.fsmonitor`; see

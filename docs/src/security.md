@@ -204,7 +204,7 @@ directory
 | `~/.local/opt/drawbar/displaced/` | Hard links to any entry the symlinks replaced. |
 | Git's global config file | An `[init] defaultRefFormat = files` block, appended only when `init.defaultRefFormat` is unset. |
 | `~/.local/opt/drawbar/gitconfig.marker` | A record of whether install appended that block and whether it created the file. |
-| The systemd user unit directory | Four unit files, only with `--timers`, and `drawbard.service`, only with `--drawbard`. |
+| The systemd user unit directory | Four unit files, only with `--timers`, `drawbard.service`, only with `--drawbard`, and two unit files, only with `--prune-worktrees`. |
 
 What keeps it reversible:
 
@@ -295,8 +295,10 @@ changes, with no flag to turn them off
 ## The systemd units
 
 `drawbar install --timers` writes four units to the systemd user directory
-(`~/.config/systemd/user`, or under `$XDG_CONFIG_HOME`), and
-`drawbar install --drawbard` writes `drawbard.service` there, so nothing runs
+(`~/.config/systemd/user`, or under `$XDG_CONFIG_HOME`),
+`drawbar install --drawbard` writes `drawbard.service` there, and
+`drawbar install --prune-worktrees` writes the worktree prune timer and its
+service there, so nothing runs
 as root and nothing is system-wide
 ([ADR 0009](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0009-scheduled-maintenance-through-the-shim.md)):
 
@@ -305,17 +307,22 @@ as root and nothing is system-wide
   `systemctl --user show -p FragmentPath` says systemd loads the unit from
   another file. Uninstall leaves such a file alone, and does not stop or
   disable a unit systemd loads from another file.
-- Both services are `Type=oneshot`, run `%h/.local/bin/drawbar`, and set
+- The timers' services are `Type=oneshot`, run `%h/.local/bin/drawbar`, and set
   `PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin` and `LimitNOFILE=1048576`.
-  The maintenance service also runs at `Nice=10` with idle I/O scheduling.
+  The maintenance and worktree prune services also run at `Nice=10` with idle
+  I/O scheduling.
+- The worktree prune service deletes worktrees and branches, so only
+  `--prune-worktrees` installs it, never `--timers` or `drawbar update`. It runs
+  `drawbar worktree prune --merged --branches --apply` with no `--allow`, so
+  every skip in [Pruning worktrees](worktree-prune.md) holds.
 - `drawbar maintenance` starts each repository's run through the shim, so it
   takes the repository's lease and waits its turn behind agents. Maintenance
   never bypasses the lease.
 - The units are built into the binary, so `install --timers` writes the units
   that match the binary it installs. Customize them with `systemctl --user edit`
   drop-ins, which drawbar does not touch.
-- Uninstall disables the timers and stops and disables `drawbard.service`
-  before it removes any unit file, so a failed `systemctl` cannot leave an
+- Uninstall disables the timers, stops a worktree prune run in progress, and
+  stops and disables `drawbard.service` before it removes any unit file, so a failed `systemctl` cannot leave an
   enabled unit with a dangling link.
 - `drawbard.service` runs `%h/.local/bin/drawbar daemon` with the same `PATH`
   and `LimitNOFILE`, and `XDG_RUNTIME_DIR=%t`. Its `KillMode=mixed` sends

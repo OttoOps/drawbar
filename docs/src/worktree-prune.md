@@ -192,6 +192,41 @@ If the lease stays held, a worktree list or branch list fails, or a deletion
 fails, the line says `branches not checked` or `failed branch` and why, and
 prune exits `1`. A signal stops the pass before the next deletion.
 
+## On a timer
+
+`drawbar install --prune-worktrees` writes two systemd user units and enables
+the timer, on Linux:
+
+| Service | Runs | Timer | Schedule |
+|---|---|---|---|
+| `drawbar-worktree-prune.service` | `drawbar worktree prune --merged --branches --apply` | `drawbar-worktree-prune.timer` | Daily, up to an hour late |
+
+The service names no repository, so it covers `worktree.roots`, or the leased
+repositories the audit discovers when `worktree.roots` is unset, as a plain
+`drawbar worktree prune` does. It passes no `--allow`, so every skip above
+holds: a dirty, unpushed, locked or in-session worktree stays, and so does a
+branch that is checked out, being rebased or bisected, unpushed or not merged.
+The `session` skip reads every process of yours from `/proc`, not only the
+timer's own, so an agent or shell working inside a worktree keeps it. The timer is persistent, so a run
+missed while the machine was off happens at the next boot. The service runs at
+`Nice=10` with idle I/O scheduling, with the same `PATH` and `LimitNOFILE` as
+the [maintenance timers](scheduled-maintenance.md). Each run's lines go to the
+journal: `journalctl --user -u drawbar-worktree-prune.service`.
+
+`--timers` does not install this timer. The maintenance timers only tidy
+repositories, while this one deletes worktrees, their ignored files and
+branches, so it runs only where you ask for it with its own flag
+([ADR 0030](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0030-prune-worktrees-on-a-timer-only-on-request.md)).
+`drawbar update` rewrites the units when they are installed and never adds
+them. `drawbar uninstall` disables the timer, stops a run in progress, which
+then ends as after a `SIGTERM` above, and removes both units, and
+install refuses and uninstall leaves alone a file at one of those names that
+drawbar did not write, as for the maintenance timers. To stop the runs and
+keep drawbar installed, run
+`systemctl --user disable --now drawbar-worktree-prune.timer`, then
+`systemctl --user stop drawbar-worktree-prune.service` to end a run in
+progress.
+
 ## Exit status
 
 Prune exits `0` when every repository was read and every removal it tried

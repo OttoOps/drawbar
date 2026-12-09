@@ -35,3 +35,4 @@ them all and has the template.
 - [ADR 0027: Seed a new worktree's target by reflink from a sibling worktree](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0027-seed-a-new-worktrees-target-by-reflink-from-a-sibling.md)
 - [ADR 0028: Prefer a golden create over a slower resume](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0028-prefer-a-golden-create-over-a-slower-resume.md)
 - [ADR 0029: Check maintenance coverage in doctor, and stamp each run in the repository](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0029-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md)
+- [ADR 0030: Prune worktrees on a timer only on request, with its own install flag](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0030-prune-worktrees-on-a-timer-only-on-request.md)
