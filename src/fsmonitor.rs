@@ -277,8 +277,7 @@ impl Repo {
     /// The main working tree of a linked worktree, from the git dir's `commondir` file.
     #[must_use]
     pub fn main_work_tree(&self) -> Option<PathBuf> {
-        let common = read_small(&self.git_dir.join("commondir"))?;
-        let common = normalize(&self.git_dir.join(common.trim_end_matches(['\n', '\r'])));
+        let common = common_dir_from_file(&self.git_dir)?;
         (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf)).flatten()
     }
 
@@ -302,16 +301,28 @@ pub(crate) fn follow_gitfile(path: PathBuf) -> Option<PathBuf> {
     if std::fs::metadata(&path).map_or(true, |meta| meta.is_dir()) {
         return Some(path);
     }
-    let text = read_small(&path)?;
-    let target = text.strip_prefix("gitdir:")?.trim();
+    let bytes = read_small_bytes(&path)?;
+    let target = bytes.strip_prefix(b"gitdir:")?.trim_ascii();
     let parent = path.parent()?;
-    (!target.is_empty()).then(|| normalize(&parent.join(target)))
+    (!target.is_empty()).then(|| normalize(&parent.join(OsStr::from_bytes(target))))
+}
+
+/// The common directory that the `commondir` file in `git_dir` names, read as bytes so a path
+/// that is not UTF-8 still resolves, or `None` when there is no such file.
+pub(crate) fn common_dir_from_file(git_dir: &Path) -> Option<PathBuf> {
+    let bytes = read_small_bytes(&git_dir.join("commondir"))?;
+    let end = bytes.iter().rposition(|b| !matches!(b, b'\n' | b'\r')).map_or(0, |last| last + 1);
+    Some(normalize(&git_dir.join(OsStr::from_bytes(&bytes[..end]))))
 }
 
 pub(crate) fn read_small(path: &Path) -> Option<String> {
-    let mut text = String::new();
-    open_regular(path).ok()?.take(MAX_LINK_FILE_BYTES).read_to_string(&mut text).ok()?;
-    Some(text)
+    String::from_utf8(read_small_bytes(path)?).ok()
+}
+
+fn read_small_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular(path).ok()?.take(MAX_LINK_FILE_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// The index's entry count, or `None` when it is missing, unreadable or has a bad header.
