@@ -1746,6 +1746,14 @@ FAKE_SEED_TOUCH = r"""#!/usr/bin/env bash
 exec REAL_TOUCH "$@"
 """
 
+FAKE_SEED_RM = r"""#!/usr/bin/env bash
+if [ -n "${FAKE_RM_HOLD:-}" ] && [[ ${@: -1} =~ /\.cargo-lane-seed\.[^/]+$ ]]; then
+  : > "$FAKE_LOG/rm.held"
+  sleep "$FAKE_RM_HOLD"
+fi
+exec REAL_RM "$@"
+"""
+
 FAKE_SEED_STAT = r"""#!/usr/bin/env bash
 if [ -n "${FAKE_FOREIGN:-}" ] && [ "${@: -1}" = "$FAKE_FOREIGN" ]; then echo 4242; exit 0; fi
 exec REAL_STAT "$@"
@@ -1763,6 +1771,7 @@ class CargoLaneSeedTest(LaneHarness):
         write_exe(self.seed_bin / "cp", FAKE_SEED_CP.replace("REAL_CP", str(shutil.which("cp"))))
         write_exe(self.seed_bin / "stat", FAKE_SEED_STAT.replace("REAL_STAT", str(shutil.which("stat"))))
         write_exe(self.seed_bin / "touch", FAKE_SEED_TOUCH.replace("REAL_TOUCH", str(shutil.which("touch"))))
+        write_exe(self.seed_bin / "rm", FAKE_SEED_RM.replace("REAL_RM", str(shutil.which("rm"))))
         write_exe(self.seed_bin / "getent", FAKE_SEED_GETENT.replace("REAL_GETENT", str(shutil.which("getent"))))
         (self.repo / "Cargo.toml").write_text('[package]\nname = "widgets"\nversion = "0.1.0"\n')
         self.git("add", "Cargo.toml")
@@ -1825,6 +1834,17 @@ class CargoLaneSeedTest(LaneHarness):
         self.assertEqual(self.seeds()[-1]["from"], str(newest / "target"))
         self.assertEqual(self.leftovers(tree), [])
         self.assertTrue(any("--reflink=always" in c for c in self.calls("cp")))
+
+    def test_a_build_whose_only_decision_is_the_seed_is_recorded(self) -> None:
+        self.sibling("wt-src")
+        tree = self.worktree("wt-fresh")
+        self.build(tree)
+        self.assertEqual(self.seeds()[-1]["decision"], "seeded")
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["cmd"], run["outcome"], run["exit"], run["where"]), ("build", "done", 0, "local"))
+        self.assertEqual(run["run"], self.seeds()[-1]["run"])
+        self.assertIsInstance(run["cargo_ms"], int)
+        self.assertTrue(any("--scope" in c for c in self.calls("systemd-run")))
 
     def test_the_worktree_is_made_newer_than_the_seeded_artifacts(self) -> None:
         self.sibling("wt-a")
@@ -2021,6 +2041,25 @@ class CargoLaneSeedTest(LaneHarness):
                 self.assertFalse((tree / "target").exists())
                 self.assertEqual((self.runs()[-1]["outcome"], self.runs()[-1]["signal"], self.runs()[-1]["exit"]),
                                  ("cancelled", name, code))
+
+    def test_a_seed_interrupted_after_its_decision_still_records_the_run(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        proc = subprocess.Popen(
+            ["cargo", "build"], cwd=tree, env=self.env(FAKE_RM_HOLD="30"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        held = self.log / "rm.held"
+        deadline = time.time() + 20
+        while not held.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(held.exists())
+        os.killpg(proc.pid, signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=20), 143)
+        self.assertEqual(self.seeds()[-1]["decision"], "seeded")
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["cmd"], run["outcome"], run["signal"], run["exit"]), ("build", "cancelled", "TERM", 143))
+        self.assertEqual(self.calls("cargo"), [])
 
     def test_cancelling_a_seeded_build_still_stops_cargo(self) -> None:
         self.sibling("wt-a")

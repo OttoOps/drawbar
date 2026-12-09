@@ -192,6 +192,7 @@ cl_seed_target() {
   root=$(cl_cargo_root .) || return 0
   { [ -e "$root/target" ] || [ -L "$root/target" ]; } && return 0
   cl_cargo_build_setting target-dir >/dev/null && return 0
+  CL_SEED_LOG_SIZE=$(stat -c %s -- "$CL_STATE/decisions.jsonl" 2>/dev/null) || CL_SEED_LOG_SIZE=0
   # shellcheck disable=SC2016
   timeout -k 5 "$seed_timeout" bash -c '. "$0" && cl_seed_into "$@"' "${BASH_SOURCE[0]}" "$name" "$real" "${tc[@]}" </dev/null &
   CL_SEED_PID=$!
@@ -201,6 +202,7 @@ cl_seed_target() {
   trap 'cl_seed_stop HUP' HUP
   wait "$CL_SEED_PID"
   code=$?
+  cl_seed_noted
   cl_seed_traps
   case $code in
     124|137) cl_log "\"cmd\":\"$name\",\"decision\":\"seed-skipped\",\"reason\":$(cl_json "the seed took over $seed_timeout s")" ;;
@@ -211,8 +213,16 @@ cl_seed_target() {
 cl_seed_stop() {
   kill -TERM -- "-$CL_SEED_PID" 2>/dev/null || kill -TERM "$CL_SEED_PID" 2>/dev/null
   wait "$CL_SEED_PID" 2>/dev/null
+  cl_seed_noted
   cl_seed_traps
   kill -s "$1" "$$"
+}
+
+cl_seed_noted() {
+  [ -n "${CARGO_LANE_RUN_ID:-}" ] || return 0
+  tail -c "+$((CL_SEED_LOG_SIZE + 1))" -- "$CL_STATE/decisions.jsonl" 2>/dev/null \
+    | grep -qF "\"run\":$(cl_json "$CARGO_LANE_RUN_ID")," || return 0
+  cl_run_note decisions true
 }
 
 cl_seed_traps() {
