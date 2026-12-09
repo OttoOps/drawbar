@@ -89,12 +89,21 @@ pub fn common_dir_at(path: &Path) -> Option<PathBuf> {
 
 /// The common directory of the repository that holds the directory `path`, found as git finds the
 /// repository it runs in: from `path` with its links resolved, the first directory at or above it
-/// that [`common_dir_at`] finds one for. `None` when `path` is not an existing directory, which
-/// maintenance skips.
+/// that has a `.git` entry or is a bare repository. `None` when `path` is not an existing
+/// directory, which maintenance skips, or when the first `.git` found leads nowhere, where git
+/// stops with an error.
 #[must_use]
 pub fn enclosing_common_dir(path: &Path) -> Option<PathBuf> {
     let dir = path.canonicalize().ok().filter(|dir| dir.is_dir())?;
-    dir.ancestors().find_map(common_dir_at)
+    for at in dir.ancestors() {
+        if at.join(".git").symlink_metadata().is_ok() {
+            return common_dir_at(at);
+        }
+        if let Some(common) = common_dir_at(at) {
+            return Some(common);
+        }
+    }
+    None
 }
 
 /// The common directory of `git_dir`: where its `commondir` file points, else itself.
