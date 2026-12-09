@@ -527,7 +527,7 @@ fn a_discovered_repository_replaced_after_discovery_is_not_audited() {
 
     let report = audit(&git, &roots);
     let Err(why) = &report.repositories[0].result else { panic!("{report:?}") };
-    assert!(why.contains("is no longer the repository drawbar leased in"), "{why}");
+    assert!(why.to_string().contains("is no longer the repository drawbar leased in"), "{why}");
     let named = [Root::named(widgets.clone())];
     assert!(!audit(&git, &named).failed());
 }
@@ -1045,11 +1045,38 @@ fn prune_keeps_a_worktree_that_holds_another_repository() {
     assert!(backup.join("HEAD").is_file());
 }
 
+/// Run in a user and mount namespace as `sh -c CHROOT_ON_TMPFS sh <root> <sandbox> <drawbar>
+/// <source> <mount point> <repository>`: bind-mounts the source at the mount point, then runs
+/// `drawbar worktree prune --apply` on the repository, chrooted into a tmpfs at `<root>` that holds
+/// the system directories and the sandbox and drawbar at their own paths. In the namespace the real
+/// root's `/` belongs to an unmapped user, which prune does not trust; the tmpfs belongs to the
+/// namespace's root, the caller.
+#[cfg(target_os = "linux")]
+const CHROOT_ON_TMPFS: &str = r#"set -e
+umask 022
+new=$1 sandbox=$2 bin=$3
+mount -t tmpfs -o mode=0755 none "$new"
+for d in usr etc proc dev bin sbin lib lib32 lib64; do
+  if [ -L "/$d" ]; then cp -P "/$d" "$new/$d"
+  elif [ -d "/$d" ]; then mkdir "$new/$d"; mount --rbind "/$d" "$new/$d"; fi
+done
+mkdir -p "$new$sandbox" "$new${bin%/*}"
+mount --bind "$sandbox" "$new$sandbox"
+touch "$new$bin"
+mount --bind "$bin" "$new$bin"
+mount --bind "$4" "$new$5"
+chroot=$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v chroot)
+exec "$chroot" "$new" "$bin" worktree prune --apply "$6"
+"#;
+
 #[cfg(target_os = "linux")]
 #[test]
 fn prune_keeps_a_worktree_with_a_bind_mount_inside() {
     let sb = Sandbox::new();
-    if !sb.command("/usr/bin/unshare", &sb.0).args(["-rm", "true"]).status().is_ok_and(|s| s.success()) {
+    let root = sb.at("root");
+    fs::create_dir_all(&root).unwrap();
+    let probe = ["-rm", "mount", "-t", "tmpfs", "none", root.to_str().unwrap()];
+    if !sb.command("/usr/bin/unshare", &sb.0).args(probe).status().is_ok_and(|s| s.success()) {
         eprintln!("skipped: unprivileged mount namespaces are not available");
         return;
     }
@@ -1058,11 +1085,10 @@ fn prune_keeps_a_worktree_with_a_bind_mount_inside() {
     fs::create_dir_all(&mount).unwrap();
     fs::create_dir_all(sb.at("keep")).unwrap();
     fs::write(sb.at("keep/precious.txt"), "same filesystem\n").unwrap();
-    let script = "mount --bind \"$1\" \"$2\" && exec \"$3\" worktree prune --apply \"$4\"";
     let out = sb
         .command("/usr/bin/unshare", &sb.0)
-        .args(["-rm", "sh", "-c", script, "sh"])
-        .args([sb.at("keep"), mount, PathBuf::from(DRAWBAR), main])
+        .args(["-rm", "sh", "-c", CHROOT_ON_TMPFS, "sh"])
+        .args([root, sb.0.clone(), PathBuf::from(DRAWBAR), sb.at("keep"), mount, main])
         .output()
         .unwrap();
     let text = stdout(&out);
@@ -1678,4 +1704,107 @@ fn the_prune_timer_keeps_dirty_unpushed_locked_and_in_session_worktrees() {
     for (name, head) in branches.iter().zip(&kept_heads) {
         assert_eq!(&heads(name), head, "{name} is kept: {text}");
     }
+}
+
+#[test]
+fn prune_skips_a_repository_other_users_can_write_and_reports_why() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let admin = main.join(".git/worktrees/merged");
+    fs::set_permissions(&admin, fs::Permissions::from_mode(0o757)).unwrap();
+    for args in [&["--merged", main.to_str().unwrap()][..], &["--apply", "--merged", main.to_str().unwrap()]] {
+        let text = sb.pruned(args);
+        let why = format!("{}: skipped, untrusted: other users can write to {}\n", main.display(), admin.display());
+        assert!(text.starts_with(&why), "{text}");
+        assert!(!text.lines().any(|line| line.starts_with("  ")), "{text}");
+    }
+    assert!(sb.at("wt/merged").is_dir());
+    assert_eq!(sb.listed(&main).len(), 8);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_prune_timer_skips_a_leased_repository_other_users_can_write() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    lease(&sb, &main);
+    fs::set_permissions(main.join(".git/refs/heads"), fs::Permissions::from_mode(0o777)).unwrap();
+    let out = run_prune_unit(&sb);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains(": skipped, untrusted: other users can write to "), "{text}");
+    assert!(text.contains(&format!("{}\n", main.join(".git/refs/heads").display())), "{text}");
+    assert!(sb.at("wt/merged").is_dir() && sb.at("wt/rebased").is_dir());
+}
+
+/// Whether this user's primary group has no other user in it, as `/etc/passwd` and `/etc/group`
+/// list them, and those files list every user and group: the private group a `002` umask relies on.
+#[cfg(target_os = "linux")]
+fn primary_group_is_private() -> bool {
+    let nsswitch = fs::read_to_string("/etc/nsswitch.conf").unwrap_or_default();
+    let sss_live = Path::new("/var/lib/sss/pipes/nss").exists();
+    let local = ["DropIn", "DynamicUser", "Home", "Machine", "Multiplexer", "NameServiceSwitch", "NamespaceResource"];
+    let userdb_local = match fs::read_dir("/run/systemd/userdb") {
+        Ok(entries) => entries.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name == "org.gnome.DisplayManager"
+                        || name.strip_prefix("io.systemd.").is_some_and(|s| local.contains(&s))
+                })
+            })
+        }),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    };
+    let sources = nsswitch
+        .lines()
+        .filter_map(|l| l.split('#').next().unwrap_or_default().split_once(':'))
+        .filter(|(db, _)| matches!(db.trim(), "passwd" | "group"))
+        .flat_map(|(_, words)| words.split_whitespace().filter(|w| !w.contains(['[', ']', '='])).collect::<Vec<_>>())
+        .all(|w| matches!(w, "files" | "compat") || (w == "systemd" && userdb_local) || (w == "sss" && !sss_live));
+    if !sources {
+        return false;
+    }
+    let id = |flag: &str| {
+        let out = Command::new("id").arg(flag).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let (uid, gid, name) = (id("-u"), id("-g"), id("-un"));
+    let (Ok(passwd), Ok(group)) = (fs::read_to_string("/etc/passwd"), fs::read_to_string("/etc/group")) else {
+        return false;
+    };
+    let others =
+        passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).any(|f| f.len() > 3 && f[3] == gid && f[2] != uid);
+    let entry = group.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 3 && f[2] == gid);
+    !others
+        && !passwd.lines().chain(group.lines()).any(|l| l.starts_with(['+', '-']))
+        && entry.is_some_and(|f| {
+            !["gdm", "gdm-greeter", "gnome-initial-setup"].contains(&f[0])
+                && f[3].split(',').all(|m| m.is_empty() || m == name)
+        })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_still_removes_from_a_group_writable_repository_in_a_private_group() {
+    if !primary_group_is_private() {
+        eprintln!("skipped: this user's primary group has other members");
+        return;
+    }
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    let mut left = vec![sb.0.clone()];
+    while let Some(at) = left.pop() {
+        let meta = fs::symlink_metadata(&at).unwrap();
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        fs::set_permissions(&at, fs::Permissions::from_mode(meta.permissions().mode() | 0o020)).unwrap();
+        if meta.is_dir() {
+            left.extend(fs::read_dir(&at).unwrap().map(|entry| entry.unwrap().path()));
+        }
+    }
+    let text = sb.pruned(&["--apply", "--merged", main.to_str().unwrap()]);
+    assert!(!text.contains("untrusted"), "{text}");
+    assert!(line_for(&text, &sb.at("wt/merged")).trim_start().starts_with("removed "), "{text}");
+    assert!(!sb.at("wt/merged").exists());
 }

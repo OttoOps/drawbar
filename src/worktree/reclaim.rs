@@ -1,8 +1,9 @@
 //! What `drawbar worktree prune --merged --branches` would reclaim, counted for `drawbar status`.
 //!
-//! The count is the prune's dry run without its output: the audit, then [`prune::keeps`] for each
-//! worktree and [`branches::reasons`] for each branch whose upstream is gone. Like that dry run, it
-//! takes no lease, writes nothing and stops no daemon. Its cost is bounded by the deadline of the
+//! The count is the prune's dry run without its output: the audit, which leaves out the
+//! repositories prune skips as untrusted, then [`prune::keeps`] for each worktree and
+//! [`branches::reasons`] for each branch whose upstream is gone. Like that dry run, it takes no
+//! lease, writes nothing and stops no daemon. Its cost is bounded by the deadline of the
 //! [`Git`] it is given: no git starts after the deadline, one still running then is killed, the
 //! size walk reads no directory entry after it, and no further worktree or branch is checked. A
 //! count the deadline cut short is `None`.
@@ -10,7 +11,7 @@
 use std::time::Duration;
 
 use super::prune::{self, Prune, branches};
-use super::{Git, Root, audit};
+use super::{Git, Root, Unread, audit_trusted};
 
 /// How long `drawbar status` lets the count run.
 pub const LIMIT: Duration = Duration::from_secs(3);
@@ -39,7 +40,7 @@ pub struct Reclaim {
 #[must_use]
 pub fn count(git: &Git, roots: &[Root]) -> Option<Reclaim> {
     let plan = Prune { merged: true, branches: true, ..Prune::default() };
-    let report = audit(git, roots);
+    let report = audit_trusted(git, roots);
     let mut out = Reclaim::default();
     for root in &report.repositories {
         if git.expired() {
@@ -47,7 +48,8 @@ pub fn count(git: &Git, roots: &[Root]) -> Option<Reclaim> {
         }
         let (repo, audits) = match &root.result {
             Ok(found) => found,
-            Err(err) => {
+            Err(Unread::Untrusted(_)) => continue,
+            Err(Unread::Failed(err)) => {
                 out.problems.push(format!("{}: cannot read: {err}", root.root.display()));
                 continue;
             }
