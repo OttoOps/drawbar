@@ -25,7 +25,11 @@ list the maintained repositories with when each was last maintained.
   taken from `HOME`, the timer's working directory, by maintenance, status and
   every doctor check that reads the registry. A listed subdirectory, or a link
   to one, stands for the repository that holds it, as it does when git runs
-  there, for the stamp and for doctor's coverage. A listed path that is not an
+  there, for the stamp and for doctor's coverage. Maintenance runs git in the
+  directory that holds that repository, so a `GIT_CEILING_DIRECTORIES` value
+  in the timer's environment cannot keep git from the repository doctor
+  counts as covered. A `.git` file that leads nowhere covers nothing, as git
+  stops there with an error. A listed path that is not an
   existing directory covers nothing, since maintenance skips it.
 - **Non-UTF-8 paths.** Doctor's fix names the repository only when its path is
   UTF-8; otherwise it says to run `git maintenance register` inside it, since
