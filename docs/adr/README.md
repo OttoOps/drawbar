@@ -78,7 +78,7 @@ the code.
 | [0010](0010-adopt-the-t3-codemode-release-pipeline.md) | Adopt the t3-codemode release pipeline | Accepted | 2026-12-02 |
 | [0011](0011-run-macos-tests-on-demand-and-gate-the-helper-scripts.md) | Run macOS tests when a change can behave differently there, and gate the helper scripts in ci | Accepted | 2026-12-02 |
 | [0012](0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md) | Route cargo runs by cost across the desktop, boat and GitHub Actions | Accepted | 2026-12-03 |
-| [0013](0013-gate-merges-on-a-codex-review-status.md) | Gate merges on a Codex review status instead of CodeRabbit's approval | Accepted | 2026-12-03 |
+| [0013](0013-gate-merges-on-a-codex-review-status.md) | Gate merges on a Codex review status instead of CodeRabbit's approval | Superseded by 0032 | 2026-12-03 |
 | [0014](0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md) | Coalesce equivalent fetches in a per-user daemon that fails open to the lease | Accepted | 2026-12-03 |
 | [0015](0015-carry-the-lease-wait-and-directory-identity-in-drawbard-requests.md) | Carry the lease wait and the working directory's identity in drawbard requests | Accepted | 2026-12-03 |
 | [0016](0016-serve-only-working-directories-no-other-user-can-change.md) | drawbard serves only working directories no other user can change | Accepted | 2026-12-03 |
@@ -97,3 +97,4 @@ the code.
 | [0029](0029-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md) | Check maintenance coverage in doctor, and stamp each run in the repository | Accepted | 2026-12-08 |
 | [0030](0030-prune-worktrees-on-a-timer-only-on-request.md) | Prune worktrees on a timer only on request, with its own install flag | Accepted | 2026-12-08 |
 | [0031](0031-prune-only-repositories-no-other-user-can-change.md) | Prune only repositories no other user can change | Accepted | 2026-12-09 |
+| [0032](0032-choose-the-pull-request-reviewer-without-an-adr.md) | Choose the pull request reviewer without an ADR | Accepted; supersedes 0013 | 2026-12-09 |
