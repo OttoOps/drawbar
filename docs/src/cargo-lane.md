@@ -180,8 +180,9 @@ A new git worktree starts with no `target/`, so its first build compiles
 every dependency again, though a sibling worktree of the same repository
 built them minutes before. When cargo-lane is about to put a run in the
 slice and the workspace has no `target/`, it asks
-`cargo metadata --offline --locked` for the workspace root, the target
-directory and the path packages, and, when the target directory is `target/`
+`cargo metadata --offline --locked --all-features` for the workspace root,
+the target directory and the path packages, those an optional dependency
+brings in included, and, when the target directory is `target/`
 beside the workspace root, copies a sibling's `target/` in with
 `cp --reflink=always`. On a filesystem that can reflink,
 such as btrfs or XFS, the copy shares the sibling's data blocks: it takes no
@@ -263,7 +264,11 @@ Runs that are not seeded:
   cargo-lane does not work out;
 - a workspace where that `cargo metadata` fails, such as one with no
   `Cargo.lock`, one whose lock file is out of date, or one with a dependency
-  not yet downloaded;
+  not yet downloaded, an optional one included;
+- a workspace where a path package declares a path dependency that
+  `cargo metadata` does not list, such as an optional dependency of a
+  package outside the workspace that only a `--features <package>/<feature>`
+  enables, since its fingerprints and files could not be reset;
 - `cargo install`, which builds in a directory of its own;
 - runs outside a git worktree, runs offloaded to boat, and the mutants lane,
   whose builds happen elsewhere;
