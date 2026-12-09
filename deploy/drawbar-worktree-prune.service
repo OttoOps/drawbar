@@ -1,0 +1,12 @@
+# drawbar unit: drawbar install --prune-worktrees writes this file and drawbar uninstall removes it.
+[Unit]
+Description=drawbar: remove merged linked worktrees and the merged branches whose upstream is gone
+Documentation=https://ottoops.com/drawbar/worktree-prune.html
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+LimitNOFILE=1048576
+Nice=10
+IOSchedulingClass=idle
+ExecStart=%h/.local/bin/drawbar worktree prune --merged --branches --apply

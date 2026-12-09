@@ -12,6 +12,8 @@ const BLOCK: &str = "[init]\n\tdefaultRefFormat = files\n";
 const UNIT_DIR: &str = ".config/systemd/user";
 const ENABLE: &str = "--user enable --now drawbar-maintenance.timer drawbar-gc-daemons.timer";
 const DISABLE: &str = "--user disable --now drawbar-maintenance.timer drawbar-gc-daemons.timer";
+const PRUNE_ENABLE: &str = "--user enable --now drawbar-worktree-prune.timer";
+const PRUNE_FILES: [&str; 2] = ["drawbar-worktree-prune.service", "drawbar-worktree-prune.timer"];
 
 #[derive(Debug, PartialEq, Eq)]
 enum Entry {
@@ -545,6 +547,7 @@ fn bad_arguments_exit_two_and_help_exits_zero() {
     assert!(sandbox.ok(&["install", "--help"]).contains("--adopt-legacy"));
     assert!(sandbox.ok(&["install", "--help"]).contains("--timers"));
     assert!(sandbox.ok(&["install", "--help"]).contains("--drawbard"));
+    assert!(sandbox.ok(&["install", "--help"]).contains("--prune-worktrees"));
     assert!(sandbox.ok(&["uninstall", "-h"]).starts_with("Usage: drawbar uninstall"));
     assert!(sandbox.home(".local").symlink_metadata().is_err());
 }
@@ -556,6 +559,11 @@ fn every_service_unit_raises_the_fd_limit_and_puts_the_shim_first_on_path() {
         assert!(names.contains(&timer), "{timer}");
         assert!(names.contains(&timer.replace(".timer", ".service").as_str()), "{timer}");
     }
+    let prune: Vec<&str> = drawbar::install::PRUNE_UNITS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        prune,
+        [drawbar::install::PRUNE_TIMER.replace(".timer", ".service").as_str(), drawbar::install::PRUNE_TIMER]
+    );
     for (name, unit) in drawbar::install::ALL_UNITS {
         assert!(unit.starts_with(drawbar::install::UNIT_HEADER), "{name}");
         let lines: Vec<&str> = unit.lines().collect();
@@ -586,6 +594,20 @@ fn the_drawbard_unit_runs_the_daemon_waits_for_it_to_listen_and_stops_it_without
         assert!(lines.contains(&want), "{want}");
     }
     assert_eq!(drawbar::install::ALL_UNITS[4], (drawbar::install::DRAWBARD, drawbar::install::DRAWBARD_UNIT));
+}
+
+#[test]
+fn the_prune_unit_runs_merged_prune_with_branches_and_no_override() {
+    let service = drawbar::install::PRUNE_UNITS[0].1;
+    let lines: Vec<&str> = service.lines().collect();
+    let exec: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("ExecStart=")).collect();
+    assert_eq!(exec, ["%h/.local/bin/drawbar worktree prune --merged --branches --apply"]);
+    for want in ["Type=oneshot", "Nice=10", "IOSchedulingClass=idle"] {
+        assert!(lines.contains(&want), "{want}");
+    }
+    assert!(!service.contains("--allow"));
+    let timer: Vec<&str> = drawbar::install::PRUNE_UNITS[1].1.lines().collect();
+    assert!(timer.contains(&"OnCalendar=daily"), "{timer:?}");
 }
 
 /// Leaves what a stopped drawbard leaves: its private directory, its lock file, and with `socket`,
@@ -841,6 +863,109 @@ fn timers_round_trip_restores_the_home_directory_byte_for_byte() {
     assert_eq!(sandbox.unit_files().len(), 5);
     sandbox.ok(&["uninstall"]);
     assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
+fn prune_worktrees_round_trip_installs_and_removes_only_its_own_units() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["install", "--timers"]);
+    assert!(PRUNE_FILES.iter().all(|name| !sandbox.home(UNIT_DIR).join(name).exists()), "--timers alone");
+    assert!(!sandbox.systemctl_calls().contains(&PRUNE_ENABLE.to_owned()));
+    sandbox.ok(&["uninstall"]);
+
+    let sandbox = Sandbox::new();
+    let out = sandbox.ok(&["install", "--prune-worktrees"]);
+    assert!(out.contains("enabled drawbar-worktree-prune.timer"), "{out}");
+    sandbox.assert_installed();
+    assert_eq!(sandbox.unit_files(), PRUNE_FILES);
+    for (name, contents) in drawbar::install::PRUNE_UNITS {
+        assert_eq!(fs::read_to_string(sandbox.home(UNIT_DIR).join(name)).unwrap(), contents, "{name}");
+    }
+    assert_eq!(sandbox.systemctl_calls(), ["--user show-environment", "--user daemon-reload", PRUNE_ENABLE]);
+
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert_eq!(
+        sandbox.systemctl_calls()[3..],
+        [
+            "--user disable --now drawbar-worktree-prune.timer",
+            "--user stop drawbar-worktree-prune.service",
+            "--user daemon-reload"
+        ]
+    );
+    sandbox.assert_no_dangling_links();
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+}
+
+#[test]
+fn uninstall_disables_every_timer_and_drawbard_in_one_call() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["install", "--timers", "--drawbard", "--prune-worktrees"]);
+    assert_eq!(sandbox.unit_files().len(), 7);
+    let calls = sandbox.systemctl_calls().len();
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert_eq!(
+        sandbox.systemctl_calls()[calls..],
+        [
+            "--user disable --now drawbar-maintenance.timer drawbar-gc-daemons.timer drawbard.service \
+             drawbar-worktree-prune.timer",
+            "--user stop drawbar-worktree-prune.service",
+            "--user daemon-reload"
+        ]
+    );
+}
+
+#[test]
+fn uninstall_keeps_the_binary_until_systemctl_disables_the_prune_timer_and_stops_its_run() {
+    let sandbox = Sandbox::with_local_dirs();
+    sandbox.ok(&["install", "--prune-worktrees"]);
+    for verb in ["disable", "stop"] {
+        sandbox.fail_systemctl(verb, true);
+        let err = sandbox.refused(&["uninstall"]);
+        assert!(err.contains("kept the units"), "{verb}: {err}");
+        assert_eq!(sandbox.unit_files(), PRUNE_FILES);
+        sandbox.assert_installed();
+        sandbox.fail_systemctl(verb, false);
+    }
+    fs::remove_file(sandbox.home(UNIT_DIR).join(PRUNE_FILES[1])).unwrap();
+    sandbox.fail_systemctl("stop", true);
+    let err = sandbox.refused(&["uninstall"]);
+    assert!(err.contains("kept the units"), "{err}");
+    assert_eq!(sandbox.unit_files(), [PRUNE_FILES[0]]);
+    sandbox.assert_installed();
+    sandbox.fail_systemctl("stop", false);
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+}
+
+#[test]
+fn install_prune_worktrees_refuses_a_unit_drawbar_did_not_write() {
+    let sandbox = Sandbox::with_local_dirs();
+    fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+    fs::write(sandbox.home(UNIT_DIR).join(PRUNE_FILES[0]), "[Service]\nExecStart=/bin/true\n").unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install", "--prune-worktrees"]);
+    assert!(err.contains("drawbar-worktree-prune.service is not drawbar's"), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+    assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
+}
+
+#[test]
+fn refresh_units_rewrites_the_prune_units_only_when_installed() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["install", "--timers"]);
+    sandbox.ok(&["install", "--refresh-units"]);
+    assert!(PRUNE_FILES.iter().all(|name| !sandbox.home(UNIT_DIR).join(name).exists()), "refresh adds no unit");
+
+    sandbox.ok(&["install", "--prune-worktrees"]);
+    let service = sandbox.home(UNIT_DIR).join(PRUNE_FILES[0]);
+    fs::write(&service, "# drawbar unit: an older release wrote this\n[Service]\nExecStart=/bin/true\n").unwrap();
+    let calls = sandbox.systemctl_calls().len();
+    sandbox.ok(&["install", "--refresh-units"]);
+    assert_eq!(fs::read_to_string(&service).unwrap(), drawbar::install::PRUNE_UNITS[0].1);
+    assert!(!sandbox.systemctl_calls()[calls..].contains(&PRUNE_ENABLE.to_owned()), "refresh enables nothing");
 }
 
 #[test]
