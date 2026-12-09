@@ -76,7 +76,7 @@ Install checks everything first and changes nothing when it refuses.
   the agent-git wrapper at `~/.local/opt/agent-git/git`, which must still
   exist, or `--force` for any file or symlink. Install never replaces a
   directory.
-- With `--timers` or `--drawbard`, a file at one of the unit names was not
+- With `--timers`, `--drawbard` or `--prune-worktrees`, a file at one of the unit names was not
   written by drawbar, the systemd user manager is not reachable, or systemd
   loads one of the units from another file. `systemctl --user cat <unit>`
   names that file.
