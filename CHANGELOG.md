@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1](https://github.com/OttoOps/drawbar/compare/v0.21.0...v0.21.1) - 2026-12-09
+
+### Fixed
+
+- *(cargo-lane)* record runs whose only decision is the seed
+
 ## [0.21.0](https://github.com/OttoOps/drawbar/compare/v0.20.0...v0.21.0) - 2026-12-09
 
 ### Added
