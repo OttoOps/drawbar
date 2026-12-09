@@ -3,7 +3,8 @@
 //! The walk counts allocated blocks, as `du` does, never follows a symbolic link, stays on the
 //! worktree's filesystem, and counts a file with several hard links once. A directory named in
 //! [`ARTIFACT_DIRS`] is measured whole and not searched for further artifact directories, so the
-//! `node_modules` inside a `node_modules` is part of its parent's size.
+//! `node_modules` inside a `node_modules` is part of its parent's size. A walk given a deadline
+//! opens no directory and reads no directory entry after it, and is then incomplete.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -11,6 +12,7 @@ use std::fs::{self, Metadata};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::Git;
 
@@ -44,14 +46,23 @@ impl Disk {
     /// Walks the worktree at `root`.
     #[must_use]
     pub fn measure(root: &Path) -> Self {
+        Self::measure_until(root, None)
+    }
+
+    /// Walks the worktree at `root`, stopping once `deadline` has passed.
+    #[must_use]
+    pub fn measure_until(root: &Path, deadline: Option<Instant>) -> Self {
         let Ok(meta) = fs::symlink_metadata(root) else {
             return Self { bytes: 0, complete: false, artifacts: Vec::new(), foreign: Vec::new() };
         };
-        let mut walk = Walk { dev: meta.dev(), seen: HashSet::new(), complete: true, foreign: Vec::new() };
+        let mut walk = Walk { dev: meta.dev(), seen: HashSet::new(), complete: true, foreign: Vec::new(), deadline };
         let mut bytes = walk.allocated(&meta);
         let mut artifacts = Vec::new();
         let mut stack = vec![PathBuf::new()];
         while let Some(rel) = stack.pop() {
+            if walk.expired() {
+                break;
+            }
             for (name, meta) in walk.entries(&root.join(&rel)) {
                 let child = rel.join(&name);
                 if !walk.own(rel.as_os_str().is_empty(), &name, &meta, &root.join(&child)) {
@@ -87,6 +98,7 @@ struct Walk {
     seen: HashSet<(u64, u64)>,
     complete: bool,
     foreign: Vec<PathBuf>,
+    deadline: Option<Instant>,
 }
 
 impl Walk {
@@ -109,13 +121,28 @@ impl Walk {
         true
     }
 
+    /// Whether the deadline has passed, which leaves the walk incomplete.
+    fn expired(&mut self) -> bool {
+        let expired = self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if expired {
+            self.complete = false;
+        }
+        expired
+    }
+
     fn entries(&mut self, dir: &Path) -> Vec<(OsString, Metadata)> {
+        if self.expired() {
+            return Vec::new();
+        }
         let Ok(read) = fs::read_dir(dir) else {
             self.complete = false;
             return Vec::new();
         };
         let mut out = Vec::new();
         for entry in read {
+            if self.expired() {
+                return Vec::new();
+            }
             match entry.and_then(|e| e.metadata().map(|meta| (e.file_name(), meta))) {
                 Ok(found) => out.push(found),
                 Err(_) => self.complete = false,
@@ -135,6 +162,9 @@ impl Walk {
         let mut bytes = self.allocated(meta);
         let mut stack = vec![dir.to_path_buf()];
         while let Some(dir) = stack.pop() {
+            if self.expired() {
+                break;
+            }
             for (name, meta) in self.entries(&dir) {
                 if !self.own(false, &name, &meta, &dir.join(&name)) {
                     continue;

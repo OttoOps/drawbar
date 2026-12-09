@@ -9,13 +9,15 @@
 //! `drawbard` which protocol it speaks with a request every daemon refuses without running anything.
 //! It names a newer release only from the release cache that `drawbar update` and the maintenance
 //! timer write, and never looks one up. It counts the last day's fetches, requests and lease waits
-//! from the event log, read as [`summary::read`] says.
+//! from the event log, read as [`summary::read`] says. It counts the linked worktrees and branches
+//! `drawbar worktree prune --merged --branches` would remove, as [`reclaim::count`] does, within
+//! [`reclaim::LIMIT`], and reports the count as unknown when it does not finish in time.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -31,7 +33,8 @@ use crate::registry;
 use crate::resolve::{self, CacheState, LEGACY_REAL_GIT_ENV, REAL_GIT_ENV, RealGit, ResolveError, Resolver};
 use crate::shim::GC_AUTO_GUARD_ENV;
 use crate::update::{self, Version, cache as releases};
-use crate::worktree::{Roots, RootsSource};
+use crate::worktree::reclaim::{self, Reclaim};
+use crate::worktree::{self as worktrees, Roots, RootsSource};
 
 /// Exit status for a bad argument.
 pub const USAGE_ERROR: u8 = 2;
@@ -50,8 +53,10 @@ directory gets core.fsmonitor, and the repositories drawbar maintenance covers
 with when each was last maintained. When the release cache that drawbar update and
 the maintenance timer keep names a newer release, it says so. From the event
 log it counts the last day's drawbard fetches run and requests served, and the
-lease waits logged with their p50 and p95. Status changes nothing and never
-reaches the network.
+lease waits logged with their p50 and p95. It counts the linked worktrees, and
+their size on disk, and the local branches that drawbar worktree prune --merged
+--branches would remove, or says the count is unknown when it takes longer
+than 3 seconds. Status changes nothing and never reaches the network.
 
 Options:
   --json      Print one JSON object instead of text
@@ -78,6 +83,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     status.update =
         Version::parse(status.version).and_then(|running| update::cached_update(var, running, releases::now()));
     status.events = Some(summary::read(events::path(var).as_deref(), releases::now()));
+    status.reclaimable = Some(Reclaimable::count(&status, Instant::now() + reclaim::LIMIT));
     if options.json {
         output::print_json(&status.to_json());
     } else {
@@ -97,6 +103,9 @@ pub struct Status {
     /// The last day's counters from the event log. Only `drawbar status` reads them; [`Status::gather`]
     /// leaves them `None`, so doctor never reads the log.
     pub events: Option<summary::Report>,
+    /// What `drawbar worktree prune --merged --branches` would remove. Only `drawbar status` counts
+    /// it; [`Status::gather`] leaves it `None`, so doctor never runs the audit.
+    pub reclaimable: Option<Reclaimable>,
     /// The install layout, or why it could not be worked out.
     pub install: Result<Install, String>,
     /// The resolved real git, or why none resolves.
@@ -175,6 +184,102 @@ impl MaintenanceReport {
             line(out, problem);
         }
     }
+}
+
+/// What `drawbar worktree prune --merged --branches` would remove, or why that is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reclaimable {
+    /// The count finished.
+    Counted(Reclaim),
+    /// The count did not finish within [`reclaim::LIMIT`].
+    OutOfTime,
+    /// No real git resolves, for this reason.
+    NoGit(String),
+}
+
+impl Reclaimable {
+    /// Counts across the roots `status` reports, stopping at `deadline`.
+    #[must_use]
+    pub fn count(status: &Status, deadline: Instant) -> Self {
+        match &status.real_git {
+            Ok(real) => {
+                let git = worktrees::Git::new(real.path.clone()).until(deadline);
+                let roots = &status.config.roots;
+                reclaim::count(&git, &roots.roots).map_or(Self::OutOfTime, |mut found| {
+                    let discovery = roots.problems.iter().map(|problem| format!("worktree.roots discovery: {problem}"));
+                    found.problems.splice(0..0, discovery);
+                    Self::Counted(found)
+                })
+            }
+            Err(err) => Self::NoGit(crate::shim::diagnostic(err)),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let (state, counted, error) = match self {
+            Self::Counted(found) => ("counted", Some(found), None),
+            Self::OutOfTime => ("out-of-time", None, None),
+            Self::NoGit(why) => ("no-git", None, Some(why)),
+        };
+        json!({
+            "state": state,
+            "limit_secs": reclaim::LIMIT.as_secs(),
+            "error": error,
+            "repositories": counted.map(|c| c.repositories),
+            "linked_worktrees": counted.map(|c| c.worktrees),
+            "worktrees": counted.map(|c| c.removable),
+            "bytes": counted.map(|c| c.bytes),
+            "gone_branches": counted.map(|c| c.gone),
+            "branches": counted.map(|c| c.deletable),
+            "problems": counted.map_or(&[][..], |c| &c.problems[..]),
+        })
+    }
+
+    fn render(&self, out: &mut String) {
+        let found = match self {
+            Self::Counted(found) => found,
+            Self::OutOfTime => {
+                let limit = reclaim::LIMIT.as_secs();
+                line(
+                    out,
+                    &format!(
+                        "unknown: counting took longer than {limit}s; `drawbar worktree prune --merged` lists them"
+                    ),
+                );
+                return;
+            }
+            Self::NoGit(why) => {
+                line(out, &format!("unknown: {why}"));
+                return;
+            }
+        };
+        if found.repositories > 0 {
+            let repos = plural(found.repositories, "repository", "repositories");
+            let size = worktrees::human(found.bytes);
+            let (removable, linked) = (found.removable, found.worktrees);
+            let prune = "drawbar worktree prune --merged";
+            line(
+                out,
+                &format!("{removable} of {linked} linked worktrees in {repos}, {size}: `{prune}` would remove them"),
+            );
+            let (deletable, gone) = (found.deletable, found.gone);
+            line(
+                out,
+                &format!(
+                    "{deletable} of {gone} branches whose upstream is gone: `{prune} --branches` would delete them"
+                ),
+            );
+        } else if found.problems.is_empty() {
+            line(out, "no repositories with linked worktrees to check");
+        }
+        for problem in &found.problems {
+            line(out, &worktrees::printable(problem));
+        }
+    }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 /// How long before `now` `then` was, in its largest whole unit.
@@ -444,6 +549,7 @@ impl Status {
             version: crate::version(),
             update: None,
             events: None,
+            reclaimable: None,
             drawbard: DrawbardReport::gather(&var, layout.as_ref().ok()),
             install: layout.map(|layout| Install::gather(&layout)),
             real_git,
@@ -477,6 +583,7 @@ impl Status {
             "drawbard": self.drawbard.to_json(),
             "maintenance": self.maintenance.to_json(),
             "events": self.events.as_ref().map(events_json),
+            "reclaimable": self.reclaimable.as_ref().map(Reclaimable::to_json),
         })
     }
 
@@ -536,6 +643,10 @@ impl Status {
         if let Some(report) = &self.events {
             out.push_str("\nevents, last 24 hours\n");
             render_events(report, &mut out);
+        }
+        if let Some(reclaimable) = &self.reclaimable {
+            out.push_str("\nreclaimable\n");
+            reclaimable.render(&mut out);
         }
         out
     }

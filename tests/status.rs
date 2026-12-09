@@ -740,3 +740,44 @@ fn a_rotated_log_still_counts_when_the_live_one_cannot_be_read() {
     assert!(events["error"].as_str().unwrap().starts_with(&s(&log)));
     assert!(sb.text().contains(&format!("{}: partly read: cannot read {}", log.display(), log.display())));
 }
+
+#[test]
+fn reports_reclaimable_worktrees_as_unknown_when_the_count_runs_out_of_time() {
+    let sb = Sandbox::new();
+    let tmp = sb.at("real/.git.tmp");
+    let script = "#!/bin/sh\n[ \"$1\" = config ] && exit 1\ncase \" $* \" in *' worktree list '*) exec sleep 30;; esac\necho 'git version 2.56.1'\n";
+    fs::write(&tmp, script).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&tmp, &sb.real_git).unwrap();
+    fs::create_dir_all(sb.at("acme/widgets")).unwrap();
+    sb.config(&format!("[worktree]\nroots = [{:?}]\n", s(&sb.at("acme/widgets"))));
+
+    let started = std::time::Instant::now();
+    let report = sb.json();
+    assert!(started.elapsed() < Duration::from_secs(15), "status blocked for {:?}", started.elapsed());
+    let found = &report["reclaimable"];
+    assert_eq!(found["state"], "out-of-time", "{found}");
+    assert_eq!(found["limit_secs"], 3);
+    assert_eq!(found["worktrees"], Value::Null);
+    assert_eq!(found["bytes"], Value::Null);
+    let text = sb.text();
+    assert!(
+        text.contains(
+            "\nreclaimable\n  unknown: counting took longer than 3s; `drawbar worktree prune --merged` lists them\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn reports_reclaimable_worktrees_as_unknown_without_a_real_git() {
+    let sb = Sandbox::new();
+    let out = sb.command(DRAWBAR, &sb.at("work")).env("DRAWBAR_REAL_GIT", DRAWBAR).args(["status", "--json"]).output();
+    let out = out.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let found = &report["reclaimable"];
+    assert_eq!(found["state"], "no-git", "{found}");
+    assert_eq!(found["error"], report["real_git"]["error"]);
+    assert_eq!(found["worktrees"], Value::Null);
+}

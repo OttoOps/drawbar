@@ -25,7 +25,10 @@ use std::fmt::{self, Write as _};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -41,6 +44,7 @@ use crate::shim;
 pub mod disk;
 pub mod interrupt;
 pub mod prune;
+pub mod reclaim;
 pub mod sessions;
 
 pub use disk::{ARTIFACT_DIRS, Artifact, Disk};
@@ -410,17 +414,42 @@ pub fn real_git() -> Result<RealGit, ResolveError> {
     }
 }
 
+/// Why a git run with a deadline failed once the deadline passed.
+pub const OUT_OF_TIME: &str = "stopped: out of time";
+/// The longest pause between two checks on a git run with a deadline.
+const MAX_POLL: Duration = Duration::from_millis(5);
+
 /// Runs the real git with drawbar's read-only settings.
 #[derive(Debug, Clone)]
 pub struct Git {
     path: PathBuf,
+    deadline: Option<Instant>,
 }
 
 impl Git {
     /// A runner for the git at `path`.
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, deadline: None }
+    }
+
+    /// This runner, made to start no git after `deadline` and to kill one still running then. Each
+    /// git it starts leads a process group of its own, which the kill takes down whole.
+    #[must_use]
+    pub fn until(self, deadline: Instant) -> Self {
+        Self { deadline: Some(deadline), ..self }
+    }
+
+    /// The deadline [`Git::until`] set.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Whether the deadline has passed.
+    #[must_use]
+    pub fn expired(&self) -> bool {
+        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// `git -C <dir>` with no optional locks, no fsmonitor, no lazy fetch of missing objects in a
@@ -465,19 +494,30 @@ impl Git {
     /// When git cannot start or exits with another status; the message carries git's first
     /// stderr line.
     pub fn run<S: AsRef<OsStr>>(&self, dir: &Path, args: &[S], ok: &[i32]) -> Result<(i32, Vec<u8>), String> {
-        let child =
-            self.command(dir).args(args).spawn().map_err(|err| format!("cannot run {}: {err}", self.path.display()))?;
+        let name = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
+        if self.expired() {
+            return Err(format!("git {name}: {OUT_OF_TIME}"));
+        }
+        let mut command = self.command(dir);
+        command.args(args);
+        if self.deadline.is_some() {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
+        let child = command.spawn().map_err(|err| format!("cannot run {}: {err}", self.path.display()))?;
         let out = {
             let _tracked = interrupt::track(&child);
-            child.wait_with_output()
+            match self.deadline {
+                None => child.wait_with_output().map(Some),
+                Some(deadline) => wait_until(child, deadline),
+            }
         }
         .map_err(|err| format!("cannot wait for {}: {err}", self.path.display()))?;
+        let Some(out) = out else { return Err(format!("git {name}: {OUT_OF_TIME}")) };
         match out.status.code() {
             Some(code) if ok.contains(&code) => Ok((code, out.stdout)),
             _ => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let first = stderr.lines().next().unwrap_or("").trim().trim_start_matches("fatal: ");
-                let name = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
                 Err(if first.is_empty() {
                     format!("git {name} failed: {}", out.status)
                 } else {
@@ -486,6 +526,60 @@ impl Git {
             }
         }
     }
+}
+
+/// Waits for `child`, the leader of its own process group, and collects its output, or kills the
+/// whole group and returns `None` once `deadline` passes, so a git that a wrapper started goes too.
+/// Output still held open after `child` exits, by a process it left behind, is not waited for past
+/// the deadline either: that process is killed with the group.
+fn wait_until(mut child: Child, deadline: Instant) -> io::Result<Option<Output>> {
+    let group = rustix::process::Pid::from_child(&child);
+    let kill_group = || {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    };
+    let (tx, rx) = mpsc::channel();
+    drain(child.stdout.take(), 0, tx.clone());
+    drain(child.stderr.take(), 1, tx);
+    let mut pause = Duration::from_micros(100);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_group();
+            let _ = child.kill();
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(pause.min(deadline - now));
+        pause = (pause * 2).min(MAX_POLL);
+    };
+    let mut pipes = [Vec::new(), Vec::new()];
+    for _ in 0..pipes.len() {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((at, bytes)) => pipes[at] = bytes,
+            Err(_) => {
+                kill_group();
+                return Ok(None);
+            }
+        }
+    }
+    let [stdout, stderr] = pipes;
+    Ok(Some(Output { status, stdout, stderr }))
+}
+
+/// Reads `pipe` to its end on a thread of its own and sends what it read, tagged `at`.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>, at: usize, tx: mpsc::Sender<(usize, Vec<u8>)>) {
+    let Some(mut pipe) = pipe else {
+        let _ = tx.send((at, Vec::new()));
+        return;
+    };
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = tx.send((at, bytes));
+    });
 }
 
 /// One record of `git worktree list --porcelain`.
@@ -974,7 +1068,7 @@ impl Audit {
             Presence::Replaced(_) | Presence::Unreadable(_) => None,
         };
         let disk = if present {
-            let mut disk = Disk::measure(&entry.path);
+            let mut disk = Disk::measure_until(&entry.path, git.deadline());
             if !disk.complete {
                 errors.push("some of it could not be read, so its size is a lower bound".to_owned());
             }
@@ -1159,13 +1253,17 @@ pub struct Report {
 }
 
 /// Discovers and audits every root's repository, each repository once. A discovered root whose
-/// common directory no longer has the identity it was recorded with could not be read.
+/// common directory no longer has the identity it was recorded with could not be read. Once the
+/// deadline of `git` passes, it audits nothing more and leaves the rest out of the report.
 #[must_use]
 pub fn audit(git: &Git, roots: &[Root]) -> Report {
     let processes = sessions::list();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut repositories = Vec::new();
     for Root { path: root, identity } in roots {
+        if git.expired() {
+            break;
+        }
         let result = discover(git, root).and_then(|repo| match identity {
             Some(recorded) if repo.identity != Some(*recorded) => {
                 Err(format!("{} is no longer the repository drawbar leased in", repo.common_dir.display()))
@@ -1176,7 +1274,12 @@ pub fn audit(git: &Git, roots: &[Root]) -> Report {
             continue;
         }
         let result = result.map(|repo| {
-            let audits = repo.worktrees.iter().map(|e| Audit::of(git, &repo, e, processes.as_deref())).collect();
+            let audits = repo
+                .worktrees
+                .iter()
+                .take_while(|_| !git.expired())
+                .map(|e| Audit::of(git, &repo, e, processes.as_deref()))
+                .collect();
             (repo, audits)
         });
         repositories.push(RootReport { root: root.clone(), result });

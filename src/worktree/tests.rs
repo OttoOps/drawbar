@@ -208,3 +208,127 @@ fn control_characters_are_escaped_for_the_table() {
     assert_eq!(printable("/srv/acme/new\nline\t\u{1b}[31m"), "/srv/acme/new\\nline\\t\\u{1b}[31m");
     assert_eq!(printable("/srv/acme/café"), "/srv/acme/café");
 }
+
+fn scratch(tag: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("drawbar-wt-{tag}-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn script(root: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join("git");
+    let tmp = root.join("git.tmp");
+    std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+    path
+}
+
+#[test]
+fn a_git_with_a_deadline_returns_its_output_in_time() {
+    let root = scratch("deadline-ok");
+    let git = Git::new(script(&root, "echo out; echo err >&2; exit 1"));
+    let soon = git.until(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    assert_eq!(soon.run(&root, &["x"], &[1]), Ok((1, b"out\n".to_vec())));
+    assert_eq!(soon.read(&root, &["x"]), Err("git x: err".to_owned()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_git_still_running_at_the_deadline_is_killed() {
+    let root = scratch("deadline-kill");
+    let git = Git::new(script(&root, "exec sleep 30"))
+        .until(std::time::Instant::now() + std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    assert_eq!(git.read(&root, &["status"]), Err(format!("git status: {OUT_OF_TIME}")));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(git.expired());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn no_git_starts_after_the_deadline() {
+    let root = scratch("deadline-past");
+    let git = Git::new(script(&root, "touch \"$0.ran\"")).until(std::time::Instant::now());
+    assert_eq!(git.read(&root, &["status"]), Err(format!("git status: {OUT_OF_TIME}")));
+    assert!(!root.join("git.ran").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_size_walk_past_its_deadline_is_incomplete() {
+    let root = scratch("deadline-walk");
+    std::fs::create_dir_all(root.join("target/debug")).unwrap();
+    std::fs::write(root.join("target/debug/blob"), noise(64 * 1024)).unwrap();
+    assert!(Disk::measure_until(&root, None).complete);
+    let late = Disk::measure_until(&root, Some(std::time::Instant::now()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!late.complete);
+    assert!(late.artifacts.is_empty(), "{late:?}");
+}
+
+#[test]
+fn a_count_cut_short_by_the_deadline_is_unknown() {
+    let root = scratch("deadline-count");
+    let git = Git::new(script(&root, "exec sleep 30"))
+        .until(std::time::Instant::now() + std::time::Duration::from_millis(200));
+    assert_eq!(reclaim::count(&git, &[Root::named(root.clone())]), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+fn gone_within(pid: &str, limit: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < limit {
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        if state.is_empty() || state.split(") ").nth(1).is_some_and(|rest| rest.starts_with('Z')) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_timeout_kills_the_git_a_wrapper_started() {
+    let root = scratch("deadline-wrapper");
+    let pidfile = root.join("child.pid");
+    let body = format!("sleep 30 &\necho $! > '{}'\nwait", pidfile.display());
+    let git = Git::new(script(&root, &body)).until(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    assert_eq!(git.read(&root, &["status"]), Err(format!("git status: {OUT_OF_TIME}")));
+    let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(gone_within(&pid, std::time::Duration::from_secs(5)), "the wrapper's child {pid} still runs");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_left_holding_the_output_is_killed_at_the_deadline() {
+    let root = scratch("deadline-orphan");
+    let pidfile = root.join("child.pid");
+    let body = format!("sleep 30 &\necho $! > '{}'", pidfile.display());
+    let git = Git::new(script(&root, &body)).until(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    assert_eq!(git.read(&root, &["status"]), Err(format!("git status: {OUT_OF_TIME}")));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(gone_within(&pid, std::time::Duration::from_secs(5)), "the leftover {pid} still runs");
+}
+
+#[test]
+fn a_size_walk_stops_at_its_deadline() {
+    let root = scratch("deadline-stop");
+    for i in 0..50 {
+        std::fs::create_dir_all(root.join(format!("d{i}/target/x"))).unwrap();
+    }
+    let late = Disk::measure_until(&root, Some(std::time::Instant::now()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!late.complete);
+    assert!(late.artifacts.is_empty(), "{late:?}");
+}
