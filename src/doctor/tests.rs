@@ -97,8 +97,17 @@ fn finds_common_dirs_of_work_trees_linked_worktrees_and_bare_repos() {
     assert_eq!(common_dir_at(&linked), Some(main.join(".git")));
     assert_eq!(common_dir_at(&bare), Some(bare.clone()));
     assert_eq!(common_dir_at(&root), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
 
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS refuses file names that are not UTF-8")]
+fn finds_common_dirs_through_gitfiles_that_are_not_utf8() {
     use std::os::unix::ffi::OsStrExt;
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("drawbar-doctor-odd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let linked = root.join("wt");
+    std::fs::create_dir_all(&linked).unwrap();
     let odd = root.join(std::ffi::OsStr::from_bytes(b"gadgets-\xff.git"));
     std::fs::create_dir_all(odd.join("worktrees/wt")).unwrap();
     std::fs::write(odd.join("worktrees/wt/commondir"), "../..\n").unwrap();
