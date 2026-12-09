@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0](https://github.com/OttoOps/drawbar/compare/v0.19.0...v0.20.0) - 2026-12-09
+
+### Added
+
+- fail doctor on unmaintained leased repos
+- list maintained repositories in status
+- stamp each finished maintenance run
+
+### Fixed
+
+- hold the branch a symbolic HEAD points at
+- run maintenance at the repository root
+- stop discovery at a broken gitfile
+- read gitfiles as bytes
+- resolve links and skip missing dirs
+- resolve maintained repos the way git does
+
+### Other
+
+- skip non-UTF-8 gitfile test on macOS
+- add ADR 0029 for maintenance coverage
+
 ## [0.19.0](https://github.com/OttoOps/drawbar/compare/v0.18.0...v0.19.0) - 2026-12-09
 
 ### Added
