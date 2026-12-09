@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.2](https://github.com/OttoOps/drawbar/compare/v0.21.1...v0.21.2) - 2026-12-09
+
+### Fixed
+
+- *(worktree)* skip prune in untrusted repos
+
+### Other
+
+- gate merges on a configurable ai-review
+- describe the prune trust rule in ADR 0031
+
 ## [0.21.1](https://github.com/OttoOps/drawbar/compare/v0.21.0...v0.21.1) - 2026-12-09
 
 ### Fixed
