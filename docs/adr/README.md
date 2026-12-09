@@ -96,3 +96,4 @@ the code.
 | [0028](0028-prefer-a-golden-create-over-a-slower-resume.md) | Prefer a golden create over a slower resume | Accepted; supersedes the acquire order of 0019 | 2026-12-08 |
 | [0029](0029-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md) | Check maintenance coverage in doctor, and stamp each run in the repository | Accepted | 2026-12-08 |
 | [0030](0030-prune-worktrees-on-a-timer-only-on-request.md) | Prune worktrees on a timer only on request, with its own install flag | Accepted | 2026-12-08 |
+| [0031](0031-prune-only-repositories-no-other-user-can-change.md) | Prune only repositories no other user can change | Accepted | 2026-12-09 |
