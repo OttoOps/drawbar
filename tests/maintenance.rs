@@ -285,7 +285,7 @@ fn a_registered_subdirectory_stamps_its_enclosing_repository() {
     fs::create_dir_all(widgets.join("docs")).unwrap();
     sandbox.register(widgets.join("docs").to_str().unwrap());
 
-    let out = sandbox.maintenance(&[]);
+    let out = sandbox.command(DRAWBAR).env("GIT_CEILING_DIRECTORIES", &widgets).arg("maintenance").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), maintained(&[&widgets.join("docs")]));
     assert!(widgets.join(STAMP).is_file());

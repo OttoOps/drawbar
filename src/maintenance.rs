@@ -26,7 +26,7 @@ use std::time::SystemTime;
 use rustix::fs::{OFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, futimens};
 
 use crate::config::{self, Location, Worktree};
-use crate::doctor::repos::enclosing_common_dir;
+use crate::doctor::repos::{enclosing_common_dir, enclosing_repo};
 use crate::registry::{self, Identity};
 use crate::resolve::Resolver;
 use crate::worktree::Roots;
@@ -320,8 +320,9 @@ fn maintain(shim: &Path, Repo { path: repo, identity }: &Repo) -> bool {
         println!("drawbar: skipped {}: replaced since the shim leased in it", repo.display());
         return true;
     }
+    let top = enclosing_repo(repo).map_or_else(|| repo.clone(), |(top, _)| top);
     for args in [&PRUNE_ARGS[..], &MAINTENANCE_ARGS[..]] {
-        match command(shim, repo, args).status() {
+        match command(shim, &top, args).status() {
             Ok(status) if status.success() => {}
             Ok(status) => {
                 eprintln!("drawbar: maintenance failed in {}: git {}: {status}", repo.display(), args.join(" "));

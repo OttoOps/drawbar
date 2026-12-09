@@ -87,20 +87,25 @@ pub fn common_dir_at(path: &Path) -> Option<PathBuf> {
     git_dir.is_dir().then(|| common_dir_of(&git_dir))
 }
 
-/// The common directory of the repository that holds the directory `path`, found as git finds the
-/// repository it runs in: from `path` with its links resolved, the first directory at or above it
-/// that has a `.git` entry or is a bare repository. `None` when `path` is not an existing
-/// directory, which maintenance skips, or when the first `.git` found leads nowhere, where git
-/// stops with an error.
+/// The common directory of the repository that holds the directory `path`. See [`enclosing_repo`].
 #[must_use]
 pub fn enclosing_common_dir(path: &Path) -> Option<PathBuf> {
+    enclosing_repo(path).map(|(_, common)| common)
+}
+
+/// The directory that holds the repository the directory `path` is in, and that repository's
+/// common directory, found as git finds the repository it runs in: from `path` with its links
+/// resolved, the first directory at or above it that has a `.git` entry or is a bare repository.
+/// `None` when `path` is not an existing directory, which maintenance skips, or when the first
+/// `.git` found leads nowhere, where git stops with an error. Maintenance runs git in that
+/// directory, so git's own search for a repository never goes above it.
+#[must_use]
+pub fn enclosing_repo(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let dir = path.canonicalize().ok().filter(|dir| dir.is_dir())?;
     for at in dir.ancestors() {
-        if at.join(".git").symlink_metadata().is_ok() {
-            return common_dir_at(at);
-        }
-        if let Some(common) = common_dir_at(at) {
-            return Some(common);
+        let found = common_dir_at(at).map(|common| (at.to_path_buf(), common));
+        if found.is_some() || at.join(".git").symlink_metadata().is_ok() {
+            return found;
         }
     }
     None

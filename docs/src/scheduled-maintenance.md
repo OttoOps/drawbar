@@ -11,7 +11,7 @@ With no paths, it covers, in this order and each once:
 1. every repository in git's `maintenance.repo` registry, the list
    `git maintenance register` adds to, with a relative value taken from your
    home directory, where the timer runs, and a subdirectory standing for the
-   repository that holds it;
+   repository that holds it, which maintenance runs git in;
 2. every repository the shim has taken a lease in that has a linked worktree,
    from the shim's record in `$XDG_STATE_HOME/drawbar/repositories`, or
    `~/.local/state/drawbar/repositories` when `XDG_STATE_HOME` is unset or not
