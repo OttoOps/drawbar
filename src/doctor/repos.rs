@@ -19,7 +19,7 @@ use rustix::io::Errno;
 
 use super::gitconfig::shell_quote;
 use super::{Check, Context, git_config_reader, is_executable_file};
-use crate::fsmonitor::{Globals, Repo, follow_gitfile, normalize, read_small};
+use crate::fsmonitor::{Globals, Repo, common_dir_from_file, follow_gitfile};
 use crate::lease::{self, LOCK_FILE};
 use crate::maintenance::{self, REGISTRY_KEY};
 use crate::registry;
@@ -100,9 +100,7 @@ pub fn enclosing_common_dir(path: &Path) -> Option<PathBuf> {
 /// The common directory of `git_dir`: where its `commondir` file points, else itself.
 #[must_use]
 pub fn common_dir_of(git_dir: &Path) -> PathBuf {
-    read_small(&git_dir.join("commondir"))
-        .map(|rel| normalize(&git_dir.join(rel.trim_end_matches(['\n', '\r']))))
-        .unwrap_or_else(|| git_dir.to_path_buf())
+    common_dir_from_file(git_dir).unwrap_or_else(|| git_dir.to_path_buf())
 }
 
 /// `extensions.relativeWorktrees` and the lease lock file in each configured repository.

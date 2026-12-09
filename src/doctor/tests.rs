@@ -97,6 +97,22 @@ fn finds_common_dirs_of_work_trees_linked_worktrees_and_bare_repos() {
     assert_eq!(common_dir_at(&linked), Some(main.join(".git")));
     assert_eq!(common_dir_at(&bare), Some(bare.clone()));
     assert_eq!(common_dir_at(&root), None);
+
+    use std::os::unix::ffi::OsStrExt;
+    let odd = root.join(std::ffi::OsStr::from_bytes(b"gadgets-\xff.git"));
+    std::fs::create_dir_all(odd.join("worktrees/wt")).unwrap();
+    std::fs::write(odd.join("worktrees/wt/commondir"), "../..\n").unwrap();
+    let separate = root.join("gadgets");
+    std::fs::create_dir_all(&separate).unwrap();
+    let mut gitfile = b"gitdir: ".to_vec();
+    gitfile.extend_from_slice(odd.as_os_str().as_bytes());
+    gitfile.push(b'\n');
+    std::fs::write(separate.join(".git"), &gitfile).unwrap();
+    let mut gitfile = b"gitdir: ".to_vec();
+    gitfile.extend_from_slice(odd.join("worktrees/wt").as_os_str().as_bytes());
+    std::fs::write(linked.join(".git"), &gitfile).unwrap();
+    assert_eq!(common_dir_at(&separate), Some(odd.clone()));
+    assert_eq!(common_dir_at(&linked), Some(odd));
     let _ = std::fs::remove_dir_all(&root);
 }
 
