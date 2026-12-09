@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0](https://github.com/OttoOps/drawbar/compare/v0.18.0...v0.19.0) - 2026-12-09
+
+### Added
+
+- tag drawbard fetch records with a key id
+
+### Other
+
+- *(cargo-lane)* prefer golden create over resume
+- add ADR 0028 for golden over slow resume
+
 ## [0.18.0](https://github.com/OttoOps/drawbar/compare/v0.17.0...v0.18.0) - 2026-12-08
 
 ### Added
