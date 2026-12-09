@@ -552,6 +552,10 @@ fn a_leased_repository_registered_by_a_subdirectory_is_covered() {
     assert_eq!(code, Some(0), "{text}");
     assert_eq!(check(&report, "repos.maintenance")["level"], "ok");
 
+    fs::write(gadgets.join("docs/.git"), "gitdir: missing\n").unwrap();
+    assert_problem(&sb, &[], "repos.maintenance", "fail", "maintenance register");
+
+    fs::remove_file(gadgets.join("docs/.git")).unwrap();
     fs::remove_dir(gadgets.join("docs")).unwrap();
     assert_problem(&sb, &[], "repos.maintenance", "fail", "maintenance register");
 }

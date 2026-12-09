@@ -315,6 +315,7 @@ pub(crate) fn common_dir_from_file(git_dir: &Path) -> Option<PathBuf> {
     Some(normalize(&git_dir.join(OsStr::from_bytes(&bytes[..end]))))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn read_small(path: &Path) -> Option<String> {
     String::from_utf8(read_small_bytes(path)?).ok()
 }
