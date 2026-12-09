@@ -8,8 +8,8 @@ INSTALLED="$HOME/.local/opt/drawbar/drawbar"
 
 usage() {
   cat <<EOF
-usage: $0 [--version vX.Y.Z] [--target TRIPLE] [--force] [--adopt-legacy] [--timers] [--drawbard]
-       $0 --archive FILE --sums SHA256SUMS [--force] [--adopt-legacy] [--timers] [--drawbard]
+usage: $0 [--version vX.Y.Z] [--target TRIPLE] [--force] [--adopt-legacy] [--timers] [--drawbard] [--prune-worktrees]
+       $0 --archive FILE --sums SHA256SUMS [--force] [--adopt-legacy] [--timers] [--drawbard] [--prune-worktrees]
        $0 --uninstall
 
 Installs drawbar as ~/.local/bin/git and ~/.local/bin/drawbar. By default it
@@ -28,6 +28,9 @@ drawbar install from the unpacked archive, which copies the binary to
                      user timers (Linux only)
   --drawbard         passed to drawbar install: install, enable and restart the
                      drawbard systemd user service (Linux only)
+  --prune-worktrees  passed to drawbar install: install and enable the daily
+                     systemd user timer that removes merged worktrees and
+                     their gone branches (Linux only)
   --uninstall        run drawbar uninstall: remove what drawbar install added and
                      put back what it replaced
 
@@ -56,7 +59,7 @@ while [ "$#" -gt 0 ]; do
     --target) need "$@"; TARGET="$2"; shift 2 ;;
     --archive) need "$@"; ARCHIVE="$2"; shift 2 ;;
     --sums) need "$@"; SUMS="$2"; shift 2 ;;
-    --force | --adopt-legacy | --timers | --drawbard) PASS+=("$1"); shift ;;
+    --force | --adopt-legacy | --timers | --drawbard | --prune-worktrees) PASS+=("$1"); shift ;;
     --uninstall) MODE=uninstall; shift ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
@@ -70,7 +73,7 @@ if [ -n "$ARCHIVE$SUMS" ]; then
   if [ -n "$VERSION$TARGET" ]; then die "--archive cannot be combined with --version or --target"; fi
 fi
 if [ "$OS" = macos ]; then
-  for flag in --timers --drawbard; do
+  for flag in --timers --drawbard --prune-worktrees; do
     if [[ " ${PASS[*]:-} " == *" $flag "* ]]; then
       die "$flag installs systemd user units, which macOS does not have"
     fi

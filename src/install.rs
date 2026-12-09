@@ -13,8 +13,9 @@
 //! install directory. Uninstall strips those exact bytes again, so the file returns byte for byte.
 //!
 //! With `--timers`, install writes the systemd user units in [`UNITS`] to the user unit directory
-//! and enables their timers. With `--drawbard`, it writes [`DRAWBARD`], enables it and restarts it,
-//! so the daemon runs the copy just installed. Uninstall stops and disables them, removes the units,
+//! and enables their timers. With `--prune-worktrees`, it writes [`PRUNE_UNITS`] and enables
+//! [`PRUNE_TIMER`]. With `--drawbard`, it writes [`DRAWBARD`], enables it and restarts it, so the
+//! daemon runs the copy just installed. Uninstall stops and disables them, removes the units,
 //! and removes drawbard's socket directory once no daemon holds its lock. Every `systemctl` call
 //! goes through [`SYSTEMCTL_ENV`], so tests never reach the real one.
 //!
@@ -69,17 +70,27 @@ pub const UNITS: [(&str, &str); 4] = [
 ];
 /// The timers in [`UNITS`] that install enables.
 pub const TIMERS: [&str; 2] = ["drawbar-maintenance.timer", "drawbar-gc-daemons.timer"];
+/// The systemd user units `install --prune-worktrees` writes, by file name, from `deploy/`.
+pub const PRUNE_UNITS: [(&str, &str); 2] = [
+    ("drawbar-worktree-prune.service", include_str!("../deploy/drawbar-worktree-prune.service")),
+    ("drawbar-worktree-prune.timer", include_str!("../deploy/drawbar-worktree-prune.timer")),
+];
+/// The timer in [`PRUNE_UNITS`] that install enables.
+pub const PRUNE_TIMER: &str = "drawbar-worktree-prune.timer";
+/// The service [`PRUNE_TIMER`] starts, which uninstall stops so no run outlives the install.
+pub const PRUNE_SERVICE: &str = PRUNE_UNITS[0].0;
 /// The systemd user service that runs `drawbard`, which `install --drawbard` writes.
 pub const DRAWBARD: &str = "drawbard.service";
 /// [`DRAWBARD`]'s unit file, from `deploy/`.
 pub const DRAWBARD_UNIT: &str = include_str!("../deploy/drawbard.service");
-/// Every unit drawbar can write: [`UNITS`], then [`DRAWBARD`].
-pub const ALL_UNITS: [(&str, &str); 5] = [UNITS[0], UNITS[1], UNITS[2], UNITS[3], (DRAWBARD, DRAWBARD_UNIT)];
+/// Every unit drawbar can write: [`UNITS`], then [`DRAWBARD`], then [`PRUNE_UNITS`].
+pub const ALL_UNITS: [(&str, &str); 7] =
+    [UNITS[0], UNITS[1], UNITS[2], UNITS[3], (DRAWBARD, DRAWBARD_UNIT), PRUNE_UNITS[0], PRUNE_UNITS[1]];
 
 /// `drawbar install`'s help text.
 pub const INSTALL_USAGE: &str = "\
 Usage: drawbar install [--force] [--adopt-legacy] [--timers] [--drawbard]
-                       [--refresh-units]
+                       [--prune-worktrees] [--refresh-units]
 
 Copies this drawbar binary to ~/.local/opt/drawbar/drawbar, links
 ~/.local/bin/drawbar and ~/.local/bin/git to it, and sets
@@ -94,6 +105,10 @@ Options:
                   systemd user units and enable their timers
   --drawbard      Also install the drawbard.service systemd user unit, which
                   runs drawbar daemon, then enable and restart it
+  --prune-worktrees
+                  Also install the drawbar-worktree-prune systemd user units
+                  and enable their daily timer, which runs drawbar worktree
+                  prune --merged --branches --apply
   --refresh-units Rewrite each installed drawbar unit from this binary, reload
                   systemd, and restart drawbard.service if it is running; adds,
                   enables and disables no unit
@@ -112,8 +127,8 @@ Usage: drawbar uninstall
 
 Removes the links and the binary copy that drawbar install made, puts back
 anything install replaced, removes the init.defaultRefFormat setting install
-added, stops, disables and removes the systemd user units install --timers
-and --drawbard wrote, removes $XDG_RUNTIME_DIR/drawbar once no drawbard
+added, stops, disables and removes the systemd user units install --timers,
+--drawbard and --prune-worktrees wrote, removes $XDG_RUNTIME_DIR/drawbar once no drawbard
 holds it, and removes the shim's record of the repositories it leased in,
 leaving git's own maintenance.repo entries alone.
 
@@ -134,6 +149,8 @@ pub struct Options {
     pub timers: bool,
     /// `--drawbard`.
     pub drawbard: bool,
+    /// `--prune-worktrees`.
+    pub prune_worktrees: bool,
     /// `--refresh-units`.
     pub refresh_units: bool,
     /// `--help`.
@@ -154,6 +171,7 @@ impl Options {
                 Some("--adopt-legacy") => out.adopt_legacy = true,
                 Some("--timers") => out.timers = true,
                 Some("--drawbard") => out.drawbard = true,
+                Some("--prune-worktrees") => out.prune_worktrees = true,
                 Some("--refresh-units") => out.refresh_units = true,
                 Some("-h" | "--help") => out.help = true,
                 _ => return Err(format!("unknown argument '{}'", arg.to_string_lossy())),
@@ -484,20 +502,28 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// The units `--timers` and `--drawbard` ask for.
+/// The units `--timers`, `--drawbard` and `--prune-worktrees` ask for.
 fn requested_units(options: &Options) -> Vec<(&'static str, &'static str)> {
-    ALL_UNITS
-        .into_iter()
-        .filter(|(name, _)| if *name == DRAWBARD { options.drawbard } else { options.timers })
-        .collect()
+    ALL_UNITS.into_iter().filter(|(name, _)| asks_for(options, name)).collect()
 }
 
-/// The units install writes: those `--timers` and `--drawbard` ask for, and with `--refresh-units`
+/// Whether the flag that installs the unit `name` was given.
+fn asks_for(options: &Options, name: &str) -> bool {
+    if name == DRAWBARD {
+        options.drawbard
+    } else if PRUNE_UNITS.iter().any(|(unit, _)| *unit == name) {
+        options.prune_worktrees
+    } else {
+        options.timers
+    }
+}
+
+/// The units install writes: those the flags ask for, and with `--refresh-units`
 /// every unit in [`ALL_UNITS`] that is installed and is drawbar's, in [`ALL_UNITS`] order.
 fn planned_units(layout: &Layout, options: &Options) -> Result<Vec<(&'static str, &'static str)>, String> {
     let mut units = Vec::new();
     for (name, contents) in ALL_UNITS {
-        let asked = if name == DRAWBARD { options.drawbard } else { options.timers };
+        let asked = asks_for(options, name);
         let refresh = options.refresh_units && {
             let path = layout.units.join(name);
             unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? == Some(true)
@@ -680,6 +706,9 @@ fn install_units(layout: &Layout, options: &Options, units: &[(&str, &str)]) -> 
     if options.timers {
         steps.push(["enable", "--now"].into_iter().chain(TIMERS).collect());
     }
+    if options.prune_worktrees {
+        steps.push(vec!["enable", "--now", PRUNE_TIMER]);
+    }
     if options.drawbard {
         steps.extend([vec!["enable", DRAWBARD], vec!["restart", DRAWBARD]]);
     }
@@ -690,6 +719,9 @@ fn install_units(layout: &Layout, options: &Options, units: &[(&str, &str)]) -> 
     }
     if options.timers {
         println!("drawbar: enabled {}", TIMERS.join(" and "));
+    }
+    if options.prune_worktrees {
+        println!("drawbar: enabled {PRUNE_TIMER}");
     }
     if options.drawbard {
         println!("drawbar: enabled and started {DRAWBARD}");
@@ -936,19 +968,22 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// The units install enables, which uninstall stops and disables before it removes them.
-const ENABLED: [&str; 3] = [TIMERS[0], TIMERS[1], DRAWBARD];
+const ENABLED: [&str; 4] = [TIMERS[0], TIMERS[1], DRAWBARD, PRUNE_TIMER];
 
 /// Removes what [`install`] put in `layout`, putting back what it replaced. Every step runs even
 /// when an earlier one fails, and each step's error is in the result, except that the links and the
-/// binary stay while one of drawbar's timers or drawbard's unit is still installed, because its
-/// service runs them.
+/// binary stay while one of drawbar's timers, drawbard's unit or the worktree prune service is
+/// still installed, because its service runs them.
 pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
     let _update = match hold_update_lock(layout, "uninstall", None) {
         Ok(lock) => lock,
         Err(message) => return vec![Err(message)],
     };
     let mut results = vec![remove_units(layout), remove_socket_dir(layout)];
-    let units_left = ENABLED.iter().any(|name| unit_is_ours(&layout.units.join(name)).ok().flatten() == Some(true));
+    let units_left = ENABLED
+        .iter()
+        .chain([&PRUNE_SERVICE])
+        .any(|name| unit_is_ours(&layout.units.join(name)).ok().flatten() == Some(true));
     if units_left {
         println!("drawbar: kept the links and {} while drawbar's units are installed", layout.binary.display());
     } else {
@@ -1048,7 +1083,8 @@ fn remove_units(layout: &Layout) -> Result<(), String> {
     if ours.is_empty() {
         return Ok(());
     }
-    let mut enabled: Vec<&str> = ours.iter().copied().filter(|name| ENABLED.contains(name)).collect();
+    let mut enabled: Vec<&str> =
+        ours.iter().copied().filter(|name| ENABLED.contains(name) || *name == PRUNE_SERVICE).collect();
     if !enabled.is_empty() {
         let loaded = fragments(layout, &enabled).map_err(|err| {
             format!("{err}; kept the units in {} so uninstall can disable them later", layout.units.display())
@@ -1063,12 +1099,20 @@ fn remove_units(layout: &Layout) -> Result<(), String> {
             }
         }
     }
+    let (stop, enabled): (Vec<&str>, Vec<&str>) = enabled.into_iter().partition(|name| *name == PRUNE_SERVICE);
     if !enabled.is_empty() {
         let disable = ["disable", "--now"].into_iter().chain(enabled.iter().copied()).collect::<Vec<_>>();
         systemctl(layout, &disable, Stdio::inherit()).map_err(|err| {
             format!("{err}; kept the units in {} so uninstall can disable them later", layout.units.display())
         })?;
         println!("drawbar: stopped and disabled {}", enabled.join(" and "));
+    }
+    if !stop.is_empty() {
+        let args = ["stop"].into_iter().chain(stop.iter().copied()).collect::<Vec<_>>();
+        systemctl(layout, &args, Stdio::inherit()).map_err(|err| {
+            format!("{err}; kept the units in {} so uninstall can stop them later", layout.units.display())
+        })?;
+        println!("drawbar: stopped {}", stop.join(" and "));
     }
     for name in ours {
         let path = layout.units.join(name);

@@ -1,0 +1,12 @@
+# drawbar unit: drawbar install --prune-worktrees writes this file and drawbar uninstall removes it.
+[Unit]
+Description=drawbar: daily removal of merged linked worktrees
+Documentation=https://ottoops.com/drawbar/worktree-prune.html
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

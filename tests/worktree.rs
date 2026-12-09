@@ -1625,3 +1625,57 @@ fn status_names_why_discovered_roots_could_not_be_read() {
     let section = text.split("\nreclaimable\n").nth(1).unwrap_or_default();
     assert!(section.contains("  worktree.roots discovery: "), "{text}");
 }
+
+/// Runs the prune timer's service as systemd would: its own `ExecStart` words, from the home
+/// directory, with no repository named, so prune covers the leased repositories it discovers.
+#[cfg(target_os = "linux")]
+fn run_prune_unit(sb: &Sandbox) -> Output {
+    let service = drawbar::install::PRUNE_UNITS[0].1;
+    let exec = service.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap();
+    let mut words = exec.split_whitespace();
+    assert_eq!(words.next(), Some("%h/.local/bin/drawbar"));
+    sb.command(DRAWBAR, &sb.at("home")).args(words).output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_prune_timer_keeps_dirty_unpushed_locked_and_in_session_worktrees() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    lease(&sb, &main);
+    let heads = |name: &str| sb.git(&main, &["rev-parse", &format!("refs/heads/{name}")]);
+    let branches = ["feat/dirty", "feat/unpushed", "feat/locked", "feat/artifacts", "feat/ahead", "feat/held"];
+    let kept_heads: Vec<String> = branches.iter().map(|name| heads(name)).collect();
+    let mut session = Command::new("/bin/sleep").arg("30").current_dir(sb.at("wt/artifacts")).spawn().unwrap();
+    let out = run_prune_unit(&sb);
+    let _ = session.kill();
+    let _ = session.wait();
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.starts_with(&format!("{} (base origin/main)\n", main.display())), "{text}");
+
+    for name in ["merged", "detached", "missing", "rebased"] {
+        assert!(line_for(&text, &sb.at(&format!("wt/{name}"))).trim_start().starts_with("removed "), "{name}: {text}");
+    }
+    let kept =
+        ["artifacts", "bisected", "dirty", "held", "locked", "unpushed"].map(|name| sb.at(&format!("wt/{name}")));
+    let mut listed = sb.listed(&main);
+    listed.sort();
+    assert_eq!(listed, kept);
+    assert!(line_for(&text, &sb.at("wt/dirty")).contains(": dirty (1 changed, 1 untracked)"), "{text}");
+    assert!(line_for(&text, &sb.at("wt/unpushed")).contains(": unpushed 1"), "{text}");
+    assert!(line_for(&text, &sb.at("wt/locked")).contains(": locked (agent busy)"), "{text}");
+    let in_session = line_for(&text, &sb.at("wt/artifacts"));
+    assert!(in_session.ends_with(&format!(": session (pid {})", session.id())), "{text}");
+    assert_eq!(fs::read_to_string(sb.at("wt/dirty/README.md")).unwrap(), "widgets, edited\n");
+    assert!(sb.at("wt/dirty/notes.txt").is_file() && sb.at("wt/held/notes.txt").is_file());
+    assert!(sb.at("wt/artifacts/target/debug/blob").is_file());
+    assert!(main.join(".git/worktrees/locked/locked").is_file());
+
+    assert!(branch_line(&text, "feat/done").starts_with("deleted branch feat/done "), "{text}");
+    assert!(!has_branch(&sb, &main, "feat/done"));
+    for (name, head) in branches.iter().zip(&kept_heads) {
+        assert_eq!(&heads(name), head, "{name} is kept: {text}");
+    }
+}
