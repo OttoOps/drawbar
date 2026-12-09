@@ -228,12 +228,14 @@ cl_seed_into() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   command -v jq >/dev/null 2>&1 || exit 0
-  meta=$("$real" "${tc[@]}" metadata --format-version 1 --offline --locked 2>/dev/null) || exit 0
+  meta=$("$real" "${tc[@]}" metadata --format-version 1 --offline --locked --all-features 2>/dev/null) || exit 0
   root=$(jq -r .workspace_root <<<"$meta") && root=$(realpath -e -- "$root" 2>/dev/null) || exit 0
   { [ -e "$root/target" ] || [ -L "$root/target" ]; } && exit 0
   [ "$(realpath -m -- "$(jq -r .target_directory <<<"$meta")")" = "$root/target" ] || exit 0
   mapfile -d '' pkgs < <(jq -j '.packages[] | select(.source == null) | (.manifest_path | rtrimstr("Cargo.toml")) + "\u0000"' <<<"$meta")
   mapfile -d '' CL_SEED_NAMES < <(jq -j '.packages[] | select(.source == null) | .name + "\u0000"' <<<"$meta")
+  line=$(cl_seed_unlisted <<<"$meta") || exit 0
+  [ -z "$line" ] || cl_seed_skip "the path package $line is not in cargo metadata"
   top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || exit 0
   top=$(realpath -e -- "$top") || exit 0
   case $root/ in "$top"/*) rel=${root#"$top"} ;; *) cl_seed_skip "the workspace root is outside its git worktree" ;; esac
@@ -270,6 +272,15 @@ cl_seed_into() {
 cl_seed_skip() {
   cl_log "\"cmd\":\"$CL_SEED_CMD\",\"decision\":\"seed-skipped\",\"reason\":$(cl_json "$1")"
   exit 0
+}
+
+cl_seed_unlisted() {
+  jq -r '(.workspace_members // []) as $members
+    | [.packages[] | select(.source == null)] as $local
+    | [$local[] | .manifest_path | rtrimstr("Cargo.toml")] as $dirs
+    | first($local[] | .id as $id | .dependencies[]?
+        | select(.path != null and (.kind != "dev" or any($members[]; . == $id)))
+        | select((.path + "/") as $p | any($dirs[]; . == $p) | not) | .path) // empty'
 }
 
 cl_seed_source() {

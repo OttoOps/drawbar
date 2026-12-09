@@ -25,11 +25,14 @@ if [[ " $* " == *" metadata --format-version 1 --offline --locked "* ]]; then
   [ -z "${FAKE_META_SLEEP:-}" ] || sleep "$FAKE_META_SLEEP"
   d=$PWD
   while [ ! -f "$d/Cargo.toml" ] && [ "$d" != / ]; do d=$(dirname "$d"); done
-  jq -nc --arg root "$d" --arg target "${FAKE_META_TARGET:-$d/target}" --arg pkgs "$d ${FAKE_META_PKGS:-}" '{
-    workspace_root: $root, target_directory: $target,
+  deps=${FAKE_META_DEPS:-}
+  [ -n "$deps" ] || deps='{}'
+  jq -nc --arg root "$d" --arg target "${FAKE_META_TARGET:-$d/target}" --arg pkgs "$d ${FAKE_META_PKGS:-}" --argjson deps "$deps" '{
+    workspace_root: $root, target_directory: $target, workspace_members: ["app"],
     packages: ([$pkgs | split(" ")[] | select(length > 0)
-        | {source: null, manifest_path: (. + "/Cargo.toml"), name: (if . == $root then "app" else (split("/") | last) end)}]
-      + [{source: "registry+https://github.com/rust-lang/crates.io-index", manifest_path: "/registry/serde/Cargo.toml", name: "serde"}])}'
+        | (if . == $root then "app" else (split("/") | last) end) as $name
+        | {id: $name, source: null, manifest_path: (. + "/Cargo.toml"), name: $name, dependencies: ($deps[$name] // [])}]
+      + [{id: "serde", source: "registry+https://github.com/rust-lang/crates.io-index", manifest_path: "/registry/serde/Cargo.toml", name: "serde", dependencies: []}])}'
   exit 0
 fi
 printf '%s\n' "$*" >> "$FAKE_LOG/cargo.calls"
@@ -1864,6 +1867,43 @@ class CargoLaneSeedTest(LaneHarness):
         self.assertLess((nested / "target" / "keep").stat().st_mtime, start - 3600)
         self.assertLess((outside / "lib.rs").stat().st_mtime, start - 3600)
 
+    def test_cargo_metadata_resolves_every_feature(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        self.build(tree, "build", "--features", "opt")
+        self.assertEqual(self.marker(tree), "wt-a")
+        self.assertTrue(self.calls("metadata")[-1].endswith(" --all-features"), self.calls("metadata"))
+
+    def test_a_path_dependency_cargo_metadata_leaves_out_stops_the_seed(self) -> None:
+        cases = {
+            "a feature of a non-member": ("gadget", None),
+            "a member's dev-dependency": ("app", "dev"),
+        }
+        for n, (label, (owner, kind)) in enumerate(cases.items()):
+            with self.subTest(case=label):
+                self.sibling(f"wt-a{n}")
+                tree = self.worktree(f"wt-fresh{n}")
+                inner = tree / "inner"
+                deps = {"app": [{"name": "gadget", "path": str(tree / "gadget"), "kind": None}]}
+                deps.setdefault(owner, []).append({"name": "inner", "path": str(inner), "kind": kind})
+                self.build(tree, FAKE_META_PKGS=str(tree / "gadget"), FAKE_META_DEPS=json.dumps(deps))
+                self.assertFalse((tree / "target").exists())
+                self.assertEqual(self.seeds()[-1]["decision"], "seed-skipped")
+                self.assertEqual(self.seeds()[-1]["reason"], f"the path package {inner} is not in cargo metadata")
+                self.assertEqual(self.leftovers(tree), [])
+
+    def test_a_non_members_dev_dependency_does_not_stop_the_seed(self) -> None:
+        self.sibling("wt-a")
+        tree = self.worktree("wt-fresh")
+        (tree / "gadget").mkdir()
+        deps = {
+            "app": [{"name": "gadget", "path": str(tree / "gadget"), "kind": None}],
+            "gadget": [{"name": "fixtures", "path": str(tree / "fixtures"), "kind": "dev"}],
+        }
+        self.build(tree, FAKE_META_PKGS=str(tree / "gadget"), FAKE_META_DEPS=json.dumps(deps))
+        self.assertEqual(self.marker(tree), "wt-a")
+        self.assertEqual(self.seeds()[-1]["decision"], "seeded")
+
     def test_a_target_dir_only_cargo_knows_is_not_seeded(self) -> None:
         self.sibling("wt-a")
         tree = self.worktree("wt-fresh")
@@ -2251,6 +2291,99 @@ class CargoLaneSeedTest(LaneHarness):
         self.assertEqual(self.marker(tree), "wt-a" if reflinks else None)
         self.assertEqual(self.seeds()[-1]["decision"], "seeded" if reflinks else "seed-skipped")
         self.assertEqual(self.leftovers(tree), [])
+
+
+def real_toolchain() -> Path | None:
+    rustup = shutil.which("rustup")
+    if rustup is None:
+        return None
+    r = subprocess.run([rustup, "which", "cargo"], capture_output=True, text=True)
+    bin_dir = Path(r.stdout.strip()).parent
+    return bin_dir if r.returncode == 0 and (bin_dir / "rustc").exists() else None
+
+
+REAL_TOOLCHAIN = real_toolchain()
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock") and REAL_TOOLCHAIN, "needs jq, flock and a rustup toolchain")
+class CargoLaneSeedBuildTest(LaneHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        assert REAL_TOOLCHAIN is not None
+        self.real = REAL_TOOLCHAIN / "cargo"
+        seed_bin = self.tmp / "seedbin"
+        seed_bin.mkdir()
+        write_exe(seed_bin / "cp", FAKE_SEED_CP.replace("REAL_CP", str(shutil.which("cp"))))
+        self.path = f"{self.shim_bin}:{seed_bin}:{self.fake}:{REAL_TOOLCHAIN}:/usr/bin:/bin"
+        (self.repo / "Cargo.toml").write_text(textwrap.dedent("""\
+            [package]
+            name = "widgets"
+            version = "0.1.0"
+            edition = "2021"
+
+            [features]
+            opt = ["dep:gadget"]
+
+            [dependencies]
+            gadget = { path = "gadget", optional = true }
+
+            [workspace]
+            exclude = ["gadget"]
+            """))
+        (self.repo / "src" / "lib.rs").unlink()
+        (self.repo / "src" / "main.rs").write_text(
+            'fn main() {\n    #[cfg(feature = "opt")]\n    println!("{}", gadget::VALUE);\n}\n'
+        )
+        self.gadget(self.repo, "repo")
+        self.run_real(self.repo, "generate-lockfile", "--offline")
+        self.git("add", "Cargo.toml", "Cargo.lock", "src")
+        self.git("commit", "-q", "-m", "optional path package")
+
+    def env(self, **extra: str) -> dict[str, str]:
+        env = super().env(PATH=self.path, CARGO_LANE_REAL=str(self.real), CARGO_HOME=str(self.tmp / "cargo-home"), **extra)
+        for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTC", "RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"):
+            env.pop(key, None)
+        return env
+
+    def run_real(self, tree: Path, *args: str) -> None:
+        r = subprocess.run([str(self.real), *args], cwd=tree, env=self.env(), capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def gadget(self, tree: Path, value: str) -> Path:
+        gadget = tree / "gadget"
+        (gadget / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=gadget, check=True)
+        (gadget / ".gitignore").write_text("generated.rs\n")
+        (gadget / "Cargo.toml").write_text('[package]\nname = "gadget"\nversion = "0.1.0"\nedition = "2021"\n')
+        (gadget / "src" / "lib.rs").write_text('include!("generated.rs");\n')
+        (gadget / "src" / "generated.rs").write_text(f'pub const VALUE: &str = "{value}";\n')
+        return gadget
+
+    def output(self, binary: Path) -> str:
+        return subprocess.run([str(binary)], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+
+    def test_a_seeded_build_of_an_excluded_optional_path_package_matches_a_clean_build(self) -> None:
+        sibling = self.tmp / "wt-a"
+        self.git("worktree", "add", "-q", "--detach", str(sibling))
+        self.gadget(sibling, "sibling")
+        tree = self.tmp / "wt-fresh"
+        self.git("worktree", "add", "-q", "--detach", str(tree))
+        old = time.time() - 7200
+        for f in self.gadget(tree, "fresh").rglob("*"):
+            if ".git" not in f.relative_to(tree).parts:
+                os.utime(f, (old, old))
+        self.run_real(sibling, "build", "--offline", "--features", "opt")
+        self.assertEqual(self.output(sibling / "target" / "debug" / "widgets"), "sibling")
+        r = subprocess.run(["cargo", "build", "--offline", "--features", "opt"], cwd=tree, env=self.env(), capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.seeds()[-1]["decision"], "seeded", self.seeds())
+        self.run_real(tree, "build", "--offline", "--features", "opt", "--target-dir", str(self.tmp / "clean"))
+        clean = self.output(self.tmp / "clean" / "debug" / "widgets")
+        self.assertEqual(clean, "fresh")
+        self.assertEqual(self.output(tree / "target" / "debug" / "widgets"), clean)
+
+    def seeds(self) -> list[dict[str, object]]:
+        return [d for d in self.decisions() if str(d["decision"]).startswith("seed")]
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
