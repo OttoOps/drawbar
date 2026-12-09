@@ -229,32 +229,55 @@ problem or suggesting a change, and allow time for maintainer review.
 
 ## AI review
 
-[Codex code review](https://learn.chatgpt.com/docs/third-party/github) reviews
-pull requests automatically. It comments with P0 and P1 findings, and keeps a
-summary comment that records which commit it reviewed and whether the review
-has finished. Its inline comments are review conversations, so resolve each
-one, with a fix or a reply, before merge. To ask for a review again, comment
-`@codex review`.
+Merging into `main` needs the `ai-review` status to pass. The `ai-review gate`
+workflow sets it on the head commit from the configured AI reviewer: pending
+until that reviewer has accepted the head commit, success once it has, and
+failure if it rejects it. A push resets it to pending. The workflow passes
+release pull requests from `ottoops-release-bot`, whose changes were reviewed
+before they merged. When the reviewer is unavailable, a maintainer adds the
+`ai-review-skip` label to pass the check, or, on a pull request from a fork,
+comments `/ai-review skip`.
 
-Merging into `main` needs the `codex-review` status to pass. The
-`codex-review gate` workflow sets it on the head commit: pending until Codex
-has finished reviewing that commit, success once it has, and failure if the
-review failed. A push resets it to pending. The workflow passes release pull
-requests from `ottoops-release-bot`, whose changes were reviewed before they
-merged. A maintainer can add the `codex-review-skip` label to pass the check
-when Codex is unavailable. On a pull request from a fork, where label events
-cannot set the status, a maintainer comments `/codex-review skip` instead.
+The repository variable `AI_REVIEWER` picks the reviewer, `coderabbit` when it
+is unset. It is set to `heydeer`.
 
-[CodeRabbit](https://www.coderabbit.ai/) is installed but does not review on
-its own. Comment `@coderabbitai review` for a review of the latest commit. Its
-approval is no longer needed. Its settings are in `.coderabbit.yaml`.
+- `heydeer`: [HeyDeer](https://heydeer.ai/) reviews pull requests that are
+  ready for review, and again after each push, up to five automatic reviews per
+  pull request; `@heydeer review` reviews the latest commit and
+  `@heydeer full review` the whole pull request. It skips pull requests from
+  forks unless a maintainer asks it to review. It posts findings as a review
+  with inline comments and reports on its `HeyDeer Review` check run. The
+  status passes when that check succeeds on the head commit and fails when it
+  fails; a skipped or cancelled review leaves it pending. It reads `AGENTS.md`
+  and `CLAUDE.md` from the pull request and `REVIEW.md` from `main`; its other
+  settings are in the HeyDeer app.
+- `coderabbit`: [CodeRabbit](https://www.coderabbit.ai/) reviews pull requests
+  that are ready for review, and again after each push until it has reviewed
+  two commits, when it pauses; `@coderabbitai review` reviews the latest
+  commit. The status passes when CodeRabbit approves the head commit. Only
+  Major and Critical findings block: it requests changes for those and
+  approves once its threads are resolved. Minor and Trivial findings are
+  advisory. To have it review again from scratch, a member of the OttoOps
+  organization comments `@coderabbitai full review`. Its settings are in
+  `.coderabbit.yaml`.
+- `codex`: [Codex code review](https://learn.chatgpt.com/docs/third-party/github)
+  comments with P0 and P1 findings and keeps a summary comment that records
+  which commit it reviewed. The status passes once that review of the head
+  commit has finished; comment `@codex review` to ask again.
+
+Switching reviewers also means turning automatic reviews on for the new one
+(`reviews.auto_review.enabled` in `.coderabbit.yaml`, Codex code review in the
+Codex settings, or the review schedule in HeyDeer) and off for the old one.
+Every reviewer's inline comments
+are review conversations, so resolve each one, with a fix or a reply, before
+merge.
 
 Changes to the CodeRabbit configuration and to `.github/`, which holds the CI
 workflows and `CODEOWNERS`, also need approval from a code owner listed in
 `.github/CODEOWNERS`.
 
 Repository admins are bypass actors on the `main` ruleset and can merge
-without a passing `codex-review` status.
+without a passing `ai-review` status.
 
 ## Architecture decisions (ADRs)
 

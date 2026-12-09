@@ -31,3 +31,4 @@ knowledge_base:
     enabled: true
     filePatterns:
       - .github/CONTRIBUTING.md
+      - AGENTS.md

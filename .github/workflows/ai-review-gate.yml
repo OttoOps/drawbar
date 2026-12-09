@@ -1,0 +1,134 @@
+name: ai-review gate
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, dismissed]
+  issue_comment:
+    types: [created, edited]
+  check_run:
+    types: [completed]
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: ai-review-gate-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    if: >-
+      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'check_run' && github.event.check_run.name == 'HeyDeer Review') ||
+      (github.event_name == 'workflow_run' &&
+        contains(fromJSON('["pull_request","pull_request_review"]'), github.event.workflow_run.event) &&
+        github.event.workflow_run.head_repository.full_name != github.repository) ||
+      (github.event.issue.pull_request && (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' ||
+        (startsWith(github.event.comment.body, '/ai-review skip') &&
+         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+      pull-requests: read
+      issues: read
+    steps:
+      - name: Set the ai-review status on the head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number || github.event.check_run.pull_requests[0].number }}
+          CHECK_HEAD_SHA: ${{ github.event.check_run.head_sha }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REVIEWER: ${{ vars.AI_REVIEWER || 'coderabbit' }}
+          SKIP_COMMAND: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') }}
+        run: |
+          set -euo pipefail
+          if [[ -z $PR && -n $CHECK_HEAD_SHA ]]; then
+            PR=$(gh api --paginate -X GET "repos/$REPO/pulls" -f state=open \
+              --jq ".[] | select(.head.sha == \"$CHECK_HEAD_SHA\") | .number" | head -n 1)
+            if [[ -z $PR ]]; then echo "No open pull request has head $CHECK_HEAD_SHA"; exit 0; fi
+          fi
+          if [[ -z $PR ]]; then
+            PR=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="${RUN_HEAD_REPO%%/*}:$RUN_HEAD_BRANCH" \
+              --jq ".[] | select(.head.sha == \"$RUN_HEAD_SHA\") | .number" | head -n 1)
+            if [[ -z $PR ]]; then echo "No open pull request has head $RUN_HEAD_SHA"; exit 0; fi
+          fi
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          head=$(jq -r .head.sha <<<"$pr")
+          author=$(jq -r .user.login <<<"$pr")
+          skip=$(jq -r 'any(.labels[]; .name == "ai-review-skip")' <<<"$pr")
+          url="https://github.com/$REPO/pull/$PR"
+          short=${head:0:7}
+          post() {
+            gh api -X POST "repos/$REPO/statuses/$head" -f state="$1" -f context=ai-review \
+              -f description="${2:0:140}" -f target_url="$url" >/dev/null
+            echo "ai-review: $1 - $2"
+          }
+          if [[ $skip == true ]]; then post success "Skipped by the ai-review-skip label"; exit 0; fi
+          if [[ $SKIP_COMMAND == true ]]; then post success "Skipped by a maintainer's /ai-review skip"; exit 0; fi
+          if [[ $author == "ottoops-release-bot[bot]" ]]; then post success "Release PR: no AI review needed"; exit 0; fi
+
+          coderabbit() {
+            local state
+            state=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
+              --jq ".[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$head\")
+                    | select(.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\") | .state" \
+              | tail -n 1)
+            case $state in
+              APPROVED) post success "CodeRabbit approved $short" ;;
+              CHANGES_REQUESTED) post failure "CodeRabbit requested changes on $short; fix or resolve its threads" ;;
+              *) post pending "Waiting for CodeRabbit to approve $short; comment @coderabbitai review if paused" ;;
+            esac
+          }
+
+          codex() {
+            local state sha status
+            state=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+              --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body' \
+              | grep -o 'codex-review-state:v1 {.*} -->' | tail -n 1 \
+              | sed -E 's/^codex-review-state:v1 //; s/ -->$//' || true)
+            [[ -n $state ]] || state='{}'
+            sha=$(jq -r '.code_review.commit_sha // ""' <<<"$state")
+            status=$(jq -r '.code_review.status // ""' <<<"$state")
+            if [[ $sha != "$head" ]]; then
+              post pending "Waiting for Codex to review $short"
+            elif [[ $status == completed ]]; then
+              post success "Codex reviewed $short; resolve its threads to merge"
+            elif [[ $status =~ ^(failed|error|errored|cancelled|canceled|skipped)$ ]]; then
+              post failure "Codex review $status on $short; comment @codex review to retry"
+            else
+              post pending "Codex is reviewing $short"
+            fi
+          }
+
+          heydeer() {
+            local status conclusion title
+            IFS=$'\t' read -r status conclusion title < <(gh api "repos/$REPO/commits/$head/check-runs" \
+              -X GET -f check_name='HeyDeer Review' -f filter=latest \
+              --jq '[.check_runs[] | select(.app.slug | test("heydeer"; "i"))] | sort_by(.started_at) | last
+                    | [.status // "", .conclusion // "", .output.title // ""] | @tsv') || true
+            if [[ -z $status ]]; then
+              post pending "Waiting for HeyDeer to review $short; comment @heydeer review if it has not started"
+            elif [[ $status != completed ]]; then
+              post pending "HeyDeer is reviewing $short"
+            elif [[ $conclusion == success ]]; then
+              post success "HeyDeer reviewed $short; resolve its threads to merge"
+            elif [[ $conclusion =~ ^(cancelled|skipped)$ ]]; then
+              post pending "HeyDeer review $conclusion on $short; comment @heydeer review to retry"
+            else
+              post failure "HeyDeer: ${title:-$conclusion} on $short"
+            fi
+          }
+
+          case $REVIEWER in
+            coderabbit) coderabbit ;;
+            codex) codex ;;
+            heydeer) heydeer ;;
+            *) post failure "Unknown AI_REVIEWER '$REVIEWER'; use coderabbit, codex or heydeer" ;;
+          esac
