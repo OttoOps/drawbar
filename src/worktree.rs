@@ -46,6 +46,7 @@ pub mod interrupt;
 pub mod prune;
 pub mod reclaim;
 pub mod sessions;
+pub mod trust;
 
 pub use disk::{ARTIFACT_DIRS, Artifact, Disk};
 pub use sessions::Session;
@@ -664,23 +665,56 @@ pub struct Repository {
     pub worktrees: Vec<Entry>,
 }
 
+/// Why a root's repository was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unread {
+    /// It could not be read, and why.
+    Failed(String),
+    /// Another user could change it, and why: [`trust::repository`].
+    Untrusted(String),
+}
+
+impl fmt::Display for Unread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed(why) => f.write_str(why),
+            Self::Untrusted(why) => write!(f, "untrusted: {why}"),
+        }
+    }
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
 /// Lists the repository at `root` and its linked worktrees.
 ///
 /// # Errors
 ///
 /// When `root` is not a directory or git cannot list its worktrees.
 pub fn discover(git: &Git, root: &Path) -> Result<Repository, String> {
+    discover_with(git, root, false).map_err(|unread| unread.to_string())
+}
+
+/// [`discover`], and with `trusted`, [`trust::repository`] before any git runs in `root`: the
+/// common directory git names must be the one it checked.
+fn discover_with(git: &Git, root: &Path, trusted: bool) -> Result<Repository, Unread> {
     if !root.is_dir() {
-        return Err("not a directory".to_owned());
+        return Err(Unread::Failed("not a directory".to_owned()));
     }
+    let checked = if trusted { Some(trust::repository(root, &|| git.expired())?) } else { None };
     let mut entries = parse_porcelain(&git.read(root, &["worktree", "list", "--porcelain", "-z"])?).into_iter();
     let main = entries.next().ok_or_else(|| "git worktree list printed no worktrees".to_owned())?;
     let base = default_base(git, root)?;
-    let common = git.read(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-    let common = OsStr::from_bytes(common.strip_suffix(b"\n").unwrap_or(&common));
-    let common_dir = Path::new(common)
-        .canonicalize()
-        .map_err(|err| format!("cannot resolve {}: {err}", Path::new(common).display()))?;
+    let common_dir = common_dir(git, root)?;
+    if checked.is_some_and(|checked| checked.as_ref() != Some(&common_dir)) {
+        return Err(Unread::Untrusted(format!(
+            "git names {} as its common directory, not the one drawbar checked",
+            common_dir.display()
+        )));
+    }
     let identity = std::fs::metadata(&common_dir).ok().map(|meta| registry::Identity::of(&meta));
     Ok(Repository {
         root: root.to_path_buf(),
@@ -691,6 +725,13 @@ pub fn discover(git: &Git, root: &Path) -> Result<Repository, String> {
         identity,
         worktrees: entries.collect(),
     })
+}
+
+/// The canonical common git directory of the repository at `dir`.
+fn common_dir(git: &Git, dir: &Path) -> Result<PathBuf, String> {
+    let common = git.read(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = Path::new(OsStr::from_bytes(common.strip_suffix(b"\n").unwrap_or(&common)));
+    common.canonicalize().map_err(|err| format!("cannot resolve {}: {err}", common.display()))
 }
 
 /// The full name of the repository's default branch ref, or `None` when none of the candidates
@@ -1239,7 +1280,7 @@ pub struct RootReport {
     /// The root as configured or named.
     pub root: PathBuf,
     /// The repository and its audited worktrees, or why the root could not be read.
-    pub result: Result<(Repository, Vec<Audit>), String>,
+    pub result: Result<(Repository, Vec<Audit>), Unread>,
 }
 
 /// The whole audit.
@@ -1257,6 +1298,17 @@ pub struct Report {
 /// deadline of `git` passes, it audits nothing more and leaves the rest out of the report.
 #[must_use]
 pub fn audit(git: &Git, roots: &[Root]) -> Report {
+    scan(git, roots, false)
+}
+
+/// [`audit`], except that a repository that fails [`trust::repository`] is
+/// [`Unread::Untrusted`], and nothing more is read from it: the audit prune acts on.
+#[must_use]
+pub fn audit_trusted(git: &Git, roots: &[Root]) -> Report {
+    scan(git, roots, true)
+}
+
+fn scan(git: &Git, roots: &[Root], trusted: bool) -> Report {
     let processes = sessions::list();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut repositories = Vec::new();
@@ -1264,10 +1316,11 @@ pub fn audit(git: &Git, roots: &[Root]) -> Report {
         if git.expired() {
             break;
         }
-        let result = discover(git, root).and_then(|repo| match identity {
-            Some(recorded) if repo.identity != Some(*recorded) => {
-                Err(format!("{} is no longer the repository drawbar leased in", repo.common_dir.display()))
-            }
+        let result = discover_with(git, root, trusted).and_then(|repo| match identity {
+            Some(recorded) if repo.identity != Some(*recorded) => Err(Unread::Failed(format!(
+                "{} is no longer the repository drawbar leased in",
+                repo.common_dir.display()
+            ))),
             _ => Ok(repo),
         });
         if result.as_ref().is_ok_and(|repo| !seen.insert(repo.main.clone())) {
@@ -1291,7 +1344,7 @@ impl Report {
     /// Whether a root could not be read.
     #[must_use]
     pub fn failed(&self) -> bool {
-        self.repositories.iter().any(|r| r.result.is_err())
+        self.repositories.iter().any(|r| matches!(r.result, Err(Unread::Failed(_))))
     }
 
     /// The `--json` report.
@@ -1314,7 +1367,7 @@ impl Report {
                     "path": null,
                     "bare": null,
                     "base": null,
-                    "error": err,
+                    "error": err.to_string(),
                     "worktrees": [],
                 }),
             })

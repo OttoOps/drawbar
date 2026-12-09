@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use super::interrupt::Interrupt;
 use super::{
-    Audit, Changes, Entry, Git, Merge, Presence, Repository, Root, Warning, audit, discover, human, identity,
-    printable, same_checkout, sessions, short_ref,
+    Audit, Changes, Entry, Git, Merge, Presence, Repository, Root, Unread, Warning, audit_trusted, discover, human,
+    identity, printable, same_checkout, sessions, short_ref,
 };
 use crate::lease::{self, AcquireError};
 use crate::resolve::RealGit;
@@ -133,7 +133,7 @@ pub fn run(git: &Git, real: &RealGit, roots: &[Root], prune: &Prune) -> Finish {
     } else {
         None
     };
-    let report = audit(git, roots);
+    let report = audit_trusted(git, roots);
     let mut failed = false;
     let (mut total, mut removed, mut broken) = (0usize, 0usize, 0usize);
     let mut branched = branches::Tally::default();
@@ -144,7 +144,11 @@ pub fn run(git: &Git, real: &RealGit, roots: &[Root], prune: &Prune) -> Finish {
         }
         let (repo, audits) = match &root.result {
             Ok(found) => found,
-            Err(err) => {
+            Err(Unread::Untrusted(why)) => {
+                println!("{}", printable(&format!("{}: skipped, untrusted: {why}", root.root.display())));
+                continue;
+            }
+            Err(Unread::Failed(err)) => {
                 failed = true;
                 println!("{}", printable(&format!("{}: cannot read: {err}", root.root.display())));
                 continue;

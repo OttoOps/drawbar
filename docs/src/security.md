@@ -162,6 +162,42 @@ changes hands after the check is never signaled. It never matches by name with
 `pkill -f`. When the config file is ignored it stops nothing
 ([ADR 0006](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0006-find-fsmonitor-daemons-through-proc.md)).
 
+## Pruning worktrees
+
+`drawbar worktree prune` decides that a worktree is clean, merged and pushed
+from what it reads in the repository's common git directory: refs, each
+worktree's index and `locked` file, and the upstreams in its config. Another
+user who can write there could make your worktree look safe to remove, and
+prune, by hand or on its timer, would then delete it. So before any git runs in
+a repository, prune follows the repository's path to its git directory and
+common directory itself, through the first `.git` at or above it, a `gitdir:`
+line and a `commondir` file, and checks each step. It skips the repository, and
+prints `skipped, untrusted:` with the first path that failed and why, when:
+
+- a directory on the way to the repository's path, or to a directory a `.git`,
+  `gitdir` or `commondir` entry leads to, belongs to a user other than root or
+  you, or another user can write to it without the sticky bit,
+- one of those entries belongs to another user or another user can write to it,
+- anything inside the git directory or the common directory belongs to a user
+  other than root or you, or another user can write to it, sticky bit or not,
+  or is a symlink that leads nowhere or through a directory that fails the
+  first point, or
+- git then names a common directory other than the one prune checked.
+
+Group write access does not count as another user's when the group is your
+private group, your primary group with no other user in it, as under a `002`
+umask with one group per user, and the entry has no POSIX ACL, whose mask the
+group bits would then be. drawbar reads the group from `/etc/passwd` and
+`/etc/group`, and only when `/etc/nsswitch.conf` names no other source of users
+and groups than `files`, `compat`, `systemd` while `/run/systemd/userdb` holds
+only systemd's own services and GDM's, and `sss` while sssd has no socket to
+answer on. A group that has another member, or that another user has as primary
+group, is not private, and on a system with LDAP, winbind, NIS, a running sssd
+or another userdb service no group is. On systems where drawbar does not read ACLs, every group-writable
+entry fails. See
+[Pruning worktrees](worktree-prune.md#repositories-other-users-can-write) and
+[ADR 0031](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0031-prune-only-repositories-no-other-user-can-change.md).
+
 ## Building Git
 
 `drawbar build-git` downloads source and compiles it, so it checks the source

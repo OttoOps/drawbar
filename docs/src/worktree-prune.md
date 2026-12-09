@@ -50,6 +50,60 @@ commits are unpushed, stays.
 Ignored files, such as `target/` and `node_modules/`, go with the worktree.
 That is the point of pruning.
 
+## Repositories other users can write
+
+Prune reads the facts it acts on from the repository's common git directory:
+its refs, each worktree's index and `locked` file, and its config. Another user
+who can write there could make a worktree of yours look clean, merged and
+pushed. So before any git runs in a repository, prune checks the path to it,
+the way git finds the repository from there, and the repository's contents. It
+skips a repository that fails, with the first path that failed and why:
+
+```console
+$ drawbar worktree prune --merged
+/srv/shared/gadgets: skipped, untrusted: other users can write to /srv/shared/gadgets/.git
+```
+
+Prune starts at the repository's path, as configured, named or leased, and
+follows what git would: the first `.git` at or above it, the `gitdir:` line
+when `.git` is a file, and the `commondir` file of a linked worktree's
+administrative directory. The check passes when:
+
+- every directory and symlink from `/` down to the repository's path as it
+  is configured, named or leased, and down to each directory those files lead
+  to, belongs to root or you, and any of them
+  another user can write to has the sticky bit, as `/tmp` does,
+- the `.git`, `gitdir` and `commondir` entries belong to root or you, and no
+  other user can write to them, and
+- everything inside the git directory and the common directory belongs to root
+  or you, and no other user can write to it. Prune follows a symlink in it,
+  which must lead to something that exists, through directories that pass the
+  first point.
+
+Group write access passes when the group is your private group, your primary
+group with no other user in it, read from `/etc/passwd` and `/etc/group`, and
+the entry has no POSIX ACL. Those files must list every user and group:
+`/etc/nsswitch.conf` may name only `files` and `compat` for `passwd` and
+`group`, `systemd` while every service in `/run/systemd/userdb` is one of
+systemd's own or GDM's, whose greeter users get the `gdm`, `gdm-greeter` or
+`gnome-initial-setup` group, never a private one, and `sss` while sssd is not running, with no socket at
+`/var/lib/sss/pipes/nss`. With LDAP, winbind, NIS, a running sssd or another
+userdb service, such as Samba's, another user could share your group without
+the files showing it, so no group is private. On a system that gives each user their own group
+and a `002` umask, your repositories are group-writable and still pruned. A
+repository shared through a group with other members, such as one set up with
+`core.sharedRepository = group`, is skipped, and so is a group-writable one on a
+system with one of those name services, or one that grants write access through an
+ACL. Prune names no worktree and deletes no branch in a skipped repository.
+
+The check leaves each linked worktree's own directory alone, since another user
+who can write into it can already delete its files.
+
+A skipped repository is not a failure. `drawbar status` leaves it out of the
+[reclaimable count](status-and-doctor.md#the-reclaimable-count), and stops the
+check at the count's deadline like the rest of the count.
+`drawbar worktree audit` does not run the check, since it only reports.
+
 ## Overrides
 
 `--allow <skip>` removes worktrees that prune would skip for that one reason.
@@ -206,6 +260,8 @@ repositories the audit discovers when `worktree.roots` is unset, as a plain
 `drawbar worktree prune` does. It passes no `--allow`, so every skip above
 holds: a dirty, unpushed, locked or in-session worktree stays, and so does a
 branch that is checked out, being rebased or bisected, unpushed or not merged.
+It runs the [untrusted check](#repositories-other-users-can-write) as a hand
+run does.
 The `session` skip reads every process of yours from `/proc`, not only the
 timer's own, so an agent or shell working inside a worktree keeps it. The timer is persistent, so a run
 missed while the machine was off happens at the next boot. The service runs at
@@ -233,6 +289,6 @@ Prune exits `0` when every repository was read and every removal it tried
 worked, `1` when a repository could not be read, a daemon could not be
 stopped, the lease stayed held, a removal or branch deletion failed, no real
 git resolves, or the config file was ignored, and `2` for a bad argument. When
-a signal stops it, prune dies of that signal. A skipped worktree or branch is
-not a failure. When the config file is ignored, prune removes and deletes
+a signal stops it, prune dies of that signal. A skipped worktree, branch or
+untrusted repository is not a failure. When the config file is ignored, prune removes and deletes
 nothing, even with `--apply`.

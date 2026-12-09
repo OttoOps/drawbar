@@ -130,6 +130,17 @@ pub fn socket_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 ///
 /// A line naming the first path that fails, or that cannot be read.
 pub fn trusted_dir(dir: &Path) -> Result<(), String> {
+    trusted_dir_with_group(dir, None)
+}
+
+/// [`trusted_dir`], except that a directory on the way that only its group can write to also
+/// passes when that group is `private`, a group no user but this one is in, and it has no access
+/// ACL, which could let another user write through the group bits.
+///
+/// # Errors
+///
+/// A line naming the first path that fails, or that cannot be read.
+pub fn trusted_dir_with_group(dir: &Path, private: Option<u32>) -> Result<(), String> {
     const MAX_LINKS: usize = 40;
     let me = rustix::process::geteuid().as_raw();
     if !dir.is_absolute() {
@@ -166,12 +177,52 @@ pub fn trusted_dir(dir: &Path) -> Result<(), String> {
         if !meta.is_dir() {
             return Err(format!("{} is not a directory", next.display()));
         }
-        if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
+        if others_can_write(&next, &meta, private)? && meta.mode() & 0o1000 == 0 {
             return Err(format!("other users can write to {}", next.display()));
         }
         at = next;
     }
     Ok(())
+}
+
+/// Whether a user other than this one and root can write to `path`, whose metadata, not
+/// following a symlink, is `meta`: through its other bits, or through its group bits when its group
+/// is not `private` or it has an access ACL. With an ACL the group bits are its mask, the most any
+/// user or group the ACL names may do.
+///
+/// # Errors
+///
+/// When its ACL cannot be read.
+pub fn others_can_write(path: &Path, meta: &fs::Metadata, private: Option<u32>) -> Result<bool, String> {
+    if meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    if meta.mode() & 0o002 != 0 {
+        return Ok(true);
+    }
+    if meta.mode() & 0o020 == 0 {
+        return Ok(false);
+    }
+    if Some(meta.gid()) != private {
+        return Ok(true);
+    }
+    has_access_acl(path).map_err(|err| format!("cannot read the ACL of {}: {err}", path.display()))
+}
+
+/// Whether `path`, not following a symlink, has a POSIX access ACL.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn has_access_acl(path: &Path) -> io::Result<bool> {
+    match rustix::fs::lgetxattr_query(path, "system.posix_acl_access") {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Whether `path` may have an ACL: on systems where drawbar does not read ACLs, always.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn has_access_acl(_path: &Path) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// Sends `request` to the daemon at `socket` and waits up to `timeout` in all for the connection,
