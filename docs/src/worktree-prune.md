@@ -19,7 +19,8 @@ dry run: would remove 3 of 5 worktrees; pass --apply to remove them
 ```
 
 Prune is a dry run unless you pass `--apply`. A dry run prints the plan and
-changes nothing. `--dry-run` (`-n`) asks for the dry run explicitly and cannot
+changes nothing. [`drawbar status`](status-and-doctor.md#the-reclaimable-count)
+shows the totals of the `--merged --branches` plan without the list. `--dry-run` (`-n`) asks for the dry run explicitly and cannot
 be combined with `--apply`.
 
 ## What it removes

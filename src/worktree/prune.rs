@@ -84,6 +84,17 @@ pub fn reasons(audit: &Audit, prune: &Prune) -> Vec<String> {
     out
 }
 
+/// Why prune keeps the audited worktree, the mount points inside it included, or nothing when it
+/// would remove it: the check a dry run makes.
+#[must_use]
+pub fn keeps(audit: &Audit, prune: &Prune) -> Vec<String> {
+    let mut why = reasons(audit, prune);
+    if why.is_empty() {
+        why.extend(mounts(&audit.entry.path));
+    }
+    why
+}
+
 /// What happened to one worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -153,10 +164,7 @@ pub fn run(git: &Git, real: &RealGit, roots: &[Root], prune: &Prune) -> Finish {
                 break 'repos;
             }
             total += 1;
-            let mut why = reasons(planned, prune);
-            if why.is_empty() {
-                why.extend(mounts(&planned.entry.path));
-            }
+            let why = keeps(planned, prune);
             let outcome = if !why.is_empty() {
                 Outcome::Skipped(why)
             } else if let Some(stop) = &stop {

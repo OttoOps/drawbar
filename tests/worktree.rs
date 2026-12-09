@@ -1543,3 +1543,85 @@ fn prune_without_branches_deletes_no_branch() {
     assert!(!text.contains(" branch "), "{text}");
     assert!(has_branch(&sb, &main, "feat/done") && has_branch(&sb, &main, "feat/rebased"));
 }
+
+fn status(sb: &Sandbox, args: &[&str]) -> String {
+    let out = sb.command(DRAWBAR, &sb.0).arg("status").args(args).output().unwrap();
+    assert!(out.status.success(), "status failed: {}", String::from_utf8_lossy(&out.stderr));
+    stdout(&out)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_counts_what_prune_merged_would_remove_and_changes_nothing() {
+    let sb = Sandbox::new();
+    let main = sb.widgets();
+    gone_branches(&sb, &main);
+    sb.config(&format!("[worktree]\nroots = [{:?}]\n", s(&main)));
+    let before = sb.listed(&main);
+    let refs = sb.git(&main, &["for-each-ref"]);
+
+    let report: Value = serde_json::from_str(&status(&sb, &["--json"])).unwrap();
+    let found = &report["reclaimable"];
+    assert_eq!(found["state"], "counted", "{found}");
+    assert_eq!(found["repositories"], 1);
+    assert_eq!(found["linked_worktrees"], 10);
+    assert_eq!(found["worktrees"], 5);
+    assert_eq!(found["gone_branches"], 5);
+    assert_eq!(found["branches"], 2);
+    assert_eq!(found["problems"], serde_json::json!([]));
+    let bytes = found["bytes"].as_u64().unwrap();
+    assert!(bytes >= 336 * 1024, "the artifacts worktree alone holds 336 KiB: {found}");
+
+    let plan = sb.pruned(&["--merged", "--branches", main.to_str().unwrap()]);
+    assert!(
+        plan.ends_with("would remove 5 of 10 worktrees and delete 2 of 5 branches; pass --apply to do it\n"),
+        "{plan}"
+    );
+
+    let text = status(&sb, &[]);
+    let section = text.split("\nreclaimable\n").nth(1).unwrap_or_default();
+    assert!(
+        section.starts_with("  5 of 10 linked worktrees in 1 repository, ")
+            && section.contains(" KiB: `drawbar worktree prune --merged` would remove them\n")
+            && section.contains(
+                "  2 of 5 branches whose upstream is gone: `drawbar worktree prune --merged --branches` would delete them\n"
+            ),
+        "{text}"
+    );
+
+    assert_eq!(sb.listed(&main), before, "status removed a worktree");
+    assert_eq!(sb.git(&main, &["for-each-ref"]), refs, "status changed a ref");
+    assert!(sb.at("wt/merged").is_dir());
+}
+
+#[test]
+fn status_reports_a_root_it_cannot_read() {
+    let sb = Sandbox::new();
+    let gone = sb.at("gone");
+    sb.config(&format!("[worktree]\nroots = [{:?}]\n", s(&gone)));
+    let report: Value = serde_json::from_str(&status(&sb, &["--json"])).unwrap();
+    let found = &report["reclaimable"];
+    assert_eq!(found["state"], "counted", "{found}");
+    assert_eq!(found["repositories"], 0);
+    assert_eq!(found["problems"], serde_json::json!([format!("{}: cannot read: not a directory", gone.display())]));
+}
+
+#[test]
+fn status_names_why_discovered_roots_could_not_be_read() {
+    let sb = Sandbox::new();
+    leased(&sb, "widgets", true);
+    let registry = sb.at("home/.local/state/drawbar/repositories");
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o777)).unwrap();
+    let report: Value = serde_json::from_str(&status(&sb, &["--json"])).unwrap();
+    let found = &report["reclaimable"];
+    assert_eq!(found["state"], "counted", "{found}");
+    let problems = found["problems"].as_array().unwrap();
+    assert!(
+        problems.iter().any(|p| p.as_str().unwrap().starts_with("worktree.roots discovery: ")
+            && p.as_str().unwrap().contains("not a directory only this user can open")),
+        "{found}"
+    );
+    let text = status(&sb, &[]);
+    let section = text.split("\nreclaimable\n").nth(1).unwrap_or_default();
+    assert!(section.contains("  worktree.roots discovery: "), "{text}");
+}

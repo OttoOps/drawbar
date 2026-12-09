@@ -48,6 +48,10 @@ events, last 24 hours
   /home/acme/.local/state/drawbar/events.jsonl: read
   drawbard: 14 fetches run for 52 requests served
   lease waits: 17 logged, p50 180 ms, p95 4210 ms
+
+reclaimable
+  3 of 5 linked worktrees in 1 repository, 1.2 GiB: `drawbar worktree prune --merged` would remove them
+  2 of 4 branches whose upstream is gone: `drawbar worktree prune --merged --branches` would delete them
 ```
 
 When the release cache names a newer drawbar, a line under the version says
@@ -95,6 +99,13 @@ Each section of the report answers one question:
 - `events, last 24 hours` counts what the [event log](drawbard.md#the-event-log)
   holds for the last day: the fetches drawbard ran, the requests it served,
   and the lease waits logged, with their p50 and p95.
+- `reclaimable` counts what a dry run of
+  [`drawbar worktree prune --merged --branches`](worktree-prune.md) would
+  remove from the repositories `drawbar worktree` covers: the linked worktrees
+  and their size on disk, and the local branches whose upstream is gone. It
+  says why a repository, its branches, or the list of discovered
+  repositories could not be read. See
+  [The reclaimable count](#the-reclaimable-count).
 
 The event counts follow the log's records. The fetches run are drawbard's
 `fetch` records and its `fallback` records with an `ms`, and the requests
@@ -136,6 +147,24 @@ reaches the network. It asks a listening drawbard only
 for its protocol, with a request every daemon refuses before it runs anything,
 and waits at most 2 seconds for the answer. It exits `0` once the report is
 printed and `2` for a bad argument.
+
+## The reclaimable count
+
+The count runs the checks a prune dry run makes, the
+[audit](worktree-audit.md) of each linked worktree and prune's
+[rules](worktree-prune.md#what-it-removes), and prints none of the plan. Like
+the dry run, it takes no lease, writes nothing, and stops no fsmonitor daemon.
+A worktree is counted only when prune would remove it, so a dirty, unpushed,
+locked, busy or unchecked one is not, and its size is its whole size on disk,
+build artifacts included.
+
+The count gets 3 seconds. It starts no git after that, kills a git still
+running then along with any process it started, stops measuring sizes, and
+checks no further worktree or branch, so many worktrees or large `target/`
+trees cannot hold status up much longer. A count cut short is `unknown`, with
+the full plan one `drawbar worktree prune --merged` away, and status still
+prints the rest of the report and exits `0`. The count is also `unknown` when
+no real git resolves.
 
 ## Health checks
 
