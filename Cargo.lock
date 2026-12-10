@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "drawbar"
-version = "0.21.2"
+version = "0.21.3"
 dependencies = [
  "libc",
  "rustix",
