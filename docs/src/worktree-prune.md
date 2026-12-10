@@ -83,13 +83,17 @@ administrative directory. The check passes when:
 Group write access passes when the group is your private group, your primary
 group with no other user in it, read from `/etc/passwd` and `/etc/group`, and
 the entry has no POSIX ACL. Those files must list every user and group:
-`/etc/nsswitch.conf` may name only `files` and `compat` for `passwd` and
-`group`, `systemd` while every service in `/run/systemd/userdb` is one of
+`/etc/nsswitch.conf` may name only `files` and `compat` for `passwd`,
+`group` and `initgroups`, `systemd` while every service in `/run/systemd/userdb` is one of
 systemd's own or GDM's, whose greeter users get the `gdm`, `gdm-greeter` or
 `gnome-initial-setup` group, never a private one, and `sss` while sssd is not running, with no socket at
 `/var/lib/sss/pipes/nss`. With LDAP, winbind, NIS, a running sssd or another
 userdb service, such as Samba's, another user could share your group without
-the files showing it, so no group is private. On a system that gives each user their own group
+the files showing it, so no group is private. Nor is it while a process of
+another user still holds it, as one started before that user left the group
+does, or while `/proc` cannot show every process with your ids: under a
+`hidepid` option, from inside a container's PID or user namespace, or on a
+Linux kernel older than 5.8. On a system that gives each user their own group
 and a `002` umask, your repositories are group-writable and still pruned. A
 repository shared through a group with other members, such as one set up with
 `core.sharedRepository = group`, is skipped, and so is a group-writable one on a

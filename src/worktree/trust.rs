@@ -12,7 +12,9 @@
 //! directories that pass the first rule. A group-writable entry passes when its group is this
 //! user's private group, the primary group when no other user is in it, as under a `002` umask with
 //! one group per user, and it has no access ACL. Group membership is read from `/etc/passwd` and
-//! `/etc/group`; a group or user found only through another name service is not private.
+//! `/etc/group`; a group or user found only through another name service is not private. Nor is a
+//! group that a process or thread of another user still holds, as one may after its user left the
+//! group, or any group while `/proc` cannot show every process and its credentials.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -37,6 +39,12 @@ impl Who {
         let me = rustix::process::geteuid().as_raw();
         Self { me, group: private_group(me, rustix::process::getegid().as_raw()) }
     }
+}
+
+/// This user's private group, as the module says, or `None` when they have none.
+#[must_use]
+pub fn my_private_group() -> Option<u32> {
+    Who::current().group
 }
 
 /// Checks the repository git finds from `root`, as the module says, and returns its canonical
@@ -200,7 +208,8 @@ fn userdb_local() -> bool {
 }
 
 /// This user's primary group `gid` when no other user is in it, as `/etc/passwd` and `/etc/group`
-/// list them, and only when those files, read with [`exhaustive`], list every user and group.
+/// list them, only when those files, read with [`exhaustive`], list every user and group, and only
+/// while [`held_elsewhere`] finds no process of another user holding it.
 fn private_group(uid: u32, gid: u32) -> Option<u32> {
     let nsswitch = match fs::read_to_string("/etc/nsswitch.conf") {
         Ok(text) => text,
@@ -212,19 +221,122 @@ fn private_group(uid: u32, gid: u32) -> Option<u32> {
     }
     let passwd = fs::read_to_string("/etc/passwd").ok()?;
     let group = fs::read_to_string("/etc/group").ok()?;
-    private(&passwd, &group, uid, gid).then_some(gid)
+    (private(&passwd, &group, uid, gid) && !held_elsewhere(uid, gid)).then_some(gid)
+}
+
+/// Whether a thread of a user other than `uid` and root may hold the group `gid`, as its real,
+/// effective, saved or filesystem group or a supplementary one. True whenever `/proc` may not show
+/// every thread and its credentials, as [`proc_shows_every_process`] decides, or when a status
+/// file cannot be read.
+fn held_elsewhere(uid: u32, gid: u32) -> bool {
+    if !proc_shows_every_process() {
+        return true;
+    }
+    let gone = |err: &io::Error| {
+        err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+    };
+    let Ok(processes) = fs::read_dir("/proc") else { return true };
+    for process in processes {
+        let Ok(process) = process else { return true };
+        if !is_pid(&process.file_name()) {
+            continue;
+        }
+        let tasks = match fs::read_dir(process.path().join("task")) {
+            Ok(tasks) => tasks,
+            Err(err) if gone(&err) => continue,
+            Err(_) => return true,
+        };
+        for task in tasks {
+            let Ok(task) = task else { return true };
+            if !is_pid(&task.file_name()) {
+                continue;
+            }
+            match fs::read_to_string(task.path().join("status")) {
+                Ok(status) if holds(&status, uid, gid) => return true,
+                Ok(_) => {}
+                Err(err) if gone(&err) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Whether `name` is a process or thread id.
+fn is_pid(name: &OsStr) -> bool {
+    !name.is_empty() && name.as_bytes().iter().all(u8::is_ascii_digit)
+}
+
+/// Whether `/proc` lists every process on the machine with the ids `/etc/passwd` and `/etc/group`
+/// use: this process runs in the initial PID and user namespaces, whose inodes are Linux's
+/// `PROC_PID_INIT_INO` and `PROC_USER_INIT_INO`, `/proc/self` names it, and the mount `/proc` resolves to, found by its mount id,
+/// passes [`shows_every_process`].
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_shows_every_process() -> bool {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    const INITIAL_PID_NAMESPACE: u64 = 0xEFFF_FFFC;
+    const INITIAL_USER_NAMESPACE: u64 = 0xEFFF_FFFD;
+    let me = rustix::process::getpid().as_raw_nonzero().get().to_string();
+    let named = fs::read_link("/proc/self").is_ok_and(|link| link.as_os_str() == me.as_str());
+    let initial =
+        |kind: &str, inode: u64| fs::metadata(format!("/proc/self/ns/{kind}")).is_ok_and(|meta| meta.ino() == inode);
+    let initial = initial("pid", INITIAL_PID_NAMESPACE) && initial("user", INITIAL_USER_NAMESPACE);
+    let mount = statx(CWD, "/proc", AtFlags::empty(), StatxFlags::MNT_ID)
+        .ok()
+        .filter(|stat| stat.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+        .map(|stat| stat.stx_mnt_id);
+    named
+        && initial
+        && mount.is_some_and(|id| {
+            fs::read_to_string("/proc/self/mountinfo").is_ok_and(|text| shows_every_process(&text, id))
+        })
+}
+
+/// Whether `/proc` lists every process: never, where drawbar does not read it.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn proc_shows_every_process() -> bool {
+    false
+}
+
+/// Whether, by the text of `/proc/self/mountinfo`, the mount with id `mount` is a `proc` mount with
+/// no `hidepid` option that hides other users' processes.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn shows_every_process(mountinfo: &str, mount: u64) -> bool {
+    let id = mount.to_string();
+    mountinfo.lines().filter_map(|line| line.split_once(" - ")).any(|(fields, source)| {
+        let mut source = source.split_whitespace();
+        fields.split_whitespace().next() == Some(id.as_str())
+            && source.next() == Some("proc")
+            && source.nth(1).is_some_and(|options| {
+                options
+                    .split(',')
+                    .all(|option| option.strip_prefix("hidepid=").is_none_or(|value| matches!(value, "0" | "off")))
+            })
+    })
+}
+
+/// Whether, by the text of a thread's `status` file, it runs as a user other than `uid` and root
+/// and holds the group `gid`. A file without the lines that say so counts as holding it.
+fn holds(status: &str, uid: u32, gid: u32) -> bool {
+    let ids = |name: &str| -> Option<Vec<u32>> {
+        let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+        line.split_whitespace().map(|id| id.parse().ok()).collect()
+    };
+    let (Some(uids), Some(gids), Some(groups)) = (ids("Uid:"), ids("Gid:"), ids("Groups:")) else { return true };
+    uids.iter().any(|&id| id != uid && id != 0) && gids.iter().chain(&groups).any(|&id| id == gid)
 }
 
 /// Whether, by the text of `/etc/nsswitch.conf`, users and groups come only from the files, or
 /// from sources that add none sharing this user's group: `systemd` while every userdb service it
 /// asks serves users with ids of their own, `userdb_local`, and `sss` while sssd has no socket,
-/// `sss_live` false, to answer on. A missing `passwd` or `group` line means the files alone.
+/// `sss_live` false, to answer on. The `initgroups` line, which names where supplementary groups
+/// come from, is held to the same rule. A missing line means the files alone.
 fn exhaustive(nsswitch: &str, sss_live: bool, userdb_local: bool) -> bool {
     nsswitch
         .lines()
         .map(|line| line.split('#').next().unwrap_or_default())
         .filter_map(|line| line.split_once(':'))
-        .filter(|(database, _)| matches!(database.trim(), "passwd" | "group"))
+        .filter(|(database, _)| matches!(database.trim(), "passwd" | "group" | "initgroups"))
         .all(|(_, sources)| {
             let mut depth = 0usize;
             let mut words = Vec::new();
@@ -355,6 +467,81 @@ mod tests {
         assert!(!exhaustive_local("passwd: files ldap\ngroup: files\n", false));
         assert!(!exhaustive_local("passwd: files\ngroup: files winbind\n", false));
         assert!(!exhaustive_local("group: files [ NOTFOUND=return ] nis\n", false));
+        assert!(!exhaustive_local("passwd: files\ngroup: files\ninitgroups: files ldap\n", false));
+        assert!(exhaustive_local("passwd: files\ngroup: files\ninitgroups: files\n", false));
+    }
+
+    #[test]
+    fn a_thread_of_another_user_holding_the_group_holds_it() {
+        let status =
+            |uid: &str, gid: &str, groups: &str| format!("Name:\tsh\nUid:\t{uid}\nGid:\t{gid}\nGroups:\t{groups}\n");
+        assert!(holds(&status("1001 1001 1001 1001", "1000 1000 1000 1000", ""), 1000, 1000));
+        assert!(holds(&status("1001 1001 1001 1001", "100 100 100 100", "27 1000 "), 1000, 1000));
+        assert!(holds(&status("1000 1001 1000 1000", "1000 1000 1000 1000", "1000"), 1000, 1000));
+        assert!(!holds(&status("1001 1001 1001 1001", "100 100 100 100", "27"), 1000, 1000));
+        assert!(!holds(&status("1000 1000 1000 1000", "1000 1000 1000 1000", "1000"), 1000, 1000));
+        assert!(!holds(&status("0 0 0 0", "1000 1000 1000 1000", ""), 1000, 1000));
+        assert!(holds("Name:\tsh\nUid:\t1001 1001 1001 1001\n", 1000, 1000));
+        assert!(holds(&status("1001 x 1001 1001", "100 100 100 100", ""), 1000, 1000));
+    }
+
+    #[test]
+    fn only_the_mount_proc_resolves_to_counts_and_it_must_not_hide_processes() {
+        let mount =
+            |id: u64, options: &str| format!("{id} 47 0:27 / /proc rw,nosuid shared:12 - proc proc {options}\n");
+        assert!(shows_every_process(&mount(55, "rw"), 55));
+        assert!(shows_every_process(&mount(55, "rw,hidepid=0"), 55));
+        assert!(shows_every_process(&mount(55, "rw,hidepid=off,subset=pid"), 55));
+        assert!(!shows_every_process(&mount(55, "rw,hidepid=2,gid=4"), 55));
+        assert!(!shows_every_process(&mount(55, "rw,hidepid=invisible"), 55));
+        assert!(!shows_every_process(&mount(55, "rw,hidepid=1"), 55));
+        let stacked = format!("{}{}", mount(55, "rw"), mount(70, "rw,hidepid=invisible"));
+        assert!(!shows_every_process(&stacked, 70));
+        assert!(!shows_every_process(&mount(55, "rw"), 70));
+        assert!(!shows_every_process("55 1 0:5 / /proc rw - tmpfs none rw\n", 55));
+        assert!(!shows_every_process("155 47 0:27 / /proc rw - proc proc rw\n", 55));
+    }
+
+    /// Runs the test `name` again inside new namespaces made by `unshare` with `flags`, where it
+    /// asserts that `/proc` does not show every process. Skips where `unshare` cannot make them.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn inside_namespaces(name: &str, flags: &[&str]) {
+        const INSIDE: &str = "DRAWBAR_TEST_INSIDE_NAMESPACES";
+        if std::env::var_os(INSIDE).is_some() {
+            assert!(!proc_shows_every_process());
+            return;
+        }
+        let unshare = |args: &[&str]| {
+            let mut command = std::process::Command::new("unshare");
+            command.args(flags).args(args);
+            command
+        };
+        if !unshare(&["true"]).status().is_ok_and(|status| status.success()) {
+            eprintln!("skipped: unprivileged namespaces are not available here");
+            return;
+        }
+        let test = std::env::current_exe().unwrap();
+        let name = format!("worktree::trust::tests::{name}");
+        let status = unshare(&[test.to_str().unwrap(), "--exact", &name, "--test-threads=1"]).env(INSIDE, "1").status();
+        assert!(status.unwrap().success());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn proc_in_a_nested_pid_namespace_does_not_show_every_process() {
+        inside_namespaces(
+            "proc_in_a_nested_pid_namespace_does_not_show_every_process",
+            &["--user", "--map-root-user", "--pid", "--fork", "--mount-proc"],
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn proc_in_a_nested_user_namespace_does_not_show_every_process() {
+        inside_namespaces(
+            "proc_in_a_nested_user_namespace_does_not_show_every_process",
+            &["--user", "--map-root-user"],
+        );
     }
 
     #[test]

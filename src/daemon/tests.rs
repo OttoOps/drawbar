@@ -326,3 +326,77 @@ fn an_answer_the_caller_never_got_is_logged_as_a_fallback() {
     let refusal = events::record(SRC, "refused", serde_json::json!({ "reason": "not-a-fetch" }));
     assert_eq!(undelivered(refusal.clone(), false), refusal);
 }
+
+fn group_writable(name: &str) -> (PathBuf, PathBuf) {
+    let base = std::env::temp_dir().canonicalize().unwrap();
+    let dir = base.join(format!("drawbar-daemon-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let cwd = dir.join("worktree");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&cwd, Permissions::from_mode(0o775)).unwrap();
+    (dir, cwd)
+}
+
+fn refused_as_not_private(reason: &str, at: &str) {
+    assert_eq!(reason_code(reason), "cwd-not-private", "{reason}");
+    assert!(reason.ends_with(at), "{reason}");
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn a_working_directory_only_my_private_group_can_write_is_served() {
+    let (dir, cwd) = group_writable("private");
+    fs::set_permissions(&dir, Permissions::from_mode(0o775)).unwrap();
+    let gid = fs::metadata(&cwd).unwrap().gid();
+    assert_eq!(only_mine(&cwd, || Some(gid)), Ok(()));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_working_directory_a_shared_group_can_write_is_refused() {
+    let (dir, cwd) = group_writable("shared");
+    let gid = fs::metadata(&cwd).unwrap().gid();
+    for private in [None, Some(gid.wrapping_add(1))] {
+        refused_as_not_private(&only_mine(&cwd, || private).unwrap_err(), "/worktree");
+    }
+    fs::set_permissions(&cwd, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o775)).unwrap();
+    let parent = dir.file_name().unwrap().to_str().unwrap();
+    refused_as_not_private(&only_mine(&cwd, || None).unwrap_err(), parent);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn a_working_directory_with_an_acl_entry_is_refused_even_in_my_private_group() {
+    let (dir, cwd) = group_writable("acl");
+    let gid = fs::metadata(&cwd).unwrap().gid();
+    let named = format!("u:{}:rwx", rustix::process::geteuid().as_raw());
+    let set = Command::new("setfacl").args(["-m", &named]).arg(&cwd).status();
+    if !set.is_ok_and(|status| status.success()) {
+        eprintln!("skipped: setfacl is not available here");
+        fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    refused_as_not_private(&only_mine(&cwd, || Some(gid)).unwrap_err(), "/worktree");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn a_working_directory_another_user_owns_is_refused() {
+    let me = rustix::process::geteuid().as_raw();
+    let theirs = fs::read_dir("/proc").unwrap().filter_map(Result::ok).map(|entry| entry.path()).find(|path| {
+        path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+            && fs::symlink_metadata(path).is_ok_and(|meta| meta.uid() != 0 && meta.uid() != me)
+    });
+    let Some(theirs) = theirs else {
+        eprintln!("skipped: no process of another user is visible here");
+        return;
+    };
+    let gid = rustix::process::getegid().as_raw();
+    let reason = only_mine(&theirs, || Some(gid)).unwrap_err();
+    assert_eq!(reason_code(&reason), "cwd-not-private", "{reason}");
+    assert!(reason.ends_with(&format!("{} belongs to another user", theirs.display())), "{reason}");
+}
