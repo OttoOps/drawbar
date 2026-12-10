@@ -87,7 +87,7 @@ and scope sections have been adapted for drawbar's solo maintainer.
 
 Contributor Covenant and this adaptation are licensed under
 [Creative Commons Attribution-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-sa/4.0/).
-This policy retains that license separately from the repository's MIT
+This policy retains that license separately from the repository's Apache 2.0
 software license.
 
 See the [Contributor Covenant FAQ](https://www.contributor-covenant.org/faq/)

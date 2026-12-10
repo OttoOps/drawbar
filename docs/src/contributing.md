@@ -12,7 +12,7 @@ Report vulnerabilities privately through the
 Participation follows the
 [Code of Conduct](https://github.com/OttoOps/drawbar/blob/main/.github/CODE_OF_CONDUCT.md).
 The code is under the
-[MIT license](https://github.com/OttoOps/drawbar/blob/main/LICENSE).
+[Apache 2.0 license](https://github.com/OttoOps/drawbar/blob/main/LICENSE).
 
 ## Checks
 
