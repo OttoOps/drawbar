@@ -46,7 +46,12 @@ the same repositories; see [Pruning worktrees](worktree-prune.md#on-a-timer).
 `coalesce_ttl_secs` is read by `drawbar daemon` when it starts, so restart
 drawbard after you change it (`systemctl --user restart drawbard.service`; see
 [Running drawbard](drawbard.md)). At `0`, only fetches still running are
-shared. See [ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md).
+shared. Leave it at `0` unless one caller in one worktree repeats a fetch within
+seconds: a reused answer comes from a fetch that finished up to that many
+seconds earlier, and on a busy day of agent swarms a 30 s TTL would have
+answered under 1% of fetches. See
+[Choosing coalesce_ttl_secs](drawbard.md#choosing-coalesce_ttl_secs) and
+[ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md).
 
 A missing file means the defaults. When the file is unreadable, is not a
 regular file such as a FIFO or a directory, is not valid TOML, or holds an unknown key or a
