@@ -150,8 +150,29 @@ pool_forget() {
   done
 }
 
+pool_reap_oneshots() {
+  local listed=$1 id name stopped now rc=0
+  now=$(date +%s)
+  while IFS=$'\t' read -r id name stopped; do
+    [ -n "$id" ] || continue
+    stopped=$(pool_epoch "$stopped") || continue
+    [ $((now - stopped)) -gt "$pool_stopped_retire" ] || continue
+    if timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1; then
+      cl_say "deleted one-shot sandbox $name ($id), stopped $(pool_dur $((now - stopped))) ago"
+      cl_log "\"cmd\":\"pool-reap\",\"decision\":\"delete\",\"sandbox\":$(cl_json "$name"),\"id\":$(cl_json "$id"),\"reason\":$(cl_json "one-shot stopped $((now - stopped)) s")"
+    else
+      cl_say "could not delete one-shot sandbox $name ($id)"
+      rc=1
+    fi
+  done < <(jq -r '.sandboxes[]
+      | select((.name | type) == "string" and (.name | test("^cargo-lane-run-[A-Za-z0-9._-]+-[0-9]+-[0-9]+$"))
+          and .state == "stopped" and (.id | type) == "string" and (.stoppedAt | type) == "string")
+      | [.id, .name, .stoppedAt] | @tsv' <<<"$listed" 2>/dev/null)
+  return $rc
+}
+
 pool_reap() {
-  local fd rc=0 repo nn id state created stopped d
+  local listed fd rc=0 repo nn id state created stopped d
   if ! { mkdir -p "$CL_STATE/pool" && exec {fd}>"$CL_STATE/pool-reap.lock"; }; then
     cl_say "cannot open the reaper lock $CL_STATE/pool-reap.lock"
     return 1
@@ -160,10 +181,12 @@ pool_reap() {
   cl_drift_daily_check "$(dirname "$here")"
   PR_LISTED=$(date +%s)
   pool_rows || { cl_say "pool reap: $PL_WHY; leaving every slot alone"; return 1; }
+  listed=$PL_OUT
   while IFS=$'\t' read -r -u 3 repo nn id state created stopped archive ttl; do
     [ -n "$id" ] || continue
     pool_reap_one "$repo" "$nn" "$id" "$state" "$created" "$stopped" "$archive" "$ttl" </dev/null || rc=1
   done 3<<<"$PR_ROWS"
+  pool_reap_oneshots "$listed" || rc=1
   for d in "$CL_STATE"/pool/*/; do
     [ -d "$d" ] || continue
     repo=$(basename "$d")
