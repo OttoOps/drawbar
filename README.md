@@ -87,4 +87,4 @@ Participation follows the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 
 ## License
 
-MIT, see `LICENSE`.
+Apache License 2.0, see `LICENSE`.

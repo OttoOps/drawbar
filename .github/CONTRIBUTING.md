@@ -27,8 +27,8 @@ identity. A DCO signoff is a rights attestation. It is separate from a
 cryptographic commit signature and from GitHub's Verified badge.
 
 **What you certify.** By signing off, you certify that you may submit the work
-under the project's [MIT license](../LICENSE). The Code of Conduct keeps its
-own license. Confirm any employer permission you need. Preserve third-party
+under the project's [Apache 2.0 license](../LICENSE). The Code of Conduct keeps
+its own license. Confirm any employer permission you need. Preserve third-party
 licenses and attribution, and raise unclear rights with the maintainer before
 you submit the material.
 
