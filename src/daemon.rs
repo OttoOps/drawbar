@@ -14,8 +14,9 @@
 //!
 //! After each answer it appends one record to the [`events`] log: the fetch it ran, the fetch it
 //! joined or reused, its lease wait that ran out, or why it refused the request or gave no answer.
-//! Every record of a request it took carries an id of its key, equal for equal keys within one
-//! run of the daemon.
+//! Every record of a request it read carries an id of its key, equal for equal keys within one
+//! run of the daemon, and an id of each part of the key and of each environment variable in it, so
+//! the log shows which part differs between two requests. See ADR 0035.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -614,15 +615,27 @@ impl Daemon {
         self.serve(request).0
     }
 
-    /// Runs or joins the fetch `request` asks for, and returns the answer with its event-log record.
+    /// Runs or joins the fetch `request` asks for, and returns the answer with its event-log record,
+    /// which names the request's key and each of its parts.
     #[must_use]
     pub fn serve(&self, request: &Request) -> (Response, Option<Value>) {
-        if let Err(reason) = check(request).and_then(|()| only_mine(&request.cwd)) {
-            return refused(reason);
-        }
-        let request = &Request { env: git_env(&request.env), ..request.clone() };
         let key = Key::of(request);
-        let id = self.ids.as_ref().map(|ids| ids.of(&key));
+        let named = self.ids.as_ref().map(|ids| ids.fields(&key));
+        let (response, mut record) = match check(request).and_then(|()| only_mine(&request.cwd)) {
+            Err(reason) => refused(reason),
+            Ok(()) => {
+                let (response, record) = self.take(&Request { env: git_env(&request.env), ..request.clone() }, key);
+                (response, Some(record))
+            }
+        };
+        if let (Some(Value::Object(record)), Some(named)) = (&mut record, named) {
+            record.extend(named);
+        }
+        (response, record)
+    }
+
+    /// Runs or joins the fetch for `request`, which has passed [`check`], under `key`.
+    fn take(&self, request: &Request, key: Key) -> (Response, Value) {
         let mut ran = None;
         let (answer, served) = self.table.serve(
             key,
@@ -630,7 +643,7 @@ impl Daemon {
             |done| still_as_found(request, done),
             || self.fetch(request, &mut ran),
         );
-        let (response, mut record) = match answer {
+        match answer {
             Ok(outcome) => {
                 let record = served_record(&outcome, served);
                 let response = Response::Done {
@@ -654,11 +667,7 @@ impl Daemon {
                 }
                 (Response::Refused { reason }, record)
             }
-        };
-        if let Some(id) = id {
-            record["key"] = json!(id);
         }
-        (response, Some(record))
     }
 
     /// Runs the request's fetch under the repository's lease, reading the repository before it and,

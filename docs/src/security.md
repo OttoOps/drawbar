@@ -100,13 +100,16 @@ The shim and drawbard append records to `$XDG_STATE_HOME/drawbar/events.jsonl`,
 or `~/.local/state/drawbar/events.jsonl`: the shim after a lease wait of 100
 milliseconds or more, drawbard once per request it answers. A record holds
 times, process IDs, a repository's common directory, a git command name,
-durations, exit statuses and short reason names, never arguments, remote URLs,
-environment values or file contents. The directory is `0700` and the file
+durations, exit statuses, short reason names, the names of a drawbard
+request's environment variables, and keyed ids of a drawbard request's key, its
+parts and each variable's value, never arguments, remote URLs, environment
+values or file contents. The directory is `0700` and the file
 `0600` whatever the umask; a link, a file with a second hard link, or a
 directory or file another user owns, is never written to, and nothing is
 made, changed or written below a directory another user owns or can write to
 without the sticky bit. The file is rotated
-to `events.jsonl.1` at 4 MiB, and records are dropped while it cannot be. A
+to `events.jsonl.1` before a record would take it past 4 MiB, and records are
+dropped while it cannot be, as is a record larger than 4 MiB. A
 failed write is skipped and never changes what git does.
 
 ## The lease lock file
