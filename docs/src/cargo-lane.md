@@ -461,7 +461,9 @@ rewrote, is hashed again. Files whose content or permissions changed, and
 new files, are copied in with the current time as their mtime, as are the
 files a changed symlink now points at; files the worktree no longer has are
 deleted, as is any socket, FIFO or other special file a run left; `target/`
-is never touched; the new manifest is written. A hash or
+is left alone; the new manifest is written. Before that, when the slot's disk
+is at least `pool_disk_wipe_pct` (70) percent full, the sync removes
+`~/<repo>/target` and says so, and that run builds cold (ADR 0033). A hash or
 listing that fails stops the sync before it changes anything. Unchanged files
 keep their old mtimes, so cargo rebuilds exactly what changed, and a changed
 file is rebuilt even when its mtime on the desktop is older than the slot's
@@ -522,12 +524,11 @@ read. Otherwise:
   reaper cannot see may hold the slot, and it is left to its auto-stop. So is
   a running slot with no record, such as one boat created without reporting
   its id;
-- a stopped slot created more than `pool_retire_days` (7) days ago, or
-  stopped for more than `pool_stopped_retire_days` (13) days (boat keeps a
-  stopped sandbox's data for 14, so keep it under 14; a run replaces a
-  stopped slot itself when resumes are slower, so a shorter period is not
-  needed for that),
-  is deleted, as is any slot an earlier run marked for deletion but could not
+- a stopped slot created more than `pool_retire_age` (86400) seconds ago, or
+  stopped for more than `pool_stopped_retire` (600) seconds, is deleted
+  (ADR 0033: boat keeps a stopped sandbox's machine for 10 minutes, and a
+  later resume costs a start and rehydrates the disk on a new machine, no
+  faster than a golden create), as is any slot an earlier run marked for deletion but could not
   delete. When boat does not report a slot's creation or stop time, the rule
   that needs that time does not apply to it;
 - a slot file under `~/.local/state/cargo-lane/pool/<repo>/` whose sandbox
@@ -569,7 +570,7 @@ directory still has a record of, and only when boat shows no run has touched
 them since.
 
 `cargo-lane pool status` prints the pool settings (`pool`, `pool_max`,
-`pool_hot_idle`, `pool_retire_days`, `pool_stopped_retire_days`,
+`pool_hot_idle`, `pool_retire_age`, `pool_stopped_retire`,
 `pool_resume_window_hours`, `pool_resume_min_runs`), today's boat starts, used and left, with
 `pool_start_reserve`, and one line per slot, or `slots: none`: its sandbox id,
 boat state, whether a run holds it, how long it has been idle (`-` while a run
@@ -706,12 +707,13 @@ ignored with a warning. See `contrib/cargo-lane/config.example` for every key
 and its default. Its `offload_repos` and `golden_repos` are the suggested
 values; without them in the config both are empty, so nothing offloads and no
 golden snapshot is rebuilt. When `pool_hot_idle`, `pool_ttl`,
-`pool_retire_days`, `pool_stopped_retire_days`, `pool_start_reserve`,
+`pool_retire_age`, `pool_stopped_retire`, `pool_disk_wipe_pct`, `pool_start_reserve`,
 `pool_wait`, `pool_resume_window_hours` or `pool_resume_min_runs` is empty or
-not a whole number, or `pool_ttl`, `pool_retire_days`,
-`pool_stopped_retire_days` or `pool_resume_min_runs` is 0, cargo-lane warns and uses that key's
-default, so a blank `pool_retire_days=` keeps the 7 days
-instead of retiring every stopped slot. A `pool_max` entry whose size is not a
+not a whole number, or `pool_ttl`, `pool_retire_age`,
+`pool_stopped_retire` or `pool_resume_min_runs` is 0, cargo-lane warns and uses that key's
+default, so a blank `pool_stopped_retire=` keeps the 600 seconds
+instead of retiring every stopped slot. The `pool_retire_days` and
+`pool_stopped_retire_days` keys of earlier releases are unknown keys now. A `pool_max` entry whose size is not a
 whole number is ignored with a warning, and its repository keeps its default
 size (12 for Inspan, 8 for drawbar), so a typo never deletes slots. `mutants_seconds_per_mutant` holds measured
 shard-seconds per mutant on boat `large`, per repository, and drives the cost

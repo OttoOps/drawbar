@@ -37,8 +37,9 @@ cl_defaults() {
   pool_max="OttoOps/inspan:12 OttoOps/drawbar:8"
   pool_hot_idle=180
   pool_ttl=7200
-  pool_retire_days=7
-  pool_stopped_retire_days=13
+  pool_retire_age=86400
+  pool_stopped_retire=600
+  pool_disk_wipe_pct=70
   pool_start_reserve=60
   pool_wait=600
   pool_resume_window_hours=168
@@ -85,7 +86,7 @@ cl_read_config() {
       mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_remote_start_reserve|mutants_seconds_per_mutant|\
       mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
       offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
-      local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_days|pool_stopped_retire_days|\
+      local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_age|pool_stopped_retire|pool_disk_wipe_pct|\
       pool_start_reserve|pool_wait|pool_resume_window_hours|pool_resume_min_runs|seed_target|seed_timeout)
         if [ "$mode" = tighten ] && ! cl_config_tightens "$key" "$value"; then
           if [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ]; then
@@ -131,7 +132,7 @@ cl_config_tightens() {
 
 cl_pool_numbers() {
   local key min value
-  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_days:1 pool_stopped_retire_days:1 pool_start_reserve:0 pool_wait:0 \
+  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_age:1 pool_stopped_retire:1 pool_disk_wipe_pct:0 pool_start_reserve:0 pool_wait:0 \
       pool_resume_window_hours:0 pool_resume_min_runs:1 seed_timeout:1; do
     min=${key#*:} key=${key%:*} value=${!key}
     if [[ $value =~ ^[0-9]{1,9}$ ]] && [ "$((10#$value))" -ge "$min" ]; then

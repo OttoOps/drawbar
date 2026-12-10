@@ -2713,6 +2713,31 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertEqual((tree / "src" / "lib.rs").read_text(), "pub fn f() -> bool { false }\n")
 
+    def test_a_full_slot_disk_removes_target_before_the_sync(self) -> None:
+        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        stale = tree / "target" / "debug" / "stale"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_text("old build\n")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_DF="69")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(stale.exists())
+        self.assertNotIn("starts cold", r.stderr)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_DF="70")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(stale.exists())
+        self.assertIn("disk is 70% full (limit 70%); removed ~/drawbar/target, so this build starts cold", r.stderr)
+        self.assertEqual((tree / "src" / "lib.rs").read_text(), "pub fn f() -> bool { false }\n")
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_text("old build\n")
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
+                        pool_disk_wipe_pct="0")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_DF="99")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(stale.exists())
+
     def test_sync_stops_a_leftover_run_first(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -3269,12 +3294,12 @@ class CargoLanePoolTest(LaneHarness):
 
     def test_the_reaper_retires_slots_by_age_and_by_stopped_time(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
-                        pool_retire_days="20")
+                        pool_retire_age=str(20 * 86400))
         now = time.time()
         day = 86400.0
-        old = self.seed("01", "stopped", created=now - 21 * day, stopped=now - day)
-        long_stopped = self.seed("02", "stopped", created=now - 15 * day, stopped=now - 14 * day)
-        self.seed("03", "stopped", created=now - 19 * day, stopped=now - 12 * day)
+        old = self.seed("01", "stopped", created=now - 21 * day, stopped=now - 60)
+        long_stopped = self.seed("02", "stopped", created=now - 15 * day, stopped=now - 660)
+        self.seed("03", "stopped", created=now - 19 * day, stopped=now - 540)
         self.seed("04", "running", created=now - 30 * day, last_use=now - 10)
         self.seed("05", "stopped", created=now - 30 * day, stopped=now - 20 * day)
         self.hold("05")
@@ -3293,17 +3318,37 @@ class CargoLanePoolTest(LaneHarness):
 
     def test_the_stopped_retirement_period_is_configurable(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
-                        pool_stopped_retire_days="3")
+                        pool_stopped_retire="3600")
         now = time.time()
-        day = 86400.0
-        stale = self.seed("01", "stopped", created=now - 5 * day, stopped=now - 4 * day)
-        self.seed("02", "stopped", created=now - 5 * day, stopped=now - 2 * day)
+        stale = self.seed("01", "stopped", created=now - 5 * 3600, stopped=now - 2 * 3600)
+        self.seed("02", "stopped", created=now - 5 * 3600, stopped=now - 1800)
         r = self.cargo_lane("pool", "status")
-        self.assertIn("retire after 7 days, or 3 days stopped", r.stdout)
+        self.assertIn("retire after 1d00h, or 1h00m stopped", r.stdout)
         r = self.cargo_lane("pool", "reap")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.boat_calls("delete"), [f"delete {stale} --yes --json"])
         self.assertEqual(sorted(self.boxes()), ["pool-cargo-drawbar-02"])
+
+    def test_a_stopped_slot_retires_when_the_free_resume_window_closes(self) -> None:
+        now = time.time()
+        warm = self.seed("01", "stopped", created=now - 3600, stopped=now - 9 * 60)
+        cold = self.seed("02", "stopped", created=now - 3600, stopped=now - 11 * 60)
+        r = self.cargo_lane("pool", "status")
+        self.assertIn("retire after 1d00h, or 10m00s stopped", r.stdout)
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [f"delete {cold} --yes --json"])
+        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], warm)
+        self.assertNotIn("pool-cargo-drawbar-02", self.boxes())
+        self.assertIn("stopped 11m", [d["reason"] for d in self.decisions() if d["decision"] == "delete"][0])
+
+    def test_the_old_day_keys_are_unknown(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto",
+                        pool_retire_days="7", pool_stopped_retire_days="13")
+        r = self.cargo_lane("pool", "status")
+        self.assertIn("ignoring unknown config key 'pool_retire_days'", r.stderr)
+        self.assertIn("ignoring unknown config key 'pool_stopped_retire_days'", r.stderr)
+        self.assertIn("retire after 1d00h, or 10m00s stopped", r.stdout)
 
     def test_the_reaper_drops_state_boat_no_longer_lists(self) -> None:
         now = time.time()
@@ -3431,8 +3476,8 @@ class CargoLanePoolTest(LaneHarness):
     def test_the_reaper_acts_only_on_known_timestamps(self) -> None:
         now = time.time()
         day = 86400.0
-        self.seed("01", "stopped", stopped=now - 8 * day, raw={"createdAt": None})
-        offset = self.seed("02", "stopped", stopped=now - day, raw={
+        self.seed("01", "stopped", stopped=now - 60, raw={"createdAt": None})
+        offset = self.seed("02", "stopped", stopped=now - 60, raw={
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 8 * day))})
         self.seed("03", "running", raw={"createdAt": None})
         r = self.cargo_lane("pool", "reap")
@@ -3486,17 +3531,17 @@ class CargoLanePoolTest(LaneHarness):
 
     def test_a_blank_or_bad_retirement_period_keeps_the_default(self) -> None:
         now = time.time()
-        self.seed("01", "stopped", created=now - 86400, stopped=now - 86400)
+        self.seed("01", "stopped", created=now - 3600, stopped=now - 60)
         for value in ("", "soon", "-1", "0", "9999999999999999999"):
-            with self.subTest(pool_retire_days=value):
+            with self.subTest(pool_retire_age=value):
                 self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto",
-                                pool_retire_days=value, pool_stopped_retire_days=value, pool_hot_idle="",
+                                pool_retire_age=value, pool_stopped_retire=value, pool_hot_idle="",
                                 pool_ttl="x", pool_wait="1e3", pool_start_reserve=" ")
                 r = self.cargo_lane("pool", "status")
-                self.assertIn("hot idle 180 s  retire after 7 days, or 13 days stopped", r.stdout)
+                self.assertIn("hot idle 180 s  retire after 1d00h, or 10m00s stopped", r.stdout)
                 self.assertIn("pool_start_reserve=60", r.stdout)
-                self.assertIn(f"pool_retire_days needs a whole number of at least 1, not '{value}'", r.stderr)
-                self.assertIn(f"pool_stopped_retire_days needs a whole number of at least 1, not '{value}'",
+                self.assertIn(f"pool_retire_age needs a whole number of at least 1, not '{value}'", r.stderr)
+                self.assertIn(f"pool_stopped_retire needs a whole number of at least 1, not '{value}'",
                               r.stderr)
                 self.assertIn("pool_ttl needs a whole number", r.stderr)
                 r = self.cargo_lane("pool", "reap")
@@ -3505,9 +3550,9 @@ class CargoLanePoolTest(LaneHarness):
                 self.assertIn("pool-cargo-drawbar-01", self.boxes())
 
     def test_a_retirement_period_with_a_leading_zero_is_decimal(self) -> None:
-        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_retire_days="09")
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_retire_age="0900")
         now = time.time()
-        self.seed("01", "stopped", created=now - 8 * 86400, stopped=now - 86400)
+        self.seed("01", "stopped", created=now - 800, stopped=now - 60)
         r = self.cargo_lane("pool", "reap")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.boat_calls("delete"), [])
