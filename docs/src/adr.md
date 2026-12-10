@@ -39,3 +39,4 @@ them all and has the template.
 - [ADR 0032: Choose the pull request reviewer without an ADR](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0032-choose-the-pull-request-reviewer-without-an-adr.md)
 - [ADR 0033: Retire pool slots when the free-resume window closes](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0033-retire-pool-slots-when-the-free-resume-window-closes.md)
 - [ADR 0034: Record cargo-lane run outcomes, bypasses and install drift](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0034-record-cargo-lane-run-outcomes-and-drift.md)
+- [ADR 0035: Record an id for each key part, and the environment's names, in drawbard's records](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0035-record-key-part-ids-and-environment-names-in-drawbard-records.md)
