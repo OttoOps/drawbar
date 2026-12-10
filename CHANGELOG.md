@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/OttoOps/drawbar/compare/v0.21.3...v0.22.0) - 2026-12-10
+
+### Added
+
+- *(cargo-lane)* record run outcomes and drift
+
+### Fixed
+
+- *(cargo-lane)* recheck one-shots before delete
+- *(cargo-lane)* reap orphaned one-shot sandboxes
+
+### Other
+
+- recommend coalesce_ttl_secs from telemetry
+- *(cargo-lane)* document outcomes and ADR 0034
+
 ## [0.21.3](https://github.com/OttoOps/drawbar/compare/v0.21.2...v0.21.3) - 2026-12-10
 
 ### Fixed
