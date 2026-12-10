@@ -37,3 +37,4 @@ them all and has the template.
 - [ADR 0029: Check maintenance coverage in doctor, and stamp each run in the repository](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0029-check-maintenance-coverage-and-stamp-each-run-in-the-repository.md)
 - [ADR 0030: Prune worktrees on a timer only on request, with its own install flag](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0030-prune-worktrees-on-a-timer-only-on-request.md)
 - [ADR 0032: Choose the pull request reviewer without an ADR](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0032-choose-the-pull-request-reviewer-without-an-adr.md)
+- [ADR 0033: Retire pool slots when the free-resume window closes](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0033-retire-pool-slots-when-the-free-resume-window-closes.md)
