@@ -3350,6 +3350,19 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("ignoring unknown config key 'pool_stopped_retire_days'", r.stderr)
         self.assertIn("retire after 1d00h, or 10m00s stopped", r.stdout)
 
+    def test_the_reaper_deletes_orphaned_one_shot_sandboxes(self) -> None:
+        now = time.time()
+        old = self.seed("", "stopped", created=now - 7200, stopped=now - 3600, name="cargo-lane-run-inspan-1796703797-1167207")
+        self.seed("", "stopped", created=now - 900, stopped=now - 300, name="cargo-lane-run-inspan-1796703798-1167208")
+        self.seed("", "running", created=now - 7200, name="cargo-lane-run-inspan-1796703799-1167209")
+        self.seed("", "stopped", created=now - 7200, stopped=now - 3600, name="cargo-lane-run-notes")
+        r = self.cargo_lane("pool", "reap")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [f"delete {old} --yes --json"])
+        self.assertIn("deleted one-shot sandbox cargo-lane-run-inspan-1796703797-1167207", r.stderr)
+        self.assertEqual(sorted(self.boxes()), ["cargo-lane-run-inspan-1796703798-1167208",
+                                                "cargo-lane-run-inspan-1796703799-1167209", "cargo-lane-run-notes"])
+
     def test_the_reaper_drops_state_boat_no_longer_lists(self) -> None:
         now = time.time()
         self.seed("01", "running", created=now - 60)

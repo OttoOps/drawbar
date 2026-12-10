@@ -531,6 +531,9 @@ read. Otherwise:
   faster than a golden create), as is any slot an earlier run marked for deletion but could not
   delete. When boat does not report a slot's creation or stop time, the rule
   that needs that time does not apply to it;
+- a stopped one-shot sandbox (`cargo-lane-run-<repo>-<time>-<pid>`) whose
+  run died before it could delete it is deleted once it has been stopped for
+  `pool_stopped_retire` seconds;
 - a slot file under `~/.local/state/cargo-lane/pool/<repo>/` whose sandbox
   `boat list` no longer shows is removed.
 
