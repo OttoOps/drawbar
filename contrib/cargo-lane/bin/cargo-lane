@@ -148,7 +148,8 @@ run_mutants_lane() {
   local runner=()
   if cl_scope_ok; then
     cl_sccache_server
-    runner=(systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-mutants-$$"
+    cl_scope_runner
+    runner=("${CL_SCOPE[@]}" --slice="$scope_slice" --unit="cargo-lane-mutants-$$"
             -p "MemoryMax=$mutants_lane_memory_max" -p MemorySwapMax=0 -p OOMPolicy=continue --)
     cl_run_marker
     runner+=("${CL_RUN_MARK[@]}")

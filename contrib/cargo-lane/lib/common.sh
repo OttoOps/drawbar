@@ -6,6 +6,7 @@ CL_STATE=${CARGO_LANE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/cargo-lane}
 CL_MACHINE_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/cargo-lane/config
 CL_CONFIG=${CARGO_LANE_CONFIG:-$CL_MACHINE_CONFIG}
 CL_RUN_MARK=()
+CL_SCOPE=()
 
 cl_defaults() {
   mutants_lane_memory_max=12G
@@ -154,6 +155,14 @@ cl_scope_ok() {
   esac
 }
 
+cl_scope_runner() {
+  [ "${#CL_SCOPE[@]}" -eq 0 ] || return 0
+  CL_SCOPE=(systemd-run --user --scope --quiet --collect)
+  case $(systemd-run --help 2>/dev/null) in
+    *--expand-environment=*) CL_SCOPE+=(--expand-environment=no) ;;
+  esac
+}
+
 cl_scope_exec() {
   local name=$1; shift
   cl_seed_target "$name" "$@"
@@ -161,7 +170,8 @@ cl_scope_exec() {
   if cl_scope_ok; then
     cl_sccache_server
     cl_run_marker
-    cl_run_exec systemd-run --user --scope --quiet --collect --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "${CL_RUN_MARK[@]}" "$@"
+    cl_scope_runner
+    cl_run_exec "${CL_SCOPE[@]}" --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "${CL_RUN_MARK[@]}" "$@"
   fi
   cl_log_unscoped "$name"
   cl_run_exec "$@"
