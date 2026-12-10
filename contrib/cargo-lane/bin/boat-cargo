@@ -52,7 +52,8 @@ stop_child() {
 pool_run() {
   # shellcheck source=../lib/pool.sh
   . "$here/../lib/pool.sh"
-  local code t0 out digest sync quoted inner token qslug qseen seen path
+  local code t0 out digest sync quoted inner token qslug qseen seen path sync_rc
+  local slot_start slot_start_json="" slot_end="" slot_end_json="" probe res got_result="" infra_why="" stats_cmd
   started=0 child=""
   work=$(mktemp -d "${TMPDIR:-/tmp}/cargo-lane-pool-$repo.XXXX")
   pool_init "$repo" "$slug" || { rm -rf "$work"; infra "cannot use the pool state directory $CL_STATE/pool/$repo"; }
@@ -81,20 +82,6 @@ pool_run() {
     pool_release
     infra "no pool sandbox for $slug: $PL_WHY"
   fi
-  pool_wait_hydrated || pool_fail "pool sandbox $PL_ID did not finish hydrating in 10 min"
-  timeout -k 10 60 boat extend "$PL_ID" --ttl "$ttl" --json >/dev/null 2>&1 || pool_fail "could not extend pool sandbox $PL_ID"
-  sync=$(base64 -w0 < "$here/../lib/pool-sync.sh")
-  printf -v qslug '%q' "$slug"
-  printf -v qseen '%q' "$(pool_json_get "$PL_NN" .manifest)"
-  out=$(timeout -k 30 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token $qseen $pool_disk_wipe_pct" < "$work/src.tar.gz") \
-    || pool_fail "could not sync the worktree into $PL_ID"
-  digest=$(sed -n 's/^digest //p' <<<"$out" | tail -1)
-  seen=$(sed -n 's/^manifest //p' <<<"$out" | tail -1)
-  { [ -n "$digest" ] && [ -n "$seen" ]; } || pool_fail "syncing into $PL_ID reported no tree digest"
-  pool_json_set "$PL_NN" --arg d "$digest" --arg m "$seen" '.digest = $d | .manifest = $m' \
-    || pool_fail "could not record the manifest of $PL_ID"
-  cl_log "\"cmd\":$(cl_json "${CARGO_LANE_SUB:-${1:-cargo}}"),\"decision\":\"offload\",\"reason\":$(cl_json "${CARGO_LANE_REASON:-}"),\"repo\":\"$slug\",\"sandbox\":$(cl_json "$(pool_name "$PL_NN")"),\"via\":\"$PL_VIA\",\"start\":$PL_START,\"waited\":$PL_WAITED${PL_CHECK:+,\"resume_check\":$PL_CHECK}"
-  cl_say "pool sandbox $(pool_name "$PL_NN") ($PL_ID, $PL_VIA) ready in $(( $(date +%s)-t0 )) s; running cargo $*"
   path=$PL_VIA
   [ "$PL_VIA" != created ] || [ "$PL_FROM" = "$snapshot_base" ] || path=golden
   cl_run_note where '"boat"'
@@ -102,12 +89,47 @@ pool_run() {
   cl_run_note sandbox "$(cl_json "$(pool_name "$PL_NN")")"
   [ "$PL_VIA" != created ] || cl_run_note snapshot "$(cl_json "$PL_FROM")"
   [ -z "$PL_CHECK" ] || cl_run_note resume_check "$PL_CHECK"
+  pool_wait_hydrated || pool_fail "pool sandbox $PL_ID did not finish hydrating in 10 min"
+  timeout -k 10 60 boat extend "$PL_ID" --ttl "$ttl" --json >/dev/null 2>&1 || pool_fail "could not extend pool sandbox $PL_ID"
+  sync=$(base64 -w0 < "$here/../lib/pool-sync.sh")
+  printf -v qslug '%q' "$slug"
+  printf -v qseen '%q' "$(pool_json_get "$PL_NN" .manifest)"
+  out=$(timeout -k 30 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token $qseen $pool_disk_wipe_pct" < "$work/src.tar.gz" 2>"$work/sync.stderr")
+  sync_rc=$?
+  [ ! -s "$work/sync.stderr" ] || cat "$work/sync.stderr" >&2
+  slot_start=$(sed -n 's/^stats_start //p' <<<"$out" | tail -1)
+  slot_start_json=$(cl_slot_stats_json "$slot_start")
+  if [ "$sync_rc" != 0 ]; then
+    slot_end=$(sed -n 's/^stats_end //p' <<<"$out" | tail -1)
+    slot_end_json=$(cl_slot_stats_json "${slot_end:-$slot_start}")
+    infra_why=$(cl_classify_infra "$sync_rc" "$work/sync.stderr" "" sync || echo sync-failure)
+    [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+    [ -z "$slot_end_json" ] || cl_run_note slot_end "$slot_end_json"
+    cl_run_note_stderr "" "$work/sync.stderr"
+    cl_run_note infra_reason "$(cl_json "$infra_why")"
+    cl_run_note outcome '"infra"'
+    pool_fail "could not sync the worktree into $PL_ID"
+  fi
+  digest=$(sed -n 's/^digest //p' <<<"$out" | tail -1)
+  seen=$(sed -n 's/^manifest //p' <<<"$out" | tail -1)
+  if [ -z "$digest" ] || [ -z "$seen" ]; then
+    [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+    cl_run_note_stderr "" "$work/sync.stderr"
+    cl_run_note infra_reason '"sync-failure"'
+    cl_run_note outcome '"infra"'
+    pool_fail "syncing into $PL_ID reported no tree digest"
+  fi
+  pool_json_set "$PL_NN" --arg d "$digest" --arg m "$seen" '.digest = $d | .manifest = $m' \
+    || pool_fail "could not record the manifest of $PL_ID"
+  cl_log "\"cmd\":$(cl_json "${CARGO_LANE_SUB:-${1:-cargo}}"),\"decision\":\"offload\",\"reason\":$(cl_json "${CARGO_LANE_REASON:-}"),\"repo\":\"$slug\",\"sandbox\":$(cl_json "$(pool_name "$PL_NN")"),\"via\":\"$PL_VIA\",\"start\":$PL_START,\"waited\":$PL_WAITED${PL_CHECK:+,\"resume_check\":$PL_CHECK}"
+  cl_say "pool sandbox $(pool_name "$PL_NN") ($PL_ID, $PL_VIA) ready in $(( $(date +%s)-t0 )) s; running cargo $*"
   cl_run_note cargo_start "$(cl_ms)"
   quoted=$(printf '%q ' "$@")
-  inner='c=~/.cargo-lane; t='"$token"'; ok() { [ "$(cat $c/current 2>/dev/null)" = $t ] && [ ! -e $c/cancelled/$t ]; }; ok || exit 75; echo "$$" > $c/runs/$t; ok || { rm -f $c/runs/$t; exit 75; }; p=$(command -v "$1") && [ -x "$p" ] || { rm -f $c/runs/$t; exit 127; }; echo "cargo-lane-started $t" >&2; "$@"; r=$?; echo $r > $c/result.$t; exit $r'
+  stats_cmd='dp=$(df -BM --output=pcent,used,size -- "$HOME" 2>/dev/null | awk '\''NR>1{gsub(/[^0-9]/,"",$1);gsub(/[^0-9]/,"",$2);gsub(/[^0-9]/,"",$3);p=$1;u=$2;t=$3}END{printf "%s %s %s",length(p)?p:"-",length(u)?u:"-",length(t)?t:"-"}'\''); mp=$(awk '\''/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2;ha=1}/^MemFree:/{f=$2}END{if(!ha)a=f;if(t>0){u=t-a;if(u<0)u=0;printf "%d %d %d",int((u*100+t/2)/t),int(u/1024),int(t/1024)}else printf "- - -"}'\'' /proc/meminfo 2>/dev/null); printf "stats %s %s\n" "${dp:-- - -}" "${mp:-- - -}"'
+  inner='c=~/.cargo-lane; t='"$token"'; ok() { [ "$(cat $c/current 2>/dev/null)" = $t ] && [ ! -e $c/cancelled/$t ]; }; ok || exit 75; echo "$$" > $c/runs/$t; ok || { rm -f $c/runs/$t; exit 75; }; p=$(command -v "$1") && [ -x "$p" ] || { rm -f $c/runs/$t; exit 127; }; echo "cargo-lane-started $t" >&2; "$@"; r=$?; echo $r > $c/result.$t 2>/dev/null || true; if [ "$r" != 0 ]; then '"$stats_cmd"' > $c/stats.$t 2>/dev/null || true; fi; exit $r'
   started=1
   (
-    boat exec "$PL_ID" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$qrepo/$qrel && exec env CARGO_LANE_RUN=$token setsid -w sh -c $(printf '%q' "$inner") sh cargo $quoted" \
+    boat exec "$PL_ID" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$qrepo/$qrel && exec env CARGO_LANE_RUN=$token setsid -w sh -c $(printf '%q' "$inner") sh cargo $quoted" 2>"$work/boat.stderr" \
       | tee "$work/exec.jsonl" \
       | jq -n --unbuffered -j --arg m "cargo-lane-started $token"$'\n' '
           def held($s): [range(1; ([($s | length), ($m | length)] | min) + 1)
@@ -130,14 +152,44 @@ pool_run() {
     kill -0 "$child" 2>/dev/null || break
   done
   child=""
+  [ ! -s "$work/boat.stderr" ] || cat "$work/boat.stderr" >&2
   jq -j 'select(.type == "stderr") | .data' "$work/exec.jsonl" > "$work/exec.stderr" 2>/dev/null
   jq -j 'select(.type == "stdout") | .data' "$work/exec.jsonl" > "$work/exec.stdout" 2>/dev/null
   if [ "$code" != 0 ]; then
-    out=$(timeout -k 10 30 boat ssh "$PL_ID" -- "cat ~/.cargo-lane/result.$token 2>/dev/null; true") || out=""
-    if [[ $out =~ ^[0-9]+$ ]]; then
-      code=$out
+    probe=$(timeout -k 10 30 boat ssh "$PL_ID" -- "r=\$(cat ~/.cargo-lane/result.$token 2>/dev/null || true); printf 'result %s\n' \"\$r\"; if [ -s ~/.cargo-lane/stats.$token ]; then cat ~/.cargo-lane/stats.$token; else $stats_cmd; fi; true") || probe=""
+    res=$(sed -n 's/^result //p' <<<"$probe" | tail -1)
+    slot_end=$(sed -n 's/^stats //p' <<<"$probe" | tail -1)
+    slot_end_json=$(cl_slot_stats_json "$slot_end")
+    { [ ! -s "$work/exec.stderr" ] || cat "$work/exec.stderr"; [ ! -s "$work/boat.stderr" ] || cat "$work/boat.stderr"; } > "$work/all.stderr"
+    if [[ $res =~ ^[0-9]+$ ]]; then
+      code=$res
+      got_result=1
     elif [ "$code" = 255 ] || ! grep -qsF "cargo-lane-started $token" "$work/exec.stderr" "$work/exec.stdout"; then
+      infra_why=$(cl_classify_infra "$code" "$work/all.stderr" "$work/exec.stdout" no-result || echo boat-lost)
+      [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+      [ -z "$slot_end_json" ] || cl_run_note slot_end "$slot_end_json"
+      cl_run_note_stderr "$token" "$work/all.stderr"
+      cl_run_note infra_reason "$(cl_json "$infra_why")"
+      cl_run_note outcome '"infra"'
       pool_fail "boat exec on $PL_ID ended with exit $code and cargo's result could not be read"
+    fi
+    if [ "$code" != 0 ]; then
+      if [ -n "$got_result" ]; then
+        if infra_why=$(cl_classify_infra "$code" "$work/exec.stderr" "$work/exec.stdout" cargo); then
+          cl_run_note outcome '"infra"'
+          cl_run_note infra_reason "$(cl_json "$infra_why")"
+          cl_run_note_stderr "$token" "$work/exec.stderr"
+          [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+          [ -z "$slot_end_json" ] || cl_run_note slot_end "$slot_end_json"
+        fi
+      else
+        infra_why=$(cl_classify_infra "$code" "$work/all.stderr" "$work/exec.stdout" no-result || echo boat-lost)
+        cl_run_note outcome '"infra"'
+        cl_run_note infra_reason "$(cl_json "$infra_why")"
+        cl_run_note_stderr "$token" "$work/all.stderr"
+        [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+        [ -z "$slot_end_json" ] || cl_run_note slot_end "$slot_end_json"
+      fi
     fi
   fi
   started=0
@@ -198,11 +250,24 @@ cl_tar_worktree "$top" "$work/src.tar.gz" || infra "could not pack $top"
 id=$(cl_create_sandbox "$name" "$type" "$ttl" "$from") || infra "could not start a sandbox"
 [ -z "${startfd:-}" ] || exec {startfd}>&-
 cl_wait_hydrated "$id" >/dev/null || infra "could not start a sandbox"
-boat ssh "$id" -- "mkdir -p ~/$qrepo && cd ~/$qrepo \
+stats_cmd='dp=$(df -BM --output=pcent,used,size -- "$HOME" 2>/dev/null | awk '\''NR>1{gsub(/[^0-9]/,"",$1);gsub(/[^0-9]/,"",$2);gsub(/[^0-9]/,"",$3);p=$1;u=$2;t=$3}END{printf "%s %s %s",length(p)?p:"-",length(u)?u:"-",length(t)?t:"-"}'\''); mp=$(awk '\''/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2;ha=1}/^MemFree:/{f=$2}END{if(!ha)a=f;if(t>0){u=t-a;if(u<0)u=0;printf "%d %d %d",int((u*100+t/2)/t),int(u/1024),int(t/1024)}else printf "- - -"}'\'' /proc/meminfo 2>/dev/null); printf "stats %s %s\n" "${dp:-- - -}" "${mp:-- - -}"'
+sync_out=$(boat ssh "$id" -- "rc=0; { mkdir -p ~/$qrepo && cd ~/$qrepo \
   && find . -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + \
   && tar xzf - \
-  && find . -path ./target -prune -o -type f -exec touch {} +" < "$work/src.tar.gz" >/dev/null \
-  || infra "could not copy the worktree into $id"
+  && find . -path ./target -prune -o -type f -exec touch {} +; } || rc=\$?; \
+  { $stats_cmd; }; exit \"\$rc\"" < "$work/src.tar.gz" 2>"$work/sync.stderr")
+sync_rc=$?
+[ ! -s "$work/sync.stderr" ] || cat "$work/sync.stderr" >&2
+slot_start=$(sed -n 's/^stats //p' <<<"$sync_out" | tail -1)
+slot_start_json=$(cl_slot_stats_json "$slot_start")
+if [ "$sync_rc" != 0 ]; then
+  infra_why=$(cl_classify_infra "$sync_rc" "$work/sync.stderr" "" sync || echo sync-failure)
+  [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+  cl_run_note_stderr "" "$work/sync.stderr"
+  cl_run_note infra_reason "$(cl_json "$infra_why")"
+  cl_run_note outcome '"infra"'
+  infra "could not copy the worktree into $id"
+fi
 cl_say "sandbox $id ($type, from $from) ready in $(( $(date +%s)-t0 )) s; running cargo $*"
 cl_run_note where '"boat"'
 cl_run_note path '"one-shot"'
@@ -210,7 +275,8 @@ cl_run_note snapshot "$(cl_json "$from")"
 cl_run_note cargo_start "$(cl_ms)"
 quoted=$(printf '%q ' "$@")
 (
-  boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$qrepo/$qrel && command -v cargo >/dev/null && : > ~/.cargo-lane-started && cargo $quoted" \
+  boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$qrepo/$qrel && command -v cargo >/dev/null && : > ~/.cargo-lane-started && cargo $quoted" 2>"$work/boat.stderr" \
+    | tee "$work/exec.jsonl" \
     | jq --unbuffered -j 'select(.type=="stdout" or .type=="stderr") | .data'
   exit "${PIPESTATUS[0]}"
 ) 0<&0 &
@@ -221,8 +287,39 @@ while :; do
   kill -0 "$child" 2>/dev/null || break
 done
 child=""
-if [ "$code" != 0 ] && ! timeout -k 10 30 boat ssh "$id" -- "test -e ~/.cargo-lane-started" >/dev/null 2>&1; then
-  cl_run_note cargo_start ""
+[ ! -s "$work/boat.stderr" ] || cat "$work/boat.stderr" >&2
+jq -j 'select(.type == "stderr") | .data' "$work/exec.jsonl" > "$work/exec.stderr" 2>/dev/null
+jq -j 'select(.type == "stdout") | .data' "$work/exec.jsonl" > "$work/exec.stdout" 2>/dev/null
+if [ "$code" != 0 ]; then
+  { [ ! -s "$work/exec.stderr" ] || cat "$work/exec.stderr"; [ ! -s "$work/boat.stderr" ] || cat "$work/boat.stderr"; } > "$work/all.stderr"
+  probe_rc=0
+  probe=$(timeout -k 10 30 boat ssh "$id" -- "if test -e ~/.cargo-lane-started; then echo started 1; $stats_cmd; else echo started 0; $stats_cmd; exit 1; fi" 2>/dev/null) || probe_rc=$?
+  slot_end=$(sed -n 's/^stats //p' <<<"$probe" | tail -1)
+  slot_end_json=$(cl_slot_stats_json "$slot_end")
+  if [ "$probe_rc" != 0 ] && ! grep -q '^started 1$' <<<"$probe"; then
+    cl_run_note cargo_start ""
+    infra_why=$(cl_classify_infra "$code" "$work/all.stderr" "$work/exec.stdout" no-result || echo boat-lost)
+    cl_run_note outcome '"infra"'
+    cl_run_note infra_reason "$(cl_json "$infra_why")"
+    cl_run_note_stderr "" "$work/all.stderr"
+    [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+    [ -z "$slot_end_json" ] || cl_run_note slot_end "$slot_end_json"
+  else
+    cl_run_note cargo_end "$(cl_ms)"
+    if [ "$code" = 255 ]; then
+      cl_run_note outcome '"infra"'
+      cl_run_note infra_reason '"boat-lost"'
+      cl_run_note_stderr "" "$work/all.stderr"
+      [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+      [ -z "$slot_end_json" ] || cl_run_note slot_end "$slot_end_json"
+    elif infra_why=$(cl_classify_infra "$code" "$work/exec.stderr" "$work/exec.stdout" cargo); then
+      cl_run_note outcome '"infra"'
+      cl_run_note infra_reason "$(cl_json "$infra_why")"
+      cl_run_note_stderr "" "$work/exec.stderr"
+      [ -z "$slot_start_json" ] || cl_run_note slot_start "$slot_start_json"
+      [ -z "$slot_end_json" ] || cl_run_note slot_end "$slot_end_json"
+    fi
+  fi
 else
   cl_run_note cargo_end "$(cl_ms)"
 fi

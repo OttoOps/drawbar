@@ -8,10 +8,6 @@ lib=$(dirname "$self")/../lib/common.sh
 
 real=$(cl_find_real_cargo "$self") || { echo "cargo-lane: no real cargo on PATH after $self" >&2; exit 127; }
 
-if [ -n "${CARGO_LANE_ACTIVE:-}" ] || [ "${CARGO_LANE:-}" = off ]; then
-  exec "$real" "$@"
-fi
-
 sub=""
 skip=0
 for a in "$@"; do
@@ -24,6 +20,18 @@ for a in "$@"; do
     *) sub=$a; break ;;
   esac
 done
+
+if [ "${CARGO_LANE:-}" = off ] || [ -n "${CARGO_LANE_ACTIVE:-}" ]; then
+  if [ "${CARGO_LANE:-}" = off ] && [ -n "${CARGO_LANE_ACTIVE:-}" ]; then
+    reason="CARGO_LANE=off,CARGO_LANE_ACTIVE"
+  elif [ "${CARGO_LANE:-}" = off ]; then
+    reason="CARGO_LANE=off"
+  else
+    reason="CARGO_LANE_ACTIVE"
+  fi
+  cl_log_bypass "${sub:-${1:-cargo}}" "$reason"
+  exec "$real" "$@"
+fi
 
 case $sub in
   mutants|test|t|nextest|clippy)

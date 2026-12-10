@@ -179,7 +179,12 @@ for e in $(cat "$work"/shard-*/exit 2>/dev/null); do
     *) [ "$code" = 0 ] && code=$e ;;
   esac
 done
-[ -s "$out/remote-errors.txt" ] && [ "$code" = 0 ] && code=1
+if [ -s "$out/remote-errors.txt" ]; then
+  [ "$code" = 0 ] && code=1
+  cl_run_note outcome '"infra"'
+  cl_run_note infra_reason '"shard-failed"'
+  cl_run_note_stderr "" "$out/remote-errors.txt"
+fi
 dollars=$(cat "$work"/shard-*/usage.json 2>/dev/null | jq -s 'map(.dollars // 0) | add // 0 | . * 1000 | round / 1000')
 summary=$(jq -r '"caught \(.caught), missed \(.missed), timeout \(.timeout), unviable \(.unviable) of \(.total_mutants)"' "$out/outcomes.json")
 printf '%s on boat (%s x %s) in %d min, $%s\n' "$summary" "$shards" "$type" $(( ($(date +%s)-t0)/60 )) "$dollars" | tee "$out/summary.txt" >&2

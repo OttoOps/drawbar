@@ -157,6 +157,7 @@ pool_reap() {
     return 1
   fi
   flock -n "$fd" || { cl_say "another pool reap is running"; return 0; }
+  cl_drift_daily_check "$(dirname "$here")"
   PR_LISTED=$(date +%s)
   pool_rows || { cl_say "pool reap: $PL_WHY; leaving every slot alone"; return 1; }
   while IFS=$'\t' read -r -u 3 repo nn id state created stopped archive ttl; do

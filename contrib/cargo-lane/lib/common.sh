@@ -564,6 +564,25 @@ cl_log() {
   printf '{"t":"%s","pid":%d,"cwd":%s,%s%s}\n' "$now" "$$" "$(cl_json "$PWD")" "$run" "$*" >> "$CL_STATE/decisions.jsonl" 2>/dev/null || true
 }
 
+cl_in_slice() {
+  local slice=${1:-${CARGO_LANE_SLICE:-cargo-lane.slice}} f=${CARGO_LANE_PROC_CGROUP:-/proc/$$/cgroup} line
+  [ -r "$f" ] || return 1
+  while IFS= read -r line; do
+    case $line in *"/$slice/"*|*"/$slice") return 0 ;; esac
+  done < "$f"
+  return 1
+}
+
+cl_log_bypass() {
+  local cmd=$1 reason=$2 in_slice=false now
+  mkdir -p "$CL_STATE" 2>/dev/null || return 0
+  cl_in_slice && in_slice=true
+  TZ=UTC printf -v now '%(%FT%TZ)T' -1
+  printf '{"t":"%s","pid":%d,"cwd":%s,"cmd":%s,"decision":"bypass","reason":%s,"in_slice":%s}\n' \
+    "$now" "$$" "$(cl_json "$PWD")" "$(cl_json "$cmd")" "$(cl_json "$reason")" "$in_slice" \
+    >> "$CL_STATE/decisions.jsonl" 2>/dev/null || true
+}
+
 cl_ms() {
   local t=${EPOCHREALTIME//[!0-9]/}
   printf '%s\n' "$((10#$t / 1000))"
@@ -631,7 +650,7 @@ cl_run_marker() {
 
 cl_run_reset() {
   local k
-  for k in where path sandbox snapshot resume_check cargo_start cargo_end; do cl_run_note "$k" ""; done
+  for k in where path sandbox snapshot resume_check cargo_start cargo_end outcome infra_reason; do cl_run_note "$k" ""; done
 }
 
 cl_run_child() {
@@ -680,6 +699,124 @@ cl_run_end() {
   cl_run_reap_lost
 }
 
+cl_exit_is_infra() {
+  case $1 in
+    126|127|255) return 0 ;;
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$1" -ge 129 ] && [ "$1" -le 192 ]
+}
+
+cl_exit_infra_reason() {
+  case $1 in
+    137) echo oom-or-sigkill ;;
+    126|127) echo cargo-not-found ;;
+    255) echo boat-lost ;;
+    *) echo signal ;;
+  esac
+}
+
+cl_classify_infra() {
+  local code=$1 err=${2:-} out=${3:-} ctx=${4:-}
+  local files=()
+  [ "$code" != 0 ] || return 1
+  [ -z "$err" ] || [ ! -s "$err" ] || files+=("$err")
+  [ -z "$out" ] || [ ! -s "$out" ] || files+=("$out")
+  if [ ${#files[@]} -gt 0 ] && grep -Eiq 'No space left on device|os error 28|\bENOSPC\b|Disk quota exceeded|\bEDQUOT\b' "${files[@]}"; then
+    echo enospc; return 0
+  fi
+  if [ -n "$err" ] && [ -s "$err" ] && grep -Eiq 'Cannot allocate memory|os error 12|Out of memory|memory allocation of [0-9]+ bytes failed|signal: 9, SIGKILL|killed by signal 9|terminated with signal 9|signal: 7, SIGBUS' "$err"; then
+    echo oom; return 0
+  fi
+  if [[ $code =~ ^[0-9]+$ ]] && [ "$code" -ge 129 ] && [ "$code" -le 192 ]; then
+    cl_exit_infra_reason "$code"; return 0
+  fi
+  if [ "$code" = 255 ] || [ "$ctx" = no-result ]; then
+    echo boat-lost; return 0
+  fi
+  if [ "$ctx" != cargo ] && [ -n "$err" ] && [ -s "$err" ] && grep -Eiq 'sandbox_unavailable|sandbox not found|Connection reset by peer|Connection closed by remote host|closed by remote host|Broken pipe|ssh: connect to host|kex_exchange_identification|client_loop: send disconnect' "$err"; then
+    echo boat-lost; return 0
+  fi
+  if [ "$ctx" = sync ]; then
+    echo sync-failure; return 0
+  fi
+  if [ "$code" = 126 ] || [ "$code" = 127 ]; then
+    echo cargo-not-found; return 0
+  fi
+  return 1
+}
+
+cl_sanitize_stderr() {
+  local token=${1:-}
+  shift || true
+  local files=() f
+  for f in "$@"; do
+    [ -n "$f" ] && [ -s "$f" ] && files+=("$f")
+  done
+  [ ${#files[@]} -gt 0 ] || return 0
+  cat "${files[@]}" \
+    | awk -v tok="$token" '
+        {
+          gsub(/\r/, "\n")
+          n = split($0, lines, "\n")
+          for (i = 1; i <= n; i++) {
+            line = lines[i]
+            if (tok != "" && line == "cargo-lane-started " tok) continue
+            gsub(/\033\][^\007\033]*(\007|\033\\)/, "", line)
+            gsub(/\033\[[0-9;?]*[ -\/]*[@-~]/, "", line)
+            gsub(/[\000-\010\013-\037\177]/, "", line)
+            if (line ~ /-----BEGIN [^-\n]*PRIVATE KEY-----/) { in_key = 1; print "[REDACTED PRIVATE KEY]"; continue }
+            if (in_key) { if (line ~ /-----END [^-\n]*PRIVATE KEY-----/) in_key = 0; continue }
+            print line
+          }
+        }' \
+    | sed -E \
+        -e 's/gh[pousr]_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
+        -e 's/github_pat_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
+        -e 's/sk-(ant-|proj-)?[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
+        -e 's/(AKIA|ASIA)[0-9A-Z]{16}/[REDACTED]/g' \
+        -e 's/xox[baprs]-[A-Za-z0-9-]{10,}/[REDACTED]/g' \
+        -e 's/AIza[0-9A-Za-z_-]{30,}/[REDACTED]/g' \
+        -e 's/cio[A-Za-z0-9]{20,}/[REDACTED]/g' \
+        -e 's/npm_[A-Za-z0-9]{20,}/[REDACTED]/g' \
+        -e 's/pypi-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
+        -e 's/hf_[A-Za-z0-9]{20,}/[REDACTED]/g' \
+        -e 's/boat_[A-Za-z0-9_-]{16,}/[REDACTED]/g' \
+        -e 's/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/[REDACTED]/g' \
+        -e 's/([Aa]uthorization|[Pp]roxy-[Aa]uthorization)([[:space:]]*:[[:space:]]*(Bearer|Basic|Token|Digest)[[:space:]]+)[^[:space:]"'\'']+/\1\2[REDACTED]/g' \
+        -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/=-]{12,}/\1[REDACTED]/g' \
+        -e 's/([xX]-[Aa][Pp][Ii]-[Kk][Ee][Yy]|[Aa][Pp][Ii]-[Kk][Ee][Yy])([[:space:]]*:[[:space:]]*)[^[:space:]"'\'']+/\1\2[REDACTED]/g' \
+        -e 's/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^[:space:]\/:@"'\''<>]+:[^[:space:]\/@"'\''<>]+@/\1[REDACTED]@/g' \
+        -e 's/([A-Za-z0-9_.-]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|secret|token|password|passwd|api_key|apikey|access_key|private_key|credential)[A-Za-z0-9_.-]*[[:space:]]*=[[:space:]]*["'\'']?)[^[:space:]"'\'',;\}]{4,}/\1[REDACTED]/g' \
+        -e 's/("[^"]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|secret|token|password|passwd|api_key|apikey|access_key|private_key|credential)[^"]*"[[:space:]]*:[[:space:]]*")[^"]{4,}/\1[REDACTED]/g' \
+    | tail -n 40 \
+    | tail -c 4096
+}
+
+cl_run_note_stderr() {
+  local token=$1 tail
+  shift || true
+  tail=$(cl_sanitize_stderr "$token" "$@")
+  [ -n "$tail" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    cl_run_note stderr_tail "$(printf '%s' "$tail" | jq -Rsc . 2>/dev/null || cl_json "$tail")"
+  else
+    cl_run_note stderr_tail "$(cl_json "$tail")"
+  fi
+}
+
+cl_slot_stats_json() {
+  local dp="" du="" dt="" mp="" mu="" mt="" out=""
+  read -r dp du dt mp mu mt <<<"${1:-}"
+  [[ $dp =~ ^[0-9]+$ ]] && out+="${out:+,}\"disk_pct\":$dp"
+  [[ $du =~ ^[0-9]+$ ]] && out+="${out:+,}\"disk_used_mib\":$du"
+  [[ $dt =~ ^[0-9]+$ ]] && out+="${out:+,}\"disk_total_mib\":$dt"
+  [[ $mp =~ ^[0-9]+$ ]] && out+="${out:+,}\"mem_pct\":$mp"
+  [[ $mu =~ ^[0-9]+$ ]] && out+="${out:+,}\"mem_used_mib\":$mu"
+  [[ $mt =~ ^[0-9]+$ ]] && out+="${out:+,}\"mem_total_mib\":$mt"
+  [ -n "$out" ] && printf '{%s}\n' "$out"
+}
+
 cl_run_record() {
   local f=$1 code=$2 sig=$3 abandoned=${4:-} dir name claim outcome k v ready="" took="" extra=""
   local -A F=()
@@ -690,13 +827,20 @@ cl_run_record() {
   while IFS=$'\t' read -r k v; do [ -n "$k" ] && F[$k]=$v; done < "$claim"
   if [ -n "$sig" ]; then outcome=cancelled
   elif [ -n "${F[outcome]:-}" ]; then outcome=${F[outcome]//\"/}
-  elif [ -n "${F[cargo_end]:-}" ]; then outcome="done"
+  elif [ -n "${F[cargo_end]:-}" ]; then
+    if [ "$code" = 0 ]; then outcome=ok
+    elif [ -z "$code" ] || [ "$code" = null ]; then outcome=lost
+    elif cl_exit_is_infra "$code"; then
+      outcome=infra
+      [ -n "${F[infra_reason]:-}" ] || F[infra_reason]=$(cl_json "$(cl_exit_infra_reason "$code")")
+    else outcome=test-failure
+    fi
   elif [ -n "${F[cargo_start]:-}" ] || [ -n "$abandoned" ]; then outcome=lost
-  else outcome=error
+  else outcome=infra
   fi
   [ -z "${F[cargo_start]:-}" ] || ready=$(( F[cargo_start] - F[t0] ))
   [ -z "${F[cargo_start]:-}" ] || [ -z "${F[cargo_end]:-}" ] || took=$(( F[cargo_end] - F[cargo_start] ))
-  for k in where path sandbox snapshot resume_check boat_failure; do
+  for k in where path sandbox snapshot resume_check boat_failure infra_reason stderr_tail slot_start slot_end; do
     [ -z "${F[$k]:-}" ] || extra+=",\"$k\":${F[$k]}"
   done
   [ -z "$sig" ] || extra+=",\"signal\":\"$sig\""
@@ -746,7 +890,7 @@ cl_run_reap_lost() {
 
 cl_json() {
   local s=$1
-  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}; s=${s//$'\r'/\\r}
   printf '"%s"' "$s"
 }
 
@@ -933,4 +1077,92 @@ cl_delete_named() {
   local prefix=$1
   timeout -k 10 60 boat list --all --json 2>/dev/null | jq -r --arg p "$prefix" '.sandboxes[] | select(.name | startswith($p)) | .id' \
     | while read -r i; do timeout -k 10 60 boat delete "$i" --yes --json >/dev/null 2>&1 && cl_say "deleted sandbox $i"; done
+}
+
+cl_check_drift() {
+  local root=$1 marker=$1/.cargo-lane-install
+  local source="" commit="" dirty=0 k v
+  local cur_commit="" cur_dirty=0 files_differ=0 git_differ=0 d short_old short_new dirty_tag="" detail=""
+  CL_DRIFT_STATE=uninstalled CL_DRIFT_MSG="" CL_DRIFT_FIX="" CL_DRIFT_INFO=""
+  [ -f "$marker" ] || return 0
+  while IFS='=' read -r k v; do
+    case $k in
+      source) source=$v ;;
+      commit) commit=$v ;;
+      dirty) dirty=$v ;;
+    esac
+  done < "$marker"
+  if [ -z "$source" ]; then
+    CL_DRIFT_STATE=no-metadata
+    CL_DRIFT_MSG="installed copy at $root has no source record; reinstall from contrib/cargo-lane/install.sh"
+    CL_DRIFT_FIX="reinstall from your drawbar checkout with contrib/cargo-lane/install.sh"
+    CL_DRIFT_INFO="unknown (no source record)"
+    return 1
+  fi
+  short_old=${commit:0:9}
+  [ "$dirty" != 1 ] || dirty_tag=" (dirty)"
+  CL_DRIFT_INFO="${short_old:-no-git}${dirty_tag} from $source"
+  if [ ! -d "$source" ]; then
+    CL_DRIFT_STATE=missing-source
+    CL_DRIFT_MSG="installed copy (${short_old:-unknown}) points to missing source $source"
+    CL_DRIFT_FIX="reinstall from a current drawbar checkout with contrib/cargo-lane/install.sh"
+    return 1
+  fi
+  for d in bin lib systemd; do
+    if ! diff -rq "$root/$d" "$source/$d" >/dev/null 2>&1; then
+      files_differ=1
+      break
+    fi
+  done
+  cur_commit=$(git -C "$source" --no-optional-locks -c core.fsmonitor=false rev-parse HEAD 2>/dev/null || true)
+  short_new=${cur_commit:0:9}
+  if [ -n "$commit" ] && [ -n "$cur_commit" ] && [ "$commit" != "$cur_commit" ]; then
+    if ! git -C "$source" --no-optional-locks -c core.fsmonitor=false diff --quiet "$commit" "$cur_commit" -- . 2>/dev/null; then
+      git_differ=1
+    fi
+  elif [ -z "$commit" ] && [ -n "$cur_commit" ]; then
+    git_differ=1
+  fi
+  if [ "$files_differ" = 1 ] || [ "$git_differ" = 1 ]; then
+    CL_DRIFT_STATE=drifted
+    if [ -n "$short_old" ] && [ -n "$short_new" ] && [ "$commit" != "$cur_commit" ]; then
+      detail="installed $short_old, source $short_new"
+    else
+      if [ -n "$cur_commit" ] && [ -n "$(git -C "$source" --no-optional-locks -c core.fsmonitor=false status --porcelain -- "$source" 2>/dev/null || true)" ]; then
+        cur_dirty=1
+      fi
+      if [ -n "$short_new" ] && [ "$cur_dirty" = 1 ]; then
+        detail="source $short_new has uncommitted changes"
+      elif [ -n "$short_old" ]; then
+        detail="installed $short_old differs from source files"
+      else
+        detail="installed files differ from source"
+      fi
+    fi
+    CL_DRIFT_MSG="installed copy differs from source $source ($detail); reinstall with $source/install.sh"
+    CL_DRIFT_FIX="run $source/install.sh"
+    return 1
+  fi
+  CL_DRIFT_STATE=ok
+  return 0
+}
+
+cl_drift_daily_check() {
+  local root=$1 stamp=$CL_STATE/drift-warned now last=0
+  if cl_check_drift "$root"; then
+    rm -f "$stamp" 2>/dev/null || true
+    return 0
+  fi
+  now=$(date +%s)
+  if [ -r "$stamp" ]; then
+    last=$(cat "$stamp" 2>/dev/null || echo 0)
+    [[ $last =~ ^[0-9]+$ ]] || last=0
+  fi
+  if [ $((now - last)) -lt 86400 ]; then
+    return 0
+  fi
+  mkdir -p "$CL_STATE" 2>/dev/null || true
+  printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
+  cl_say "warning: $CL_DRIFT_MSG"
+  cl_log "\"cmd\":\"pool-reap\",\"decision\":\"drift\",\"reason\":$(cl_json "$CL_DRIFT_MSG")"
 }
