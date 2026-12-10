@@ -90,22 +90,33 @@ while [ $# -gt 0 ] && [ "$1" != -- ]; do
 done
 shift
 expand() {
-  local s=$1 out= name re='^([^$]*)[$]([$]|[{]([^}]*)[}]|([A-Za-z_][A-Za-z0-9_]*))(.*)$'
-  while [[ $s =~ $re ]]; do
+  local s=$1 out= name
+  while [[ $s =~ ^([^$]*)[$](.*)$ ]]; do
     out+=${BASH_REMATCH[1]}
-    if [ "${BASH_REMATCH[2]}" = '$' ]; then
+    s=${BASH_REMATCH[2]}
+    if [[ $s == '$'* ]]; then
       out+='$'
-    else
-      name=${BASH_REMATCH[3]}${BASH_REMATCH[4]}
+      s=${s:1}
+    elif [[ $s =~ ^[{]([^}]*)[}](.*)$ ]]; then
+      name=${BASH_REMATCH[1]}
+      s=${BASH_REMATCH[2]}
       [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && out+=${!name:-}
+    else
+      out+='$'
     fi
-    s=${BASH_REMATCH[5]}
   done
   printf '%s' "$out$s"
 }
 if [ -z "${noexpand:-}" ] && [ -z "${FAKE_SYSTEMD_OLD:-}" ]; then
   args=()
-  for a in "$@"; do args+=("$(expand "$a")"); done
+  for a in "$@"; do
+    if [[ $a =~ ^[$]([A-Za-z0-9_]+)$ ]]; then
+      name=${BASH_REMATCH[1]}
+      [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && read -ra words <<< "${!name:-}" && args+=("${words[@]}")
+    else
+      args+=("$(expand "$a")")
+    fi
+  done
   set -- "${args[@]}"
 fi
 exec "$@"
@@ -4223,13 +4234,13 @@ class CargoLaneRunLogTest(LaneHarness):
     def test_scoped_run_marker_reaches_cargo_unexpanded(self) -> None:
         r = self.cargo("test")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--expand-environment=no", self.calls("systemd-run")[-1])
-        self.assertIn("EPOCHREALTIME", self.calls("systemd-run")[-1])
         self.assertEqual(self.calls("cargo"), ["test"])
         (run,) = self.assert_runs_complete()
         self.assertEqual(run["outcome"], "ok")
         self.assertIsNotNone(run["ready_ms"])
         self.assertIsNotNone(run["cargo_ms"])
+        self.assertIn("--expand-environment=no", self.calls("systemd-run")[-1])
+        self.assertIn("EPOCHREALTIME", self.calls("systemd-run")[-1])
 
     def test_scoped_run_marker_on_systemd_without_expansion_flag(self) -> None:
         r = self.cargo("test", FAKE_SYSTEMD_OLD="1")
