@@ -619,7 +619,9 @@ contrib/cargo-lane/install.sh
 cargo-lane status
 ```
 
-The installer copies the scripts to `~/.local/opt/cargo-lane`, links `cargo`,
+The installer copies the scripts to `~/.local/opt/cargo-lane`, records the
+source directory, git commit, dirty state and timestamp in
+`~/.local/opt/cargo-lane/.cargo-lane-install`, links `cargo`,
 `cargo-lane`, `mutants-remote` and `boat-cargo` into `~/.local/bin`, installs
 `cargo-lane.slice`, the golden and pool reaper services and timers, and the
 sccache server's service in `~/.config/systemd/user`, and writes
@@ -653,10 +655,40 @@ fails it warns, and the server exits at its idle timeout), removes the links,
 the copy and the units, and leaves the config and state.
 
 The shim finds the real `cargo` further down `PATH`, skipping any copy of
-itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` passes every call straight
-through. Each routing decision is appended to
+itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` and `CARGO_LANE_ACTIVE`
+pass the call straight through to the real `cargo`, and still append one
+`"decision":"bypass"` line to `~/.local/state/cargo-lane/decisions.jsonl` with
+`cmd`, `cwd`, `pid`, `reason` (`CARGO_LANE=off`, `CARGO_LANE_ACTIVE`, or both)
+and `in_slice` (whether `/proc/$$/cgroup` is inside `cargo-lane.slice`), without
+attaching a `run` id. Each routing decision is appended to
 `~/.local/state/cargo-lane/decisions.jsonl`, and `cargo-lane status` shows the
-last ten with the current lane holder, the load and the sccache hit rate.
+last ten non-bypass decisions with the current lane holder, the load, any
+bypasses in the last day, and the sccache hit rate.
+
+### Drift detection and `cargo-lane doctor`
+
+When `~/.local/opt/cargo-lane/.cargo-lane-install` is present, cargo-lane checks
+whether the installed `bin/`, `lib/` and `systemd/` copies still match the
+source recorded at install time (both on-disk file differences and git commits
+touching the source directory since the recorded commit; commits elsewhere in
+the repository do not trigger a warning). All git checks pass
+`--no-optional-locks -c core.fsmonitor=false` so periodic checks do not contend
+with index writes or keep an idle `git fsmonitor--daemon` alive (ADR 0022), and
+`git status` runs only when installed files already differ at the same commit.
+An older install with an empty marker file or a missing source directory warns
+too.
+
+- `cargo-lane status` prints an `install:` line and a `warning:` line when the
+  installed copy has drifted.
+- `cargo-lane doctor` checks install drift, `PATH` and real cargo resolution,
+  config readability, state writability, required tools (`jq`, `flock`),
+  `cargo-lane.slice`, `cargo-lane-pool.timer` (when pool offloading is enabled)
+  and `boat limits`, printing `ok`, `warn` or `fail` with a `fix:` line under
+  each problem and exiting 1 when any check warns or fails.
+- `cargo-lane pool reap` checks drift on its timer and logs the warning to
+  stderr and to `decisions.jsonl` (`"cmd":"pool-reap","decision":"drift"`) at
+  most once every 24 hours, tracked in `~/.local/state/cargo-lane/drift-warned`
+  (cleared once the install matches its source again).
 
 ## The run log
 
@@ -665,12 +697,12 @@ Each routed run (`test`, `nextest`, `clippy` and `mutants`, and a direct
 carries the id as `run`, and when the run ends, one completion record with the
 same `run` is appended to `~/.local/state/cargo-lane/runs.jsonl`. A build that
 logs a decision, such as `unscoped`, gets a completion record too; a build
-that logs nothing gets neither. The reaper's records carry no `run`.
+that logs nothing gets neither. The reaper's and bypass records carry no `run`.
 
 | Field | Meaning |
 |---|---|
 | `cmd` | The cargo subcommand. |
-| `outcome` | `done` (cargo ran and exited; a `systemd-run` scope or one-shot `boat exec` that fails before cargo starts is `error`), `cancelled` (the run got `TERM`, `HUP` or `INT`), `busy` (no local slot or mutants lane), `refused` (over the mutants cost cap and hard max), `cached` (a reused mutants result), `error` (cargo never started), or `lost` (see below). |
+| `outcome` | `ok` (cargo ran and exited 0), `test-failure` (cargo ran and exited non-zero without an infrastructure signature), `infra` (unexpected signal 129-192 including OOM kill 137, missing cargo 126/127, failure before cargo started, partial sharded mutants failure, and on boat runs also ENOSPC, child rustc/linker SIGKILL or SIGBUS, boat or ssh lost, and sync failure; local runs stay attached to the caller's terminal without piping stderr, so a local ENOSPC or child rustc OOM that cargo reports as exit 101 is recorded as `test-failure`), `cancelled` (the run got `TERM`, `HUP` or `INT`), `busy` (no local slot or mutants lane), `refused` (over the mutants cost cap and hard max), `cached` (a reused mutants result), or `lost` (see below; an abandoned record whose exit status could not be recovered is also `lost`). |
 | `exit` | The run's exit status. |
 | `where` | `local`, `boat` or `cache`. |
 | `path` | `local`; on boat a pool slot that was `running`, `resumed`, or newly created from the repository's golden snapshot (`golden`) or from `snapshot_base` (`created`); a fresh sandbox deleted afterwards (`one-shot`); or `shards` for sharded mutants grading. |
@@ -679,6 +711,9 @@ that logs nothing gets neither. The reaper's records carry no `run`.
 | `sandbox`, `snapshot` | The pool slot, and the snapshot a new sandbox started from. |
 | `resume_check` | The comparison of resumes with golden creates that picked the slot, as in its `offload` entry (see [The sandbox pool](#the-sandbox-pool)). |
 | `boat_failure` | Why boat could not serve the run, such as `could not pack ...`, `boat exec ... cargo's result could not be read`, or `boat has no sandbox starts left until ...`; `where` then says where it ran instead. |
+| `infra_reason` | Present on `infra` outcomes: `enospc`, `oom`, `oom-or-sigkill`, `signal`, `boat-lost`, `sync-failure`, `cargo-not-found`, or `shard-failed`. |
+| `stderr_tail` | Present on boat and sync `infra` failures (and preserved across a local fallback after a failed boat sync or exec): the last 40 lines (capped at 4096 bytes) of stderr with internal markers, ANSI escapes and control characters stripped and tokens, credentials, Authorization/Bearer headers, URL passwords and PEM private keys replaced with `[REDACTED]`. |
+| `slot_start`, `slot_end` | Present on boat `infra` failures (and failed sync/exec fallbacks): the sandbox's disk and memory snapshot at the start and end of the run (`disk_pct`, `disk_used_mib`, `disk_total_mib`, `mem_pct`, `mem_used_mib`, `mem_total_mib`, omitting any field the host's `df` or `/proc/meminfo` did not report). |
 | `signal` | The signal that cancelled the run. |
 
 The process that started the run waits for cargo, or for `boat-cargo`, and
@@ -686,19 +721,28 @@ passes `TERM`, `HUP` and `INT` on to it, so a cancel, a fallback to local and a
 refusal each still end with a completion record. Facts gathered on the way
 live in `~/.local/state/cargo-lane/runs.d/<run>` until then. A run whose
 process was killed outright (`SIGKILL`) leaves that file behind; the next routed run
-to finish, or `cargo-lane status`, turns it into a `lost` record once its
-process is gone, or after two days. A completion record that cannot be
-appended, for example on a full disk, stays in `runs.d` with its exit status,
-and the same sweep writes it later.
+to finish, `cargo-lane status` or `cargo-lane runs`, turns it into a `lost`
+record once its process is gone, or after two days. A completion record that
+cannot be appended, for example on a full disk, stays in `runs.d` with its exit
+status, and the same sweep writes it later.
+
+`cargo-lane runs [--since DUR] [--failed] [--json]` prints recent outcomes from
+`runs.jsonl` (default `--since 24h`; accepts `Ns`, `Nm`, `Nh`, `Nd`, `Nw` or a
+UTC ISO-8601 timestamp). `--failed` shows only non-`ok`, non-`cached` runs and
+runs that carried a `boat_failure`. For failures it also prints the working
+directory, any `boat_failure`, the `slot_start` to `slot_end` disk and memory
+change, and `stderr_tail`, followed by a summary of any `bypass` entries in the
+same window and the last five uncapped bypasses outside `cargo-lane.slice`.
+`--json` emits the matching `runs.jsonl` objects verbatim.
 
 `cargo-lane status` prints, for the runs that ended in the last day, each
 `where/path` with its run count, the p50 and p90 of `ready_ms` and `cargo_ms`
-in seconds, and its outcomes, then how often each `boat_failure` happened. It
-also prints the boat sandbox starts left today, this hour and this minute from
-`boat limits --json`, and how many of today's are left before
-`pool_start_reserve`. Reusing pool slots is what keeps runs under that limit.
-When `boat` is not installed, `boat limits` fails, or its answer has no daily
-start count, the line says `unknown` and why.
+in seconds, and its outcomes, then how often each `boat_failure` happened, and
+any bypass count for the last day. It also prints the boat sandbox starts left
+today, this hour and this minute from `boat limits --json`, and how many of
+today's are left before `pool_start_reserve`. Reusing pool slots is what keeps
+runs under that limit. When `boat` is not installed, `boat limits` fails, or its
+answer has no daily start count, the line says `unknown` and why.
 
 ## Configuration
 
@@ -735,5 +779,7 @@ reported once per run on stderr and in `decisions.jsonl` as
 other file replaces the machine config, as before.
 
 See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md),
-[ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md)
-and [ADR 0028](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0028-prefer-a-golden-create-over-a-slower-resume.md).
+[ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md),
+[ADR 0028](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0028-prefer-a-golden-create-over-a-slower-resume.md),
+[ADR 0033](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0033-retire-pool-slots-when-the-free-resume-window-closes.md)
+and [ADR 0034](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0034-record-cargo-lane-run-outcomes-and-drift.md).
