@@ -68,6 +68,10 @@ exit "${FAKE_EXIT:-0}"
 """
 
 FAKE_SYSTEMD_RUN = r"""#!/usr/bin/env bash
+if [ "${1:-}" = --help ]; then
+  [ -n "${FAKE_SYSTEMD_OLD:-}" ] || echo "     --expand-environment=BOOL    Control expansion of environment variables"
+  exit 0
+fi
 printf '%s\n' "$*" >> "$FAKE_LOG/systemd-run.calls"
 printf '%s\n' "${XDG_RUNTIME_DIR:-}" >> "$FAKE_LOG/systemd-run.xdg"
 [ -n "${FAKE_SYSTEMD_DOWN:-}" ] && { echo "Failed to connect to bus" >&2; exit 1; }
@@ -80,10 +84,30 @@ while [ $# -gt 0 ] && [ "$1" != -- ]; do
         mkdir -p "$FAKE_SCOPE"
         echo $$ >> "$FAKE_SCOPE/cgroup.procs"
       fi ;;
+    --expand-environment=no) noexpand=1 ;;
   esac
   shift
 done
 shift
+expand() {
+  local s=$1 out= name re='^([^$]*)[$]([$]|[{]([^}]*)[}]|([A-Za-z_][A-Za-z0-9_]*))(.*)$'
+  while [[ $s =~ $re ]]; do
+    out+=${BASH_REMATCH[1]}
+    if [ "${BASH_REMATCH[2]}" = '$' ]; then
+      out+='$'
+    else
+      name=${BASH_REMATCH[3]}${BASH_REMATCH[4]}
+      [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && out+=${!name:-}
+    fi
+    s=${BASH_REMATCH[5]}
+  done
+  printf '%s' "$out$s"
+}
+if [ -z "${noexpand:-}" ] && [ -z "${FAKE_SYSTEMD_OLD:-}" ]; then
+  args=()
+  for a in "$@"; do args+=("$(expand "$a")"); done
+  set -- "${args[@]}"
+fi
 exec "$@"
 """
 
@@ -4195,6 +4219,31 @@ class CargoLaneRunLogTest(LaneHarness):
         self.assertEqual(self.calls("cargo"), [])
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["outcome"], run["where"], run["ready_ms"], run["cargo_ms"]), ("infra", "local", None, None))
+
+    def test_scoped_run_marker_reaches_cargo_unexpanded(self) -> None:
+        r = self.cargo("test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--expand-environment=no", self.calls("systemd-run")[-1])
+        self.assertIn("EPOCHREALTIME", self.calls("systemd-run")[-1])
+        self.assertEqual(self.calls("cargo"), ["test"])
+        (run,) = self.assert_runs_complete()
+        self.assertEqual(run["outcome"], "ok")
+        self.assertIsNotNone(run["ready_ms"])
+        self.assertIsNotNone(run["cargo_ms"])
+
+    def test_scoped_run_marker_on_systemd_without_expansion_flag(self) -> None:
+        r = self.cargo("test", FAKE_SYSTEMD_OLD="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("--expand-environment", self.calls("systemd-run")[-1])
+        self.assertEqual(self.calls("cargo"), ["test"])
+        (run,) = self.assert_runs_complete()
+        self.assertIsNotNone(run["ready_ms"])
+
+    def test_local_mutants_lane_keeps_systemd_from_expanding(self) -> None:
+        self.cargo("mutants", "--in-diff", "x.diff")
+        scope = [c for c in self.calls("systemd-run") if "cargo-lane-mutants-" in c]
+        self.assertEqual(len(scope), 1, self.calls("systemd-run"))
+        self.assertIn("--expand-environment=no", scope[0])
 
     def test_status_counts_a_run_killed_before_cargo_started_as_lost(self) -> None:
         dead = subprocess.Popen(["true"])
