@@ -1,16 +1,20 @@
 //! The `key` of drawbard's event-log records: a short id for a request's [`Key`], so the log shows
-//! which requests were equivalent without holding anything they carried.
+//! which requests were equivalent without holding anything they carried, with one id for each of the
+//! key's parts and one for each of its environment variables, so the log also shows which part of
+//! two keys differs. See ADR 0035.
 //!
-//! The id is HMAC-SHA-256 over an unambiguous encoding of the key, cut to its first 8 bytes and
+//! An id is HMAC-SHA-256 over an unambiguous encoding of what it names, cut to its first 8 bytes and
 //! written as 16 hex digits. Its secret is 32 random bytes read when drawbard starts and kept only in
 //! its memory, so equal keys get one id for the whole life of a daemon, a restart gives them a new
 //! one, and without the secret no guess at an argument, environment value or path can be checked
 //! against the log.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::Key;
@@ -18,6 +22,47 @@ use super::Key;
 /// How many bytes of the MAC an id keeps.
 const ID_BYTES: usize = 8;
 const BLOCK: usize = 64;
+/// The longest environment variable name a record shows as it is.
+pub const MAX_NAME: usize = 64;
+
+/// How one part of a key is written into an encoding.
+type Write = fn(&mut Vec<u8>, &Key);
+
+/// The key's parts, each with its name in the log and how it is encoded. The key's own encoding is
+/// every part's in this order.
+const PARTS: [(&str, Write); 7] = [
+    ("git", |out, key| path(out, &key.git)),
+    ("cwd", |out, key| path(out, &key.cwd)),
+    ("args", |out, key| {
+        count(out, key.args.len());
+        for arg in &key.args {
+            bytes(out, arg.as_encoded_bytes());
+        }
+    }),
+    ("env", |out, key| {
+        count(out, key.env.len());
+        for (name, value) in &key.env {
+            bytes(out, name.as_encoded_bytes());
+            bytes(out, value.as_encoded_bytes());
+        }
+    }),
+    ("umask", |out, key| out.extend(key.umask.to_be_bytes())),
+    ("wait", |out, key| match key.wait_secs {
+        None => out.push(0),
+        Some(secs) => {
+            out.push(1);
+            out.extend(secs.to_be_bytes());
+        }
+    }),
+    ("cwd_id", |out, key| match key.cwd_id {
+        None => out.push(0),
+        Some((dev, ino)) => {
+            out.push(1);
+            out.extend(dev.to_be_bytes());
+            out.extend(ino.to_be_bytes());
+        }
+    }),
+];
 
 /// The secret drawbard derives every id of one run from.
 pub struct KeyIds {
@@ -39,7 +84,60 @@ impl KeyIds {
     /// The id of `key`.
     #[must_use]
     pub fn of(&self, key: &Key) -> String {
-        hmac(&self.secret, &encode(key))[..ID_BYTES].iter().map(|b| format!("{b:02x}")).collect()
+        let mut out = Vec::new();
+        bytes(&mut out, b"key");
+        out.extend(encode(key));
+        self.id(&out)
+    }
+
+    /// The event-log fields that name `key`: `key`, its id; `parts`, the id of each of its parts;
+    /// and `env_vars`, each of its environment variables by name, mapped to the id of the name and
+    /// its value.
+    #[must_use]
+    pub fn fields(&self, key: &Key) -> Map<String, Value> {
+        let parts: Map<_, _> = PARTS
+            .iter()
+            .map(|(name, write)| {
+                let mut out = Vec::new();
+                bytes(&mut out, name.as_bytes());
+                write(&mut out, key);
+                ((*name).to_owned(), json!(self.id(&out)))
+            })
+            .collect();
+        let env_vars: Map<_, _> = key
+            .env
+            .iter()
+            .map(|(name, value)| {
+                let mut out = Vec::new();
+                bytes(&mut out, b"env_var");
+                bytes(&mut out, name.as_encoded_bytes());
+                bytes(&mut out, value.as_encoded_bytes());
+                (self.name(name), json!(self.id(&out)))
+            })
+            .collect();
+        let mut fields = Map::new();
+        fields.insert("key".into(), json!(self.of(key)));
+        fields.insert("parts".into(), Value::Object(parts));
+        fields.insert("env_vars".into(), Value::Object(env_vars));
+        fields
+    }
+
+    /// How the log shows an environment variable's `name`: as it is when it is [`MAX_NAME`] bytes
+    /// or fewer of ASCII letters, digits and `_`, else as `#` and the id of the name.
+    fn name(&self, name: &OsStr) -> String {
+        let bytes = name.as_encoded_bytes();
+        let plain = !bytes.is_empty() && bytes.len() <= MAX_NAME;
+        if plain && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            return name.to_string_lossy().into_owned();
+        }
+        let mut out = Vec::new();
+        self::bytes(&mut out, b"env_name");
+        self::bytes(&mut out, bytes);
+        format!("#{}", self.id(&out))
+    }
+
+    fn id(&self, message: &[u8]) -> String {
+        hmac(&self.secret, message)[..ID_BYTES].iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -55,37 +153,13 @@ fn hmac(secret: &[u8], message: &[u8]) -> [u8; 32] {
     Sha256::new().chain_update(outer).chain_update(inner).finalize().into()
 }
 
-/// `key` as bytes that differ whenever two keys differ: every field in order, each variable-length
-/// part behind its length. Paths are written as their components, which is how [`Path`] compares
+/// `key` as bytes that differ whenever two keys differ: every part in order, each variable-length
+/// piece behind its length. Paths are written as their components, which is how [`Path`] compares
 /// them, so equal keys always encode alike.
 fn encode(key: &Key) -> Vec<u8> {
     let mut out = Vec::new();
-    path(&mut out, &key.git);
-    path(&mut out, &key.cwd);
-    count(&mut out, key.args.len());
-    for arg in &key.args {
-        bytes(&mut out, arg.as_encoded_bytes());
-    }
-    count(&mut out, key.env.len());
-    for (name, value) in &key.env {
-        bytes(&mut out, name.as_encoded_bytes());
-        bytes(&mut out, value.as_encoded_bytes());
-    }
-    out.extend(key.umask.to_be_bytes());
-    match key.wait_secs {
-        None => out.push(0),
-        Some(secs) => {
-            out.push(1);
-            out.extend(secs.to_be_bytes());
-        }
-    }
-    match key.cwd_id {
-        None => out.push(0),
-        Some((dev, ino)) => {
-            out.push(1);
-            out.extend(dev.to_be_bytes());
-            out.extend(ino.to_be_bytes());
-        }
+    for (_, write) in PARTS {
+        write(&mut out, key);
     }
     out
 }
@@ -174,6 +248,100 @@ mod tests {
         let mut moved = key();
         moved.env = vec![("GIT_ASKPASS_TOKENhunter2".into(), "".into()), ("PATH".into(), "/usr/bin".into())];
         assert_ne!(ids().of(&moved), ids().of(&key()));
+    }
+
+    fn part(fields: &Map<String, Value>, name: &str) -> String {
+        fields["parts"][name].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn each_part_has_an_id_that_changes_only_with_that_part() {
+        let base = ids().fields(&key());
+        let names: Vec<_> = PARTS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(base["parts"].as_object().unwrap().len(), names.len());
+        type Change = fn(&mut Key);
+        let changes: [(&str, Change); 7] = [
+            ("git", |k| k.git = PathBuf::from("/usr/local/bin/git")),
+            ("cwd", |k| k.cwd = PathBuf::from("/home/acme/wt")),
+            ("args", |k| k.args.push("main".into())),
+            ("env", |k| k.env[1].1 = OsString::from("/bin")),
+            ("umask", |k| k.umask = 0o077),
+            ("wait", |k| k.wait_secs = Some(0)),
+            ("cwd_id", |k| k.cwd_id = Some((1, 3))),
+        ];
+        for (changed_part, change) in changes {
+            let mut changed = key();
+            change(&mut changed);
+            let got = ids().fields(&changed);
+            assert_ne!(got["key"], base["key"], "{changed_part}");
+            for name in &names {
+                assert_eq!(part(&got, name) == part(&base, name), *name != changed_part, "{changed_part} {name}");
+            }
+        }
+        let ids_seen: std::collections::BTreeSet<_> = names.iter().map(|name| part(&base, name)).collect();
+        assert_eq!(ids_seen.len(), names.len(), "{base:?}");
+        assert_eq!(base["key"], json!(ids().of(&key())));
+    }
+
+    #[test]
+    fn each_variable_is_named_with_an_id_of_its_value_and_no_value() {
+        let base = ids().fields(&key());
+        let vars = base["env_vars"].as_object().unwrap();
+        assert_eq!(vars.keys().collect::<Vec<_>>(), ["GIT_ASKPASS_TOKEN", "PATH"]);
+        let mut other = key();
+        other.env[0].1 = OsString::from("hunter3");
+        let got = ids().fields(&other);
+        assert_ne!(got["env_vars"]["GIT_ASKPASS_TOKEN"], vars["GIT_ASKPASS_TOKEN"]);
+        assert_eq!(got["env_vars"]["PATH"], vars["PATH"]);
+        let text = serde_json::to_string(&base).unwrap();
+        for secret in ["hunter2", "/usr/bin", "/home/acme", "fetch", "origin"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_plain_identifier_is_shown_as_an_id() {
+        let mut odd = key();
+        let long = "A".repeat(MAX_NAME + 1);
+        odd.env = vec![
+            ("token hunter2".into(), "x".into()),
+            (long.clone().into(), "x".into()),
+            ("A".repeat(MAX_NAME).into(), "x".into()),
+        ];
+        let got = ids().fields(&odd);
+        let names: Vec<_> = got["env_vars"].as_object().unwrap().keys().cloned().collect();
+        assert!(names.contains(&"A".repeat(MAX_NAME)), "{names:?}");
+        let hidden: Vec<_> = names.iter().filter(|name| name.starts_with('#')).collect();
+        assert_eq!(hidden.len(), 2, "{names:?}");
+        assert!(hidden.iter().all(|name| name.len() == 17), "{names:?}");
+        let text = serde_json::to_string(&got).unwrap();
+        assert!(!text.contains("hunter2") && !text.contains(&long), "{text}");
+    }
+
+    #[test]
+    fn every_variable_is_named_however_many_there_are() {
+        let mut many = key();
+        many.env = (0..1000).map(|i| (format!("V{i:04}").into(), "x".into())).collect();
+        let got = ids().fields(&many);
+        let vars = got["env_vars"].as_object().unwrap();
+        assert_eq!(vars.len(), 1000);
+        assert!(vars.contains_key("V0000") && vars.contains_key("V0999"));
+    }
+
+    #[test]
+    fn ids_of_different_things_never_share_an_encoding() {
+        let mut bare = key();
+        bare.env = vec![];
+        let fields = ids().fields(&bare);
+        let mut seen: Vec<String> = fields["parts"].as_object().unwrap().values().map(|v| v.to_string()).collect();
+        seen.push(fields["key"].to_string());
+        let mut untagged = Vec::new();
+        for (_, write) in PARTS {
+            write(&mut untagged, &bare);
+        }
+        seen.push(format!("\"{}\"", ids().id(&untagged)));
+        let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
+        assert_eq!(distinct.len(), seen.len(), "{seen:?}");
     }
 
     #[test]

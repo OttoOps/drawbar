@@ -363,6 +363,41 @@ fn a_key_id_matches_only_within_one_run_of_drawbard() {
 }
 
 #[test]
+fn records_show_which_part_of_the_key_differs_without_its_value() {
+    let sb = Sandbox::new();
+    sb.go();
+    let _daemon = sb.daemon();
+    let identity = |dir: &str| {
+        let meta = fs::metadata(sb.at(dir)).unwrap();
+        Some((std::os::unix::fs::MetadataExt::dev(&meta), std::os::unix::fs::MetadataExt::ino(&meta)))
+    };
+    let mut clone = sb.request("clone", &["fetch", "origin"]);
+    clone.env.push(("GIT_ASKPASS_TOKEN".into(), "hunter2".into()));
+    clone.cwd_id = identity("clone");
+    let wt = Request { cwd: sb.at("wt"), cwd_id: identity("wt"), ..clone.clone() };
+    let mut other_token = clone.clone();
+    other_token.env.last_mut().unwrap().1 = "hunter3".into();
+    for request in [&clone, &wt, &other_token] {
+        assert_eq!(done(&sb.send(request)).0, Status::Exited(0));
+    }
+    let records = sb.events(3);
+    let repo = serde_json::Value::from(sb.common_dir());
+    assert!(records.iter().all(|r| r["event"] == "fetch" && r["repo"] == repo), "{records:?}");
+    let differ = |a: &serde_json::Value, b: &serde_json::Value, field: &str| -> Vec<String> {
+        let (a, b) = (a[field].as_object().unwrap(), b[field].as_object().unwrap());
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+        a.iter().filter(|(name, id)| b[*name] != **id).map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(differ(&records[0], &records[1], "parts"), ["cwd", "cwd_id"]);
+    assert_eq!(differ(&records[0], &records[1], "env_vars"), Vec::<String>::new());
+    assert_eq!(differ(&records[0], &records[2], "parts"), ["env"]);
+    assert_eq!(differ(&records[0], &records[2], "env_vars"), ["GIT_ASKPASS_TOKEN"]);
+    assert_eq!(records[0]["env_vars"].as_object().unwrap().len(), clone.env.len());
+    let raw = fs::read_to_string(sb.at("home/.local/state/drawbar/events.jsonl")).unwrap();
+    assert!(!raw.contains("hunter") && !raw.contains("origin") && !raw.contains("/wt"), "{raw}");
+}
+
+#[test]
 fn a_failed_fetch_hands_its_status_and_stderr_to_every_caller() {
     let sb = Sandbox::new();
     let _daemon = sb.daemon();
@@ -606,7 +641,10 @@ fn it_refuses_what_it_does_not_run() {
     protocol::probe(&sb.socket(), WAIT).unwrap();
     let records = sb.events(9);
     for record in &records {
-        assert_eq!(record["key"].is_string(), record["event"] == "fallback", "{record}");
+        let read = record["reason"] != "bad-request";
+        assert_eq!(record["key"].is_string(), read, "{record}");
+        assert_eq!(record["parts"].as_object().map(serde_json::Map::len), read.then_some(7), "{record}");
+        assert_eq!(record["env_vars"].is_object(), read, "{record}");
     }
     let mut events: Vec<_> =
         records.iter().map(|r| format!("{} {}", r["event"].as_str().unwrap(), r["reason"].as_str().unwrap())).collect();

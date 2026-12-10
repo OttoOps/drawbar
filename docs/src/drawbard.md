@@ -186,12 +186,12 @@ drawbard writes one of these events per request:
 
 | `event` | When | Other fields |
 | --- | --- | --- |
-| `fetch` | drawbard ran git for this request. | `key`, `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
-| `joined` | The request shared a fetch another request was running. | `key`, `repo`, and `exit` or `signal` |
-| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | `key`, `repo`, and `exit` or `signal` |
-| `lease` | drawbard's wait for the lease ran out, or the lock file could not be locked, so git did not run and the caller exits `75`. | `key`, `repo`, `cmd`, `waiters`, `wait_ms`, `limit_secs`, `outcome` (`timed-out` or `error`), `exit` (`75`) |
-| `refused` | drawbard did not take the request, so the caller ran its own fetch under the lease. | `reason` |
-| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | `key`, `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+| `fetch` | drawbard ran git for this request. | the [key fields](#key-fields), `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+| `joined` | The request shared a fetch another request was running. | the key fields, `repo`, and `exit` or `signal` |
+| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | the key fields, `repo`, and `exit` or `signal` |
+| `lease` | drawbard's wait for the lease ran out, or the lock file could not be locked, so git did not run and the caller exits `75`. | the key fields, `repo`, `cmd`, `waiters`, `wait_ms`, `limit_secs`, `outcome` (`timed-out` or `error`), `exit` (`75`) |
+| `refused` | drawbard did not take the request, so the caller ran its own fetch under the lease. | `reason`, and the key fields unless the reason is `bad-request` |
+| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | the key fields, `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
 
 - `key` names the request's equivalence. Two requests carry the same `key`
   when drawbard would run them as one fetch, which means the same git with the
@@ -202,12 +202,10 @@ drawbard writes one of these events per request:
   `/dev/urandom` when it starts and keeps only in memory. It matches only
   within one run of drawbard, so after a restart the same request has a new
   `key`. Nobody can recover an argument, environment value or path from it,
-  and without the secret nobody can check a guess at one against it. The
-  `refused` records and the shim's records have no `key`. Neither does any
-  record when drawbard could not read `/dev/urandom` at start, which it
-  reports on its standard error.
+  and without the secret nobody can check a guess at one against it.
 - `repo` is the repository's common directory, the directory that holds its
-  lease lock file.
+  lease lock file. Group records by `repo` to compare the requests of one
+  repository; `refused` records have none.
 - `waiters` counts the requests that waited on this fetch, the one that started
   it included, as the fetch finished.
 - `ms` is how long git ran, `lease_wait_ms` and `wait_ms` how long drawbard
@@ -231,18 +229,51 @@ counts for the last day, with the p50 and p95 of the lease waits the log holds
 
 Records carry no command-line arguments, remote URLs, environment values or
 file contents: a request's only paths in the log are its repository's common
-directory, and its `key` is a keyed hash that does not disclose them. The directory is `0700` and the file `0600` whatever the writer's
-umask, and a directory or file found with any other mode is set to it. Nothing
+directory, and its key fields are keyed hashes that do not disclose them. The
+names of its environment variables are in the log, but never their values.
+The directory is `0700` and the file `0600` whatever the writer's umask, and a directory or file found with any other mode is set to it. Nothing
 is written to a link, to a file with a second hard link, or to a directory or
 file another user owns, and nothing is made, changed or written below a
 directory another user owns or can write to without the sticky bit, so no one
-else can swap a path the writer is about to change. When the file reaches 4 MiB, the next writer renames it
-to `events.jsonl.1`, replacing the one before; while it cannot, records are
-dropped, so the log stays under about 8 MiB. A write that fails, for example on
+else can swap a path the writer is about to change. Each writer holds an
+exclusive lock on the file while it checks its size and appends. Before a
+record that would take the file past 4 MiB, its writer renames the file to
+`events.jsonl.1`, replacing the one before; while it cannot, records are
+dropped, and so is a record larger than 4 MiB, or one whose writer waited
+100 ms for another writer's lock, so the log stays under about 8 MiB. A write that fails, for example on
 a full disk or with `HOME` unset, is skipped and changes nothing for the fetch.
 A record cut short, as on a full disk, is ended with a newline when that still
 fits, so a reader skips any line that is not JSON. See
 [ADR 0023](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0023-record-lease-waits-and-drawbard-requests-in-a-private-event-log.md).
+
+### Key fields
+
+The key fields name a request's key and each part of it, so the log shows
+which part differs between two requests of one repository without holding any
+of them:
+
+| Field | Value |
+| --- | --- |
+| `key` | An id of the whole key, above. |
+| `parts` | An id of each part of the key: `git` (the git binary), `cwd` (the working directory), `cwd_id` (its device and inode), `args`, `env` (the environment, less the variables the key leaves out), `umask` and `wait` (the lease wait the request carried). |
+| `env_vars` | Each environment variable's name, mapped to an id of its name and value. |
+
+Every id is 16 hex digits made the same way as `key`, under the same secret,
+so it matches only within one run of drawbard. Two records carry the same id
+for a part exactly when that part was the same in both requests, and the same
+id under one name in `env_vars` exactly when that variable had the same value.
+For example, two `fetch` records with one `repo` whose `parts` differ only in
+`cwd` and `cwd_id` came from two worktrees of one clone. A name is shown as it
+is when it is 1 to 64 ASCII letters, digits and `_`; any other name is shown as
+`#` and an id of the name. `env_vars` names every variable in the key, so a
+record grows with the request's environment, and one too large for the log is
+dropped. A typical agent shell's 80 or so variables add about
+3 KiB to a record. See
+[ADR 0035](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0035-record-key-part-ids-and-environment-names-in-drawbard-records.md).
+
+The shim's records have no key fields. Neither does any record when drawbard
+could not read `/dev/urandom` at start, which it reports on its standard
+error.
 
 ## Checking it
 

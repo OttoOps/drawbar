@@ -6,24 +6,30 @@
 //! `XDG_STATE_HOME` nor `HOME` is an absolute path. The directory is `0700` and the file `0600`,
 //! both owned by the user, whatever the caller's umask, which is never changed; a directory or file owned by anyone else, a
 //! link in place of either, a file with more than one link, or a directory below one that another
-//! user could change, is never written to or changed. Once the file
-//! reaches [`MAX_BYTES`] it is renamed to `events.jsonl.1`, replacing the one before, and a record
-//! that finds the file full and cannot rotate it is dropped, so the log never holds more than about
-//! twice that. Each record is one `write`; one that is cut short, as on a full disk, is ended with a
+//! user could change, is never written to or changed. Each writer holds
+//! an exclusive `flock` on the file while it checks its size, rotates it and appends, so writers
+//! never race past the limit. Before a record that would take the file past [`MAX_BYTES`], the
+//! file is renamed to `events.jsonl.1`, replacing the one before; a record that finds no room and
+//! cannot rotate the file, that is larger than [`MAX_BYTES`] itself, or that waits [`LOCK_WAIT`]
+//! for another writer's lock, is dropped, so the log holds no more than twice that, apart from the
+//! few records an earlier drawbar's writer could leave past it. Each record is one `write`; one that is cut short, as on a full disk, is ended with a
 //! newline when possible, so a reader skips the one line that is not JSON.
 //!
 //! Records hold only what is listed in `docs/src/drawbard.md`: times, process ids, repository
-//! paths, a subcommand name, durations, exit statuses, drawbard's reason names and its keyed ids of
-//! requests. They carry no arguments, remote URLs, environment values or file contents.
+//! paths, a subcommand name, durations, exit statuses, drawbard's reason names, the names of a
+//! request's environment variables, and drawbard's keyed ids of requests, their parts and each
+//! variable's value. They carry no arguments, remote URLs, environment values or file contents.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
+use rustix::io::Errno;
 use rustix::process::{geteuid, getpid};
 use serde_json::{Map, Value, json};
 
@@ -33,10 +39,14 @@ pub mod summary;
 
 /// The log's path below the state directory.
 pub const FILE: &str = "drawbar/events.jsonl";
-/// The size at which the log is rotated to [`ROTATED`].
+/// The size the log never passes: a record that would take it past this rotates it to [`ROTATED`]
+/// first.
 pub const MAX_BYTES: u64 = 4 << 20;
 /// The suffix of the one rotated log kept beside the live one.
 pub const ROTATED: &str = ".1";
+/// The longest a writer waits for another writer's lock on the log before it drops its record.
+pub const LOCK_WAIT: Duration = Duration::from_millis(100);
+const LOCK_POLL: Duration = Duration::from_millis(2);
 /// The record format's version, in every record's `v`.
 pub const VERSION: u64 = 1;
 
@@ -94,14 +104,19 @@ pub fn try_append(path: &Path, record: &Value) -> io::Result<()> {
     let mut line = serde_json::to_vec(&record)?;
     line.push(b'\n');
     private_dir(path.parent().ok_or_else(|| io::Error::other("the log has no directory"))?)?;
-    let mut file = open(path)?;
-    if file.metadata()?.len() >= MAX_BYTES {
-        if !rotate(path, &file) {
-            return Err(io::Error::other("the log is full and could not be rotated"));
-        }
-        file = open(path)?;
-        if file.metadata()?.len() >= MAX_BYTES {
-            return Err(io::Error::other("the log is full and could not be rotated"));
+    let size = line.len() as u64;
+    if size > MAX_BYTES {
+        return Err(io::Error::other("the record is larger than the log"));
+    }
+    let mut file = locked(path)?;
+    if file.metadata()?.len() + size > MAX_BYTES {
+        let mut rotated = path.as_os_str().to_owned();
+        rotated.push(ROTATED);
+        fs::rename(path, rotated).map_err(|_| io::Error::other("the log is full and could not be rotated"))?;
+        drop(file);
+        file = locked(path)?;
+        if file.metadata()?.len() + size > MAX_BYTES {
+            return Err(io::Error::other("the log is full"));
         }
     }
     if file.write(&line)? < line.len() {
@@ -109,6 +124,31 @@ pub fn try_append(path: &Path, record: &Value) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::WriteZero, "the record was cut short"));
     }
     Ok(())
+}
+
+/// The log at `path`, open for appending and locked against every other writer, once `path` still
+/// names the file locked. Gives up after [`LOCK_WAIT`], so a writer that stalls holding the lock
+/// costs the others their records, never their time.
+fn locked(path: &Path) -> io::Result<File> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        let file = open(path)?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                let ours = file.metadata()?;
+                let named = fs::symlink_metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+                if named == Some((ours.dev(), ours.ino())) {
+                    return Ok(file);
+                }
+            }
+            Err(Errno::WOULDBLOCK) => {}
+            Err(err) => return Err(err.into()),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("another writer holds the log"));
+        }
+        thread::sleep(LOCK_POLL);
+    }
 }
 
 /// Creates `dir`, and each missing directory above it, as `0700`; refuses one that is a link, not
@@ -169,23 +209,6 @@ fn open(path: &Path) -> io::Result<File> {
         file.set_permissions(Permissions::from_mode(0o600))?;
     }
     Ok(file)
-}
-
-/// Renames the full log at `path`, open as `file`, to its [`ROTATED`] name, unless another writer is
-/// rotating it or already has. Returns whether `path` now names a new file.
-fn rotate(path: &Path, file: &File) -> bool {
-    if flock(file, FlockOperation::NonBlockingLockExclusive).is_err() {
-        return false;
-    }
-    let ours = file.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
-    let still =
-        fs::symlink_metadata(path).ok().filter(|meta| meta.len() >= MAX_BYTES).map(|meta| (meta.dev(), meta.ino()));
-    if ours.is_none() || ours != still {
-        return still.is_none();
-    }
-    let mut rotated = path.as_os_str().to_owned();
-    rotated.push(ROTATED);
-    fs::rename(path, rotated).is_ok()
 }
 
 #[cfg(test)]
@@ -369,6 +392,66 @@ mod tests {
         assert_eq!(lines(&path).iter().map(|r| r["n"].clone()).collect::<Vec<_>>(), [json!(1)]);
         try_append(&path, &json!({"n": 2})).unwrap();
         assert_eq!(lines(&path).len(), 2);
+    }
+
+    #[test]
+    fn a_record_that_would_pass_the_limit_rotates_the_log_first() {
+        let dir = Dir::new("near-full");
+        let path = dir.0.join(FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let near = vec![b'x'; usize::try_from(MAX_BYTES).unwrap() - 10];
+        fs::write(&path, &near).unwrap();
+        try_append(&path, &json!({"pad": "y".repeat(100)})).unwrap();
+        assert_eq!(fs::read(dir.0.join(format!("{FILE}{ROTATED}"))).unwrap(), near);
+        assert_eq!(lines(&path).len(), 1);
+        assert!(fs::metadata(&path).unwrap().len() <= MAX_BYTES);
+    }
+
+    #[test]
+    fn a_record_larger_than_the_log_is_dropped_without_rotating() {
+        let dir = Dir::new("huge");
+        let path = dir.0.join(FILE);
+        try_append(&path, &json!({"n": 1})).unwrap();
+        let huge = "y".repeat(usize::try_from(MAX_BYTES).unwrap());
+        assert!(try_append(&path, &json!({ "pad": huge })).is_err());
+        assert_eq!(lines(&path).len(), 1);
+        assert!(!dir.0.join(format!("{FILE}{ROTATED}")).exists());
+    }
+
+    #[test]
+    fn concurrent_writers_never_take_the_log_past_the_limit() {
+        let dir = Dir::new("concurrent");
+        let path = dir.0.join(FILE);
+        let pad = "y".repeat(usize::try_from(MAX_BYTES).unwrap() / 3);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..3 {
+                        let _ = try_append(&path, &json!({ "pad": pad }));
+                    }
+                });
+            }
+        });
+        let rotated = dir.0.join(format!("{FILE}{ROTATED}"));
+        for file in [&path, &rotated] {
+            assert!(fs::metadata(file).unwrap().len() <= MAX_BYTES, "{}", file.display());
+            assert!(!lines(file).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_writer_that_holds_the_lock_costs_others_their_record_not_their_time() {
+        let dir = Dir::new("held");
+        let path = dir.0.join(FILE);
+        try_append(&path, &json!({"n": 1})).unwrap();
+        let holder = File::open(&path).unwrap();
+        flock(&holder, FlockOperation::LockExclusive).unwrap();
+        let started = Instant::now();
+        assert!(try_append(&path, &json!({"n": 2})).is_err());
+        assert!(started.elapsed() < LOCK_WAIT * 10, "{:?}", started.elapsed());
+        drop(holder);
+        try_append(&path, &json!({"n": 3})).unwrap();
+        assert_eq!(lines(&path).iter().map(|r| r["n"].clone()).collect::<Vec<_>>(), [json!(1), json!(3)]);
     }
 
     #[test]
