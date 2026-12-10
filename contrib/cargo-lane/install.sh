@@ -101,7 +101,18 @@ stage=$(mktemp -d "$(dirname "$prefix")/.cargo-lane-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cp -r "$src/bin" "$src/lib" "$src/systemd" "$stage/"
 chmod +x "$stage"/bin/*
-: > "$stage/$marker"
+src_real=$(realpath -e -- "$src" 2>/dev/null || printf '%s\n' "$src")
+src_commit=$(git -C "$src_real" --no-optional-locks -c core.fsmonitor=false rev-parse HEAD 2>/dev/null || true)
+src_dirty=0
+if [ -n "$src_commit" ] && [ -n "$(git -C "$src_real" --no-optional-locks -c core.fsmonitor=false status --porcelain -- "$src_real" 2>/dev/null || true)" ]; then
+  src_dirty=1
+fi
+{
+  case $src_real in *$'\n'*) ;; *) printf 'source=%s\n' "$src_real" ;; esac
+  [ -z "$src_commit" ] || printf 'commit=%s\n' "$src_commit"
+  printf 'dirty=%s\n' "$src_dirty"
+  printf 'installed_at=%s\n' "$(date -u +%FT%TZ)"
+} > "$stage/$marker"
 if owned; then rm -rf "$prefix"; else rmdir "$prefix" 2>/dev/null || true; fi
 mv "$stage" "$prefix"
 trap - EXIT

@@ -257,8 +257,14 @@ case $1 in
     mkdir "$FAKE_LOG/busy-$id" 2>/dev/null || echo "$id" >> "$FAKE_LOG/shared"
     bin=$FAKE_LOG/sandbox-bin
     mkdir -p "$bin"
-    printf '#!/usr/bin/env bash\necho "ran on boat"\n[ -z "${FAKE_SPAWN:-}" ] || { ${FAKE_SPAWN_WITH:-} sleep 60 & echo $! > "$FAKE_LOG/spawned.pid"; }\nsleep "${FAKE_HOLD:-0}"\nexit "${FAKE_REMOTE_EXIT:-0}"\n' > "$bin/cargo"
+    printf '#!/usr/bin/env bash\necho "ran on boat"\n[ -z "${FAKE_REMOTE_STDERR:-}" ] || printf "%%b" "$FAKE_REMOTE_STDERR" >&2\n[ -z "${FAKE_SPAWN:-}" ] || { ${FAKE_SPAWN_WITH:-} sleep 60 & echo $! > "$FAKE_LOG/spawned.pid"; }\nsleep "${FAKE_HOLD:-0}"\nexit "${FAKE_REMOTE_EXIT:-0}"\n' > "$bin/cargo"
     chmod +x "$bin/cargo"
+    if [ -n "${FAKE_DF:-}" ]; then
+      printf '#!/usr/bin/env bash\nprintf "Use%%%%\\n %%s%%%%\\n" "${FAKE_DF_END:-$FAKE_DF}"\n' > "$bin/df"
+      chmod +x "$bin/df"
+    else
+      rm -f "$bin/df"
+    fi
     [ -z "${FAKE_NO_CARGO:-}" ] || rm -f "$bin/cargo"
     HOME=$FAKE_LOG/home-$id PATH=$bin:/usr/bin:/bin remote bash -c "$*" > "$FAKE_LOG/exec.out.$$" 2> "$FAKE_LOG/exec.err.$$"
     code=$?
@@ -270,7 +276,10 @@ case $1 in
     fi
     jq -Rsc '{type:"stdout",data:.}' < "$FAKE_LOG/exec.out.$$"
     rm -f "$FAKE_LOG/exec.out.$$" "$FAKE_LOG/exec.err.$$"
-    [ -z "${FAKE_EXEC_LOSES:-}" ] || code=255
+    if [ -n "${FAKE_EXEC_LOSES:-}" ]; then
+      [ -z "${FAKE_BOAT_STDERR:-}" ] || printf '%b' "$FAKE_BOAT_STDERR" >&2
+      code=255
+    fi
     exit "$code" ;;
   usage) echo '{"dollars":0.01}' ;;
 esac
@@ -446,10 +455,18 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(self.decisions()[-1]["decision"], "unscoped")
 
     def test_nested_cargo_skips_the_lane(self) -> None:
-        r = self.cargo("test", CARGO_LANE_ACTIVE="1", CLAUDECODE="1")
+        cg = self.tmp / "cgroup"
+        cg.write_text("0::/user.slice/user-1000.slice/user@1000.service/cargo-lane.slice/cargo-lane-test-1.scope\n")
+        r = self.cargo("test", CARGO_LANE_ACTIVE="1", CLAUDECODE="1", CARGO_LANE_PROC_CGROUP=str(cg))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertEqual(self.calls("systemd-run"), [])
+        (entry,) = self.decisions()
+        self.assertEqual((entry["decision"], entry["cmd"], entry["reason"], entry["in_slice"]),
+                         ("bypass", "test", "CARGO_LANE_ACTIVE", True))
+        self.assertEqual(entry["cwd"], str(self.repo))
+        self.assertIsInstance(entry["pid"], int)
+        self.assertNotIn("run", entry)
 
     def test_shim_skips_a_copy_of_itself_on_path(self) -> None:
         other = self.tmp / "other"
@@ -462,10 +479,46 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(self.calls("cargo"), ["fetch"])
 
     def test_cargo_lane_off_passes_everything_through(self) -> None:
-        r = self.cargo("mutants", "--timeout", "60", CARGO_LANE="off")
+        cg = self.tmp / "cgroup"
+        cg.write_text("0::/user.slice/user-1000.slice/session-2.scope\n")
+        r = self.cargo("mutants", "--timeout", "60", CARGO_LANE="off", CARGO_LANE_PROC_CGROUP=str(cg))
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.calls("cargo"), ["mutants --timeout 60"])
         self.assertEqual(self.calls("systemd-run"), [])
+        (entry,) = self.decisions()
+        self.assertEqual((entry["decision"], entry["cmd"], entry["reason"], entry["in_slice"]),
+                         ("bypass", "mutants", "CARGO_LANE=off", False))
+        self.assertEqual(entry["cwd"], str(self.repo))
+        self.assertIsInstance(entry["pid"], int)
+        self.assertNotIn("run", entry)
+        st = subprocess.run(["cargo-lane", "status"], cwd=self.repo, env=self.env(),
+                            capture_output=True, text=True, timeout=60)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("bypasses in the last day: 1 (1 outside cargo-lane.slice)", st.stdout)
+
+    def test_bypass_handles_flags_before_subcommand_and_combined_env(self) -> None:
+        cg = self.tmp / "cgroup"
+        cg.write_text("0::/user.slice/cargo-lane.slice.other/foo.scope\n")
+        r = self.cargo("+nightly", "-q", "test", "--locked", CARGO_LANE="off", CARGO_LANE_ACTIVE="1",
+                       CARGO_LANE_PROC_CGROUP=str(cg))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (entry,) = self.decisions()
+        self.assertEqual((entry["decision"], entry["cmd"], entry["reason"], entry["in_slice"]),
+                         ("bypass", "test", "CARGO_LANE=off,CARGO_LANE_ACTIVE", False))
+
+    def test_bypasses_do_not_crowd_out_recent_routing_decisions_in_status(self) -> None:
+        r = self.cargo("test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for _ in range(12):
+            b = self.cargo("check", CARGO_LANE="off")
+            self.assertEqual(b.returncode, 0, b.stderr)
+        st = subprocess.run(["cargo-lane", "status"], cwd=self.repo, env=self.env(),
+                            capture_output=True, text=True, timeout=60)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("bypasses in the last day: 12", st.stdout)
+        recent = st.stdout.split("recent decisions:\n", 1)[1].splitlines()
+        self.assertTrue(any('"decision":"local"' in line for line in recent), recent)
+        self.assertFalse(any('"decision":"bypass"' in line for line in recent), recent)
 
     def test_test_outside_an_agent_session_runs_locally(self) -> None:
         self.set_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0")
@@ -1841,7 +1894,7 @@ class CargoLaneSeedTest(LaneHarness):
         self.build(tree)
         self.assertEqual(self.seeds()[-1]["decision"], "seeded")
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["cmd"], run["outcome"], run["exit"], run["where"]), ("build", "done", 0, "local"))
+        self.assertEqual((run["cmd"], run["outcome"], run["exit"], run["where"]), ("build", "ok", 0, "local"))
         self.assertEqual(run["run"], self.seeds()[-1]["run"])
         self.assertIsInstance(run["cargo_ms"], int)
         self.assertTrue(any("--scope" in c for c in self.calls("systemd-run")))
@@ -3585,7 +3638,9 @@ class CargoLanePoolTest(LaneHarness):
                          ("boat", "golden", "golden-drawbar", "pool-cargo-drawbar-01"))
         self.assertEqual((second["where"], second["path"]), ("boat", "running"))
         for run in (first, second):
-            self.assertEqual((run["cmd"], run["outcome"], run["exit"]), ("test", "done", 101))
+            self.assertEqual((run["cmd"], run["outcome"], run["exit"]), ("test", "test-failure", 101))
+            self.assertNotIn("stderr_tail", run)
+            self.assertNotIn("slot_start", run)
             self.assertGreaterEqual(run["ready_ms"], 0)
             self.assertGreaterEqual(run["cargo_ms"], 0)
         offloads = self.offloads()
@@ -3596,7 +3651,7 @@ class CargoLanePoolTest(LaneHarness):
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["where"], run["path"], run["outcome"]), ("boat", "resumed", "done"))
+        self.assertEqual((run["where"], run["path"], run["outcome"]), ("boat", "resumed", "ok"))
         self.assertNotIn("snapshot", run)
 
     def record_starts(self, resumed: int, golden: int, *, resumed_ms: int = 120_000, golden_ms: int = 40_000,
@@ -3755,7 +3810,7 @@ class CargoLanePoolTest(LaneHarness):
         r = self.cargo("test", CLAUDECODE="1", FAKE_EXEC_REJECT="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["where"], run["path"], run["outcome"], run["exit"]), ("local", "local", "done", 0))
+        self.assertEqual((run["where"], run["path"], run["outcome"], run["exit"]), ("local", "local", "ok", 0))
         self.assertIn("cargo's result could not be read", run["boat_failure"])
         self.assertNotIn("sandbox", run)
         self.assertNotIn("snapshot", run)
@@ -3806,6 +3861,105 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 1)
         self.assertIn("slots: unknown", r.stdout)
 
+    def test_enospc_inside_a_slot_records_infra_stderr_and_disk_pct(self) -> None:
+        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
+        fake_gh = "gh" + "p_" + "1234567890abcdefghij1234567890abcd"
+        err = (
+            "compiling drawbar v0.1.0\n"
+            "Authorization: Bearer supersecretvalue123456\n"
+            f"token={fake_gh}\n"
+            "url=https://alice:hunter2@example.com/repo\n"
+            "error: failed to write target/debug/deps/lib.rlib: No space left on device (os error 28)\n"
+        )
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101", FAKE_REMOTE_STDERR=err,
+                       FAKE_DF="65", FAKE_DF_END="99")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["sandbox"], run["outcome"], run["infra_reason"], run["exit"]),
+                         ("boat", "pool-cargo-drawbar-01", "infra", "enospc", 101))
+        self.assertIn("No space left on device", run["stderr_tail"])
+        self.assertNotIn("supersecretvalue123456", run["stderr_tail"])
+        self.assertNotIn(fake_gh[:14], run["stderr_tail"])
+        self.assertNotIn("hunter2", run["stderr_tail"])
+        self.assertIn("[REDACTED]", run["stderr_tail"])
+        self.assertEqual(run["slot_start"]["disk_pct"], 65)
+        self.assertEqual(run["slot_end"]["disk_pct"], 99)
+        self.assertIsInstance(run["slot_start"]["mem_pct"], int)
+        self.assertIsInstance(run["slot_end"]["mem_pct"], int)
+
+    def test_oom_and_signal_inside_a_slot_record_infra(self) -> None:
+        cases = (
+            ("sigkill exit", "137", "Killed\n", "oom-or-sigkill"),
+            ("rustc sigkill", "101", "error: could not compile `app` (signal: 9, SIGKILL: kill)\n", "oom"),
+            ("sigsegv", "139", "Segmentation fault\n", "signal"),
+        )
+        for name, code, err, reason in cases:
+            with self.subTest(name):
+                r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT=code, FAKE_REMOTE_STDERR=err)
+                self.assertEqual(r.returncode, int(code), r.stderr)
+                run = self.runs()[-1]
+                self.assertEqual((run["outcome"], run["infra_reason"], run["exit"]), ("infra", reason, int(code)))
+                self.assertIn("stderr_tail", run)
+                self.assertIn("disk_pct", run["slot_start"])
+                self.assertIn("disk_pct", run["slot_end"])
+        self.assert_runs_complete()
+
+    def test_sync_enospc_on_direct_boat_cargo_records_infra_and_disk_pct(self) -> None:
+        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        write_exe(self.fake / "sha256sum", '#!/usr/bin/env bash\necho "sha256sum: write error: No space left on device" >&2\nexit 1\n')
+        r = subprocess.run(["boat-cargo", "--", "test"], cwd=self.repo,
+                           env=self.env(FAKE_DF="95"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        run = self.runs()[-1]
+        self.assertEqual((run["outcome"], run["infra_reason"], run["where"], run["sandbox"]),
+                         ("infra", "enospc", "boat", "pool-cargo-drawbar-01"))
+        self.assertIn("No space left on device", run["stderr_tail"])
+        self.assertEqual(run["slot_start"]["disk_pct"], 95)
+        self.assertEqual(run["slot_end"]["disk_pct"], 95)
+
+    def test_stderr_tail_is_bounded_and_strips_pem_keys_and_ansi(self) -> None:
+        body = "".join(f"line {i:03d}: " + ("x" * 120) + "\n" for i in range(60))
+        pem_head = "-----" + "BEGIN TEST PRIVATE KEY" + "-----"
+        pem_tail = "-----" + "END TEST PRIVATE KEY" + "-----"
+        fake_api = "sk-" + "ant-" + "1234567890abcdefghijklmnop"
+        err = (
+            body
+            + f"\x1b[31m{pem_head}\n"
+            + "synthetic-key-material-line-should-vanish\n"
+            + f"{pem_tail}\x1b[0m\n"
+            + f"API_KEY={fake_api}\r"
+            + "error: No space left on device (os error 28)\n"
+        )
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101", FAKE_REMOTE_STDERR=err)
+        self.assertEqual(r.returncode, 101, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual(run["outcome"], "infra")
+        tail = run["stderr_tail"]
+        self.assertLessEqual(len(tail.encode("utf-8")), 4096)
+        self.assertLessEqual(len(tail.splitlines()), 40)
+        self.assertNotIn("synthetic-key-material", tail)
+        self.assertNotIn(fake_api[:14], tail)
+        self.assertNotIn("\x1b", tail)
+        self.assertIn("[REDACTED PRIVATE KEY]", tail)
+        self.assertIn("No space left on device", tail)
+
+    def test_transport_strings_in_test_stderr_and_recovered_zero_do_not_mark_infra(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101",
+                       FAKE_REMOTE_STDERR="test net::reset ... FAILED: Connection reset by peer\nBroken pipe\n")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        r_ok = self.cargo("test", CLAUDECODE="1", FAKE_EXEC_LOSES="1", FAKE_REMOTE_EXIT="0",
+                          FAKE_BOAT_STDERR="Connection reset by peer\n")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        first, second = self.assert_runs_complete()
+        self.assertEqual((first["outcome"], first["exit"]), ("test-failure", 101))
+        self.assertNotIn("infra_reason", first)
+        self.assertNotIn("stderr_tail", first)
+        self.assertEqual((second["outcome"], second["exit"]), ("ok", 0))
+        self.assertNotIn("infra_reason", second)
+        self.assertNotIn("stderr_tail", second)
+
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
 class CargoLaneRunLogTest(LaneHarness):
@@ -3814,7 +3968,7 @@ class CargoLaneRunLogTest(LaneHarness):
         self.assertEqual(r.returncode, 101, r.stderr)
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["cmd"], run["outcome"], run["exit"], run["where"], run["path"]),
-                         ("test", "done", 101, "local", "local"))
+                         ("test", "test-failure", 101, "local", "local"))
         self.assertEqual(run["run"], self.decisions()[-1]["run"])
         self.assertIsInstance(run["ready_ms"], int)
         self.assertIsInstance(run["cargo_ms"], int)
@@ -3831,7 +3985,7 @@ class CargoLaneRunLogTest(LaneHarness):
         r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["where"], run["outcome"]), ("local", "done"))
+        self.assertEqual((run["where"], run["outcome"]), ("local", "ok"))
         self.assertEqual(run["boat_failure"], "boat has no sandbox starts left until 2026-12-04T22:56:19Z")
 
     def test_a_one_shot_exec_that_never_started_cargo_is_an_error(self) -> None:
@@ -3840,15 +3994,15 @@ class CargoLaneRunLogTest(LaneHarness):
         self.assertEqual(r.returncode, 255, r.stderr)
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["outcome"], run["where"], run["path"], run["ready_ms"], run["cargo_ms"]),
-                         ("error", "boat", "one-shot", None, None))
+                         ("infra", "boat", "one-shot", None, None))
         r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
-        self.assertEqual((self.runs()[-1]["outcome"], self.runs()[-1]["exit"]), ("done", 101))
+        self.assertEqual((self.runs()[-1]["outcome"], self.runs()[-1]["exit"]), ("test-failure", 101))
 
     def test_a_mutants_run_boat_cannot_start_keeps_the_reason(self) -> None:
         r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_BOAT_NO_STARTS="1")
         self.assertEqual(r.returncode, 2, r.stderr)
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["where"], run["outcome"]), ("local", "done"))
+        self.assertEqual((run["where"], run["outcome"]), ("local", "test-failure"))
         self.assertEqual(run["boat_failure"], "boat has no sandbox starts left until 2026-12-04T22:56:19Z")
 
     def test_a_completion_that_cannot_be_written_is_kept_for_later(self) -> None:
@@ -3867,10 +4021,10 @@ class CargoLaneRunLogTest(LaneHarness):
         runs = {run["run"]: run for run in self.runs()}
         self.assertEqual(list((self.state / "runs.d").glob("*")), [])
         run_id = left.name.split(".")[0]
-        self.assertEqual((runs[run_id]["outcome"], runs[run_id]["exit"]), ("done", 101))
+        self.assertEqual((runs[run_id]["outcome"], runs[run_id]["exit"]), ("test-failure", 101))
         self.assertEqual(self.decisions()[-1]["run"], run_id)
         self.assertEqual(len(self.runs()), 2)
-        self.assertEqual((runs["999999999-7"]["outcome"], runs["999999999-7"]["exit"]), ("error", None))
+        self.assertEqual((runs["999999999-7"]["outcome"], runs["999999999-7"]["exit"]), ("infra", None))
 
     def test_a_claim_left_after_its_record_is_not_replayed(self) -> None:
         r = self.cargo("test")
@@ -3961,10 +4115,10 @@ class CargoLaneRunLogTest(LaneHarness):
         self.assertEqual(self.cargo("mutants", FAKE_MUTANTS="2000", CARGO_LANE_FORCE="1").returncode, 75)
         runs = self.assert_runs_complete()
         self.assertEqual([(r["outcome"], r.get("where"), r.get("path"), r["exit"]) for r in runs], [
-            ("done", "local", "local", 2),
+            ("test-failure", "local", "local", 2),
             ("cached", "cache", "cache", 2),
-            ("done", "boat", "shards", 2),
-            ("done", "local", "local", 2),
+            ("test-failure", "boat", "shards", 2),
+            ("test-failure", "local", "local", 2),
             ("refused", None, None, 75),
         ])
         self.assertEqual(runs[3]["boat_failure"], "boat run failed before grading")
@@ -3973,7 +4127,7 @@ class CargoLaneRunLogTest(LaneHarness):
         r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_GH_OK="1", FAKE_NEW_SLEEP="1")
         self.assertEqual(r.returncode, 2, r.stderr)
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["outcome"], run["where"], run["path"]), ("done", "boat", "shards"))
+        self.assertEqual((run["outcome"], run["where"], run["path"]), ("test-failure", "boat", "shards"))
         self.assertGreaterEqual(run["ready_ms"], 1000)
 
     def test_sharded_mutants_keep_the_exact_boat_failure(self) -> None:
@@ -4015,7 +4169,7 @@ class CargoLaneRunLogTest(LaneHarness):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(self.calls("cargo"), [])
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["outcome"], run["where"], run["ready_ms"], run["cargo_ms"]), ("error", "local", None, None))
+        self.assertEqual((run["outcome"], run["where"], run["ready_ms"], run["cargo_ms"]), ("infra", "local", None, None))
 
     def test_status_counts_a_run_killed_before_cargo_started_as_lost(self) -> None:
         dead = subprocess.Popen(["true"])
@@ -4042,7 +4196,50 @@ class CargoLaneRunLogTest(LaneHarness):
         r = self.cargo("build", CARGO_LANE_SYSTEMD="", XDG_RUNTIME_DIR=str(runtime), FAKE_EXIT="3")
         self.assertEqual(r.returncode, 3, r.stderr)
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["cmd"], run["outcome"], run["exit"], run["where"]), ("build", "done", 3, "local"))
+        self.assertEqual((run["cmd"], run["outcome"], run["exit"], run["where"]), ("build", "test-failure", 3, "local"))
+
+    def test_local_sigkill_records_infra_outcome(self) -> None:
+        r = self.cargo("test", FAKE_EXIT="137")
+        self.assertEqual(r.returncode, 137, r.stderr)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["outcome"], run["infra_reason"], run["exit"], run["where"]),
+                         ("infra", "oom-or-sigkill", 137, "local"))
+
+    def test_one_shot_upload_failure_preserves_exit_code_and_falls_back(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        remote_home = self.tmp / "oneshot-home"
+        remote_home.mkdir()
+        fail_tar = self.tmp / "fail-tar"
+        fail_tar.mkdir()
+        write_exe(fail_tar / "tar", "#!/usr/bin/env bash\necho 'tar: No space left on device' >&2\nexit 2\n")
+        write_exe(self.fake / "boat", FAKE_BOAT.replace(
+            'cat > "$FAKE_LOG/upload.tar.gz"',
+            f'shift 3; PATH="{fail_tar}:/usr/bin:/bin" HOME="{remote_home}" bash -c "$*"',
+        ))
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["outcome"]), ("local", "ok"))
+        self.assertIn("could not copy the worktree", run["boat_failure"])
+        self.assertIn("No space left on device", run["stderr_tail"])
+        self.assertIn("disk_pct", run["slot_start"])
+
+    def test_abandoned_record_with_cargo_end_and_null_exit_is_lost(self) -> None:
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        pending = self.state / "runs.d"
+        pending.mkdir(parents=True)
+        (pending / f"{dead.pid}-3").write_text(
+            f'owner\t{dead.pid}\nt0\t1000\ncmd\t"test"\ncwd\t"/w"\nwhere\t"local"\npath\t"local"\n'
+            'cargo_start\t1100\ncargo_end\t2100\n',
+            encoding="utf-8",
+        )
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (run,) = self.runs()
+        self.assertEqual((run["run"], run["outcome"], run["exit"]), (f"{dead.pid}-3", "lost", None))
 
     def test_status_counts_a_run_whose_owner_died_as_lost(self) -> None:
         dead = subprocess.Popen(["true"])
@@ -4100,6 +4297,219 @@ class CargoLaneRunLogTest(LaneHarness):
         r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
                            timeout=60)
         self.assertIn("boat starts left: unknown (boat limits gave no daily start count)", r.stdout)
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
+class CargoLaneDriftAndDoctorTest(LaneHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.src_repo = self.tmp / "src-repo"
+        self.src_lane = self.src_repo / "contrib" / "cargo-lane"
+        shutil.copytree(SRC, self.src_lane)
+        (self.src_repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.src_repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.src_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.src_repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.src_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=self.src_repo, check=True)
+        self.prefix = self.tmp / "installed" / "cargo-lane"
+        self.bindir = self.tmp / "installed" / "bin"
+        self.units = self.tmp / "installed" / "units"
+        write_exe(self.fake / "boat", POOL_BOAT)
+
+    def install_copy(self) -> str:
+        env = self.env(
+            XDG_CONFIG_HOME=str(self.tmp / ".config"),
+            CARGO_LANE_UNIT_DIR=str(self.units),
+            PATH=f"{self.bindir}:{self.fake}:/usr/bin:/bin",
+        )
+        r = subprocess.run(
+            ["bash", str(self.src_lane / "install.sh"), "--prefix", str(self.prefix), "--bin", str(self.bindir)],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.src_repo, text=True).strip()
+
+    def installed_env(self, **extra: str) -> dict[str, str]:
+        env = self.env(**extra)
+        env["PATH"] = f"{self.bindir}:{self.fake}:/usr/bin:/bin"
+        return env
+
+    def test_install_records_source_commit_and_detects_drift(self) -> None:
+        first_sha = self.install_copy()
+        marker = (self.prefix / ".cargo-lane-install").read_text()
+        self.assertIn(f"source={self.src_lane}", marker)
+        self.assertIn(f"commit={first_sha}", marker)
+        self.assertIn("dirty=0", marker)
+
+        st = subprocess.run([str(self.bindir / "cargo-lane"), "status"], cwd=self.tmp, env=self.installed_env(),
+                            capture_output=True, text=True, timeout=60)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn(f"{first_sha[:9]} from {self.src_lane} (up to date)", st.stdout)
+        self.assertNotIn("warning:", st.stdout)
+
+        doc = subprocess.run([str(self.bindir / "cargo-lane"), "doctor"], cwd=self.tmp, env=self.installed_env(),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+        self.assertIn("ok    install.drift:", doc.stdout)
+
+        (self.src_repo / "README.md").write_text("unrelated\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-q", "-am", "unrelated"], cwd=self.src_repo, check=True)
+        st = subprocess.run([str(self.bindir / "cargo-lane"), "status"], cwd=self.tmp, env=self.installed_env(),
+                            capture_output=True, text=True, timeout=60)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertNotIn("warning:", st.stdout)
+
+        with open(self.src_lane / "lib" / "common.sh", "a", encoding="utf-8") as f:
+            f.write("\n# drift\n")
+        subprocess.run(["git", "commit", "-q", "-am", "update cargo-lane"], cwd=self.src_repo, check=True)
+        second_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.src_repo, text=True).strip()
+
+        st = subprocess.run([str(self.bindir / "cargo-lane"), "status"], cwd=self.tmp, env=self.installed_env(),
+                            capture_output=True, text=True, timeout=60)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("warning: installed copy differs from source", st.stdout)
+        self.assertIn(first_sha[:9], st.stdout)
+        self.assertIn(second_sha[:9], st.stdout)
+
+        doc = subprocess.run([str(self.bindir / "cargo-lane"), "doctor"], cwd=self.tmp, env=self.installed_env(),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(doc.returncode, 1, doc.stdout)
+        self.assertIn("warn  install.drift:", doc.stdout)
+        self.assertIn(f"fix: run {self.src_lane}/install.sh", doc.stdout)
+
+    def test_empty_marker_and_missing_source_warn(self) -> None:
+        self.install_copy()
+        (self.prefix / ".cargo-lane-install").write_text("", encoding="utf-8")
+        st = subprocess.run([str(self.bindir / "cargo-lane"), "status"], cwd=self.tmp, env=self.installed_env(),
+                            capture_output=True, text=True, timeout=60)
+        self.assertIn("warning: installed copy", st.stdout)
+        self.assertIn("no source record", st.stdout)
+
+        self.install_copy()
+        shutil.rmtree(self.src_repo)
+        doc = subprocess.run([str(self.bindir / "cargo-lane"), "doctor"], cwd=self.tmp, env=self.installed_env(),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(doc.returncode, 1)
+        self.assertIn("warn  install.drift:", doc.stdout)
+        self.assertIn("missing source", doc.stdout)
+
+    def test_pool_reap_logs_drift_warning_once_a_day(self) -> None:
+        self.install_copy()
+        with open(self.src_lane / "lib" / "common.sh", "a", encoding="utf-8") as f:
+            f.write("\n# drift\n")
+
+        first = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp,
+                               env=self.installed_env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("warning: installed copy differs from source", first.stderr)
+        drift_logs = [d for d in self.decisions() if d.get("decision") == "drift"]
+        self.assertEqual(len(drift_logs), 1)
+        self.assertEqual(drift_logs[0]["cmd"], "pool-reap")
+
+        second = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp,
+                                env=self.installed_env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotIn("warning: installed copy differs", second.stderr)
+        self.assertEqual(len([d for d in self.decisions() if d.get("decision") == "drift"]), 1)
+
+        (self.state / "drift-warned").write_text(f"{int(time.time()) - 90000}\n", encoding="utf-8")
+        third = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp,
+                               env=self.installed_env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(third.returncode, 0, third.stderr)
+        self.assertIn("warning: installed copy differs from source", third.stderr)
+        self.assertEqual(len([d for d in self.decisions() if d.get("decision") == "drift"]), 2)
+
+        self.install_copy()
+        fourth = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp,
+                                env=self.installed_env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(fourth.returncode, 0, fourth.stderr)
+        self.assertFalse((self.state / "drift-warned").exists())
+
+    def test_drift_check_disables_optional_locks_and_fsmonitor_and_skips_status_when_clean(self) -> None:
+        self.install_copy()
+        git_log = self.log / "git.calls"
+        real_git = shutil.which("git")
+        assert real_git is not None
+        wrap = self.tmp / "git-wrap"
+        wrap.mkdir()
+        write_exe(wrap / "git", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{git_log}"\nexec "{real_git}" "$@"\n')
+        env = self.installed_env()
+        env["PATH"] = f"{wrap}:{env['PATH']}"
+        r = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp, env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = git_log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(calls)
+        for line in calls:
+            self.assertIn("--no-optional-locks", line)
+            self.assertIn("-c core.fsmonitor=false", line)
+            self.assertNotIn(" status ", f" {line} ")
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
+class CargoLaneRunsCommandTest(LaneHarness):
+    def test_runs_filters_by_since_and_failed_and_prints_infra_details(self) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        fmt = lambda dt: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - dt))
+        rows = [
+            {"t": fmt(5 * 3600), "pid": 100, "cwd": "/w/old", "run": "100-1", "cmd": "test",
+             "outcome": "infra", "infra_reason": "enospc", "exit": 101, "where": "boat", "path": "running",
+             "sandbox": "pool-cargo-drawbar-09", "ready_ms": 1000, "cargo_ms": 5000,
+             "stderr_tail": "old enospc"},
+            {"t": fmt(30 * 60), "pid": 101, "cwd": "/w/ok", "run": "101-1", "cmd": "clippy",
+             "outcome": "ok", "exit": 0, "where": "local", "path": "local", "ready_ms": 200, "cargo_ms": 1200},
+            {"t": fmt(20 * 60), "pid": 102, "cwd": "/w/fail", "run": "102-1", "cmd": "test",
+             "outcome": "test-failure", "exit": 101, "where": "boat", "path": "resumed",
+             "sandbox": "pool-cargo-drawbar-02", "ready_ms": 3400, "cargo_ms": 42000},
+            {"t": fmt(10 * 60), "pid": 103, "cwd": "/w/infra", "run": "103-1", "cmd": "test",
+             "outcome": "infra", "infra_reason": "enospc", "exit": 101, "where": "boat", "path": "running",
+             "sandbox": "pool-cargo-drawbar-06", "ready_ms": 1500, "cargo_ms": 80000,
+             "slot_start": {"disk_pct": 88, "disk_used_mib": 140000, "disk_total_mib": 160000, "mem_pct": 25},
+             "slot_end": {"disk_pct": 100, "disk_used_mib": 160000, "disk_total_mib": 160000, "mem_pct": 60},
+             "stderr_tail": "error: No space left on device (os error 28)"},
+        ]
+        (self.state / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        bypass = {"t": fmt(5 * 60), "pid": 200, "cwd": "/w/infra", "cmd": "test",
+                  "decision": "bypass", "reason": "CARGO_LANE=off", "in_slice": False}
+        (self.state / "decisions.jsonl").write_text(json.dumps(bypass) + "\n", encoding="utf-8")
+
+        all_recent = subprocess.run(["cargo-lane", "runs", "--since", "2h"], cwd=self.tmp, env=self.env(),
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(all_recent.returncode, 0, all_recent.stderr)
+        self.assertNotIn("pool-cargo-drawbar-09", all_recent.stdout)
+        self.assertIn("clippy", all_recent.stdout)
+        self.assertIn("test-failure", all_recent.stdout)
+        self.assertIn("pool-cargo-drawbar-06", all_recent.stdout)
+        self.assertIn("[enospc]", all_recent.stdout)
+        self.assertIn("disk 88% (140000/160000 MiB) -> 100% (160000/160000 MiB)", all_recent.stdout)
+        self.assertIn("No space left on device", all_recent.stdout)
+        self.assertIn("bypasses in window: 1 (1 outside cargo-lane.slice)", all_recent.stdout)
+
+        failed = subprocess.run(["cargo-lane", "runs", "--since=2h", "--failed"], cwd=self.tmp, env=self.env(),
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertNotIn("clippy", failed.stdout)
+        self.assertIn("test-failure", failed.stdout)
+        self.assertIn("pool-cargo-drawbar-06", failed.stdout)
+
+        as_json = subprocess.run(["cargo-lane", "runs", "--since", "2h", "--failed", "--json"], cwd=self.tmp,
+                                 env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(as_json.returncode, 0, as_json.stderr)
+        parsed = [json.loads(line) for line in as_json.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["run"] for r in parsed], ["102-1", "103-1"])
+
+    def test_runs_handles_empty_log_and_bad_args(self) -> None:
+        r = subprocess.run(["cargo-lane", "runs", "--failed"], cwd=self.tmp, env=self.env(),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no failed runs in the last 24h", r.stdout)
+
+        bad = subprocess.run(["cargo-lane", "runs", "--since", "bogus"], cwd=self.tmp, env=self.env(),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("invalid --since", bad.stderr)
 
 
 def group_alive(pgid: int) -> bool:

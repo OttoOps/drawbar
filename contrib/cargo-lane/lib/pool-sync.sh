@@ -14,6 +14,22 @@ for d in "$dir" "$meta"; do
   [ ! -L "$d" ] || { echo "$d is a symlink" >&2; exit 1; }
 done
 mkdir -p "$dir" "$meta"
+slot_stats() {
+  local dline dp du dt mline mp mu mt
+  dline=$(df -BM --output=pcent,used,size -- "$HOME" 2>/dev/null | awk 'NR>1{gsub(/[^0-9]/,"",$1);gsub(/[^0-9]/,"",$2);gsub(/[^0-9]/,"",$3);p=$1;u=$2;t=$3}END{printf "%s %s %s",length(p)?p:"-",length(u)?u:"-",length(t)?t:"-"}')
+  read -r dp du dt <<<"${dline:-- - -}"
+  mline=$(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2;ha=1}/^MemFree:/{f=$2}END{if(!ha)a=f;if(t>0){u=t-a;if(u<0)u=0;printf "%d %d %d",int((u*100+t/2)/t),int(u/1024),int(t/1024)}else printf "- - -"}' /proc/meminfo 2>/dev/null || printf -- '- - -')
+  read -r mp mu mt <<<"${mline:-- - -}"
+  printf '%s %s %s %s %s %s %s\n' "$1" "$dp" "$du" "$dt" "$mp" "$mu" "$mt"
+}
+work=""
+sync_exit() {
+  local rc=$?
+  [ "$rc" = 0 ] || slot_stats stats_end || true
+  [ -z "$work" ] || rm -rf "$work"
+}
+trap sync_exit EXIT
+slot_stats stats_start
 put() {
   local t
   t=$(mktemp "$meta/.put.XXXXXX") && printf '%s\n' "$2" > "$t" && mv -fT -- "$t" "$1"
@@ -36,7 +52,6 @@ if [ -n "$owner" ] && [ "$owner" != "$slug" ]; then
 fi
 put "$meta/$repo.owner" "$slug"
 work=$(mktemp -d "$meta/sync.XXXXXX")
-trap 'rm -rf "$work"' EXIT
 stage=$work/stage
 mkdir "$stage"
 
@@ -106,7 +121,7 @@ stop_strays() {
 put "$meta/current" "$token"
 for d in runs cancelled; do [ ! -L "$meta/$d" ] || rm -f -- "$meta/$d"; done
 mkdir -p "$meta/runs"
-rm -f -- "$meta"/result.*
+rm -f -- "$meta"/result.* "$meta"/stats.*
 for f in "$meta"/runs/*; do
   [ -f "$f" ] || continue
   pg=$(cat "$f" 2>/dev/null || true)
@@ -120,6 +135,7 @@ if [[ $wipe =~ ^[0-9]+$ ]] && [ "$wipe" -gt 0 ] && [ -d "$dir/target" ] && [ ! -
   if [ -n "$used" ] && [ "$used" -ge "$wipe" ]; then
     rm -rf -- "$dir/target"
     echo "this sandbox's disk is ${used}% full (limit ${wipe}%); removed ~/$repo/target, so this build starts cold" >&2
+    slot_stats stats_start
   fi
 fi
 
