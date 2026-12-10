@@ -100,3 +100,4 @@ the code.
 | [0032](0032-choose-the-pull-request-reviewer-without-an-adr.md) | Choose the pull request reviewer without an ADR | Accepted; supersedes 0013 | 2026-12-09 |
 | [0033](0033-retire-pool-slots-when-the-free-resume-window-closes.md) | Retire pool slots when the free-resume window closes | Accepted; supersedes the retirement periods of 0019 | 2026-12-09 |
 | [0034](0034-record-cargo-lane-run-outcomes-and-drift.md) | Record cargo-lane run outcomes, bypasses and install drift | Accepted | 2026-12-09 |
+| [0035](0035-record-key-part-ids-and-environment-names-in-drawbard-records.md) | Record an id for each key part, and the environment's names, in drawbard's records | Accepted; extends 0023 and supersedes its rotation lock | 2026-12-09 |
