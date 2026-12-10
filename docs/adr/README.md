@@ -99,3 +99,4 @@ the code.
 | [0031](0031-prune-only-repositories-no-other-user-can-change.md) | Prune only repositories no other user can change | Accepted | 2026-12-09 |
 | [0032](0032-choose-the-pull-request-reviewer-without-an-adr.md) | Choose the pull request reviewer without an ADR | Accepted; supersedes 0013 | 2026-12-09 |
 | [0033](0033-retire-pool-slots-when-the-free-resume-window-closes.md) | Retire pool slots when the free-resume window closes | Accepted; supersedes the retirement periods of 0019 | 2026-12-09 |
+| [0034](0034-record-cargo-lane-run-outcomes-and-drift.md) | Record cargo-lane run outcomes, bypasses and install drift | Accepted | 2026-12-09 |
