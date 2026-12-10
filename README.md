@@ -87,4 +87,5 @@ Participation follows the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 
 ## License
 
-Apache License 2.0, see `LICENSE`.
+Copyright 2026 Paul Otto. Licensed under the Apache License 2.0, see
+`LICENSE`.
