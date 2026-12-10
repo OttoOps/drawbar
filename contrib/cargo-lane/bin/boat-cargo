@@ -86,7 +86,7 @@ pool_run() {
   sync=$(base64 -w0 < "$here/../lib/pool-sync.sh")
   printf -v qslug '%q' "$slug"
   printf -v qseen '%q' "$(pool_json_get "$PL_NN" .manifest)"
-  out=$(timeout -k 30 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token $qseen" < "$work/src.tar.gz") \
+  out=$(timeout -k 30 900 boat ssh "$PL_ID" -- "bash -c \"\$(echo $sync | base64 -d)\" pool-sync $qrepo $qslug $token $qseen $pool_disk_wipe_pct" < "$work/src.tar.gz") \
     || pool_fail "could not sync the worktree into $PL_ID"
   digest=$(sed -n 's/^digest //p' <<<"$out" | tail -1)
   seen=$(sed -n 's/^manifest //p' <<<"$out" | tail -1)

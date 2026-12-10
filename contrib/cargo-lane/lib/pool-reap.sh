@@ -107,9 +107,9 @@ pool_reap_one() {
       pool_reap_stop "$nn" "$id" $((now - last)) || rc=1
     fi
   elif [ "$kind" = stopped ]; then
-    if [ -n "$created" ] && [ $((now - created)) -gt $((pool_retire_days * 86400)) ]; then
+    if [ -n "$created" ] && [ $((now - created)) -gt "$pool_retire_age" ]; then
       why="created $(pool_dur $((now - created))) ago"
-    elif [ -n "$stopped" ] && [ $((now - stopped)) -gt $((pool_stopped_retire_days * 86400)) ]; then
+    elif [ -n "$stopped" ] && [ $((now - stopped)) -gt "$pool_stopped_retire" ]; then
       why="stopped $(pool_dur $((now - stopped))) ago"
     fi
   fi
@@ -174,7 +174,7 @@ pool_reap() {
 pool_status() {
   local lim rc=0 repo nn id state created stopped now last held use idle seen=""
   now=$(date +%s)
-  echo "pool: $pool  max [$pool_max]  hot idle ${pool_hot_idle} s  retire after ${pool_retire_days} days, or ${pool_stopped_retire_days} days stopped"
+  echo "pool: $pool  max [$pool_max]  hot idle ${pool_hot_idle} s  retire after $(pool_dur "$pool_retire_age"), or $(pool_dur "$pool_stopped_retire") stopped"
   if [ "$pool_resume_window_hours" -gt 0 ]; then
     echo "golden create over a slower resume: medians of the last ${pool_resume_window_hours} h, at least ${pool_resume_min_runs} runs of each"
   else

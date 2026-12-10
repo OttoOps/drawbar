@@ -1,11 +1,11 @@
 # shellcheck shell=bash disable=SC2034
-# Runs inside a pool sandbox as: bash -c SCRIPT pool-sync REPO OWNER/REPO RUN-TOKEN [MANIFEST-SHA] < worktree.tar.gz
+# Runs inside a pool sandbox as: bash -c SCRIPT pool-sync REPO OWNER/REPO RUN-TOKEN [MANIFEST-SHA [WIPE-PCT]] < worktree.tar.gz
 # Stops what is left of an earlier run, then brings ~/REPO to exactly the tarball's tree. Files whose
 # content or mode changed, and the files a changed symlink points at, get the current time as their
-# mtime; unchanged files keep theirs; target/ is never touched. The manifest of the last sync is trusted only
+# mtime; unchanged files keep theirs; target/ is touched only when the disk is WIPE-PCT percent full, and then removed. The manifest of the last sync is trusted only
 # when its sha256 is MANIFEST-SHA, as the desktop recorded it. Prints "digest <sha256>" and "manifest <sha256>".
 set -euo pipefail
-repo=$1 slug=$2 token=$3 expect=${4:-}
+repo=$1 slug=$2 token=$3 expect=${4:-} wipe=${5:-0}
 dir=$HOME/$repo
 meta=$HOME/.cargo-lane
 manifest=$meta/$repo.manifest
@@ -114,6 +114,14 @@ for f in "$meta"/runs/*; do
   rm -f "$f"
 done
 stop_strays
+
+if [[ $wipe =~ ^[0-9]+$ ]] && [ "$wipe" -gt 0 ] && [ -d "$dir/target" ] && [ ! -L "$dir/target" ]; then
+  used=$(df --output=pcent -- "$HOME" 2>/dev/null | tail -n 1 | tr -dc 0-9)
+  if [ -n "$used" ] && [ "$used" -ge "$wipe" ]; then
+    rm -rf -- "$dir/target"
+    echo "this sandbox's disk is ${used}% full (limit ${wipe}%); removed ~/$repo/target, so this build starts cold" >&2
+  fi
+fi
 
 find "$dir" -mindepth 1 \( -path "$dir/target" -prune \) -o -type d ! -perm -u=rwx -exec chmod u+rwx {} +
 chmod u+rwx "$dir"
