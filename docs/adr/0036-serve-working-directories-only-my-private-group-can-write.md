@@ -9,7 +9,8 @@ This supersedes ADR 0016's rule that drawbard refuses every working directory
 with a group-writable directory on its path, and the line in ADR 0031 that
 drawbard's use of `protocol::trusted_dir` does not change. It also adds the
 `initgroups` database to the name-service sources ADR 0031 checks, and a check
-of the live processes, to ADR 0031's private group.
+of the live processes, to ADR 0031's private group, and has drawbard hold the
+caller's working directory and the repository open while it serves a request.
 
 ## Context and problem statement
 
@@ -68,9 +69,11 @@ other user's to rename or replace, and ADR 0031 already reads that group.
   holds it as its real, effective, saved, filesystem or supplementary group,
   read from `/proc/<pid>/task/<tid>/status`. A user removed from the group
   keeps it in every process started before, and such a process could swap a
-  directory on the path between drawbard's check and the start of git, which
-  the caller's own fetch, run in the directory it already has open, would not
-  follow. The scan fails closed: no group is private unless this process runs
+  directory on the path. The scan is not a snapshot: a process that ends its
+  own threads at the right moment, or wraps the PID space, can hide a holder
+  from it, so it narrows when a group counts as private and the pinned
+  directory below is what keeps a swap from reaching git. The scan fails
+  closed: no group is private unless this process runs
   in the initial PID namespace and the initial user namespace
   (`/proc/self/ns/pid` and `/proc/self/ns/user` have Linux's fixed inodes
   `0xEFFFFFFC` and `0xEFFFFFFD`), `/proc/self` names this process, and the
@@ -85,6 +88,28 @@ other user's to rename or replace, and ADR 0031 already reads that group.
   `group`. With `initgroups: files ldap`, an LDAP user could be given this
   user's group at login without `/etc/group` showing it, so no group is
   private. This applies to prune too.
+- After the check, drawbard opens the working directory and refuses it as
+  `cwd-replaced` unless its device and inode are the ones the caller sent.
+  On Linux it then names the directory `/proc/self/fd/<n>`, so every git it
+  starts begins in the directory it opened, as the caller's own git begins in
+  the directory the caller has open. Before it opens the repository, after
+  the lease, and right before the fetch, drawbard checks again that the path
+  still names that directory, as under ADR 0016, so a
+  directory put at the path, or the opened directory moved under other
+  parents, is refused as `cwd-replaced`. A `-C` in the request resolves from
+  the opened directory, as it would for the caller's own git. The repository's
+  common directory, as git names it from there, is opened the same way, the
+  lease lock is taken through it, and after the lease the repository counts
+  as unchanged only when git names the same device and inode. A `-C` with an
+  absolute path, the paths git itself follows inside the worktree, such as its
+  `.git` file, and the parents git searches upward for a repository resolve
+  as they would for the caller's own git. For a linked worktree git names the
+  common directory by an absolute path into the main checkout, so the lease
+  is taken there by that path.
+- Only a request that sends its working directory's device and inode, as the
+  shim does, is checked against the private group. Without them drawbard
+  cannot tell the directory it opened is the caller's, so it applies ADR
+  0016's rule.
 - A directory another user owns, one another user can write to without the
   sticky bit, one a group with other members can write to, and a
   group-writable one with an access ACL are still refused as
@@ -106,6 +131,11 @@ other user's to rename or replace, and ADR 0031 already reads that group.
   group-writable working directories are refused until the last one exits.
   Under `hidepid`, or when drawbard runs in a container's PID or user
   namespace, they are always refused.
+- On Linux, drawbard needs `/proc` to name a directory it holds open. Where
+  `/proc/self/fd` does not resolve to it, every request is refused as
+  `unresolvable-path`, and the caller fetches under its own lease. Elsewhere
+  drawbard starts git by the path, relies on the check right before the
+  fetch, and no group is private.
 - The mount id needs `STATX_MNT_ID`, which Linux has had since 5.8. On an
   older kernel, such as RHEL 8's 4.18, no group is private, and drawbard
   refuses group-writable working directories as it did under ADR 0016.

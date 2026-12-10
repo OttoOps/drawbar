@@ -622,11 +622,14 @@ impl Daemon {
     pub fn serve(&self, request: &Request) -> (Response, Option<Value>) {
         let key = Key::of(request);
         let named = self.ids.as_ref().map(|ids| ids.fields(&key));
+        let private = || request.cwd_id.and_then(|_| trust::my_private_group());
         let (response, mut record) =
-            match check(request).and_then(|()| only_mine(&request.cwd, trust::my_private_group)) {
+            match check(request).and_then(|()| only_mine(&request.cwd, private)).and_then(|()| pin_cwd(request)) {
                 Err(reason) => refused(reason),
-                Ok(()) => {
-                    let (response, record) = self.take(&Request { env: git_env(&request.env), ..request.clone() }, key);
+                Ok(cwd) => {
+                    let pinned = Request { cwd: cwd.path.clone(), env: git_env(&request.env), ..request.clone() };
+                    let (response, record) = self.take(&pinned, &request.cwd, key);
+                    drop(cwd);
                     (response, Some(record))
                 }
             };
@@ -636,14 +639,15 @@ impl Daemon {
         (response, record)
     }
 
-    /// Runs or joins the fetch for `request`, which has passed [`check`], under `key`.
-    fn take(&self, request: &Request, key: Key) -> (Response, Value) {
+    /// Runs or joins the fetch for `request`, which has passed [`check`] and runs in the pinned
+    /// directory the caller named `caller`, under `key`.
+    fn take(&self, request: &Request, caller: &Path, key: Key) -> (Response, Value) {
         let mut ran = None;
         let (answer, served) = self.table.serve(
             key,
             |done| still_current(request, done),
             |done| still_as_found(request, done),
-            || self.fetch(request, &mut ran),
+            || self.fetch(request, caller, &mut ran),
         );
         match answer {
             Ok(outcome) => {
@@ -676,12 +680,13 @@ impl Daemon {
     /// with a TTL, after it while still holding the lease. A repository that changed during the
     /// fetch leaves a result that is never reused. Once git has run, `ran` holds its outcome
     /// without the output, even when the fetch then has no answer for its callers.
-    fn fetch(&self, request: &Request, ran: &mut Option<Outcome>) -> Result<Outcome, String> {
+    fn fetch(&self, request: &Request, caller: &Path, ran: &mut Option<Outcome>) -> Result<Outcome, String> {
         if resolve::is_drawbar_binary(&request.git) {
             return Err("the git path is the drawbar shim, not the real git".to_owned());
         }
-        same_dir(request)?;
-        let common_dir = real_path(path_query(request, COMMON_DIR)?)?;
+        same_dir(caller, request.cwd_id)?;
+        let common = pin_repository(request)?;
+        let common_dir = real_path(common.path.clone())?;
         let mut stderr = Vec::new();
         let wait = match request.wait_secs {
             Some(secs) => Duration::from_secs(secs),
@@ -694,7 +699,8 @@ impl Daemon {
                 },
             ),
         };
-        let lock = common_dir.join(lease::LOCK_FILE);
+        let lock = common.path.join(lease::LOCK_FILE);
+        let shown = common_dir.join(lease::LOCK_FILE);
         let asked = Instant::now();
         let acquired = acquire(&lock, wait);
         let took = |ran| Some(Took { repo: common_dir.clone(), lease_wait: asked.elapsed(), limit: wait, ran });
@@ -702,8 +708,8 @@ impl Daemon {
             Ok(held) => held,
             Err(err) => {
                 let (line, why) = match err {
-                    AcquireError::TimedOut => (lease::timeout_diagnostic(&lock, wait), "timed-out"),
-                    AcquireError::Io(err) => (lease::io_diagnostic(&lock, &err), "error"),
+                    AcquireError::TimedOut => (lease::timeout_diagnostic(&shown, wait), "timed-out"),
+                    AcquireError::Io(err) => (lease::io_diagnostic(&shown, &err), "error"),
                 };
                 stderr.extend_from_slice(line.as_bytes());
                 stderr.push(b'\n');
@@ -713,13 +719,14 @@ impl Daemon {
             }
         };
         let lease_wait = asked.elapsed();
-        if real_path(path_query(request, COMMON_DIR)?)? != common_dir {
+        same_dir(caller, request.cwd_id)?;
+        if pin_repository(request)?.id != common.id {
             return Err("the repository changed while drawbard waited for its lease".to_owned());
         }
         let start = view(request)?;
         let mut cmd = command(request);
         cmd.args(fetch_args(&request.args));
-        same_dir(request)?;
+        same_dir(caller, request.cwd_id)?;
         let started = Instant::now();
         let output = capture(&mut cmd, request.umask, true).map_err(|err| format!("cannot run git: {err}"))?;
         let ran_for = started.elapsed();
@@ -863,24 +870,81 @@ fn acquire(lock: &Path, wait: Duration) -> Result<File, AcquireError> {
     }
 }
 
-/// Refuses a request whose working directory path no longer names the directory the caller runs
-/// in, so the daemon does not take a lease for, or fetch into, a directory put in its place.
-fn same_dir(request: &Request) -> Result<(), String> {
-    let Some(id) = request.cwd_id else { return Ok(()) };
-    match fs::metadata(&request.cwd) {
+/// Refuses a request whose working directory path, `caller`, no longer names the directory the
+/// caller runs in, so the daemon does not fetch into a directory put in its place, or reach the
+/// pinned directory's new parents after it was moved.
+fn same_dir(caller: &Path, id: Option<(u64, u64)>) -> Result<(), String> {
+    let Some(id) = id else { return Ok(()) };
+    match fs::metadata(caller) {
         Ok(meta) if (meta.dev(), meta.ino()) == id => Ok(()),
         _ => Err("the working directory is no longer the caller's".to_owned()),
     }
 }
 
-/// Refuses a working directory another user could rename, or put another directory in place of,
-/// between any check of its path and a git the daemon starts there. A directory on the path that
-/// only the group `private`, this user's private group, can write to, with no access ACL, is no
-/// other user's to change. A refused caller fetches under its own lease, from the directory it runs
-/// in. `private` is asked only when the path has a group-writable directory.
+/// A directory held open while a request is served, and a path that names it, not whatever
+/// takes its place at the path it was opened by.
+struct Pinned {
+    _dir: File,
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+/// Opens the directory at `path`. On Linux it is named by its descriptor under `/proc/self/fd`,
+/// which the daemon and each git it starts, which inherits the descriptor until it runs, resolve
+/// to that directory. Elsewhere `path` names it.
+fn pin(path: &Path) -> io::Result<Pinned> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::O_DIRECTORY | libc::O_PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = libc::O_DIRECTORY;
+    let dir = OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    let meta = dir.metadata()?;
+    let id = (meta.dev(), meta.ino());
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let path = {
+        use std::os::fd::AsRawFd;
+        let named = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        match fs::metadata(&named) {
+            Ok(meta) if (meta.dev(), meta.ino()) == id => named,
+            _ => return Err(io::Error::other("/proc cannot name the open directory")),
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let path = path.to_path_buf();
+    Ok(Pinned { _dir: dir, path, id })
+}
+
+/// Opens the request's working directory for the daemon and every git it starts, refusing it
+/// unless it is the directory the caller runs in, so no directory put in its place after the
+/// checks is the one the daemon fetches into.
+fn pin_cwd(request: &Request) -> Result<Pinned, String> {
+    let pinned = pin(&request.cwd).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            "the working directory is no longer the caller's".to_owned()
+        }
+        _ => format!("cannot resolve {}: {err}", request.cwd.display()),
+    })?;
+    match request.cwd_id {
+        Some(id) if id != pinned.id => Err("the working directory is no longer the caller's".to_owned()),
+        _ => Ok(pinned),
+    }
+}
+
+/// Opens the repository's common directory, as git names it from the pinned working directory,
+/// so the lease is taken in the repository that was checked.
+fn pin_repository(request: &Request) -> Result<Pinned, String> {
+    let common_dir = path_query(request, COMMON_DIR)?;
+    pin(&common_dir).map_err(|err| format!("cannot resolve {}: {err}", common_dir.display()))
+}
+
+/// Refuses a working directory another user could rename, or put another directory in place of.
+/// A directory on the path that only the group `private`, this user's private group, can write to,
+/// with no access ACL, is no other user's to change. A refused caller fetches under its own lease,
+/// from the directory it runs in. `private` is asked only on reaching a directory only its group
+/// can write to. [`pin_cwd`] then holds the directory itself for every git the daemon starts, and
+/// [`same_dir`] checks the path again before the fetch.
 fn only_mine(cwd: &Path, private: impl FnOnce() -> Option<u32>) -> Result<(), String> {
-    protocol::trusted_dir(cwd)
-        .or_else(|_| protocol::trusted_dir_with_group(cwd, private()))
+    protocol::trusted_dir_asking(cwd, private)
         .map_err(|why| format!("another user could replace the working directory: {why}"))
 }
 
