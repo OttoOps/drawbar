@@ -131,6 +131,36 @@ the daemon as `systemctl stop` does. Send the signal to the daemon's own PID: a
 signal to its process group also reaches the fetches it runs, and they die with
 it.
 
+## Choosing coalesce_ttl_secs
+
+Leave `drawbard.coalesce_ttl_secs` at its default of `0`, which shares only
+fetches still running. A TTL above `0` lets a successful fetch answer later
+requests with the same key for that many seconds after it finished, and the
+caller gets the old fetch's exit status and output as if its own fetch had
+just run. That answer shows the remote as the fetch found it, which can be
+older than the TTL by as long as the fetch ran, and its output names ref
+updates that happened before the caller asked. drawbard reuses a result only
+while the repository's config, current branch and `FETCH_HEAD` in the
+caller's worktree are as the fetch left them. Another fetch from that worktree
+that writes `FETCH_HEAD` ends the reuse, but one run with
+`--no-write-fetch-head` does not, even when it moves remote-tracking refs.
+
+On a busy day of agent swarms, a TTL would have saved almost nothing. Agents
+fetched from many worktrees, and 898 fetches carried 878 distinct keys. A 30 s
+TTL would have answered at most 8 of those fetches, about 4 s of git in a day.
+The same fetches grouped by repository came within 30 s of each other 32% of
+the time. Only part of that is open to a key that leaves out the worktree, and
+[#143](https://github.com/OttoOps/drawbar/issues/143) tracks such a key. [Measuring repeat fetches](fetch-spacing.md) has the measurement.
+
+A TTL pays off when one caller in one worktree runs the same fetch several
+times within seconds, such as a script that fetches before each of its steps.
+A few seconds covers such a burst. A reused answer does not restart the TTL,
+so a poller whose interval is shorter than the TTL gets the same old answer
+on every poll until the TTL runs out after the fetch that produced it. Keep
+the TTL below the interval of anything that polls with `git fetch`. To check what a TTL saves,
+count the `reused` records in the [event log](#the-event-log) against the
+`fetch` records.
+
 ## The event log
 
 drawbard appends one line of JSON to the event log for each request it
