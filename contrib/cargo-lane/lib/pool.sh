@@ -164,13 +164,14 @@ pool_foreign() {
 
 pool_info() {
   local out row="" archive ttl
-  PI_NAME="" PI_STATE="" PI_TOUCHED=""
+  PI_NAME="" PI_STATE="" PI_TOUCHED="" PI_STOPPED=""
   out=$(timeout -k 10 20 boat info "$1" --json 2>/dev/null) || return 1
   row=$(jq -r --arg id "$1" '.sandbox | select(.id == $id)
       | [(.name // "-"), (.state // "-"), (.archiveAfter // "-"),
-         (if (.ttlSeconds | type) == "number" then .ttlSeconds | floor | tostring else "-" end)] | @tsv' <<<"$out" 2>/dev/null) || return 1
+         (if (.ttlSeconds | type) == "number" then .ttlSeconds | floor | tostring else "-" end),
+         (.stoppedAt // "-")] | @tsv' <<<"$out" 2>/dev/null) || return 1
   [ -n "$row" ] || return 1
-  IFS=$'\t' read -r PI_NAME PI_STATE archive ttl <<<"$row"
+  IFS=$'\t' read -r PI_NAME PI_STATE archive ttl PI_STOPPED <<<"$row"
   if [[ $ttl =~ ^[0-9]+$ ]] && archive=$(date -d "$archive" +%s 2>/dev/null); then PI_TOUCHED=$((archive - ttl)); fi
 }
 

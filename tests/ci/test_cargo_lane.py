@@ -208,6 +208,7 @@ case $1 in
     [ -z "${FAKE_INFO_ERRS:-}" ] || { jq -c '{sandbox:.}' "$boxes/$2"; exit 1; }
     [[ " ${FAKE_INFO_GONE:-} " != *" $2 "* ]] || { echo '{"error":"not_found"}'; exit 1; }
     [[ " ${FAKE_INFO_STOPPING:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.state = "stopping")}' "$boxes/$2"; exit 0; }
+    [[ " ${FAKE_INFO_RESTOPPED:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.stoppedAt = (now | todate))}' "$boxes/$2"; exit 0; }
     [[ " ${FAKE_INFO_TOUCHED:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.archiveAfter = (now + .ttlSeconds | todate))}' "$boxes/$2"; exit 0; }
     if [ -n "${FAKE_SLOW_HYDRATE:-}" ] && [ "$(jq -r .hydrated "$boxes/$2")" = false ]; then
       echo >> "$FAKE_LOG/hydrating-$2"
@@ -3362,6 +3363,17 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("deleted one-shot sandbox cargo-lane-run-inspan-1796703797-1167207", r.stderr)
         self.assertEqual(sorted(self.boxes()), ["cargo-lane-run-inspan-1796703798-1167208",
                                                 "cargo-lane-run-inspan-1796703799-1167209", "cargo-lane-run-notes"])
+
+    def test_the_reaper_rechecks_a_one_shot_sandbox_before_deleting_it(self) -> None:
+        now = time.time()
+        boxes = [self.seed("", "stopped", created=now - 7200, stopped=now - 3600,
+                           name=f"cargo-lane-run-inspan-179670380{n}-116721{n}") for n in range(4)]
+        renamed, resumed, gone, restopped = boxes
+        r = self.cargo_lane("pool", "reap", FAKE_RENAMED=renamed, FAKE_INFO_STOPPING=resumed,
+                            FAKE_INFO_GONE=gone, FAKE_INFO_RESTOPPED=restopped)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [])
+        self.assertEqual(r.stderr.count("changed since the list"), 4)
 
     def test_the_reaper_drops_state_boat_no_longer_lists(self) -> None:
         now = time.time()

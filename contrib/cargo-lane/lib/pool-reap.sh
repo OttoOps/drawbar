@@ -157,6 +157,11 @@ pool_reap_oneshots() {
     [ -n "$id" ] || continue
     stopped=$(pool_epoch "$stopped") || continue
     [ $((now - stopped)) -gt "$pool_stopped_retire" ] || continue
+    if ! { pool_info "$id" && [ "$PI_NAME" = "$name" ] && [ "$PI_STATE" = stopped ] \
+        && stopped=$(pool_epoch "$PI_STOPPED") && [ $((now - stopped)) -gt "$pool_stopped_retire" ]; }; then
+      cl_say "one-shot sandbox $name ($id) changed since the list; leaving it for the next reap"
+      continue
+    fi
     if timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1; then
       cl_say "deleted one-shot sandbox $name ($id), stopped $(pool_dur $((now - stopped))) ago"
       cl_log "\"cmd\":\"pool-reap\",\"decision\":\"delete\",\"sandbox\":$(cl_json "$name"),\"id\":$(cl_json "$id"),\"reason\":$(cl_json "one-shot stopped $((now - stopped)) s")"
