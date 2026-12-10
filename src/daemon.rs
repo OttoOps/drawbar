@@ -48,6 +48,7 @@ use crate::config::{self, Config};
 use crate::lease::{self, AcquireError};
 use crate::protocol::{self, MAX_REQUEST, Request, Response, Status};
 use crate::resolve::{self, DEPTH_ENV};
+use crate::worktree::trust;
 use crate::{args, events, shim};
 
 mod key_id;
@@ -621,13 +622,14 @@ impl Daemon {
     pub fn serve(&self, request: &Request) -> (Response, Option<Value>) {
         let key = Key::of(request);
         let named = self.ids.as_ref().map(|ids| ids.fields(&key));
-        let (response, mut record) = match check(request).and_then(|()| only_mine(&request.cwd)) {
-            Err(reason) => refused(reason),
-            Ok(()) => {
-                let (response, record) = self.take(&Request { env: git_env(&request.env), ..request.clone() }, key);
-                (response, Some(record))
-            }
-        };
+        let (response, mut record) =
+            match check(request).and_then(|()| only_mine(&request.cwd, trust::my_private_group)) {
+                Err(reason) => refused(reason),
+                Ok(()) => {
+                    let (response, record) = self.take(&Request { env: git_env(&request.env), ..request.clone() }, key);
+                    (response, Some(record))
+                }
+            };
         if let (Some(Value::Object(record)), Some(named)) = (&mut record, named) {
             record.extend(named);
         }
@@ -872,10 +874,14 @@ fn same_dir(request: &Request) -> Result<(), String> {
 }
 
 /// Refuses a working directory another user could rename, or put another directory in place of,
-/// between any check of its path and a git the daemon starts there. Such a caller fetches under its
-/// own lease, from the directory it runs in.
-fn only_mine(cwd: &Path) -> Result<(), String> {
-    protocol::trusted_dir(cwd).map_err(|why| format!("another user could replace the working directory: {why}"))
+/// between any check of its path and a git the daemon starts there. A directory on the path that
+/// only the group `private`, this user's private group, can write to, with no access ACL, is no
+/// other user's to change. A refused caller fetches under its own lease, from the directory it runs
+/// in. `private` is asked only when the path has a group-writable directory.
+fn only_mine(cwd: &Path, private: impl FnOnce() -> Option<u32>) -> Result<(), String> {
+    protocol::trusted_dir(cwd)
+        .or_else(|_| protocol::trusted_dir_with_group(cwd, private()))
+        .map_err(|why| format!("another user could replace the working directory: {why}"))
 }
 
 /// Refuses what the daemon does not run, before it spends a process on it: relative paths,

@@ -107,3 +107,6 @@ reuse anything. On this desktop, agent shells run with umask
 working-directory check refuses a directory its group can write to even when
 the group holds no other user. The `cwd-not-private` reason carries no path, so
 the log alone does not confirm that every refusal came from such a worktree.
+Since
+[ADR 0036](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0036-serve-working-directories-only-my-private-group-can-write.md),
+drawbard serves a worktree that only your private group can write to.

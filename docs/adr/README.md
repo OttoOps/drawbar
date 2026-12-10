@@ -101,3 +101,4 @@ the code.
 | [0033](0033-retire-pool-slots-when-the-free-resume-window-closes.md) | Retire pool slots when the free-resume window closes | Accepted; supersedes the retirement periods of 0019 | 2026-12-09 |
 | [0034](0034-record-cargo-lane-run-outcomes-and-drift.md) | Record cargo-lane run outcomes, bypasses and install drift | Accepted | 2026-12-09 |
 | [0035](0035-record-key-part-ids-and-environment-names-in-drawbard-records.md) | Record an id for each key part, and the environment's names, in drawbard's records | Accepted; extends 0023 and supersedes its rotation lock | 2026-12-09 |
+| [0036](0036-serve-working-directories-only-my-private-group-can-write.md) | drawbard serves working directories only this user's private group can write | Accepted; supersedes 0016's group rule and a line of 0031 | 2026-12-09 |

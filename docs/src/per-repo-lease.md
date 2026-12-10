@@ -87,9 +87,20 @@ missing or not private to this user, the daemon refuses the fetch, the whole
 answer does not arrive within the lease wait plus 10 minutes, or the working
 directory's path names a different directory by the time it does. The daemon
 refuses a request whose path no longer names the caller's directory, and one
-whose path passes through a directory another user owns or can write to
-without the sticky bit, since that user could put another repository there
-before git starts. A shim
+whose path passes through a directory another user could rename or replace,
+since that user could put another repository there before git starts. It
+serves a working directory when every directory on its path belongs to root or
+you, and no other user can write to it: one that others can write to needs the
+sticky bit, and a group-writable one passes only when its group is your private
+group and it has no POSIX access ACL. Your private group is your primary group
+when `/etc/group` and `/etc/passwd` show no other user in it and
+`/etc/nsswitch.conf` names no other source of users and groups, and no
+process of another user still holds it, as for
+[pruning](worktree-prune.md#repositories-other-users-can-write). So a mode-`775` worktree made under a `002` umask with
+one group per user is served, and one in a group shared with other users, or
+with an ACL entry, is refused. Serving it needs Linux 5.8 or later, a `/proc`
+without `hidepid`, and drawbard running outside any container's PID or user
+namespace; otherwise drawbard refuses every group-writable working directory. A shim
 that asked the daemon and got no answer it can use finds its lease again before
 its own fetch, since the repository it selects may have changed while it
 waited. A fetch the daemon runs has no terminal, so git cannot prompt there for a password or
@@ -98,5 +109,7 @@ not stop a fetch the daemon has started, and a daemon killed with `SIGKILL`
 releases the lease while its fetch may still be writing refs. See
 [ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md),
 [ADR 0015](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0015-carry-the-lease-wait-and-directory-identity-in-drawbard-requests.md)
+,
+[ADR 0016](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0016-serve-only-working-directories-no-other-user-can-change.md)
 and
-[ADR 0016](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0016-serve-only-working-directories-no-other-user-can-change.md).
+[ADR 0036](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0036-serve-working-directories-only-my-private-group-can-write.md).

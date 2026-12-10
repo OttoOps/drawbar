@@ -742,6 +742,26 @@ fn a_directory_another_user_could_replace_is_refused() {
     assert!(!raw.contains(&sb.dir.display().to_string()), "{raw}");
 }
 
+#[test]
+fn a_worktree_only_my_private_group_can_write_is_served() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(gid) = drawbar::worktree::trust::my_private_group() else {
+        eprintln!("skipped: this user has no private group here");
+        return;
+    };
+    let sb = Sandbox::new();
+    if fs::metadata(sb.at("wt")).unwrap().gid() != gid {
+        eprintln!("skipped: the sandbox is not in this user's private group");
+        return;
+    }
+    fs::set_permissions(&sb.dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(sb.at("wt"), fs::Permissions::from_mode(0o775)).unwrap();
+    let _daemon = sb.daemon();
+    let responses = sb.race(vec![sb.request("wt", &["fetch", "origin"])]);
+    assert_eq!(done(&responses[0]).0, Status::Exited(0));
+    assert_eq!(sb.fetches(), 1);
+}
+
 /// Stops the fsmonitor daemons a test may have started in its sandbox's worktrees, which leave the
 /// sandbox's process group when they start.
 struct Fsmonitors<'a>(&'a Sandbox);
