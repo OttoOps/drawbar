@@ -757,9 +757,13 @@ fn a_worktree_only_my_private_group_can_write_is_served() {
     fs::set_permissions(&sb.dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(sb.at("wt"), fs::Permissions::from_mode(0o775)).unwrap();
     let _daemon = sb.daemon();
-    let responses = sb.race(vec![sb.request("wt", &["fetch", "origin"])]);
+    let unnamed = sb.request("wt", &["fetch", "origin"]);
+    let meta = fs::metadata(sb.at("wt")).unwrap();
+    let named = Request { cwd_id: Some((meta.dev(), meta.ino())), ..unnamed.clone() };
+    let responses = sb.race(vec![named]);
     assert_eq!(done(&responses[0]).0, Status::Exited(0));
     assert_eq!(sb.fetches(), 1);
+    assert!(refused(&sb.send(&unnamed)).contains("another user could replace the working directory"));
 }
 
 /// Stops the fsmonitor daemons a test may have started in its sandbox's worktrees, which leave the
@@ -793,4 +797,29 @@ fn a_fetch_leaves_no_fsmonitor_daemon_or_detached_maintenance_running() {
     let fetches = fs::read_to_string(sb.at("fetches")).unwrap();
     let ours = "-c maintenance.autoDetach=false -c gc.autoDetach=false -c core.fsmonitor= fetch origin";
     assert!(fetches.contains(&format!("{} {ours}", caller.join(" "))), "{fetches}");
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn the_lease_is_taken_in_the_directory_drawbard_opened_after_a_swap() {
+    use std::os::unix::fs::MetadataExt;
+    let sb = Sandbox::new();
+    let script = format!(
+        "#!/bin/sh\nif [ ! -e '{swapped}' ]; then : > '{swapped}'; mv '{clone}' '{moved}'; \
+         {REAL_GIT} init -q '{clone}'; fi\nexec {REAL_GIT} \"$@\"\n",
+        swapped = sb.at("swapped").display(),
+        clone = sb.at("clone").display(),
+        moved = sb.at("moved").display(),
+    );
+    let swapping = sb.at("swapping-git");
+    fs::write(&swapping, script).unwrap();
+    fs::set_permissions(&swapping, fs::Permissions::from_mode(0o755)).unwrap();
+    let _daemon = sb.daemon();
+    let meta = fs::metadata(sb.at("clone")).unwrap();
+    let request =
+        Request { git: swapping, cwd_id: Some((meta.dev(), meta.ino())), ..sb.request("clone", &["fetch", "origin"]) };
+    assert!(refused(&sb.send(&request)).contains("no longer the caller's"));
+    assert!(sb.at("moved/.git/drawbar-lease.lock").exists());
+    assert!(!sb.at("clone/.git/drawbar-lease.lock").exists());
+    assert_eq!(sb.fetches(), 0);
 }

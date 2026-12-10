@@ -25,7 +25,10 @@ its path, so it refuses a request whose path passes through a directory that
 belongs to another user, that another user can write to without the sticky
 bit, or that a group can write to unless the group is this user's private group
 and the directory has no access ACL: no other user can then put their own
-repository at that path between the daemon's check and the git it starts there
+repository at that path. Once the path passes, the daemon holds the directory
+open, refuses it unless it is the one the shim runs in, and on Linux starts
+every git from the directory it opened. Right before the fetch it refuses the
+request if the path no longer names that directory
 ([ADR 0016](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0016-serve-only-working-directories-no-other-user-can-change.md),
 [ADR 0036](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0036-serve-working-directories-only-my-private-group-can-write.md)).
 

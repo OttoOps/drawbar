@@ -141,7 +141,19 @@ pub fn trusted_dir(dir: &Path) -> Result<(), String> {
 ///
 /// A line naming the first path that fails, or that cannot be read.
 pub fn trusted_dir_with_group(dir: &Path, private: Option<u32>) -> Result<(), String> {
+    trusted_dir_asking(dir, || private)
+}
+
+/// [`trusted_dir_with_group`], asking `private` for the private group only on reaching a directory
+/// only its group can write to, without the sticky bit.
+///
+/// # Errors
+///
+/// A line naming the first path that fails, or that cannot be read.
+pub fn trusted_dir_asking(dir: &Path, private: impl FnOnce() -> Option<u32>) -> Result<(), String> {
     const MAX_LINKS: usize = 40;
+    let mut ask = Some(private);
+    let mut private = None;
     let me = rustix::process::geteuid().as_raw();
     if !dir.is_absolute() {
         return Err(format!("{} is not absolute", dir.display()));
@@ -177,7 +189,12 @@ pub fn trusted_dir_with_group(dir: &Path, private: Option<u32>) -> Result<(), St
         if !meta.is_dir() {
             return Err(format!("{} is not a directory", next.display()));
         }
-        if others_can_write(&next, &meta, private)? && meta.mode() & 0o1000 == 0 {
+        let group = if meta.mode() & 0o1022 == 0o020 {
+            *private.get_or_insert_with(|| ask.take().and_then(|ask| ask()))
+        } else {
+            None
+        };
+        if others_can_write(&next, &meta, group)? && meta.mode() & 0o1000 == 0 {
             return Err(format!("other users can write to {}", next.display()));
         }
         at = next;

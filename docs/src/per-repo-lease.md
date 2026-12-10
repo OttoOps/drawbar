@@ -100,7 +100,12 @@ process of another user still holds it, as for
 one group per user is served, and one in a group shared with other users, or
 with an ACL entry, is refused. Serving it needs Linux 5.8 or later, a `/proc`
 without `hidepid`, and drawbard running outside any container's PID or user
-namespace; otherwise drawbard refuses every group-writable working directory. A shim
+namespace; otherwise drawbard refuses every group-writable working directory.
+After those checks drawbard opens the working directory, refuses it unless it
+is the one the shim runs in, and on Linux starts every git from the directory
+it opened. It takes the lease through the repository it opened the same way,
+and right before the fetch it refuses the request if the path no longer names
+that directory. A shim
 that asked the daemon and got no answer it can use finds its lease again before
 its own fetch, since the repository it selects may have changed while it
 waited. A fetch the daemon runs has no terminal, so git cannot prompt there for a password or

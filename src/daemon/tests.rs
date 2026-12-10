@@ -400,3 +400,55 @@ fn a_working_directory_another_user_owns_is_refused() {
     assert_eq!(reason_code(&reason), "cwd-not-private", "{reason}");
     assert!(reason.ends_with(&format!("{} belongs to another user", theirs.display())), "{reason}");
 }
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn a_git_the_daemon_starts_runs_in_the_pinned_directory_after_a_swap() {
+    let (dir, cwd) = group_writable("pinned");
+    let meta = fs::metadata(&cwd).unwrap();
+    let request = Request {
+        git: PathBuf::from("/bin/sh"),
+        cwd: cwd.clone(),
+        umask: 0o022,
+        args: Vec::new(),
+        env: Vec::new(),
+        wait_secs: None,
+        cwd_id: Some((meta.dev(), meta.ino())),
+    };
+    let pinned = pin_cwd(&request).unwrap();
+    let moved = dir.join("moved");
+    fs::rename(&cwd, &moved).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    let output =
+        command(&Request { cwd: pinned.path.clone(), ..request.clone() }).args(["-c", "pwd -P"]).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, format!("{}\n", moved.display()).into_bytes());
+    fs::write(pinned.path.join("lock"), "").unwrap();
+    assert!(moved.join("lock").exists());
+    assert!(!cwd.join("lock").exists());
+    assert_eq!(pin_cwd(&request).err().as_deref(), Some("the working directory is no longer the caller's"));
+    drop(pinned);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_private_group_is_asked_only_for_a_directory_only_its_group_can_write() {
+    let (dir, cwd) = group_writable("asked");
+    fs::set_permissions(&cwd, Permissions::from_mode(0o755)).unwrap();
+    let never = || -> Option<u32> { panic!("asked for the private group") };
+    assert_eq!(only_mine(&cwd, never), Ok(()));
+    assert!(only_mine(&dir.join("missing"), never).is_err());
+    fs::set_permissions(&dir, Permissions::from_mode(0o1775)).unwrap();
+    assert_eq!(only_mine(&cwd, never), Ok(()));
+    fs::set_permissions(&dir, Permissions::from_mode(0o777)).unwrap();
+    assert!(only_mine(&cwd, never).is_err());
+    fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&cwd, Permissions::from_mode(0o775)).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let _ = only_mine(&cwd, || {
+        asked.set(asked.get() + 1);
+        None
+    });
+    assert_eq!(asked.get(), 1);
+    fs::remove_dir_all(&dir).unwrap();
+}
