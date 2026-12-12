@@ -19,6 +19,8 @@ suppress_auto_gc = true    # run agent calls with -c gc.auto=0
 
 [drawbard]
 coalesce_ttl_secs = 0      # seconds a successful fetch also answers later equivalent fetches
+share_worktrees = false    # share equivalent fetches across the worktrees of one clone
+key_ignore_env = []        # variables, or prefixes ending in *, a shared fetch leaves out
 
 [worktree]
 # roots = []               # repositories whose linked worktrees `drawbar worktree` audits and prunes
@@ -52,6 +54,15 @@ seconds earlier, and on a busy day of agent swarms a 30 s TTL would have
 answered under 1% of fetches. See
 [Choosing coalesce_ttl_secs](drawbard.md#choosing-coalesce_ttl_secs) and
 [ADR 0014](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md).
+
+`share_worktrees` and `key_ignore_env` are read by `drawbar daemon` when it
+starts too. `share_worktrees = true` lets equivalent fetches from different
+worktrees of one clone share one fetch, and drawbard then writes each other
+caller's `FETCH_HEAD`. `key_ignore_env` lists environment variables, such as
+an agent harness's session variables, that such a fetch leaves out of its key
+and out of the environment git runs with. Each entry is a name, or a prefix
+followed by `*`. See
+[Sharing fetches across worktrees](drawbard.md#sharing-fetches-across-worktrees).
 
 A missing file means the defaults. When the file is unreadable, is not a
 regular file such as a FIFO or a directory, is not valid TOML, or holds an unknown key or a

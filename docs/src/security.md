@@ -32,6 +32,16 @@ request if the path no longer names that directory
 ([ADR 0016](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0016-serve-only-working-directories-no-other-user-can-change.md),
 [ADR 0036](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0036-serve-working-directories-only-my-private-group-can-write.md)).
 
+With `drawbard.share_worktrees` on, one fetch can answer requests from
+different worktrees of one clone, and drawbard writes each other caller's
+`FETCH_HEAD` under the lease, in place, at the path git names for it. It shares
+only between requests with the same environment, less the variables its
+denylist and `drawbard.key_ignore_env` remove from every such fetch, and the
+same effective config, so a credential helper, askpass program or SSH command
+never runs with another caller's value. Every caller runs as the same user,
+and every working directory has passed the checks above
+([ADR 0037](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0037-share-fetches-across-worktrees-under-a-repository-key.md)).
+
 Other processes that run as the same user share that trust boundary. They can
 already run anything drawbar can, so drawbar treats these inputs as trusted:
 the environment (`DRAWBAR_REAL_GIT`, `DRAWBAR_LEASE_WAIT`, `DRAWBAR_MAKE`,
