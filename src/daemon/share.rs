@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -1149,13 +1150,12 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         }
     }
     let legacy = ["remotes", "branches"].map(|dir| common.join(dir));
-    if legacy.iter().any(|dir| fs::read_dir(dir).is_ok_and(|mut files| files.next().is_some())) {
+    if legacy.iter().any(|dir| may_hold_files(dir)) {
         return Err(Narrow::Transport);
     }
     let hooks = path_query(request, &["rev-parse", "--git-path", "hooks"]).map_err(unread)?;
-    let has_hook = [hooks, common.join("hooks")]
-        .iter()
-        .any(|dir| FETCH_HOOKS.iter().any(|hook| fs::symlink_metadata(dir.join(hook)).is_ok()));
+    let has_hook =
+        [hooks, common.join("hooks")].iter().any(|dir| FETCH_HOOKS.iter().any(|hook| may_exist(&dir.join(hook))));
     if has_hook || configures_fetch_hook(&entries) {
         return Err(Narrow::Hook);
     }
@@ -1175,13 +1175,30 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
     Ok(Eligible { key, fetch_head })
 }
 
+/// Whether git could find something at `path`: false only when the daemon sees that nothing is
+/// there, so a path it cannot inspect counts as present.
+fn may_exist(path: &Path) -> bool {
+    !fs::symlink_metadata(path).is_err_and(|err| gone(&err))
+}
+
+/// Whether git could open a file in `dir` by name: false only when the daemon lists it empty or
+/// sees it is missing, so a directory it cannot list counts as holding files.
+fn may_hold_files(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or_else(|err| !gone(&err), |mut files| files.next().is_some())
+}
+
+/// Whether `err` says the path, or a directory on it, does not exist.
+fn gone(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
 /// Whether the caller has a submodule for git to recurse into: a gitlink in its index, a
 /// `submodule.*` setting, or a `modules/` directory in its git directory or the common directory.
 fn has_submodules(request: &Request, entries: &[Entry], dirs: &[&Path]) -> Result<bool, Narrow> {
     if entries.iter().any(|entry| entry.name.starts_with(b"submodule.")) {
         return Ok(true);
     }
-    if dirs.iter().any(|dir| fs::symlink_metadata(dir.join("modules")).is_ok()) {
+    if dirs.iter().any(|dir| may_exist(&dir.join("modules"))) {
         return Ok(true);
     }
     let modes =

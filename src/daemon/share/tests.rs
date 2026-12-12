@@ -436,3 +436,29 @@ fn every_narrow_has_its_log_name() {
         ]
     );
 }
+
+#[test]
+fn a_path_the_daemon_cannot_inspect_counts_as_there() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("drawbar-share-inspect-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("empty")).unwrap();
+    fs::write(dir.join("file"), "").unwrap();
+    fs::create_dir_all(dir.join("closed/inner")).unwrap();
+    fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    let open = fs::read_dir(dir.join("closed")).is_ok();
+    let found = [
+        may_exist(&dir.join("missing")),
+        may_exist(&dir.join("file/below")),
+        may_exist(&dir.join("closed/inner")),
+        may_hold_files(&dir.join("missing")),
+        may_hold_files(&dir.join("file")),
+        may_hold_files(&dir.join("empty")),
+        may_hold_files(&dir.join("closed")),
+    ];
+    fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    if !open {
+        assert_eq!(found, [false, false, true, false, false, false, true]);
+    }
+}
