@@ -12,6 +12,12 @@
 //! The daemon refuses anything it does not run, and the caller then runs its own fetch under the
 //! lease. See ADR 0014.
 //!
+//! With `drawbard.share_worktrees` on, a request that passes the rules in [`share`] is seated under a
+//! repository key instead, which leaves out the working directory and some of the environment, so
+//! equivalent fetches from different worktrees of one clone share one fetch. A caller from another
+//! worktree then adopts the result under the lease: drawbard checks that the repository is still as
+//! the fetch left it and writes the caller's own `FETCH_HEAD`. See ADR 0037.
+//!
 //! After each answer it appends one record to the [`events`] log: the fetch it ran, the fetch it
 //! joined or reused, its lease wait that ran out, or why it refused the request or gave no answer.
 //! Every record of a request it read carries an id of its key, equal for equal keys within one
@@ -52,8 +58,10 @@ use crate::worktree::trust;
 use crate::{args, events, shim};
 
 mod key_id;
+pub mod share;
 
 use key_id::KeyIds;
+use share::{Eligible, Narrow, RepoKey};
 
 /// The lock file beside the socket that keeps a second daemon from taking it over.
 pub const LOCK_FILE: &str = "drawbard.lock";
@@ -310,7 +318,33 @@ pub struct Outcome {
     pub state: Option<State>,
     /// Where the fetch's runner spent its time, for the event log. `None` when nothing was timed.
     pub took: Option<Took>,
+    /// What callers from other worktrees need of a fetch run under a repository key. `None` under
+    /// ADR 0014's key.
+    pub shared: Option<Shared>,
 }
+
+/// What a fetch run under a repository key left for callers from other worktrees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    /// The first caller's `FETCH_HEAD`, whose callers are served as under ADR 0014.
+    leader: PathBuf,
+    /// What another caller adopts, `None` when the result answers no other worktree: the fetch
+    /// failed, the repository was not as the key had it or changed while git ran, its state could
+    /// not be read, or its `FETCH_HEAD` was too large to keep.
+    adopt: Option<Adopt>,
+}
+
+/// A result another worktree can adopt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adopt {
+    /// The `FETCH_HEAD` the fetch wrote, `None` when it left the file as it was.
+    fetch_head: Option<Vec<u8>>,
+    /// The repository's remote-tracking refs, tags and shallow file as the fetch left them.
+    refs: [u8; 32],
+}
+
+/// The largest `FETCH_HEAD` a shared fetch keeps for other worktrees.
+pub const MAX_FETCH_HEAD: u64 = 1 << 20;
 
 /// Where a fetch's runner spent its time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +561,39 @@ impl<K: Hash + Eq> Drop for Lead<'_, K> {
     }
 }
 
+/// Where a request is seated in the table: under ADR 0014's key, whose scope is its worktree, or
+/// under ADR 0037's repository key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Seated {
+    /// ADR 0014's key.
+    Worktree(Key),
+    /// ADR 0037's key.
+    Repository(RepoKey),
+}
+
+/// Under which key a request was answered, for the event log.
+enum Scope {
+    Worktree(Narrow),
+    Repository(RepoKey),
+}
+
+/// How a request under the repository key ended: answered, or to be seated again under ADR 0014's
+/// key.
+enum Taken {
+    Answer(Response, Value),
+    Reseat,
+}
+
+/// What became of a caller's adoption of another worktree's result.
+enum Adopted {
+    /// The result is the caller's, with its `FETCH_HEAD` written when the flag says so.
+    Yes(bool),
+    /// The result is no longer current, or the lease was not free in time: seat the caller again.
+    Stale,
+    /// Writing the caller's `FETCH_HEAD` failed.
+    WriteFailed,
+}
+
 /// A request's equivalence key: the request itself, with its environment as git gets it. Two
 /// requests share a fetch only when they would start the same git, with the same arguments and
 /// environment, in the same directory.
@@ -570,8 +637,10 @@ pub fn git_env(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
 
 /// The daemon's state: its settings, the single-flight table, and the event log it appends to.
 pub struct Daemon {
-    table: Table<Key>,
+    table: Table<Seated>,
     lease_secs: u64,
+    share_worktrees: bool,
+    key_ignore_env: Vec<String>,
     events: Option<PathBuf>,
     ids: Option<KeyIds>,
 }
@@ -583,6 +652,8 @@ impl Daemon {
         Self {
             table: Table::new(Duration::from_secs(settings.drawbard.coalesce_ttl_secs)),
             lease_secs: settings.lease.timeout_secs,
+            share_worktrees: settings.drawbard.share_worktrees,
+            key_ignore_env: settings.drawbard.key_ignore_env.clone(),
             events: None,
             ids: KeyIds::random().ok(),
         }
@@ -623,20 +694,59 @@ impl Daemon {
         let key = Key::of(request);
         let named = self.ids.as_ref().map(|ids| ids.fields(&key));
         let private = || request.cwd_id.and_then(|_| trust::my_private_group());
-        let (response, mut record) =
+        let (response, mut record, scope) =
             match check(request).and_then(|()| only_mine(&request.cwd, private)).and_then(|()| pin_cwd(request)) {
-                Err(reason) => refused(reason),
+                Err(reason) => {
+                    let (response, record) = refused(reason);
+                    (response, record, None)
+                }
                 Ok(cwd) => {
-                    let pinned = Request { cwd: cwd.path.clone(), env: git_env(&request.env), ..request.clone() };
-                    let (response, record) = self.take(&pinned, &request.cwd, key);
+                    let (response, record, scope) = self.seat(request, &cwd, key);
                     drop(cwd);
-                    (response, Some(record))
+                    (response, Some(record), Some(scope))
                 }
             };
-        if let (Some(Value::Object(record)), Some(named)) = (&mut record, named) {
-            record.extend(named);
+        if let Some(Value::Object(record)) = &mut record {
+            if let Some(named) = named {
+                record.extend(named);
+            }
+            match scope {
+                Some(Scope::Repository(key)) => {
+                    record.insert("scope".into(), json!("repository"));
+                    if let Some(ids) = &self.ids {
+                        record.insert("key".into(), json!(ids.of_repository(&key)));
+                    }
+                }
+                Some(Scope::Worktree(narrow)) => {
+                    record.insert("scope".into(), json!("worktree"));
+                    record.insert("narrow".into(), json!(narrow.code()));
+                }
+                None => {}
+            }
         }
         (response, record)
+    }
+
+    /// Seats `request`, which runs in the pinned directory `cwd`, under the repository key when
+    /// `drawbard.share_worktrees` is on and it passes ADR 0037's rules, else under `key`.
+    fn seat(&self, request: &Request, cwd: &Pinned, key: Key) -> (Response, Value, Scope) {
+        let worktree = |narrow| {
+            let pinned = Request { cwd: cwd.path.clone(), env: git_env(&request.env), ..request.clone() };
+            let (response, record) = self.take(&pinned, &request.cwd, key.clone());
+            (response, record, Scope::Worktree(narrow))
+        };
+        if !self.share_worktrees {
+            return worktree(Narrow::Disabled);
+        }
+        let env = share::repo_env(&request.env, &self.key_ignore_env);
+        let pinned = Request { cwd: cwd.path.clone(), env, ..request.clone() };
+        match share::eligible(&pinned) {
+            Err(narrow) => worktree(narrow),
+            Ok(eligible) => match self.take_shared(&pinned, &request.cwd, &eligible) {
+                Taken::Answer(response, record) => (response, record, Scope::Repository(eligible.key)),
+                Taken::Reseat => worktree(Narrow::Reseated),
+            },
+        }
     }
 
     /// Runs or joins the fetch for `request`, which has passed [`check`] and runs in the pinned
@@ -644,43 +754,111 @@ impl Daemon {
     fn take(&self, request: &Request, caller: &Path, key: Key) -> (Response, Value) {
         let mut ran = None;
         let (answer, served) = self.table.serve(
-            key,
+            Seated::Worktree(key),
             |done| still_current(request, done),
             |done| still_as_found(request, done),
-            || self.fetch(request, caller, &mut ran),
+            || self.fetch(request, caller, &mut ran, None),
         );
-        match answer {
-            Ok(outcome) => {
-                let record = served_record(&outcome, served);
-                let response = Response::Done {
-                    status: outcome.status,
-                    joined: !matches!(served, Served::Ran { .. }),
-                    stdout: outcome.stdout.clone(),
-                    stderr: outcome.stderr.clone(),
-                };
-                (response, record)
-            }
-            Err(reason) => {
-                let mut record = events::record(SRC, "fallback", json!({ "reason": reason_code(&reason) }));
-                if let (Some(outcome), Served::Ran { waiters }) = (ran, served) {
-                    let ran = served_record(&outcome, served);
-                    for field in ["repo", "ms", "lease_wait_ms", "exit", "signal"] {
-                        if let Some(value) = ran.get(field) {
-                            record[field] = value.clone();
-                        }
-                    }
-                    record["waiters"] = json!(waiters);
+        respond(answer, served, ran, false)
+    }
+
+    /// Runs or joins the fetch for `request` under its repository key. A caller from the first
+    /// caller's worktree that joins the fetch is served as under ADR 0014; any other caller that
+    /// joins it, and every caller that reuses its result, adopts it under the lease. A caller that
+    /// finds the result no longer current is seated again under the same key, and one that joined a
+    /// failed fetch from another worktree, or could not write its `FETCH_HEAD`, under ADR 0014's.
+    fn take_shared(&self, request: &Request, caller: &Path, eligible: &Eligible) -> Taken {
+        let mut rejected: Vec<Arc<Outcome>> = Vec::new();
+        loop {
+            let mut ran = None;
+            let (answer, served) = self.table.serve(
+                Seated::Repository(eligible.key.clone()),
+                |done| done.state.is_some() && !rejected.iter().any(|seen| std::ptr::eq(Arc::as_ptr(seen), done)),
+                |_| true,
+                || self.fetch(request, caller, &mut ran, Some(eligible)),
+            );
+            let outcome = match (&answer, served) {
+                (Ok(outcome), Served::Joined | Served::Reused) => Arc::clone(outcome),
+                _ => {
+                    let (response, record) = respond(answer, served, ran, false);
+                    return Taken::Answer(response, record);
                 }
-                (Response::Refused { reason }, record)
+            };
+            let leader = outcome.shared.as_ref().map(|shared| &shared.leader);
+            if served == Served::Joined && leader == Some(&eligible.fetch_head) {
+                if still_as_found(request, &outcome) {
+                    let (response, record) = respond(answer, served, None, false);
+                    return Taken::Answer(response, record);
+                }
+            } else if !outcome.status.success() {
+                return Taken::Reseat;
+            } else {
+                match self.adopt(request, eligible, &outcome) {
+                    Adopted::Yes(written) => {
+                        let (response, record) = respond(answer, served, None, written);
+                        return Taken::Answer(response, record);
+                    }
+                    Adopted::WriteFailed => return Taken::Reseat,
+                    Adopted::Stale => {}
+                }
             }
+            rejected.push(outcome);
+        }
+    }
+
+    /// Makes another caller's result `outcome` this caller's: under the lease, with this caller's
+    /// own wait, checks that the config and upstream are still as the key has them and the
+    /// repository's state is as the fetch left it, then makes the caller's `FETCH_HEAD` what the
+    /// fetch left in the first caller's.
+    fn adopt(&self, request: &Request, eligible: &Eligible, outcome: &Outcome) -> Adopted {
+        let Some(adopt) = outcome.shared.as_ref().and_then(|shared| shared.adopt.as_ref()) else {
+            return Adopted::Stale;
+        };
+        let Ok(common) = pin_repository(request) else { return Adopted::Stale };
+        if common.id != eligible.key.repo {
+            return Adopted::Stale;
+        }
+        let wait = self.lease_wait(request, |_| {});
+        let Ok(held) = acquire(&common.path.join(lease::LOCK_FILE), wait) else { return Adopted::Stale };
+        let current = pin_repository(request).is_ok_and(|now| now.id == common.id)
+            && share::read(request).is_ok_and(|now| {
+                share::config_digest(&now.entries) == eligible.key.config && now.upstream == eligible.key.upstream
+            })
+            && refs_state(request, &common.path) == Some(adopt.refs);
+        let adopted = match (&adopt.fetch_head, current) {
+            (_, false) => Adopted::Stale,
+            (None, true) => Adopted::Yes(false),
+            (Some(bytes), true) => match write_fetch_head(request, bytes) {
+                Ok(()) => Adopted::Yes(true),
+                Err(_) => Adopted::WriteFailed,
+            },
+        };
+        drop(held);
+        adopted
+    }
+
+    /// How long `request` may wait for the lease: the wait the shim sent, else the one its
+    /// environment and the config give, passing any diagnostic line to `say`.
+    fn lease_wait(&self, request: &Request, say: impl FnMut(&str)) -> Duration {
+        match request.wait_secs {
+            Some(secs) => Duration::from_secs(secs),
+            None => lease::wait(|name| lookup(&request.env, name), || self.lease_secs, say),
         }
     }
 
     /// Runs the request's fetch under the repository's lease, reading the repository before it and,
-    /// with a TTL, after it while still holding the lease. A repository that changed during the
-    /// fetch leaves a result that is never reused. Once git has run, `ran` holds its outcome
-    /// without the output, even when the fetch then has no answer for its callers.
-    fn fetch(&self, request: &Request, caller: &Path, ran: &mut Option<Outcome>) -> Result<Outcome, String> {
+    /// with a TTL or under a repository key, after it while still holding the lease. A repository
+    /// that changed during the fetch leaves a result that is never reused. Once git has run, `ran`
+    /// holds its outcome without the output, even when the fetch then has no answer for its
+    /// callers. Under a repository key, `shared` is the caller's eligibility, and the outcome
+    /// keeps what callers from other worktrees need to adopt it.
+    fn fetch(
+        &self,
+        request: &Request,
+        caller: &Path,
+        ran: &mut Option<Outcome>,
+        shared: Option<&Eligible>,
+    ) -> Result<Outcome, String> {
         if resolve::is_drawbar_binary(&request.git) {
             return Err("the git path is the drawbar shim, not the real git".to_owned());
         }
@@ -688,22 +866,16 @@ impl Daemon {
         let common = pin_repository(request)?;
         let common_dir = real_path(common.path.clone())?;
         let mut stderr = Vec::new();
-        let wait = match request.wait_secs {
-            Some(secs) => Duration::from_secs(secs),
-            None => lease::wait(
-                |name| lookup(&request.env, name),
-                || self.lease_secs,
-                |line| {
-                    stderr.extend_from_slice(line.as_bytes());
-                    stderr.push(b'\n');
-                },
-            ),
-        };
+        let wait = self.lease_wait(request, |line| {
+            stderr.extend_from_slice(line.as_bytes());
+            stderr.push(b'\n');
+        });
         let lock = common.path.join(lease::LOCK_FILE);
         let shown = common_dir.join(lease::LOCK_FILE);
         let asked = Instant::now();
         let acquired = acquire(&lock, wait);
         let took = |ran| Some(Took { repo: common_dir.clone(), lease_wait: asked.elapsed(), limit: wait, ran });
+        let leader = |adopt| shared.map(|eligible| Shared { leader: eligible.fetch_head.clone(), adopt });
         let held = match acquired {
             Ok(held) => held,
             Err(err) => {
@@ -715,40 +887,139 @@ impl Daemon {
                 stderr.push(b'\n');
                 let status = Status::Exited(i32::from(lease::TIMED_OUT));
                 let took = took(Err(why));
-                return Ok(Outcome { status, stdout: Vec::new(), stderr, start: None, state: None, took });
+                let shared = leader(None);
+                return Ok(Outcome { status, stdout: Vec::new(), stderr, start: None, state: None, took, shared });
             }
         };
         let lease_wait = asked.elapsed();
         same_dir(caller, request.cwd_id)?;
-        if pin_repository(request)?.id != common.id {
+        let now = pin_repository(request)?.id;
+        if now != common.id || shared.is_some_and(|eligible| eligible.key.repo != now) {
             return Err("the repository changed while drawbard waited for its lease".to_owned());
         }
-        let start = view(request)?;
+        let (start, before) = snapshot(request)?;
+        let head_before = stamp(&start.fetch_head);
         let mut cmd = command(request);
         cmd.args(fetch_args(&request.args));
         same_dir(caller, request.cwd_id)?;
         let started = Instant::now();
         let output = capture(&mut cmd, request.umask, true).map_err(|err| format!("cannot run git: {err}"))?;
         let ran_for = started.elapsed();
-        let state = if self.table.ttl.is_zero() {
-            None
-        } else {
-            view(request).ok().filter(|after| *after == start).map(|view| {
+        let after = (shared.is_some() || !self.table.ttl.is_zero()).then(|| snapshot(request).ok()).flatten();
+        let unchanged = after.as_ref().filter(|(view, _)| *view == start).map(|(view, read)| (view.clone(), read));
+        let adopt = shared.and_then(|eligible| {
+            let as_keyed =
+                |read: &Snapshot| read.config == eligible.key.config && read.upstream == eligible.key.upstream;
+            let (view, after) = unchanged.as_ref()?;
+            if !(output.status.success() && as_keyed(&before) && as_keyed(after)) {
+                return None;
+            }
+            let refs = refs_state(request, &common.path)?;
+            let fetch_head = match stamp(&view.fetch_head) {
+                now if now == head_before => None,
+                _ => Some(read_kept(&view.fetch_head)?),
+            };
+            Some(Adopt { fetch_head, refs })
+        });
+        let state = match shared {
+            Some(_) if adopt.is_none() => None,
+            _ => unchanged.map(|(view, _)| {
                 let written = stamp(&view.fetch_head);
                 State { view, written }
-            })
+            }),
         };
         drop(held);
         let took = Some(Took { repo: common_dir, lease_wait, limit: wait, ran: Ok(ran_for) });
         let status = status_of(output.status);
-        *ran = Some(Outcome { status, stdout: Vec::new(), stderr: Vec::new(), start: None, state: None, took });
+        *ran = Some(Outcome {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            start: None,
+            state: None,
+            took,
+            shared: None,
+        });
         if output.stdout.len() + output.stderr.len() + stderr.len() > MAX_OUTPUT {
             return Err(format!("the fetch wrote more than {MAX_OUTPUT} bytes of output"));
         }
         stderr.extend_from_slice(&output.stderr);
         let took = ran.as_ref().and_then(|ran| ran.took.clone());
-        Ok(Outcome { status, stdout: output.stdout, stderr, start: Some(start), state, took })
+        let shared = leader(adopt);
+        Ok(Outcome { status, stdout: output.stdout, stderr, start: Some(start), state, took, shared })
     }
+}
+
+/// The answer and event-log record for a request served `answer`, noting a `FETCH_HEAD` drawbard
+/// wrote for it. A request whose fetch gave no answer falls back, with what `ran` says of the git
+/// it ran.
+fn respond(answer: Answer, served: Served, ran: Option<Outcome>, written: bool) -> (Response, Value) {
+    match answer {
+        Ok(outcome) => {
+            let mut record = served_record(&outcome, served);
+            if written {
+                record["fetch_head"] = json!("written");
+            }
+            let response = Response::Done {
+                status: outcome.status,
+                joined: !matches!(served, Served::Ran { .. }),
+                stdout: outcome.stdout.clone(),
+                stderr: outcome.stderr.clone(),
+            };
+            (response, record)
+        }
+        Err(reason) => {
+            let mut record = events::record(SRC, "fallback", json!({ "reason": reason_code(&reason) }));
+            if let (Some(outcome), Served::Ran { waiters }) = (ran, served) {
+                let ran = served_record(&outcome, served);
+                for field in ["repo", "ms", "lease_wait_ms", "exit", "signal"] {
+                    if let Some(value) = ran.get(field) {
+                        record[field] = value.clone();
+                    }
+                }
+                record["waiters"] = json!(waiters);
+            }
+            (Response::Refused { reason }, record)
+        }
+    }
+}
+
+/// The bytes of `path`, the `FETCH_HEAD` a fetch wrote, when it can be read and holds at most
+/// [`MAX_FETCH_HEAD`] bytes.
+fn read_kept(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(MAX_FETCH_HEAD + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_FETCH_HEAD).then_some(bytes)
+}
+
+/// Makes the caller's `FETCH_HEAD` hold `bytes`, as git writes it: the path `git rev-parse
+/// --git-path FETCH_HEAD` names from the caller's directory, followed as git follows it, an
+/// existing file truncated in place and a missing one created with mode `0666` less the caller's
+/// umask.
+fn write_fetch_head(request: &Request, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let path = path_query(request, &["rev-parse", "--git-path", "FETCH_HEAD"]).map_err(io::Error::other)?;
+    let open = || OpenOptions::new().write(true).create(true).truncate(true).mode(0o666).open(&path);
+    let mut file = lease::with_umask(request.umask, open)?;
+    file.write_all(bytes)
+}
+
+/// A digest of what a fetch can change in the common directory that an answer reads: every ref
+/// under `refs/remotes/` and `refs/tags/` with the object it names and, for a symbolic ref, its
+/// target, and the identity, size and times of the shallow file git uses. `None` when git cannot
+/// list the refs.
+fn refs_state(request: &Request, common: &Path) -> Option<[u8; 32]> {
+    let format = "--format=%(objectname) %(symref) %(refname)";
+    let refs = query(request, &["for-each-ref", format, "refs/remotes/", "refs/tags/"]).ok()?;
+    if !refs.status.success() || refs.stdout.len() > MAX_OUTPUT {
+        return None;
+    }
+    let shallow = lookup(&request.env, "GIT_SHALLOW_FILE").map_or_else(|| common.join("shallow"), PathBuf::from);
+    let mut digest = Sha256::new();
+    digest.update(&refs.stdout);
+    digest.update(format!("\0{:?}", stamp(&shallow)));
+    Some(digest.finalize().into())
 }
 
 /// The `src` of drawbard's event-log records.
@@ -987,12 +1258,22 @@ fn still_current(request: &Request, done: &Outcome) -> bool {
     })
 }
 
-/// Reads the repository a fetch's result depends on. The config is read as `git fetch` reads it,
-/// without `GIT_CONFIG`, which only `git config` honours; relative config paths are git's, from
-/// the top of the worktree.
+/// Reads the repository a fetch's result depends on.
 fn view(request: &Request) -> Result<View, String> {
-    let fetch_head = path_query(request, &["rev-parse", "--git-path", "FETCH_HEAD"])?;
-    let fetch_head = real_path(fetch_head.parent().map_or_else(PathBuf::new, Path::to_path_buf))?.join("FETCH_HEAD");
+    snapshot(request).map(|(view, _)| view)
+}
+
+/// What a repository key holds of the repository: the config's names and values, and the upstream.
+struct Snapshot {
+    config: [u8; 32],
+    upstream: share::Upstream,
+}
+
+/// Reads the repository a fetch's result depends on, and what a repository key holds of it. The
+/// config is read as `git fetch` reads it, without `GIT_CONFIG`, which only `git config` honours;
+/// relative config paths are git's, from the top of the worktree.
+fn snapshot(request: &Request) -> Result<(View, Snapshot), String> {
+    let fetch_head = fetch_head_path(request)?;
     let as_fetch_reads_it = Request {
         env: request.env.iter().filter(|(name, _)| name != "GIT_CONFIG").cloned().collect(),
         ..request.clone()
@@ -1014,11 +1295,27 @@ fn view(request: &Request) -> Result<View, String> {
         digest.update(format!("{:?}\0", stamp(&top.join(OsStr::from_bytes(file)))));
     }
     let head = query(request, &["symbolic-ref", "-q", "HEAD"])?;
-    Ok(View { fetch_head, config: digest.finalize().into(), head: head.status.success().then_some(head.stdout) })
+    let head = head.status.success().then_some(head.stdout);
+    let entries = share::entries(&config.stdout, true);
+    let keyed =
+        Snapshot { config: share::config_digest(&entries), upstream: share::upstream(&entries, head.as_deref()) };
+    Ok((View { fetch_head, config: digest.finalize().into(), head }, keyed))
+}
+
+/// The `FETCH_HEAD` a fetch from `request`'s directory writes, with every symlink in its directory
+/// resolved.
+fn fetch_head_path(request: &Request) -> Result<PathBuf, String> {
+    let fetch_head = path_query(request, &["rev-parse", "--git-path", "FETCH_HEAD"])?;
+    Ok(real_path(fetch_head.parent().map_or_else(PathBuf::new, Path::to_path_buf))?.join("FETCH_HEAD"))
 }
 
 /// Runs git with the request's global options and `words`, as the caller would, with stderr dropped.
 fn query(request: &Request, words: &[&str]) -> Result<Captured, String> {
+    query_os(request, &words.iter().map(OsStr::new).collect::<Vec<_>>())
+}
+
+/// [`query`] with words that need not be UTF-8.
+fn query_os(request: &Request, words: &[&OsStr]) -> Result<Captured, String> {
     let invocation = args::parse(&request.args);
     let mut cmd = command(request);
     cmd.args(&invocation.context).args(words);

@@ -799,6 +799,8 @@ impl ConfigReport {
                 },
                 "drawbard": {
                     "coalesce_ttl_secs": self.settings.drawbard.coalesce_ttl_secs,
+                    "share_worktrees": self.settings.drawbard.share_worktrees,
+                    "key_ignore_env": self.settings.drawbard.key_ignore_env,
                 },
                 "worktree": {
                     "roots": paths(&self.roots.paths()),
@@ -832,7 +834,11 @@ impl ConfigReport {
         line(out, &format!("fsmonitor.idle_hours = {}", fsm.idle_hours));
         line(out, &format!("lease.timeout_secs = {}", self.settings.lease.timeout_secs));
         line(out, &format!("lease.suppress_auto_gc = {}", self.settings.lease.suppress_auto_gc));
-        line(out, &format!("drawbard.coalesce_ttl_secs = {}", self.settings.drawbard.coalesce_ttl_secs));
+        let drawbard = &self.settings.drawbard;
+        line(out, &format!("drawbard.coalesce_ttl_secs = {}", drawbard.coalesce_ttl_secs));
+        line(out, &format!("drawbard.share_worktrees = {}", drawbard.share_worktrees));
+        let ignored: Vec<String> = drawbard.key_ignore_env.iter().map(|name| format!("{name:?}")).collect();
+        line(out, &format!("drawbard.key_ignore_env = [{}]", ignored.join(", ")));
         let roots = &self.roots;
         let from = match roots.source {
             RootsSource::Discovered => "unset; discovered from the repositories the shim leased in",

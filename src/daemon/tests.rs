@@ -11,6 +11,7 @@ fn outcome(code: i32, stderr: &str) -> Result<Outcome, String> {
         start: Some(view.clone()),
         state: Some(State { view, written: None }),
         took: None,
+        shared: None,
     })
 }
 
@@ -450,5 +451,56 @@ fn the_private_group_is_asked_only_for_a_directory_only_its_group_can_write() {
         None
     });
     assert_eq!(asked.get(), 1);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_written_fetch_head_keeps_its_file_and_a_new_one_gets_the_callers_umask() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("drawbar-daemon-fh-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let init = Command::new("/usr/bin/git").args(["init", "-q"]).arg(&dir).env("GIT_CONFIG_NOSYSTEM", "1").status();
+    assert!(init.unwrap().success());
+    let request = Request {
+        git: PathBuf::from("/usr/bin/git"),
+        cwd: dir.clone(),
+        umask: 0o027,
+        args: vec![OsString::from("fetch")],
+        env: vec![(OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"))],
+        wait_secs: None,
+        cwd_id: None,
+    };
+    let fetch_head = dir.join(".git/FETCH_HEAD");
+    write_fetch_head(&request, b"new\n").unwrap();
+    assert_eq!(fs::read(&fetch_head).unwrap(), b"new\n");
+    assert_eq!(fs::metadata(&fetch_head).unwrap().mode() & 0o777, 0o640);
+
+    let target = dir.join("elsewhere");
+    fs::write(&target, "a much longer old FETCH_HEAD\n").unwrap();
+    fs::set_permissions(&target, Permissions::from_mode(0o604)).unwrap();
+    let inode = fs::metadata(&target).unwrap().ino();
+    fs::remove_file(&fetch_head).unwrap();
+    symlink(&target, &fetch_head).unwrap();
+    write_fetch_head(&request, b"short\n").unwrap();
+    assert!(fs::symlink_metadata(&fetch_head).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&target).unwrap(), b"short\n");
+    let meta = fs::metadata(&target).unwrap();
+    assert_eq!((meta.ino(), meta.mode() & 0o777), (inode, 0o604));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_fetch_head_over_the_limit_is_not_kept() {
+    let dir = std::env::temp_dir().join(format!("drawbar-daemon-kept-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("FETCH_HEAD");
+    let limit = usize::try_from(MAX_FETCH_HEAD).unwrap();
+    fs::write(&path, vec![b'x'; limit]).unwrap();
+    assert_eq!(read_kept(&path).map(|bytes| bytes.len()), Some(limit));
+    fs::write(&path, vec![b'x'; limit + 1]).unwrap();
+    assert_eq!(read_kept(&path), None);
+    assert_eq!(read_kept(&dir.join("missing")), None);
     fs::remove_dir_all(&dir).unwrap();
 }

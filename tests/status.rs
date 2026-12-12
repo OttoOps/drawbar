@@ -487,6 +487,8 @@ fn drawbard_is_reported_with_its_socket_and_unit() {
     assert_eq!(drawbard["unit"]["installed"], true);
     assert_eq!(drawbard["unit"]["path"], s(&sb.home(".config/systemd/user/drawbard.service")));
     assert_eq!(report["config"]["settings"]["drawbard"]["coalesce_ttl_secs"], 0);
+    assert_eq!(report["config"]["settings"]["drawbard"]["share_worktrees"], false);
+    assert_eq!(report["config"]["settings"]["drawbard"]["key_ignore_env"], serde_json::json!([]));
 
     std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
         .create(sb.at("run/drawbar"))

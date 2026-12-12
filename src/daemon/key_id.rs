@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::Key;
+use super::share::RepoKey;
 
 /// How many bytes of the MAC an id keeps.
 const ID_BYTES: usize = 8;
@@ -87,6 +88,41 @@ impl KeyIds {
         let mut out = Vec::new();
         bytes(&mut out, b"key");
         out.extend(encode(key));
+        self.id(&out)
+    }
+
+    /// The id of a repository key, which never equals the id of any [`Key`].
+    #[must_use]
+    pub fn of_repository(&self, key: &RepoKey) -> String {
+        let mut out = Vec::new();
+        bytes(&mut out, b"repository_key");
+        path(&mut out, &key.git);
+        count(&mut out, key.args.len());
+        for arg in &key.args {
+            bytes(&mut out, arg.as_encoded_bytes());
+        }
+        count(&mut out, key.env.len());
+        for (name, value) in &key.env {
+            bytes(&mut out, name.as_encoded_bytes());
+            bytes(&mut out, value.as_encoded_bytes());
+        }
+        out.extend(key.umask.to_be_bytes());
+        match key.wait_secs {
+            None => out.push(0),
+            Some(secs) => {
+                out.push(1);
+                out.extend(secs.to_be_bytes());
+            }
+        }
+        out.extend(key.repo.0.to_be_bytes());
+        out.extend(key.repo.1.to_be_bytes());
+        out.extend(key.config);
+        for values in [&key.upstream.0, &key.upstream.1] {
+            count(&mut out, values.len());
+            for value in values {
+                bytes(&mut out, value);
+            }
+        }
         self.id(&out)
     }
 
@@ -342,6 +378,46 @@ mod tests {
         seen.push(format!("\"{}\"", ids().id(&untagged)));
         let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
         assert_eq!(distinct.len(), seen.len(), "{seen:?}");
+    }
+
+    fn repository_key() -> RepoKey {
+        let base = key();
+        RepoKey {
+            git: base.git,
+            args: base.args,
+            env: base.env,
+            umask: base.umask,
+            wait_secs: base.wait_secs,
+            repo: (1, 2),
+            config: [3; 32],
+            upstream: (vec![b"origin".to_vec()], vec![b"refs/heads/main".to_vec()]),
+        }
+    }
+
+    #[test]
+    fn repository_keys_get_their_own_ids_that_change_with_every_part() {
+        let id = ids().of_repository(&repository_key());
+        assert_eq!(id, ids().of_repository(&repository_key()));
+        assert_ne!(id, ids().of(&key()));
+        let changes: [fn(&mut RepoKey); 9] = [
+            |k| k.git = PathBuf::from("/usr/local/bin/git"),
+            |k| k.args.push("main".into()),
+            |k| k.env[0].1 = OsString::from("hunter3"),
+            |k| k.umask = 0o077,
+            |k| k.wait_secs = Some(0),
+            |k| k.repo = (1, 3),
+            |k| k.config[0] = 4,
+            |k| k.upstream.0.clear(),
+            |k| k.upstream = (vec![b"origin".to_vec()], vec![b"refs/heads/mai".to_vec(), b"n".to_vec()]),
+        ];
+        let mut seen = vec![id];
+        for change in changes {
+            let mut changed = repository_key();
+            change(&mut changed);
+            let id = ids().of_repository(&changed);
+            assert!(!seen.contains(&id), "{changed:?}");
+            seen.push(id);
+        }
     }
 
     #[test]

@@ -97,11 +97,17 @@ impl Default for Lease {
 }
 
 /// The `[drawbard]` settings for the fetch coalescer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Drawbard {
     /// `drawbard.coalesce_ttl_secs`: how long a successful fetch's result also answers equivalent
     /// requests that arrive after it finished. `0` coalesces only fetches still in flight.
     pub coalesce_ttl_secs: u64,
+    /// `drawbard.share_worktrees`: whether equivalent fetches from different worktrees of one clone
+    /// share a fetch under ADR 0037's repository key.
+    pub share_worktrees: bool,
+    /// `drawbard.key_ignore_env`: variable names, or prefixes that end in `*`, that a
+    /// repository-key fetch leaves out of its key and its environment.
+    pub key_ignore_env: Vec<String>,
 }
 
 /// The `[worktree]` settings for `drawbar worktree`.
@@ -317,6 +323,10 @@ fn parse_drawbard(table: &Table, out: &mut Drawbard) -> Result<(), ConfigError> 
         let key = format!("drawbard.{name}");
         match name.as_str() {
             "coalesce_ttl_secs" => out.coalesce_ttl_secs = count(&key, value)?,
+            "share_worktrees" => {
+                out.share_worktrees = value.as_bool().ok_or_else(|| invalid(&key, "true or false", value))?;
+            }
+            "key_ignore_env" => out.key_ignore_env = env_names(&key, value)?,
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }
@@ -358,6 +368,20 @@ fn paths(key: &str, value: &Value, home: Option<&Path>) -> Result<Vec<PathBuf>, 
         .map(|item| {
             let text = item.as_str().ok_or_else(|| invalid(key, what, item))?;
             expand(text, home).ok_or_else(|| invalid(key, what, item))
+        })
+        .collect()
+}
+
+fn env_names(key: &str, value: &Value) -> Result<Vec<String>, ConfigError> {
+    let what = "a list of environment variable names, each optionally ending in `*`";
+    let items = value.as_array().ok_or_else(|| invalid(key, what, value))?;
+    items
+        .iter()
+        .map(|item| {
+            let name = item.as_str().ok_or_else(|| invalid(key, what, item))?;
+            let stem = name.strip_suffix('*').unwrap_or(name);
+            let plain = !stem.is_empty() && !stem.contains(['=', '*', '\0']);
+            plain.then(|| name.to_owned()).ok_or_else(|| invalid(key, what, item))
         })
         .collect()
 }
