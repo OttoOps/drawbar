@@ -1186,3 +1186,24 @@ fn a_remote_defined_in_a_legacy_file_keeps_each_worktree_to_itself() {
     let records = drawbard_records(&sb, 2);
     assert_eq!(field(&records, "narrow"), ["transport"; 2], "{records:#?}");
 }
+
+#[test]
+fn an_unlistable_legacy_directory_keeps_each_worktree_to_itself() {
+    for legacy in ["remotes", "branches"] {
+        let sb = Sandbox::new();
+        let git = linked(&sb, SHARING);
+        let dir = sb.at(&format!("shared/.git/{legacy}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("legacy"), "URL: ../remote.git\n").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(fs::read_dir(&dir).is_err(), "{legacy}/ is still listable");
+        let _daemon = sb.daemon();
+        let outputs =
+            sb.race(vec![fetch_from(&sb, &git, "wt-a", &["origin"]), fetch_from(&sb, &git, "wt-b", &["origin"])]);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_clean(&outputs);
+        assert_eq!(sb.starts(), 2, "{legacy}");
+        let records = drawbard_records(&sb, 2);
+        assert_eq!(field(&records, "narrow"), ["transport"; 2], "{legacy}: {records:#?}");
+    }
+}

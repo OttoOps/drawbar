@@ -200,16 +200,20 @@ else it can, and a fetch that fails any check keeps the per-worktree key.
 - the fetch cannot recurse into a submodule: the command line, or else both
   `fetch.recurseSubmodules` and `submodule.recurse` as git reads them, turn
   recursion off, or the worktree has no gitlink in its index, no
-  `submodule.*` setting and no `modules/` directory;
+  `submodule.*` setting and no `modules/` directory, a `modules/` path
+  drawbard cannot inspect counting as one;
 - every remote it can reach, the one a bare `git fetch` takes from the
   branch's upstream among them, after `insteadOf`, is an `https://`, `http://`,
   `ssh://`, `git://` or `file:///` URL, an scp-style `host:path`, or an
   absolute path, and no `remote.<name>.vcs`, `remote.<name>.uploadpack`,
-  `core.gitProxy` or `GIT_PROXY_COMMAND` is set, and no remote is defined in a
-  legacy file under the common directory's `remotes/` or `branches/`;
+  `core.gitProxy` or `GIT_PROXY_COMMAND` is set, and the common directory's
+  `remotes/` and `branches/`, which hold legacy remote files, are each missing
+  or empty. One drawbard cannot list counts as holding a file, since git opens
+  a named file there without listing the directory;
 - the repository has no `reference-transaction` or `pre-auto-gc` hook, in its
   hooks directory, `core.hooksPath` or the common directory's `hooks/`, and no
-  `hook.<name>.event` for either event;
+  `hook.<name>.event` for either event. A hook path drawbard cannot inspect
+  counts as a hook;
 - every setting in the sections a fetch reads (`core`, `credential`, `http`,
   `remote`, `url`, `fetch`, `transfer`, `protocol`, `ssh`, `submodule`,
   `fsck`, `gc`, `maintenance` and `hook`) and every `GIT_*` variable is one
