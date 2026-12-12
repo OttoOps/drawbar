@@ -41,3 +41,4 @@ them all and has the template.
 - [ADR 0034: Record cargo-lane run outcomes, bypasses and install drift](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0034-record-cargo-lane-run-outcomes-and-drift.md)
 - [ADR 0035: Record an id for each key part, and the environment's names, in drawbard's records](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0035-record-key-part-ids-and-environment-names-in-drawbard-records.md)
 - [ADR 0036: drawbard serves working directories only this user's private group can write](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0036-serve-working-directories-only-my-private-group-can-write.md)
+- [ADR 0037: Share fetches across the worktrees of a clone under a repository key](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0037-share-fetches-across-worktrees-under-a-repository-key.md)
