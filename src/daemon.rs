@@ -820,11 +820,7 @@ impl Daemon {
         }
         let wait = self.lease_wait(request, |_| {});
         let Ok(held) = acquire(&common.path.join(lease::LOCK_FILE), wait) else { return Adopted::Stale };
-        let current = pin_repository(request).is_ok_and(|now| now.id == common.id)
-            && share::read(request).is_ok_and(|now| {
-                share::config_digest(&now.entries) == eligible.key.config && now.upstream == eligible.key.upstream
-            })
-            && refs_state(request, &common.path) == Some(adopt.refs);
+        let current = still_eligible(request, eligible) && refs_state(request, &common.path) == Some(adopt.refs);
         let adopted = match (&adopt.fetch_head, current) {
             (_, false) => Adopted::Stale,
             (None, true) => Adopted::Yes(false),
@@ -898,6 +894,7 @@ impl Daemon {
             return Err("the repository changed while drawbard waited for its lease".to_owned());
         }
         let (start, before) = snapshot(request)?;
+        let keyed = shared.is_some_and(|eligible| still_eligible(request, eligible));
         let head_before = stamp(&start.fetch_head);
         let mut cmd = command(request);
         cmd.args(fetch_args(&request.args));
@@ -911,7 +908,7 @@ impl Daemon {
             let as_keyed =
                 |read: &Snapshot| read.config == eligible.key.config && read.upstream == eligible.key.upstream;
             let (view, after) = unchanged.as_ref()?;
-            if !(output.status.success() && as_keyed(&before) && as_keyed(after)) {
+            if !(keyed && output.status.success() && as_keyed(&before) && as_keyed(after)) {
                 return None;
             }
             let refs = refs_state(request, &common.path)?;
@@ -982,6 +979,12 @@ fn respond(answer: Answer, served: Served, ran: Option<Outcome>, written: bool) 
             (Response::Refused { reason }, record)
         }
     }
+}
+
+/// Whether `request`, read again now, passes every rule of ADR 0037 under the key and with the
+/// `FETCH_HEAD` it was seated with.
+fn still_eligible(request: &Request, eligible: &Eligible) -> bool {
+    share::eligible(request).is_ok_and(|now| now.key == eligible.key && now.fetch_head == eligible.fetch_head)
 }
 
 /// The bytes of `path`, the `FETCH_HEAD` a fetch wrote, when it can be read and holds at most
