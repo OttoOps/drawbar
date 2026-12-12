@@ -479,11 +479,13 @@ pub enum Class {
     Trace,
     /// `http.pinnedPubkey`: `sha256//` hashes, or a path.
     PinnedPubkey,
+    /// `KRB5CCNAME`: a path, alone or after `FILE:` or `DIR:`, or a cache with no file.
+    CredentialCache,
     /// Names no file.
     Value,
 }
 
-use Class::{Command, Path as P, PathList, PinnedPubkey, Trace, Value as V};
+use Class::{Command, CredentialCache, Path as P, PathList, PinnedPubkey, Trace, Value as V};
 
 const CORE: &[(&str, Class)] = &[
     ("abbrev", V),
@@ -906,8 +908,17 @@ const GIT_ENV_MORE: &[&str] = &[
     "GIT_PROGRESS_DELAY",
 ];
 
-const OTHER_ENV: &[(&str, Class)] =
-    &[("PATH", PathList), ("CURL_CA_BUNDLE", P), ("SSL_CERT_FILE", P), ("SSL_CERT_DIR", P), ("SSH_ASKPASS", P)];
+const OTHER_ENV: &[(&str, Class)] = &[
+    ("PATH", PathList),
+    ("HOME", P),
+    ("XDG_CONFIG_HOME", P),
+    ("CURL_CA_BUNDLE", P),
+    ("SSL_CERT_FILE", P),
+    ("SSL_CERT_DIR", P),
+    ("SSH_ASKPASS", P),
+    ("SSH_AUTH_SOCK", P),
+    ("KRB5CCNAME", CredentialCache),
+];
 
 /// The class of an environment variable: every `GIT_*` one drawbard knows, `None` for one it does
 /// not, and the few others that name files. Every other variable is `Some(Value)`.
@@ -985,6 +996,13 @@ pub fn passes(class: Class, value: Option<&[u8]>) -> bool {
         PinnedPubkey => {
             value.split(|b| *b == b';').all(|hash| hash.trim_ascii().starts_with(b"sha256//")) || absolute(value)
         }
+        CredentialCache => match [b"FILE:".as_slice(), b"DIR:"].iter().find_map(|kind| value.strip_prefix(*kind)) {
+            Some(path) => absolute(path),
+            None => {
+                absolute(value)
+                    || [b"KEYRING:".as_slice(), b"KCM:", b"MEMORY:", b"API:"].iter().any(|kind| value.starts_with(kind))
+            }
+        },
     }
 }
 
@@ -1072,13 +1090,13 @@ pub struct Eligible {
 }
 
 /// The repository's config as `git fetch` reads it, its current branch, and the upstream.
-pub(super) struct Read {
-    pub(super) entries: Vec<Entry>,
-    pub(super) upstream: Upstream,
+struct Read {
+    entries: Vec<Entry>,
+    upstream: Upstream,
 }
 
 /// Reads the config and the upstream from `request`'s directory.
-pub(super) fn read(request: &Request) -> Result<Read, String> {
+fn read(request: &Request) -> Result<Read, String> {
     let as_fetch_reads_it = Request {
         env: request.env.iter().filter(|(name, _)| name != "GIT_CONFIG").cloned().collect(),
         ..request.clone()
@@ -1120,7 +1138,9 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
     if proxy || starts_transport_programs(&entries) {
         return Err(Narrow::Transport);
     }
-    for remote in remotes_to_check(&entries, &fetch.remotes) {
+    let tracked: Vec<&OsStr> = upstream.0.iter().map(|remote| OsStr::from_bytes(remote)).collect();
+    let named = if fetch.remotes.is_empty() { &tracked } else { &fetch.remotes };
+    for remote in remotes_to_check(&entries, named) {
         let words = [OsStr::new("ls-remote"), OsStr::new("--get-url"), OsStr::from_bytes(&remote)];
         let out = super::query_os(request, &words).map_err(unread)?;
         let url = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);

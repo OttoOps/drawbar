@@ -1129,3 +1129,46 @@ fn a_repository_with_a_fetch_hook_keeps_each_worktree_to_itself() {
     let records = drawbard_records(&sb, 2);
     assert_eq!(field(&records, "narrow"), ["hook"; 2], "{records:#?}");
 }
+
+#[test]
+fn a_bare_fetch_checks_the_remote_its_branch_tracks() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    for branch in ["a", "b"] {
+        sb.real(&["config", &format!("branch.{branch}.remote"), "../remote.git"], "shared");
+    }
+    let _daemon = sb.daemon();
+    let outputs = sb.race(vec![fetch_from(&sb, &git, "wt-a", &[]), fetch_from(&sb, &git, "wt-b", &[])]);
+    assert_clean(&outputs);
+    assert_eq!(sb.starts(), 2);
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "narrow"), ["transport"; 2], "{records:#?}");
+}
+
+#[test]
+fn a_hook_added_during_the_lease_wait_keeps_the_result_to_its_worktree() {
+    use rustix::fs::{FlockOperation, flock};
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "fourth"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    let _daemon = sb.daemon();
+    let held = File::create(sb.at("shared/.git/drawbar-lease.lock")).unwrap();
+    flock(&held, FlockOperation::LockExclusive).unwrap();
+    let clients = Clients::of([fetch_from(&sb, &git, "wt-a", &["origin"]), fetch_from(&sb, &git, "wt-b", &["origin"])]);
+    thread::sleep(SEATED);
+    let hook = sb.at("shared/.git/hooks/reference-transaction");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(held);
+    sb.go();
+    let outputs = clients.outputs();
+    assert_clean(&outputs);
+    assert_eq!(sb.starts(), 2, "{:?}", sb.fetches());
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "event"), ["fetch", "fetch"], "{records:#?}");
+    assert_eq!(field(&records, "fetch_head"), ["-", "-"], "{records:#?}");
+    for dir in ["wt-a", "wt-b"] {
+        assert_eq!(fetch_head(&sb, dir), own_fetch_head(&sb, dir, &["origin"]), "{dir}");
+    }
+}

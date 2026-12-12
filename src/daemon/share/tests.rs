@@ -250,9 +250,15 @@ fn settings_drawbard_does_not_know_are_unclassified() {
         ("GIT_CONFIG_VALUE_0", "0"),
         ("GIT_SSH_COMMAND", "ssh -i ~/.ssh/key"),
         ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("HOME", "/home/acme"),
+        ("SSH_AUTH_SOCK", "/run/user/1000/ssh-agent.sock"),
+        ("KRB5CCNAME", "FILE:/tmp/krb5cc_1000"),
         ("CLAUDE_SESSION", "./anything"),
     ]);
     assert_eq!(classify(&known, &vars), Ok(()));
+    for cache in ["/tmp/krb5cc_1000", "DIR:/run/user/1000/krb5cc", "KEYRING:persistent:1000", "KCM:"] {
+        assert_eq!(classify(&[], &env(&[("KRB5CCNAME", cache)])), Ok(()), "{cache}");
+    }
 }
 
 #[test]
@@ -286,6 +292,12 @@ fn a_value_that_could_name_a_file_under_the_worktree_fails() {
         &[("PATH", "bin:/usr/bin")],
         &[("GIT_TRACE", "trace.log")],
         &[("SSL_CERT_FILE", "cert.pem")],
+        &[("HOME", "home")],
+        &[("XDG_CONFIG_HOME", "./config")],
+        &[("SSH_AUTH_SOCK", "agent.sock")],
+        &[("KRB5CCNAME", "krb5cc")],
+        &[("KRB5CCNAME", "FILE:krb5cc")],
+        &[("KRB5CCNAME", "DIR:~/krb5")],
     ] {
         assert_eq!(classify(&[], &env(vars)), Err(Narrow::RelativePath), "{vars:?}");
     }
