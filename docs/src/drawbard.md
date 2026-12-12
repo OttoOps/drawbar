@@ -201,7 +201,8 @@ else it can, and a fetch that fails any check keeps the per-worktree key.
   `fetch.recurseSubmodules` and `submodule.recurse` as git reads them, turn
   recursion off, or the worktree has no gitlink in its index, no
   `submodule.*` setting and no `modules/` directory;
-- every remote it can reach, after `insteadOf`, is an `https://`, `http://`,
+- every remote it can reach, the one a bare `git fetch` takes from the
+  branch's upstream among them, after `insteadOf`, is an `https://`, `http://`,
   `ssh://`, `git://` or `file:///` URL, an scp-style `host:path`, or an
   absolute path, and no `remote.<name>.vcs`, `remote.<name>.uploadpack`,
   `core.gitProxy` or `GIT_PROXY_COMMAND` is set;
@@ -222,7 +223,9 @@ else it can, and a fetch that fails any check keeps the per-worktree key.
   that starts with `~`, or a number. So
   `credential.helper = cache --timeout 3600` and `!/usr/bin/gh auth
   git-credential` pass, and `store --file=creds` and `ssh -o BatchMode=yes`
-  do not.
+  do not. `HOME`, `XDG_CONFIG_HOME` and `SSH_AUTH_SOCK` must start with `/`
+  too, and so must `KRB5CCNAME`, after any `FILE:` or `DIR:`, unless it names
+  a cache with no file, such as `KEYRING:` or `KCM:`.
 
 **The repository key** holds the git binary, the arguments, the umask and the
 lease wait, as the per-worktree key does, and in place of the working
@@ -249,13 +252,15 @@ variable but the editor and pager ones, `PATH`, `HOME`, `XDG_CONFIG_HOME`,
 the key at its value, so callers with different credentials never share.
 
 **FETCH_HEAD.** The first caller's fetch runs in its own worktree, and git
-writes that worktree's `FETCH_HEAD`. Under the lease, drawbard reads the
-repository before git runs and again after, and keeps the `FETCH_HEAD` it
-wrote, up to 1 MiB. A caller that joins the fetch from the first caller's
+writes that worktree's `FETCH_HEAD`. Under the lease, drawbard checks every
+rule above again and reads the repository before git runs, reads it again
+after, and keeps the `FETCH_HEAD` it wrote, up to 1 MiB. A fetch whose first
+caller no longer passes the rules, as when a hook appeared while it waited for
+the lease, answers only that caller's worktree. A caller that joins the fetch from the first caller's
 worktree is served as before. Any other caller that joins it, and every caller
 that reuses its result within `drawbard.coalesce_ttl_secs`, then takes the
-lease with its own wait, checks that its config and upstream are still as the
-key has them and that every remote-tracking ref, tag and the shallow file are
+lease with its own wait, checks that it still passes every rule above under
+the same key and that every remote-tracking ref, tag and the shallow file are
 as the fetch left them, and gets its own `FETCH_HEAD` written with those bytes,
 in place, as git writes it. A fetch run with `--dry-run` or
 `--no-write-fetch-head` leaves `FETCH_HEAD` alone, and so does drawbard. A
