@@ -1,4 +1,5 @@
 use std::borrow::BorrowMut;
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
@@ -870,4 +871,261 @@ fn stopped_supervisor(dir: &Path) -> bool {
         let state = stat.rsplit_once(") ").map(|(_, rest)| rest.starts_with('T'));
         cmdline.contains("reap::supervise") && names(dir, &cwd) && state == Some(true)
     })
+}
+
+/// A clone of the remote, `shared`, with linked worktrees `wt-a` and `wt-b` on branches that track
+/// `origin/main`, and drawbard's config file holding `settings`. Returns a stand-in real git that
+/// logs and holds each fetch at the gate as the sandbox's upload-pack does, since a remote with its
+/// own upload-pack never shares across worktrees.
+fn linked(sb: &Sandbox, settings: &str) -> PathBuf {
+    let url = format!("file://{}", sb.at("remote.git").display());
+    sb.real(&["clone", "-q", &url, "shared"], "");
+    for name in ["a", "b"] {
+        let dir = format!("../wt-{name}");
+        sb.real(&["worktree", "add", "-q", "--track", "-b", name, &dir, "origin/main"], "shared");
+    }
+    let config = sb.at("home/.config/drawbar");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), settings).unwrap();
+    let git = sb.at("gated-git");
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" fetch \"*)\necho start >> '{log}'\n{gate}\necho end >> '{log}';;\nesac\n\
+         exec {REAL_GIT} \"$@\"\n",
+        log = sb.at("fetches").display(),
+        gate = sb.group.until(&format!("[ -e '{}' ]", sb.at("go").display())),
+    );
+    fs::write(&git, script).unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    git
+}
+
+const SHARING: &str = "[drawbard]\nshare_worktrees = true\n";
+
+/// `git fetch` through the shim from the worktree `dir`, with the stand-in real git.
+fn fetch_from(sb: &Sandbox, git: &Path, dir: &str, args: &[&str]) -> Command {
+    let mut cmd = sb.git(dir, &[&["fetch"][..], args].concat());
+    cmd.env("DRAWBAR_REAL_GIT", git);
+    cmd
+}
+
+/// The `FETCH_HEAD` of the worktree `dir`, as git names it.
+fn fetch_head(sb: &Sandbox, dir: &str) -> String {
+    let out = Command::new(REAL_GIT)
+        .args(["rev-parse", "--git-path", "FETCH_HEAD"])
+        .env_clear()
+        .envs(sb.env())
+        .current_dir(sb.at(dir))
+        .output()
+        .unwrap();
+    let path = sb.at(dir).join(String::from_utf8(out.stdout).unwrap().trim());
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The `FETCH_HEAD` the real git writes in `dir` for `args`, without drawbar, with the remote as it
+/// is. The worktree's own file is put back afterwards.
+fn own_fetch_head(sb: &Sandbox, dir: &str, args: &[&str]) -> String {
+    let kept = fetch_head(sb, dir);
+    sb.real(&[&["fetch", "-q"][..], args].concat(), dir);
+    let own = fetch_head(sb, dir);
+    let out = Command::new(REAL_GIT).args(["rev-parse", "--git-path", "FETCH_HEAD"]).current_dir(sb.at(dir)).output();
+    let path = sb.at(dir).join(String::from_utf8(out.unwrap().stdout).unwrap().trim());
+    fs::write(path, kept).unwrap();
+    own
+}
+
+/// drawbard's event-log records, once there are `count` of them.
+fn drawbard_records(sb: &Sandbox, count: usize) -> Vec<serde_json::Value> {
+    let log = sb.at("home/.local/state/drawbar/events.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let records: Vec<serde_json::Value> = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|record: &serde_json::Value| record["src"] == "drawbard")
+            .collect();
+        if records.len() >= count || Instant::now() > deadline {
+            return records;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn field<'a>(records: &'a [serde_json::Value], name: &str) -> Vec<&'a str> {
+    let mut values: Vec<&str> = records.iter().map(|record| record[name].as_str().unwrap_or("-")).collect();
+    values.sort_unstable();
+    values
+}
+
+#[test]
+fn two_worktrees_share_one_fetch_and_each_ends_with_its_own_fetch_head() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "fourth"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    let _daemon = sb.daemon();
+    let outputs = sb.race(vec![
+        fetch_from(&sb, &git, "wt-a", &["origin"]),
+        fetch_from(&sb, &git, "wt-b", &["origin"]),
+        fetch_from(&sb, &git, "shared", &["origin"]),
+    ]);
+    assert_clean(&outputs);
+    assert_eq!(sb.starts(), 1, "{:?}", sb.fetches());
+    let records = drawbard_records(&sb, 3);
+    assert_eq!(field(&records, "event"), ["fetch", "joined", "joined"], "{records:#?}");
+    assert_eq!(field(&records, "scope"), ["repository"; 3], "{records:#?}");
+    assert_eq!(field(&records, "fetch_head"), ["-", "written", "written"], "{records:#?}");
+    assert_eq!(field(&records, "key").iter().collect::<BTreeSet<_>>().len(), 1, "{records:#?}");
+    assert_eq!(field(&records, "narrow"), ["-"; 3], "{records:#?}");
+    let fetched = sb.rev("shared", "refs/remotes/origin/main");
+    for dir in ["wt-a", "wt-b", "shared"] {
+        let written = fetch_head(&sb, dir);
+        assert!(written.starts_with(&format!("{fetched}\t\tbranch 'main' of ")), "{dir}: {written}");
+        assert_eq!(written, own_fetch_head(&sb, dir, &["origin"]), "{dir}");
+    }
+}
+
+#[test]
+fn with_sharing_off_each_worktree_fetches_on_its_own() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "");
+    let _daemon = sb.daemon();
+    let outputs = sb.race(vec![fetch_from(&sb, &git, "wt-a", &["origin"]), fetch_from(&sb, &git, "wt-b", &["origin"])]);
+    assert_clean(&outputs);
+    assert_serial(&sb.fetches());
+    assert_eq!(sb.starts(), 2);
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "event"), ["fetch", "fetch"], "{records:#?}");
+    assert_eq!(field(&records, "scope"), ["worktree"; 2], "{records:#?}");
+    assert_eq!(field(&records, "narrow"), ["disabled"; 2], "{records:#?}");
+}
+
+#[test]
+fn a_worktree_that_would_write_another_fetch_head_does_not_share() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["switch", "-q", "--detach"], "wt-b");
+    let _daemon = sb.daemon();
+    let outputs = sb.race(vec![fetch_from(&sb, &git, "wt-a", &["origin"]), fetch_from(&sb, &git, "wt-b", &["origin"])]);
+    assert_clean(&outputs);
+    assert_serial(&sb.fetches());
+    assert_eq!(sb.starts(), 2);
+    let detached = fetch_head(&sb, "wt-b");
+    assert!(!detached.is_empty() && detached.lines().all(|line| line.contains("not-for-merge")), "{detached}");
+    assert!(fetch_head(&sb, "wt-a").lines().any(|line| !line.contains("not-for-merge")));
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "scope"), ["repository"; 2], "{records:#?}");
+    assert_eq!(field(&records, "key").iter().collect::<BTreeSet<_>>().len(), 2, "{records:#?}");
+}
+
+#[test]
+fn worktrees_whose_config_differs_do_not_share() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["config", "extensions.worktreeConfig", "true"], "shared");
+    sb.real(&["config", "--worktree", "http.lowSpeedLimit", "1"], "wt-b");
+    let _daemon = sb.daemon();
+    let outputs = sb.race(vec![fetch_from(&sb, &git, "wt-a", &["origin"]), fetch_from(&sb, &git, "wt-b", &["origin"])]);
+    assert_clean(&outputs);
+    assert_serial(&sb.fetches());
+    assert_eq!(sb.starts(), 2);
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "scope"), ["repository"; 2], "{records:#?}");
+    assert_eq!(field(&records, "key").iter().collect::<BTreeSet<_>>().len(), 2, "{records:#?}");
+}
+
+#[test]
+fn a_credential_variable_splits_the_key_and_an_ignored_one_leaves_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\nkey_ignore_env = [\"ACME_SESSION*\"]\n");
+    let recorded = sb.at("recording-git");
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) printf '%s|%s\\n' \"$ACME_SESSION_ID\" \"$GIT_ASKPASS\" >> '{log}';; esac\n\
+         exec '{git}' \"$@\"\n",
+        log = sb.at("seen").display(),
+        git = git.display(),
+    );
+    fs::write(&recorded, script).unwrap();
+    fs::set_permissions(&recorded, fs::Permissions::from_mode(0o755)).unwrap();
+    let _daemon = sb.daemon();
+    let with = |dir: &str, session: &str, askpass: Option<&str>| {
+        let mut cmd = fetch_from(&sb, &recorded, dir, &["origin"]);
+        cmd.env("ACME_SESSION_ID", session);
+        if let Some(askpass) = askpass {
+            cmd.env("GIT_ASKPASS", askpass);
+        }
+        cmd
+    };
+    let clients =
+        Clients::of([with("wt-a", "one", None), with("wt-b", "two", None), with("wt-b", "three", Some("/bin/true"))]);
+    thread::sleep(SEATED);
+    sb.go();
+    assert_clean(&clients.outputs());
+    assert_serial(&sb.fetches());
+    assert_eq!(sb.starts(), 2, "{:?}", sb.fetches());
+    let seen = fs::read_to_string(sb.at("seen")).unwrap();
+    let mut seen: Vec<&str> = seen.lines().collect();
+    seen.sort_unstable();
+    assert_eq!(seen, ["|", "|/bin/true"]);
+    let records = drawbard_records(&sb, 3);
+    assert_eq!(field(&records, "event"), ["fetch", "fetch", "joined"], "{records:#?}");
+    assert!(records.iter().all(|record| record["env_vars"]["ACME_SESSION_ID"].is_string()), "{records:#?}");
+}
+
+#[test]
+fn a_reused_result_answers_another_worktree_until_a_ref_moves() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    sb.go();
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "fourth"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    let _daemon = sb.daemon();
+    let run = |dir: &str| fetch_from(&sb, &git, dir, &["origin"]).output().unwrap();
+    assert_clean(&[run("wt-a"), run("wt-b")]);
+    assert_eq!(sb.starts(), 1, "{:?}", sb.fetches());
+    assert_eq!(fetch_head(&sb, "wt-b"), own_fetch_head(&sb, "wt-b", &["origin"]));
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "fifth"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    sb.real(&["fetch", "-q", "origin"], "shared");
+    assert_clean(&[run("wt-b")]);
+    assert_eq!(sb.starts(), 2, "{:?}", sb.fetches());
+    let records = drawbard_records(&sb, 3);
+    let events: Vec<_> = records.iter().map(|record| record["event"].as_str().unwrap()).collect();
+    assert_eq!(events, ["fetch", "reused", "fetch"], "{records:#?}");
+    assert_eq!(records[1]["fetch_head"], "written");
+}
+
+#[test]
+fn a_failed_fetch_answers_only_its_own_worktree_and_reseats_the_others() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    let missing = format!("file://{}", sb.at("missing.git").display());
+    sb.real(&["remote", "add", "gone", &missing], "shared");
+    let _daemon = sb.daemon();
+    let clients = Clients::of([fetch_from(&sb, &git, "wt-a", &["gone"]), fetch_from(&sb, &git, "wt-b", &["gone"])]);
+    thread::sleep(SEATED);
+    assert_eq!(sb.starts(), 1, "{:?}", sb.fetches());
+    sb.go();
+    let outputs = clients.outputs();
+    assert!(outputs.iter().all(|out| out.status.code() == Some(128)), "{outputs:?}");
+    assert_serial(&sb.fetches());
+    assert_eq!(sb.starts(), 2);
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "scope"), ["repository", "worktree"], "{records:#?}");
+    assert_eq!(field(&records, "narrow"), ["-", "reseated"], "{records:#?}");
+}
+
+#[test]
+fn a_repository_with_a_fetch_hook_keeps_each_worktree_to_itself() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    let hook = sb.at("shared/.git/hooks/reference-transaction");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let _daemon = sb.daemon();
+    let outputs = sb.race(vec![fetch_from(&sb, &git, "wt-a", &["origin"]), fetch_from(&sb, &git, "wt-b", &["origin"])]);
+    assert_clean(&outputs);
+    assert_eq!(sb.starts(), 2);
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "narrow"), ["hook"; 2], "{records:#?}");
 }

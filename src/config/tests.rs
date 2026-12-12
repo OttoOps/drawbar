@@ -73,6 +73,8 @@ fn defaults_match_the_documented_values() {
     assert_eq!(config.lease.timeout_secs, 120);
     assert!(config.lease.suppress_auto_gc);
     assert_eq!(config.drawbard.coalesce_ttl_secs, 0);
+    assert!(!config.drawbard.share_worktrees);
+    assert!(config.drawbard.key_ignore_env.is_empty());
     assert!(config.worktree.roots.is_none());
 }
 
@@ -120,6 +122,8 @@ fn parses_every_key() {
 
         [drawbard]
         coalesce_ttl_secs = 2
+        share_worktrees = true
+        key_ignore_env = ["CLAUDE*", "AI_AGENT"]
 
         [worktree]
         roots = ["/srv/acme/widgets", "~/src/acme/gadgets"]
@@ -142,7 +146,11 @@ fn parses_every_key() {
                 idle_hours: 3,
             },
             lease: Lease { timeout_secs: 30, suppress_auto_gc: false },
-            drawbard: Drawbard { coalesce_ttl_secs: 2 },
+            drawbard: Drawbard {
+                coalesce_ttl_secs: 2,
+                share_worktrees: true,
+                key_ignore_env: vec!["CLAUDE*".to_owned(), "AI_AGENT".to_owned()],
+            },
             worktree: Worktree {
                 roots: Some(vec![PathBuf::from("/srv/acme/widgets"), PathBuf::from("/home/acme/src/acme/gadgets")]),
             },
@@ -253,6 +261,13 @@ fn rejects_wrong_types() {
         ("worktree = 1", "worktree", "must be a table, not 1"),
         ("worktree.roots = \"/srv/acme\"", "worktree.roots", r#"not "/srv/acme""#),
         ("worktree.roots = [\"relative/repo\"]", "worktree.roots", r#"not "relative/repo""#),
+        ("drawbard.share_worktrees = 1", "drawbard.share_worktrees", "must be true or false, not 1"),
+        ("drawbard.key_ignore_env = \"CLAUDE*\"", "drawbard.key_ignore_env", r#"not "CLAUDE*""#),
+        ("drawbard.key_ignore_env = [1]", "drawbard.key_ignore_env", "not 1"),
+        ("drawbard.key_ignore_env = [\"\"]", "drawbard.key_ignore_env", r#"not """#),
+        ("drawbard.key_ignore_env = [\"*\"]", "drawbard.key_ignore_env", r#"not "*""#),
+        ("drawbard.key_ignore_env = [\"A*B\"]", "drawbard.key_ignore_env", r#"not "A*B""#),
+        ("drawbard.key_ignore_env = [\"A=B\"]", "drawbard.key_ignore_env", r#"not "A=B""#),
     ];
     for (text, key, problem) in cases {
         assert_invalid(text, key, problem);
