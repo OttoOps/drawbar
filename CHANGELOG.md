@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/OttoOps/drawbar/compare/v0.23.4...v0.24.0) - 2026-12-12
+
+### Added
+
+- *(drawbard)* share fetches across worktrees
+
+### Fixed
+
+- *(drawbard)* keep legacy remote files unshared
+- *(drawbard)* recheck sharing rules under lease
+
+### Other
+
+- note rule recheck and path variables
+- describe sharing fetches across worktrees
+
 ## [0.23.4](https://github.com/OttoOps/drawbar/compare/v0.23.3...v0.23.4) - 2026-12-12
 
 ### Other
