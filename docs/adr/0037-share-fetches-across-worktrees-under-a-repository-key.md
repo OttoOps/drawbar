@@ -152,7 +152,9 @@ Otherwise it keeps ADR 0014's key, whose scope is its worktree.
   and `hook`. Config from `-c`, `GIT_CONFIG_PARAMETERS` or
   `GIT_CONFIG_COUNT` counts as config, since `git config --list` prints it. A
   setting a newer git adds fails the rule until the table has it.
-  - **Paths.** The value is one path and must start with `/` or `~`. Among
+  - **Paths.** The value is one path and must start with `/`. Git does not
+    expand `~` in an environment variable, or in a program it starts without a
+    shell, so a `~` there names a directory under the working directory. Among
     them: `http.sslCert`, `http.sslKey`, `http.sslCAInfo`, `http.sslCAPath`,
     `http.cookieFile`, `http.proxySSLCert`, `http.proxySSLKey` and
     `http.proxySSLCAInfo`, with or without a `<url>`; `http.pinnedPubkey`,
@@ -161,24 +163,27 @@ Otherwise it keeps ADR 0014's key, whose scope is its worktree.
     `GIT_SSL_CAPATH`, `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_SHALLOW_FILE`,
     `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
     `GIT_INDEX_FILE`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
-    `GIT_EXEC_PATH`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. The
-    `GIT_TRACE*` variables also pass with a number or a boolean.
+    `GIT_EXEC_PATH`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR`; and
+    the programs git starts without a shell, `core.askPass`, `GIT_SSH`,
+    `GIT_ASKPASS` and `SSH_ASKPASS`. The `GIT_TRACE*` variables also pass with
+    a number or a boolean.
   - **Path lists.** `PATH` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`, split at
     `:`: every element starts with `/`, and none is empty.
   - **Commands.** `credential.helper`, `credential.<url>.helper`,
-    `core.sshCommand`, `core.askPass`, `GIT_SSH`, `GIT_SSH_COMMAND`,
-    `GIT_ASKPASS` and `SSH_ASKPASS`. The value is split into words at
-    whitespace, and passes only when its first word starts with `/` or `~`,
-    or is a name with no `/` that does not start with `.`, or is `!`
-    followed by a path that starts with `/`; every later word before the
-    first one that starts with `-` is such a name, as in
-    `gh auth git-credential`; and every word from the first one that starts
-    with `-` on is a long option `--name`, a long option `--name=value`
-    whose value starts with `/` or `~` or is all digits, a single-letter
-    option `-x` with nothing after the letter, or a word that starts with
-    `/` or `~` or is all digits. So `store --file=creds`,
-    `store --file creds`, `ssh -Fconfig` and `ssh -o BatchMode=yes` fail, and
-    `cache --timeout 3600` and `ssh -i ~/.ssh/key` pass.
+    `core.sshCommand` and `GIT_SSH_COMMAND`, which git runs through the shell
+    when they hold a `~`, so the shell expands a `~` that starts a word. The
+    value is split into words at whitespace, and passes only when its first
+    word starts with `/` or `~`, or is a name with no `/` that does not start
+    with `.`, or is `!` followed by a path that starts with `/`; every later
+    word before the first one that starts with `-` is such a name, as in `gh
+    auth git-credential`; and every word from the first one that starts with
+    `-` on is a long option `--name`, a long option `--name=value` whose value
+    starts with `/` or is all digits, since the shell leaves a `~` after `=`
+    as it is, a single-letter option `-x` with nothing after the letter, or a
+    word that starts with `/` or `~` or is all digits. So `store
+    --file=creds`, `store --file creds`, `ssh -Fconfig` and `ssh -o
+    BatchMode=yes` fail, and `cache --timeout 3600` and `ssh -i ~/.ssh/key`
+    pass.
   - **Values.** Every other setting in the table names no file, and passes
     at any value.
 
