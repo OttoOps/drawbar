@@ -1172,3 +1172,17 @@ fn a_hook_added_during_the_lease_wait_keeps_the_result_to_its_worktree() {
         assert_eq!(fetch_head(&sb, dir), own_fetch_head(&sb, dir, &["origin"]), "{dir}");
     }
 }
+
+#[test]
+fn a_remote_defined_in_a_legacy_file_keeps_each_worktree_to_itself() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    fs::create_dir_all(sb.at("shared/.git/remotes")).unwrap();
+    fs::write(sb.at("shared/.git/remotes/legacy"), "URL: ../remote.git\n").unwrap();
+    let _daemon = sb.daemon();
+    let outputs = sb.race(vec![fetch_from(&sb, &git, "wt-a", &["origin"]), fetch_from(&sb, &git, "wt-b", &["origin"])]);
+    assert_clean(&outputs);
+    assert_eq!(sb.starts(), 2);
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "narrow"), ["transport"; 2], "{records:#?}");
+}

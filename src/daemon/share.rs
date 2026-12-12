@@ -1148,6 +1148,10 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
             return Err(Narrow::Transport);
         }
     }
+    let legacy = ["remotes", "branches"].map(|dir| common.join(dir));
+    if legacy.iter().any(|dir| fs::read_dir(dir).is_ok_and(|mut files| files.next().is_some())) {
+        return Err(Narrow::Transport);
+    }
     let hooks = path_query(request, &["rev-parse", "--git-path", "hooks"]).map_err(unread)?;
     let has_hook = [hooks, common.join("hooks")]
         .iter()

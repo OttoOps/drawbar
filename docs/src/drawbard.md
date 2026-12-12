@@ -205,7 +205,8 @@ else it can, and a fetch that fails any check keeps the per-worktree key.
   branch's upstream among them, after `insteadOf`, is an `https://`, `http://`,
   `ssh://`, `git://` or `file:///` URL, an scp-style `host:path`, or an
   absolute path, and no `remote.<name>.vcs`, `remote.<name>.uploadpack`,
-  `core.gitProxy` or `GIT_PROXY_COMMAND` is set;
+  `core.gitProxy` or `GIT_PROXY_COMMAND` is set, and no remote is defined in a
+  legacy file under the common directory's `remotes/` or `branches/`;
 - the repository has no `reference-transaction` or `pre-auto-gc` hook, in its
   hooks directory, `core.hooksPath` or the common directory's `hooks/`, and no
   `hook.<name>.event` for either event;
