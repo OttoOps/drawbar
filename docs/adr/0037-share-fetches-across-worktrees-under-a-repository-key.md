@@ -101,22 +101,23 @@ Otherwise it keeps ADR 0014's key, whose scope is its worktree.
   any value, and each long one also in its `--no-` form: `--all`,
   `--multiple`, `-m`, `-q`, `--quiet`, `-v`, `--verbose`, `--progress`, `-f`,
   `--force`, `-p`, `--prune`, `-P`, `--prune-tags`, `-t`, `--tags`, `-n`,
-  `--depth`, `--deepen`, `--shallow-since`, `--shallow-exclude`,
-  `--unshallow`, `--update-shallow`, `--refetch`, `--filter`, `--atomic`,
-  `-j`, `--jobs`, `--dry-run`, `--write-fetch-head`, `--auto-gc`,
-  `--auto-maintenance`, `--write-commit-graph`, `--show-forced-updates`,
-  `--negotiation-tip`, `--negotiation-restrict`, `--negotiation-include`,
-  `--porcelain`, `-o`, `--server-option`, `-4`, `--ipv4`, `-6`, `--ipv6`,
-  the submodule options the rule below reads, and `--`. Bundled short
-  options fail, and so does an option a newer git adds. The list leaves
-  out `--append`, whose `FETCH_HEAD` keeps the lines the caller's own file
-  already held, `--prefetch`, which moves every destination under
-  `refs/prefetch/`, `--refmap`, which replaces the destinations,
-  `--upload-pack`, which names a program to start, possibly relative to the
-  working directory, `--set-upstream`, which writes the caller's branch
-  config, `-u` or `--update-head-ok`, which lets the fetch move the caller's
-  own branch, `-k` or `--keep`, and `--stdin`, which reads refspecs only the
-  caller has.
+  `--update-shallow`, `--refetch`, `--filter`, `--atomic`, `-j`, `--jobs`,
+  `--dry-run`, `--write-fetch-head`, `--auto-gc`, `--auto-maintenance`,
+  `--write-commit-graph`, `--show-forced-updates`, `--negotiation-tip`,
+  `--negotiation-restrict`, `--negotiation-include`, `--porcelain`, `-o`,
+  `--server-option`, `-4`, `--ipv4`, `-6`, `--ipv6`, the submodule options the
+  rule below reads, and `--`. Bundled short options fail, and so do an
+  abbreviated option and an option a newer git adds. The shim already keeps
+  `--depth`, `--deepen`, `--shallow-since`, `--shallow-exclude` and
+  `--unshallow` from drawbard, since each moves the shallow boundary from
+  where the caller found it, and `--append` and `--stdin` too, as [the
+  per-repository lease](../src/per-repo-lease.md) explains; the list does not
+  add them back. It also leaves out `--prefetch`, which moves every
+  destination under `refs/prefetch/`, `--refmap`, which replaces the
+  destinations, `--upload-pack`, which names a program to start, possibly
+  relative to the working directory, `--set-upstream`, which writes the
+  caller's branch config, `-u` or `--update-head-ok`, which lets the fetch
+  move the caller's own branch, and `-k` or `--keep`.
 - No command-line refspec names a destination, as `<src>:<dst>` does, and no
   `remote.*.fetch` refspec in its config writes outside `refs/remotes/` and
   `refs/tags/`. The fetch then writes only remote-tracking refs, tags and
