@@ -89,24 +89,48 @@ Otherwise it keeps ADR 0014's key, whose scope is its worktree.
 
 - `drawbard.share_worktrees`, a new boolean that defaults to `false`, is on.
   Turning it on is the user's statement that no program their fetches start
-  chooses a file, a credential or a remote by the directory it runs in, other
-  than through the paths its command line names. drawbard cannot check that,
-  and the rules below check everything else it can.
+  chooses a file, a credential or a remote by the directory it runs in. That
+  covers a bare name on a helper's command line that the helper opens as a
+  file, as `cat creds` would: the rules below fail every word that looks like
+  a path, and only the program knows which other names are files. drawbard
+  cannot check that, and the rules below check everything else it can.
 - Its only global options before `fetch` are `-c`. `-C`, `--git-dir`,
   `--work-tree` and the rest name paths, or change what the working directory
   selects.
-- It passes none of `--append` or `-a`, whose `FETCH_HEAD` keeps the lines the
-  caller's own file already held, `--prefetch`, which moves every destination
-  under `refs/prefetch/`, and `--refmap`, which replaces the destinations.
+- Every option after `fetch` is one of these, as git 2.56 spells them, with
+  any value, and each long one also in its `--no-` form: `--all`,
+  `--multiple`, `-m`, `-q`, `--quiet`, `-v`, `--verbose`, `--progress`, `-f`,
+  `--force`, `-p`, `--prune`, `-P`, `--prune-tags`, `-t`, `--tags`, `-n`,
+  `--depth`, `--deepen`, `--shallow-since`, `--shallow-exclude`,
+  `--unshallow`, `--update-shallow`, `--refetch`, `--filter`, `--atomic`,
+  `-j`, `--jobs`, `--dry-run`, `--write-fetch-head`, `--auto-gc`,
+  `--auto-maintenance`, `--write-commit-graph`, `--show-forced-updates`,
+  `--negotiation-tip`, `--negotiation-restrict`, `--negotiation-include`,
+  `--porcelain`, `-o`, `--server-option`, `-4`, `--ipv4`, `-6`, `--ipv6`,
+  the submodule options the rule below reads, and `--`. Bundled short
+  options fail, and so does an option a newer git adds. The list leaves
+  out `--append`, whose `FETCH_HEAD` keeps the lines the caller's own file
+  already held, `--prefetch`, which moves every destination under
+  `refs/prefetch/`, `--refmap`, which replaces the destinations,
+  `--upload-pack`, which names a program to start, possibly relative to the
+  working directory, `--set-upstream`, which writes the caller's branch
+  config, `-u` or `--update-head-ok`, which lets the fetch move the caller's
+  own branch, `-k` or `--keep`, and `--stdin`, which reads refspecs only the
+  caller has.
 - No command-line refspec names a destination, as `<src>:<dst>` does, and no
   `remote.*.fetch` refspec in its config writes outside `refs/remotes/` and
   `refs/tags/`. The fetch then writes only remote-tracking refs, tags and
   `FETCH_HEAD`, and `--prune` deletes only remote-tracking refs and tags.
-- The worktree has no `.gitmodules`, or submodule recursion is off by git's
-  own order: `--recurse-submodules` or `--no-recurse-submodules` on the command
-  line, else `fetch.recurseSubmodules`, else `submodule.recurse`, else git's
-  default of `on-demand`. A recursing fetch fetches the submodules of the
-  worktree it runs in, and those live in each worktree's own git directory.
+- The fetch cannot recurse into a submodule. That holds when recursion is off
+  by git's own order: `--recurse-submodules` or `--no-recurse-submodules` on
+  the command line, else `fetch.recurseSubmodules`, else `submodule.recurse`,
+  else git's default of `on-demand`. It also holds when the caller has no
+  submodule for git to recurse into: its index has no gitlink entry, its
+  config has no `submodule.*` setting, and neither its git directory nor the
+  common directory has a `modules/` directory. A missing `.gitmodules` proves
+  nothing, since git also recurses from the index and the config. A
+  recursing fetch fetches the submodules of the worktree it runs in, and
+  those live in each worktree's own git directory.
 - Every remote the request fetches uses one of git's own transports: its URL,
   after `insteadOf`, as `git ls-remote --get-url` prints it, starts with
   `https://`, `http://`, `ssh://`, `git://` or `file://`, is in scp form such
@@ -118,29 +142,45 @@ Otherwise it keeps ADR 0014's key, whose scope is its worktree.
   `pre-auto-gc` hook in the hooks directory, `core.hooksPath` or the common
   directory's `hooks/`, and no `hook.<name>.event` config for either event.
   A hook runs in the first caller's worktree, and can tell worktrees apart.
-- No value names a file relative to the worktree. This covers the config
-  settings `credential.helper`, `credential.<url>.helper`, `core.sshCommand`,
-  `core.askPass` and `core.hooksPath`, and `http.sslCert`, `http.sslKey`,
-  `http.sslCAInfo`, `http.sslCAPath` and `http.cookieFile` with or without a
-  `<url>`, and the environment variables `GIT_SSH`, `GIT_SSH_COMMAND`,
-  `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`,
-  `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_DIR`, `GIT_WORK_TREE`,
-  `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
-  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CONFIG_GLOBAL`,
-  `GIT_CONFIG_SYSTEM`, `GIT_EXEC_PATH`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
-  `SSL_CERT_DIR` and `PATH`. Each value is split into words at whitespace,
-  and `PATH` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` at `:`, and it passes only
-  when:
-  - its first word starts with `/` or `~`, or is a name with no `/` that does
-    not start with `.`, or is `!` followed by a path that starts with `/`;
-  - every later word before the first one that starts with `-` is a name with
-    no `/` that does not start with `.`, as in `gh auth git-credential`;
-  - every word from the first one that starts with `-` on starts with `-`,
-    `/` or `~` or is all digits, and so does the part after the `=` of a
-    `--name=value` word, so `store --file=creds` and `store --file creds`
-    fail and `cache --timeout 3600` passes;
-  - every element of `PATH` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` starts with
-    `/`, and none is empty.
+- drawbard knows what every value a fetch can read names, and none names a
+  file relative to the worktree. It keeps a table, built from git's own
+  documentation of its config and environment, that sorts each setting into
+  one of four classes. A request fails this rule when it carries a `GIT_*`
+  variable the table lacks, or a config setting the table lacks in a section
+  a fetch reads: `core`, `credential`, `http`, `remote`, `url`, `fetch`,
+  `transfer`, `protocol`, `ssh`, `submodule`, `fsck`, `gc`, `maintenance`
+  and `hook`. Config from `-c`, `GIT_CONFIG_PARAMETERS` or
+  `GIT_CONFIG_COUNT` counts as config, since `git config --list` prints it. A
+  setting a newer git adds fails the rule until the table has it.
+  - **Paths.** The value is one path and must start with `/` or `~`. Among
+    them: `http.sslCert`, `http.sslKey`, `http.sslCAInfo`, `http.sslCAPath`,
+    `http.cookieFile`, `http.proxySSLCert`, `http.proxySSLKey` and
+    `http.proxySSLCAInfo`, with or without a `<url>`; `http.pinnedPubkey`,
+    unless it holds only `sha256//` hashes; `fsck.skipList`,
+    `fetch.fsck.skipList` and `core.hooksPath`; and `GIT_SSL_CAINFO`,
+    `GIT_SSL_CAPATH`, `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_SHALLOW_FILE`,
+    `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
+    `GIT_INDEX_FILE`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+    `GIT_EXEC_PATH`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. The
+    `GIT_TRACE*` variables also pass with a number or a boolean.
+  - **Path lists.** `PATH` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`, split at
+    `:`: every element starts with `/`, and none is empty.
+  - **Commands.** `credential.helper`, `credential.<url>.helper`,
+    `core.sshCommand`, `core.askPass`, `GIT_SSH`, `GIT_SSH_COMMAND`,
+    `GIT_ASKPASS` and `SSH_ASKPASS`. The value is split into words at
+    whitespace, and passes only when its first word starts with `/` or `~`,
+    or is a name with no `/` that does not start with `.`, or is `!`
+    followed by a path that starts with `/`; every later word before the
+    first one that starts with `-` is such a name, as in
+    `gh auth git-credential`; and every word from the first one that starts
+    with `-` on is a long option `--name`, a long option `--name=value`
+    whose value starts with `/` or `~` or is all digits, a single-letter
+    option `-x` with nothing after the letter, or a word that starts with
+    `/` or `~` or is all digits. So `store --file=creds`,
+    `store --file creds`, `ssh -Fconfig` and `ssh -o BatchMode=yes` fail, and
+    `cache --timeout 3600` and `ssh -i ~/.ssh/key` pass.
+  - **Values.** Every other setting in the table names no file, and passes
+    at any value.
 
 ### The repository key
 
@@ -226,7 +266,13 @@ request still joins a fetch with its key that is running when it is seated.
   umask, and writes the kept bytes. A fetch that left the first caller's
   `FETCH_HEAD` as it was, as one with `--dry-run` or `--no-write-fetch-head`
   does, gets no write, since the caller's own fetch would not have written
-  one. A failed fetch that emptied the file empties the caller's too.
+  one.
+- A fetch that failed answers only callers that join it from the first
+  caller's worktree, as today, and no result but a successful one is reused,
+  as today. A failure can come from the first caller's worktree alone, as
+  when git cannot write its `FETCH_HEAD`, so every other caller of a failed
+  fetch is seated again under ADR 0014's key. So is a caller whose own
+  `FETCH_HEAD` write fails.
 - A result whose `FETCH_HEAD` was too large to keep is never reused, and
   answers only callers that join it from the first caller's worktree.
 - A caller that cannot take the lease within its wait, or finds the result no
@@ -236,9 +282,11 @@ request still joins a fetch with its key that is running when it is seated.
 ### Freshness
 
 - After the fetch, under the lease, drawbard reads the repository's state:
-  every ref under `refs/remotes/` and `refs/tags/` with the object it names,
-  from `git for-each-ref`, and the identity, size and times of the common
-  directory's `shallow` file. Besides objects and reflogs, which no answer
+  every ref under `refs/remotes/` and `refs/tags/` with the object it names
+  and, for a symbolic ref such as `refs/remotes/origin/HEAD`, its target, from
+  `git for-each-ref` with `%(symref)`, and the identity, size and times of
+  the `shallow` file git uses, the common directory's or the one
+  `GIT_SHALLOW_FILE` names. Besides objects and reflogs, which no answer
   reads, and the config, which the reads above cover, these are all a covered
   request's fetch can change in the common directory.
 - A caller from another worktree adopts a result, joined or reused, only when
@@ -278,8 +326,10 @@ request still joins a fetch with its key that is running when it is seated.
   `scope`: `repository` for the repository key, or `worktree` for ADR 0014's
   key. A `worktree` record adds `narrow`, the first rule above that the
   request failed: `disabled`, `global-option`, `option`,
-  `refspec-destination`, `submodules`, `transport`, `hook`, `relative-path`,
-  or `unread` when drawbard could not read what a rule needs.
+  `refspec-destination`, `submodules`, `transport`, `hook`, `unclassified`,
+  `relative-path`, `reseated` for a caller seated again by the rules under
+  `FETCH_HEAD` below, or `unread` when drawbard could not read what a rule
+  needs.
 - `key` names the key the request was seated under. `parts` and `env_vars`
   still describe the request as ADR 0035 says, so the analysis can be run
   again.
@@ -320,7 +370,10 @@ request still joins a fetch with its key that is running when it is seated.
 - Seating a request runs a few more git queries first, so a request that
   arrives as a fetch finishes may now miss it.
 - A repository with a `reference-transaction` or `pre-auto-gc` hook, a remote
-  helper or a relative helper path never shares across worktrees.
+  helper, a relative path, a helper or SSH command with an option value the
+  word rules fail, or a setting the table lacks never shares across
+  worktrees. The table has to follow git's documentation as git adds
+  settings.
 
 ## Pros and cons of the other options
 
