@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1](https://github.com/OttoOps/drawbar/compare/v0.24.0...v0.24.1) - 2026-12-12
+
+### Fixed
+
+- *(drawbard)* fail closed on unlistable legacy dirs
+
 ## [0.24.0](https://github.com/OttoOps/drawbar/compare/v0.23.4...v0.24.0) - 2026-12-12
 
 ### Added
