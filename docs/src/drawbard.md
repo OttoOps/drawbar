@@ -29,9 +29,9 @@ on `PATH`, and `LimitNOFILE=1048576`, starts with the user manager
 `Type=notify`, and drawbard sends systemd `READY=1` once its socket listens, so
 `systemctl --user start`, `restart` and `try-restart` return only then, and the
 `drawbar doctor` report at the end of `drawbar update` finds it listening.
-drawbard reads `drawbard.coalesce_ttl_secs` from the
-[config file](configuration.md) when it starts, so restart it after you change
-that setting:
+drawbard reads `drawbard.coalesce_ttl_secs`, `drawbard.share_worktrees` and
+`drawbard.key_ignore_env` from the [config file](configuration.md) when it
+starts, so restart it after you change one of them:
 
 ```console
 $ systemctl --user restart drawbard.service
@@ -149,8 +149,9 @@ On a busy day of agent swarms, a TTL would have saved almost nothing. Agents
 fetched from many worktrees, and 898 fetches carried 878 distinct keys. A 30 s
 TTL would have answered at most 8 of those fetches, about 4 s of git in a day.
 The same fetches grouped by repository came within 30 s of each other 32% of
-the time. Only part of that is open to a key that leaves out the worktree, and
-[#143](https://github.com/OttoOps/drawbar/issues/143) tracks such a key. [Measuring repeat fetches](fetch-spacing.md) has the measurement.
+the time. Only part of that is open to a key that leaves out the worktree,
+which [sharing fetches across worktrees](#sharing-fetches-across-worktrees)
+adds. [Measuring repeat fetches](fetch-spacing.md) has the measurement.
 
 A TTL pays off when one caller in one worktree runs the same fetch several
 times within seconds, such as a script that fetches before each of its steps.
@@ -160,6 +161,110 @@ on every poll until the TTL runs out after the fetch that produced it. Keep
 the TTL below the interval of anything that polls with `git fetch`. To check what a TTL saves,
 count the `reused` records in the [event log](#the-event-log) against the
 `fetch` records.
+
+## Sharing fetches across worktrees
+
+By default two fetches share only when they come from the same working
+directory, so agents that each fetch from their own worktree of one clone
+rarely share one. With `drawbard.share_worktrees = true`, drawbard seats a fetch
+that it can check under a repository key instead, and equivalent fetches from
+different worktrees of one clone share one fetch:
+
+```toml
+[drawbard]
+share_worktrees = true
+key_ignore_env = ["CLAUDE*", "T3CODE_*", "MCP_*"]
+```
+
+Turning it on is your statement that no program your fetches start, such as a
+credential helper, an askpass program or an SSH command, chooses a file, a
+credential or a remote by the directory it runs in. drawbard checks everything
+else it can, and a fetch that fails any check keeps the per-worktree key.
+
+**Which fetches share.** drawbard seats a fetch under the repository key only when:
+
+- its only global options are `-c`, and every option after `fetch` is one git
+  2.56 spells out in full from this list, each long one also as `--no-`:
+  `--all`, `--multiple`, `-m`, `-q`, `--quiet`, `-v`, `--verbose`,
+  `--progress`, `-f`, `--force`, `-p`, `--prune`, `-P`, `--prune-tags`, `-t`,
+  `--tags`, `-n`, `--update-shallow`, `--refetch`, `--filter`, `--atomic`,
+  `-j`, `--jobs`, `--dry-run`, `--write-fetch-head`, `--auto-gc`,
+  `--auto-maintenance`, `--write-commit-graph`, `--show-forced-updates`,
+  `--negotiation-tip`, `--negotiation-restrict`, `--negotiation-include`,
+  `--porcelain`, `-o`, `--server-option`, `-4`, `--ipv4`, `-6`, `--ipv6`,
+  `--recurse-submodules` and `--`. Bundled short options such as `-qp` and
+  abbreviations such as `--pru` keep the per-worktree key;
+- no refspec on the command line names a destination, as `main:main` or
+  `tag v1` does, and every `remote.*.fetch` refspec writes only under
+  `refs/remotes/` and `refs/tags/`;
+- the fetch cannot recurse into a submodule: the command line, or else both
+  `fetch.recurseSubmodules` and `submodule.recurse` as git reads them, turn
+  recursion off, or the worktree has no gitlink in its index, no
+  `submodule.*` setting and no `modules/` directory;
+- every remote it can reach, after `insteadOf`, is an `https://`, `http://`,
+  `ssh://`, `git://` or `file:///` URL, an scp-style `host:path`, or an
+  absolute path, and no `remote.<name>.vcs`, `remote.<name>.uploadpack`,
+  `core.gitProxy` or `GIT_PROXY_COMMAND` is set;
+- the repository has no `reference-transaction` or `pre-auto-gc` hook, in its
+  hooks directory, `core.hooksPath` or the common directory's `hooks/`, and no
+  `hook.<name>.event` for either event;
+- every setting in the sections a fetch reads (`core`, `credential`, `http`,
+  `remote`, `url`, `fetch`, `transfer`, `protocol`, `ssh`, `submodule`,
+  `fsck`, `gc`, `maintenance` and `hook`) and every `GIT_*` variable is one
+  drawbard knows, from git 2.56's documentation, and none can name a file
+  relative to the worktree. A path such as `http.sslCAInfo`,
+  `core.excludesFile` or `GIT_ASKPASS` must start with `/`; `~` does not count,
+  even where git would expand it. A command such as `credential.helper` or
+  `GIT_SSH_COMMAND` passes when its program is an absolute path, starts with
+  `~`, or is a bare name found on `PATH`, every word up to its first option is
+  a bare name, and every word from that option on is `--name`, `--name=` with
+  an absolute path or a number, a single-letter `-x`, an absolute path, a word
+  that starts with `~`, or a number. So
+  `credential.helper = cache --timeout 3600` and `!/usr/bin/gh auth
+  git-credential` pass, and `store --file=creds` and `ssh -o BatchMode=yes`
+  do not.
+
+**The repository key** holds the git binary, the arguments, the umask and the
+lease wait, as the per-worktree key does, and in place of the working
+directory: the repository's common directory, the environment, the effective
+config as `git config --list` prints it, and the upstream of the current
+branch, `branch.<name>.remote` and `branch.<name>.merge`. Two worktrees share a
+fetch only when git would fetch the same remotes with the same settings and
+write the same `FETCH_HEAD`, so a worktree on a branch that tracks another
+upstream, or none, or a detached `HEAD`, fetches on its own.
+
+**The environment.** A repository-key fetch leaves out `INVOCATION_ID`,
+`JOURNAL_STREAM`, `GIO_LAUNCHED_DESKTOP_FILE_PID`, `EDITOR`, `VISUAL`, `PAGER`,
+`GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` and `GIT_PAGER`, both from its key and from
+the environment git runs with. `drawbard.key_ignore_env` adds to that list:
+each entry is a variable name, or a prefix that ends in `*`. Agent harnesses
+set session variables on every call, so their fetches share only when you list
+those variables here. An entry is your statement that no program your fetches
+start needs the variable, since no fetch sees it. No entry removes a `GIT_*`
+variable but the editor and pager ones, `PATH`, `HOME`, `XDG_CONFIG_HOME`,
+`TMPDIR`, `SHELL`, `SSH_AUTH_SOCK`, `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`,
+`DISPLAY`, `WAYLAND_DISPLAY`, the proxy variables, `CURL_CA_BUNDLE`,
+`SSL_CERT_FILE`, `SSL_CERT_DIR`, the locale variables, `TERM`, `TZ`,
+`KRB5CCNAME`, `GCM_*`, `GH_*` or `GITHUB_TOKEN`. Every other variable stays in
+the key at its value, so callers with different credentials never share.
+
+**FETCH_HEAD.** The first caller's fetch runs in its own worktree, and git
+writes that worktree's `FETCH_HEAD`. Under the lease, drawbard reads the
+repository before git runs and again after, and keeps the `FETCH_HEAD` it
+wrote, up to 1 MiB. A caller that joins the fetch from the first caller's
+worktree is served as before. Any other caller that joins it, and every caller
+that reuses its result within `drawbard.coalesce_ttl_secs`, then takes the
+lease with its own wait, checks that its config and upstream are still as the
+key has them and that every remote-tracking ref, tag and the shallow file are
+as the fetch left them, and gets its own `FETCH_HEAD` written with those bytes,
+in place, as git writes it. A fetch run with `--dry-run` or
+`--no-write-fetch-head` leaves `FETCH_HEAD` alone, and so does drawbard. A
+caller that finds the repository changed, or cannot take the lease in time, is
+seated again and joins a newer fetch or runs its own. A caller from another
+worktree whose shared fetch failed, or whose `FETCH_HEAD` write failed, runs
+its own fetch under the per-worktree key.
+
+See [ADR 0037](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0037-share-fetches-across-worktrees-under-a-repository-key.md).
 
 ## The event log
 
@@ -186,18 +291,20 @@ drawbard writes one of these events per request:
 
 | `event` | When | Other fields |
 | --- | --- | --- |
-| `fetch` | drawbard ran git for this request. | the [key fields](#key-fields), `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
-| `joined` | The request shared a fetch another request was running. | the key fields, `repo`, and `exit` or `signal` |
-| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | the key fields, `repo`, and `exit` or `signal` |
-| `lease` | drawbard's wait for the lease ran out, or the lock file could not be locked, so git did not run and the caller exits `75`. | the key fields, `repo`, `cmd`, `waiters`, `wait_ms`, `limit_secs`, `outcome` (`timed-out` or `error`), `exit` (`75`) |
+| `fetch` | drawbard ran git for this request. | the [key fields](#key-fields), `scope`, `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+| `joined` | The request shared a fetch another request was running. | the key fields, `scope`, `repo`, `exit` or `signal`, and `fetch_head` when drawbard wrote it |
+| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | the key fields, `scope`, `repo`, `exit` or `signal`, and `fetch_head` when drawbard wrote it |
+| `lease` | drawbard's wait for the lease ran out, or the lock file could not be locked, so git did not run and the caller exits `75`. | the key fields, `scope`, `repo`, `cmd`, `waiters`, `wait_ms`, `limit_secs`, `outcome` (`timed-out` or `error`), `exit` (`75`) |
 | `refused` | drawbard did not take the request, so the caller ran its own fetch under the lease. | `reason`, and the key fields unless the reason is `bad-request` |
-| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | the key fields, `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | the key fields, `scope`, `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
 
-- `key` names the request's equivalence. Two requests carry the same `key`
-  when drawbard would run them as one fetch, which means the same git with the
-  same arguments, umask, lease wait and environment, leaving out `PWD`,
-  `OLDPWD`, `SHLVL` and `_`, in the same working directory. Requests that
-  differ in any of those carry different ones. The `key` is 16 hex digits of
+- `key` names the key the request was seated under. Two requests carry the same
+  `key` when drawbard would run them as one fetch. Under the per-worktree key,
+  that means the same git with the same arguments, umask, lease wait and
+  environment, leaving out `PWD`, `OLDPWD`, `SHLVL` and `_`, in the same
+  working directory; under the repository key, the parts
+  [above](#sharing-fetches-across-worktrees). Requests that differ in any of
+  those carry different ones. The `key` is 16 hex digits of
   an HMAC-SHA-256 over all of them, under a secret drawbard reads from
   `/dev/urandom` when it starts and keeps only in memory. It matches only
   within one run of drawbard, so after a restart the same request has a new
@@ -212,6 +319,17 @@ drawbard writes one of these events per request:
   waited for the lease, and `limit_secs` the wait it was allowed, all in whole
   units.
 - `exit` is git's exit status and `signal` the signal that killed it.
+- `scope` is `repository` for a request seated under the
+  [repository key](#sharing-fetches-across-worktrees), or `worktree` for one
+  seated under the per-worktree key. A `worktree` record adds `narrow`, the
+  first rule it failed: `disabled` (`drawbard.share_worktrees` is off),
+  `global-option`, `option`, `refspec-destination`, `submodules`, `transport`,
+  `hook`, `unclassified` (a setting or `GIT_*` variable drawbard does not
+  know), `relative-path`, `reseated` (a caller from another worktree whose
+  shared fetch failed, or whose `FETCH_HEAD` write failed), or `unread`
+  (drawbard could not read what a rule needs).
+- `fetch_head` is `written` when drawbard wrote the caller's `FETCH_HEAD` from
+  another worktree's fetch.
 - `reason` names why, without the paths drawbard's message to the caller can
   hold: `git-not-absolute`, `cwd-not-absolute`, `not-a-fetch`, `reads-stdin`,
   `cwd-not-private`, `bad-request`, `git-is-shim`, `cwd-replaced`,
@@ -255,7 +373,7 @@ of them:
 | Field | Value |
 | --- | --- |
 | `key` | An id of the whole key, above. |
-| `parts` | An id of each part of the key: `git` (the git binary), `cwd` (the working directory), `cwd_id` (its device and inode), `args`, `env` (the environment, less the variables the key leaves out), `umask` and `wait` (the lease wait the request carried). |
+| `parts` | An id of each part of the per-worktree key: `git` (the git binary), `cwd` (the working directory), `cwd_id` (its device and inode), `args`, `env` (the environment, less the variables the key leaves out), `umask` and `wait` (the lease wait the request carried). A request under the repository key still has these, so the log shows which parts differ between requests whatever key they were seated under. |
 | `env_vars` | Each environment variable's name, mapped to an id of its name and value. |
 
 Every id is 16 hex digits made the same way as `key`, under the same secret,

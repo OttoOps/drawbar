@@ -30,6 +30,8 @@ config
   lease.timeout_secs = 120
   lease.suppress_auto_gc = true
   drawbard.coalesce_ttl_secs = 0
+  drawbard.share_worktrees = false
+  drawbard.key_ignore_env = []
   worktree.roots = ["/home/acme/src/widgets"] (unset; discovered from the repositories the shim leased in)
 
 fsmonitor
