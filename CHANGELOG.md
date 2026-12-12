@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.4](https://github.com/OttoOps/drawbar/compare/v0.23.3...v0.23.4) - 2026-12-12
+
+### Other
+
+- *(adr)* keep shallow fetches unshared in 0037
+- *(adr)* require absolute env paths in 0037
+- *(adr)* close review gaps in ADR 0037
+- *(adr)* design a worktree-wide drawbard key
+- name the key parts that split fetches
+
 ## [0.23.3](https://github.com/OttoOps/drawbar/compare/v0.23.2...v0.23.3) - 2026-12-10
 
 ### Other
