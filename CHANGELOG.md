@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.7](https://github.com/OttoOps/drawbar/compare/v0.24.6...v0.24.7) - 2026-12-13
+
+### Fixed
+
+- verify worktree targets after the ref scan
+- reject failed HEAD reads in fetch snapshots
+- support fetch sharing on older Git
+- scan refs after resolving fetch paths
+- track Git config and symbolic branch chains
+- reject upstream changes during ref checks
+- recheck refs after reading the upstream
+- check mutable refs after the index scan
+- recheck each worktree in its write turn
+
+### Other
+
+- race plain Git against fetch confirmation
+- move refs during the last index scan
+- cover retargeted and replaced fetch locks
+- wait for a full fetch before timing
+- force changes during shared fetch adoption
+- keep fetch leases for joiners (ADR-0038)
+- measure shared fetch bursts under load
+
 ## [0.24.6](https://github.com/OttoOps/drawbar/compare/v0.24.5...v0.24.6) - 2026-12-13
 
 ### Other
