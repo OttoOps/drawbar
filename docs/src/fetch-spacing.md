@@ -368,12 +368,20 @@ No fetch narrowed for `disabled`, `option`, `submodules`, `transport`,
   10 came from agent shells in 3 repositories, and none of them came within
   30 s of an equivalent fetch even under the repository key.
 - **`refspec-destination`.** All 51 came from the same caller, when it
-  fetches without `GIT_OBJECT_DIRECTORY`: a command-line refspec that names a
-  destination. Under the repository key they would have carried 44 keys, as
-  many as they did, so relaxing the rule would not share them either.
+  fetches without `GIT_OBJECT_DIRECTORY`. drawbard gives this reason both for
+  a command-line refspec that names a destination and for a `remote.*.fetch`
+  refspec that writes outside `refs/remotes/` and `refs/tags/`, and the log
+  does not say which. Other callers' fetches of the same 5 repositories passed
+  the rule, so the refspec most likely comes from this caller, on its command
+  line or in one of the three settings it passes as `GIT_CONFIG_*` pairs.
+  Grouped by repository alone, which no key can beat, none of the 51 was in
+  flight with another and the same 5 came within 30 s of an equivalent fetch
+  as under the key they ran with, so relaxing the rule would not share them
+  either.
 - **`relative-path`.** The 3 were every fetch of one repository, from two
   kinds of caller, so the value that could name a relative path most likely
-  sits in that repository's config, not in a caller's environment.
+  sits in that repository's config, not in a caller's environment. They came
+  14 and 108 minutes apart, so no key would have shared them.
 
 So the fetches that stayed on the per-worktree key would not have shared under
 the repository key either. No narrowing rule, and no environment variable,
@@ -382,9 +390,12 @@ needs to change for them.
 ### Repeat fetches under the wider key
 
 The gaps are measured as in [Method](#method), with one addition: a `reused`
-record is a request that started at its `t` and ran no git, and it never
+record is a request that started at its `t` and ran no fetch, and it never
 counts as the earlier fetch for a later request, since a reused answer does
-not restart the TTL. Grouping (a) uses the `key` drawbard recorded, which is
+not restart the TTL. drawbard writes a `reused` record after it has checked
+the repository and answered, so its `t` can come later than the moment it
+found the cached result, and its gap is an upper bound on that result's age.
+Grouping (a) uses the `key` drawbard recorded, which is
 the repository key for a fetch seated under it. No fetches came in polling
 runs.
 
@@ -399,8 +410,10 @@ The 3 fetches came within 6 s of an equivalent fetch from their own worktree,
 under the per-worktree key, and ran git anyway. drawbard reuses a result only
 while the repository is as the fetch left it, and the log does not record that
 check. Apart from that one reuse, no request came between 6 s and 30 s after
-an equivalent fetch. A TTL of 5 s would have reused 5 of the 6, and one above
-15 s nothing more.
+an equivalent fetch. The other 5 reused answers measure 2 s or less, under 3 s
+once both cuts in `t` are allowed for, so a TTL of 5 s would have reused at
+least those 5. In this window a TTL between 15 s and 30 s would have reused
+nothing more, and the table does not show what one above 30 s would add.
 
 Against the day measured, the key as it ran found twice the share of repeats
 within 30 s, 1.8% against 0.9%, still about 1 request in 55. Grouped by
