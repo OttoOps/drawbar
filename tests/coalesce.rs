@@ -1089,6 +1089,37 @@ fn a_credential_variable_splits_the_key_and_an_ignored_one_leaves_the_fetch() {
 }
 
 #[test]
+fn a_failed_head_query_cannot_reuse_a_detached_fetch_after_switching_branches() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\ncoalesce_ttl_secs = 600\n");
+    let wrapper = fs::read_to_string(&git).unwrap();
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *' symbolic-ref -q HEAD '*) if rm '{}' 2>/dev/null; then exit 128; fi;; esac\n{wrapper}",
+            sb.at("fail-once").display()
+        ),
+    )
+    .unwrap();
+    sb.real(&["switch", "-q", "--detach"], "wt-b");
+    sb.go();
+    let _daemon = sb.daemon();
+    let fetch = || fetch_from(&sb, &git, "wt-b", &["origin"]).output().unwrap();
+    assert_clean(&[fetch(), fetch()]);
+    assert_eq!(sb.starts(), 1);
+    let detached = fetch_head(&sb, "wt-b");
+    sb.real(&["switch", "-q", "b"], "wt-b");
+    fs::write(sb.at("fail-once"), "").unwrap();
+    assert_clean(&[fetch()]);
+    assert!(!sb.at("fail-once").exists());
+    let actual = fetch_head(&sb, "wt-b");
+    let expected = own_fetch_head(&sb, "wt-b", &["origin"]);
+    assert_ne!(expected, detached);
+    assert_eq!(actual, expected);
+    assert_eq!(sb.starts(), 2);
+}
+
+#[test]
 fn a_reused_result_answers_another_worktree_until_a_ref_moves() {
     let sb = Sandbox::new();
     let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");

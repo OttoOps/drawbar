@@ -1185,13 +1185,7 @@ fn config_locations(request: &Request, paths: &mut BTreeSet<PathBuf>) -> Option<
 }
 
 fn read_upstream(request: &Request, entries: &[Entry]) -> Result<Upstream, String> {
-    let head = query(request, &["symbolic-ref", "-q", "HEAD"])?;
-    let branch = match head.status.code() {
-        Some(0) if !head.stdout.is_empty() && head.stdout.len() <= super::MAX_OUTPUT => Some(head.stdout.as_slice()),
-        Some(1) => None,
-        _ => return Err("git cannot resolve HEAD".to_owned()),
-    };
-    Ok(upstream(entries, branch))
+    Ok(upstream(entries, super::read_head(request)?.as_deref()))
 }
 
 pub(super) fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
