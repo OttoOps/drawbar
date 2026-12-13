@@ -280,11 +280,14 @@ That commit holds the pull request it was built for and every pull request
 queued ahead of it, and it passes only when each of them passed on the revision
 the queue took: that commit's latest `ai-review` status is a success the
 workflow set for that pull request. A merge commit that is no longer in the
-queue, or a queue that changed while the workflow read it, fails. With the
-merge method, each queued pull request's revision is the second parent of its
-merge commit in the queue, so the check is exact. With the rebase and squash
-methods, the queue's commits do not name the revision they were built from,
-and GitHub does not document that a push takes a pull request out of the
+queue fails. As on a pull request, the workflow checks the group again after it
+sets the status, so a queue change or a revoked pass while it ran turns the
+status back to failure. A pass revoked after that check, while the group waits
+to merge, does not reach the group: remove the pull request from the queue.
+With the merge method, each queued pull request's revision is the second parent
+of its merge commit in the queue, so the check is exact. With the rebase and
+squash methods, the queue's commits do not name the revision they were built
+from, and GitHub does not document that a push takes a pull request out of the
 queue, so the workflow checks each pull request's head as the queue reports it
 and reads the queue again afterwards. Use the merge method for an exact check.
 
