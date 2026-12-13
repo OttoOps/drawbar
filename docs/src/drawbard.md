@@ -270,12 +270,19 @@ still pass the sharing rules under the same key. Callers then take turns.
 During each turn, drawbard checks for gitlinks if the fetch can recurse.
 It compares the remote-tracking refs, tags and shallow file both before and
 after rereading the config and upstream. It then asks Git for the current
-common directory and destination. If the worktree's `HEAD`, reftable
-manifest or a config file Git read changed during the last ref scan,
-drawbard discards the result for that caller. It checks declared include
-paths and global config locations even when the files are initially
-missing. It verifies the repository and lock identities before writing
-that caller's `FETCH_HEAD` in place.
+common directory and destination. Before writing the caller's `FETCH_HEAD`
+in place, it verifies the repository and lock identities and checks whether
+the files it recorded during validation have changed.
+
+Those files include the worktree's `HEAD`, intermediate symbolic branch
+refs, reftable manifests, the system config path reported by
+`git var GIT_CONFIG_SYSTEM`, global and repository configs, and included
+config files. A missing file that appears can also invalidate the result.
+Git decides which conditional includes apply. An inactive relative include
+on the command line still allows sharing. If drawbard cannot establish
+the system config location or follow a branch chain within eight queries,
+the caller retries without adopting the shared result.
+
 Git processes outside the lease can still make changes after these checks.
 A fetch with `--dry-run` or `--no-write-fetch-head` leaves the file alone.
 

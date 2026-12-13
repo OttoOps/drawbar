@@ -1116,6 +1116,9 @@ fn include_paths(request: &Request) -> Option<BTreeSet<PathBuf>> {
         let path = Path::new(OsStr::from_bytes(value));
         if path.is_absolute() {
             paths.insert(path.to_owned());
+        } else if origin == b"command line:" && setting.starts_with(b"includeif.") {
+            // Git rejects a relative command-line include when the condition matches.
+            continue;
         } else {
             let source = Path::new(OsStr::from_bytes(origin.strip_prefix(b"file:")?));
             let mut path = source.parent()?.join(path);
@@ -1129,12 +1132,23 @@ fn include_paths(request: &Request) -> Option<BTreeSet<PathBuf>> {
     Some(paths)
 }
 
-fn config_locations(request: &Request, paths: &mut BTreeSet<PathBuf>) {
+fn config_locations(request: &Request, paths: &mut BTreeSet<PathBuf>) -> Option<()> {
+    let system = query(request, &["var", "GIT_CONFIG_SYSTEM"]).ok()?;
+    match system.status.code() {
+        Some(0) if system.stdout.len() <= super::MAX_OUTPUT => {
+            let path = Path::new(OsStr::from_bytes(system.stdout.strip_suffix(b"\n")?));
+            if !path.is_absolute() {
+                return None;
+            }
+            paths.insert(path.to_owned());
+        }
+        Some(1) if system.stdout.is_empty() => {}
+        _ => return None,
+    }
     let value = |name| super::lookup(&request.env, name).map(PathBuf::from);
-    paths.extend(value("GIT_CONFIG_SYSTEM"));
     if let Some(path) = value("GIT_CONFIG_GLOBAL") {
         paths.insert(path);
-        return;
+        return Some(());
     }
     let home = value("HOME");
     if let Some(dir) = value("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config"))) {
@@ -1143,11 +1157,17 @@ fn config_locations(request: &Request, paths: &mut BTreeSet<PathBuf>) {
     if let Some(home) = home {
         paths.insert(home.join(".gitconfig"));
     }
+    Some(())
 }
 
 fn read_upstream(request: &Request, entries: &[Entry]) -> Result<Upstream, String> {
     let head = query(request, &["symbolic-ref", "-q", "HEAD"])?;
-    Ok(upstream(entries, head.status.success().then_some(head.stdout.as_slice())))
+    let branch = match head.status.code() {
+        Some(0) if !head.stdout.is_empty() && head.stdout.len() <= super::MAX_OUTPUT => Some(head.stdout.as_slice()),
+        Some(1) => None,
+        _ => return Err("git cannot resolve HEAD".to_owned()),
+    };
+    Ok(upstream(entries, branch))
 }
 
 fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
@@ -1233,10 +1253,10 @@ impl Eligible {
         !self.recurse || has_gitlinks(request) == Ok(false)
     }
 
-    pub(super) fn confirm_config(&self, request: &Request, common: &Path) -> Option<ConfigInputs> {
+    pub(super) fn config_inputs(&self, request: &Request, common: &Path) -> Option<ConfigInputs> {
         let git_dir = self.fetch_head.parent()?;
-        let mut paths = if self.includes { include_paths(request)? } else { BTreeSet::new() };
-        config_locations(request, &mut paths);
+        let mut paths = BTreeSet::new();
+        config_locations(request, &mut paths)?;
         paths.extend([
             git_dir.join("HEAD"),
             git_dir.join("config.worktree"),
@@ -1251,16 +1271,28 @@ impl Eligible {
                 (path, stamp)
             })
             .collect();
+        if self.includes {
+            for path in include_paths(request)? {
+                let stamp = super::stamp(&path);
+                files.push((path, stamp));
+            }
+        }
+        let mut inputs = ConfigInputs(files);
+        inputs.track_head(request, common)?;
+        Some(inputs)
+    }
+
+    pub(super) fn confirm_config(&self, request: &Request, inputs: &mut ConfigInputs) -> Option<()> {
         let config = read_config(request, &["config", "--list", "-z", "--show-origin"]).ok()?;
         for path in super::config_files(request, &config) {
             let stamp = super::stamp(&path)?;
-            files.push((path, Some(stamp)));
+            inputs.0.push((path, Some(stamp)));
         }
         let entries = entries(&config, true);
         if config_digest(&entries) != self.key.config || read_upstream(request, &entries).ok()? != self.key.upstream {
             return None;
         }
-        Some(ConfigInputs(files))
+        Some(())
     }
 
     pub(super) fn live_repository(&self, request: &Request) -> Option<super::Pinned> {
@@ -1272,6 +1304,32 @@ impl Eligible {
 pub(super) struct ConfigInputs(Vec<(PathBuf, Option<super::Stamp>)>);
 
 impl ConfigInputs {
+    fn track_head(&mut self, request: &Request, common: &Path) -> Option<()> {
+        const MAX_SYMREF_QUERIES: usize = 8;
+        let mut name = OsString::from("HEAD");
+        for _ in 0..MAX_SYMREF_QUERIES {
+            let args = [OsStr::new("symbolic-ref"), OsStr::new("-q"), OsStr::new("--no-recurse"), &name];
+            let out = super::query_os(request, &args).ok()?;
+            match out.status.code() {
+                Some(1) if out.stdout.is_empty() => return Some(()),
+                Some(0) if out.stdout.len() <= super::MAX_OUTPUT => {}
+                _ => return None,
+            }
+            let target = out.stdout.strip_suffix(b"\n")?;
+            if !target.starts_with(b"refs/heads/") || target.split(|b| *b == b'/').any(|part| part == b"..") {
+                return None;
+            }
+            name = OsStr::from_bytes(target).to_owned();
+            let path = common.join(&name);
+            if self.0.iter().any(|(known, _)| *known == path) {
+                return None;
+            }
+            let stamp = super::stamp(&path);
+            self.0.push((path, stamp));
+        }
+        None
+    }
+
     pub(super) fn unchanged(&self) -> bool {
         self.0.iter().all(|(path, stamp)| super::stamp(path) == *stamp)
     }
