@@ -149,7 +149,8 @@ jobs:
             if ! events=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
               --jq '.[] | select(.event == "labeled" and .label.name == "ai-review-skip")
                     | {id, login: (.actor.login // ""), type: (.actor.type // ""),
-                       app: (.performed_via_github_app.slug // "")} | @json'); then
+                       app: (if .performed_via_github_app == null then ""
+                             else .performed_via_github_app.slug // "unnamed" end)} | @json'); then
               echo "Could not read the label events of #$PR; ai-review-skip label ignored"
               return 1
             fi
