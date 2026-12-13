@@ -280,6 +280,12 @@ intermediate symbolic branch refs, reftable manifests, system, global
 and repository configs, and included config files. A missing file that
 appears can also invalidate the result.
 
+Drawbard tracks the search for `.git` from the caller's directory,
+including empty `.git` directories that Git skipped. It follows the
+original paths in the gitfile and `commondir` again after the final scan.
+If a symlink now leads to another worktree or repository, the caller
+retries under the appropriate lease.
+
 Drawbard asks `git var GIT_CONFIG_SYSTEM` for the system config path.
 On older Git, it checks whether Git has disabled system config, then
 looks for the file in Git's system config origins or an explicit

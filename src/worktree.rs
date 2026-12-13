@@ -1012,7 +1012,7 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
 /// # Errors
 ///
 /// When it cannot be opened or read.
-fn read_pointer(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_pointer(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = match config::open_regular(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::InvalidInput => return Ok(None),

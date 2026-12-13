@@ -15,6 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -1271,24 +1272,14 @@ impl Eligible {
         !self.recurse || has_gitlinks(request) == Ok(false)
     }
 
-    pub(super) fn config_inputs(&self, request: &Request, common: &Path) -> Option<ConfigInputs> {
+    pub(super) fn adoption_inputs(&self, request: &Request, common: &Path) -> Option<AdoptionInputs> {
         let git_dir = self.fetch_head.parent()?;
         let mut paths = BTreeSet::new();
         config_locations(request, &mut paths)?;
-        if let Some(dir) = super::lookup(&request.env, "GIT_DIR") {
-            paths.insert(PathBuf::from(dir));
-        } else {
-            for directory in super::real_path(super::start_dir(request)).ok()?.ancestors() {
-                let marker = directory.join(".git");
-                let found = may_exist(&marker);
-                paths.insert(marker);
-                if found {
-                    break;
-                }
-            }
-        }
+        let marker = discovery_marker(request, git_dir, &mut paths)?;
+        let common_file = git_dir.join("commondir");
         paths.extend([
-            git_dir.join("commondir"),
+            common_file.clone(),
             git_dir.join("HEAD"),
             git_dir.join("config.worktree"),
             common.join("config"),
@@ -1308,16 +1299,22 @@ impl Eligible {
                 files.push((path, stamp));
             }
         }
-        let mut inputs = ConfigInputs(files);
+        let git_target = if marker.is_dir() { marker } else { pointer_target(&marker, b"gitdir: ")? };
+        let common_target = match super::lookup(&request.env, "GIT_COMMON_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None if may_exist(&common_file) => pointer_target(&common_file, b"")?,
+            None => git_dir.to_owned(),
+        };
+        let mut inputs = AdoptionInputs { files, git_target, common_target };
         inputs.track_head(request, common)?;
         Some(inputs)
     }
 
-    pub(super) fn confirm_config(&self, request: &Request, inputs: &mut ConfigInputs) -> Option<()> {
+    pub(super) fn confirm_config(&self, request: &Request, inputs: &mut AdoptionInputs) -> Option<()> {
         let config = read_config(request, &["config", "--list", "-z", "--show-origin"]).ok()?;
         for path in super::config_files(request, &config) {
             let stamp = super::stamp(&path)?;
-            inputs.0.push((path, Some(stamp)));
+            inputs.files.push((path, Some(stamp)));
         }
         let entries = entries(&config, true);
         if config_digest(&entries) != self.key.config || read_upstream(request, &entries).ok()? != self.key.upstream {
@@ -1326,15 +1323,56 @@ impl Eligible {
         Some(())
     }
 
-    pub(super) fn live_repository(&self, paths: [PathBuf; 4]) -> Option<super::Pinned> {
+    pub(super) fn live_repository(&self, paths: [PathBuf; 4], inputs: &AdoptionInputs) -> Option<super::Pinned> {
         let (common, fetch_head) = check_paths(paths, self.recurse).ok()?;
-        (common.id == self.key.repo && fetch_head == self.fetch_head).then_some(common)
+        let shared = fs::metadata(&inputs.common_target).ok()?;
+        (common.id == self.key.repo
+            && fetch_head == self.fetch_head
+            && (shared.dev(), shared.ino()) == common.id
+            && inputs.git_target.canonicalize().ok()? == self.fetch_head.parent()?
+            && inputs.unchanged())
+        .then_some(common)
     }
 }
 
-pub(super) struct ConfigInputs(Vec<(PathBuf, Option<super::Stamp>)>);
+fn discovery_marker(request: &Request, git_dir: &Path, paths: &mut BTreeSet<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = super::lookup(&request.env, "GIT_DIR") {
+        let path = PathBuf::from(dir);
+        paths.insert(path.clone());
+        return Some(path);
+    }
+    for directory in super::real_path(super::start_dir(request)).ok()?.ancestors() {
+        let marker = directory.join(".git");
+        paths.insert(marker.clone());
+        if may_exist(&marker) {
+            if !marker.is_dir() || marker.canonicalize().ok()? == git_dir {
+                return Some(marker);
+            }
+            if may_hold_files(&marker) {
+                return None;
+            }
+        }
+        if directory == git_dir {
+            return Some(directory.to_owned());
+        }
+    }
+    None
+}
 
-impl ConfigInputs {
+fn pointer_target(file: &Path, prefix: &[u8]) -> Option<PathBuf> {
+    let bytes = crate::worktree::read_pointer(file).ok()??;
+    let target = bytes.strip_prefix(prefix)?;
+    let end = target.iter().rposition(|b| !matches!(b, b'\r' | b'\n'))?;
+    Some(file.parent()?.join(OsStr::from_bytes(&target[..=end])))
+}
+
+pub(super) struct AdoptionInputs {
+    files: Vec<(PathBuf, Option<super::Stamp>)>,
+    git_target: PathBuf,
+    common_target: PathBuf,
+}
+
+impl AdoptionInputs {
     fn track_head(&mut self, request: &Request, common: &Path) -> Option<()> {
         const MAX_SYMREF_QUERIES: usize = 8;
         let mut name = OsString::from("HEAD");
@@ -1352,17 +1390,17 @@ impl ConfigInputs {
             }
             name = OsStr::from_bytes(target).to_owned();
             let path = common.join(&name);
-            if self.0.iter().any(|(known, _)| *known == path) {
+            if self.files.iter().any(|(known, _)| *known == path) {
                 return None;
             }
             let stamp = super::stamp(&path);
-            self.0.push((path, stamp));
+            self.files.push((path, stamp));
         }
         None
     }
 
-    pub(super) fn unchanged(&self) -> bool {
-        self.0.iter().all(|(path, stamp)| super::stamp(path) == *stamp)
+    fn unchanged(&self) -> bool {
+        self.files.iter().all(|(path, stamp)| super::stamp(path) == *stamp)
     }
 }
 
