@@ -906,14 +906,14 @@ impl Daemon {
         if !still_eligible(request, eligible) {
             return Adopted::Stale;
         }
+        let Some(mut inputs) = eligible.config_inputs(request, &common.path) else { return Adopted::Stale };
         let _write = lock(&batch.writes);
         let refs_match = || refs_state(request, &common.path) == Some(adopt.refs);
         if !eligible.index_matches(request) || !refs_match() {
             return Adopted::Stale;
         }
         // Git outside the lease can advance refs while we read config and HEAD.
-        let Some(inputs) = eligible.confirm_config(request, &common.path) else { return Adopted::Stale };
-        if !refs_match() {
+        if eligible.confirm_config(request, &mut inputs).is_none() || !refs_match() {
             return Adopted::Stale;
         }
         let Some(live) = eligible.live_repository(request) else { return Adopted::Stale };

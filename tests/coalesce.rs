@@ -1639,6 +1639,24 @@ fn switching_branches_during_the_last_ref_scan_invalidates_the_fetch() {
 }
 
 #[test]
+fn switching_branches_during_the_last_path_check_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    change_during_confirmation(&sb, &git, "rev-parse --git-dir --git-common-dir", &["switch", "-q", "other"]);
+    assert_topic(&sb);
+    assert_eq!(sb.starts(), 2);
+}
+
+#[test]
+fn retargeting_a_symbolic_branch_during_the_last_ref_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    sb.real(&["symbolic-ref", "refs/heads/current", "refs/heads/b"], "wt-b");
+    sb.real(&["symbolic-ref", "HEAD", "refs/heads/current"], "wt-b");
+    change_during_last_scan(&sb, &git, &["symbolic-ref", "refs/heads/current", "refs/heads/other"]);
+}
+
+#[test]
 fn switching_reftable_branches_during_the_last_ref_scan_invalidates_the_fetch() {
     let sb = Sandbox::new();
     fs::write(sb.at("home/.gitconfig"), "[init]\n  defaultRefFormat = reftable\n").unwrap();
@@ -1678,6 +1696,45 @@ fn creating_a_missing_include_during_the_last_ref_scan_invalidates_the_fetch() {
 }
 
 #[test]
+fn rewriting_system_config_during_the_last_ref_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    for key in ["branch.a.merge", "branch.b.merge"] {
+        sb.real(&["config", "--unset", key], "shared");
+    }
+    let system = sb.at("system.config");
+    fs::write(&system, "# no settings yet\n").unwrap();
+    let wrapper = fs::read_to_string(&git).unwrap();
+    fs::write(
+        &git,
+        format!("#!/bin/sh\nunset GIT_CONFIG_NOSYSTEM\nexport GIT_CONFIG_SYSTEM='{}'\n{wrapper}", system.display()),
+    )
+    .unwrap();
+    change_during_confirmation(
+        &sb,
+        &git,
+        "for-each-ref",
+        &["config", "--file", system.to_str().unwrap(), "branch.b.merge", "refs/heads/topic"],
+    );
+    let actual = fetch_head(&sb, "wt-b");
+    let direct = Command::new(REAL_GIT)
+        .args(["fetch", "-q"])
+        .env_clear()
+        .envs(sb.env())
+        .env_remove("GIT_CONFIG_NOSYSTEM")
+        .env("GIT_CONFIG_SYSTEM", system)
+        .current_dir(sb.at("wt-b"))
+        .process_group(sb.group.id())
+        .output()
+        .unwrap();
+    assert_clean(&[direct]);
+    let expected = fetch_head(&sb, "wt-b");
+    assert!(expected.starts_with(&format!("{}\t\tbranch 'topic'", sb.rev("remote.git", "refs/heads/topic"))));
+    assert_eq!(actual, expected);
+    assert_eq!(sb.starts(), 2);
+}
+
+#[test]
 fn creating_global_config_during_the_last_ref_scan_invalidates_the_fetch() {
     let sb = Sandbox::new();
     let git = linked_with_topic(&sb);
@@ -1714,10 +1771,39 @@ fn an_unchanged_missing_include_still_allows_sharing() {
     }
 }
 
+#[test]
+fn an_inactive_command_line_include_still_allows_sharing() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    let args = ["-c", "includeIf.onbranch:release.path=release.inc", "fetch"];
+    let _daemon = sb.observed_daemon();
+    let fetch = |dir| {
+        let mut cmd = sb.git(dir, &args);
+        cmd.env("DRAWBAR_REAL_GIT", &git);
+        cmd
+    };
+    let clients = Clients::of([fetch("wt-a"), fetch("wt-b")]);
+    wait_for_flight(&sb, 2);
+    sb.go();
+    assert_clean(&clients.outputs());
+    for dir in ["wt-a", "wt-b"] {
+        let actual = fetch_head(&sb, dir);
+        sb.real(&args, dir);
+        assert_eq!(actual, fetch_head(&sb, dir));
+    }
+    assert_eq!(sb.starts(), 1);
+}
+
 fn change_during_last_scan(sb: &Sandbox, git: &Path, change: &[&str]) {
+    change_during_confirmation(sb, git, "for-each-ref", change);
+    assert_topic(sb);
+    assert_eq!(sb.starts(), 2);
+}
+
+fn change_during_confirmation(sb: &Sandbox, git: &Path, check: &str, change: &[&str]) {
     pause_joiners(sb, git, &[("wt-b", "ls-remote --get-url", "transport", "go")]);
     pause_after(sb, git, "transport", &[("wt-b", "symbolic-ref -q HEAD", "confirmed", "go")]);
-    pause_after(sb, git, "confirmed", &[("wt-b", "for-each-ref", "scanning", "resume")]);
+    pause_after(sb, git, "confirmed", &[("wt-b", check, "scanning", "resume")]);
     let _daemon = sb.observed_daemon();
     let fetch = |dir| fetch_from(sb, git, dir, &[]);
     let leader = Clients::of([fetch("wt-a")]);
@@ -1730,8 +1816,6 @@ fn change_during_last_scan(sb: &Sandbox, git: &Path, change: &[&str]) {
     fs::write(sb.at("resume"), "").unwrap();
     assert_clean(&leader.outputs());
     assert_clean(&other.outputs());
-    assert_topic(sb);
-    assert_eq!(sb.starts(), 2);
 }
 
 #[test]
