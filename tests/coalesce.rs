@@ -1316,18 +1316,14 @@ fn joiners_recheck_in_parallel_under_one_lease_and_retry_after_a_ref_moves() {
 
     let sb = Sandbox::new();
     let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
-    let script = fs::read_to_string(&git).unwrap();
-    let mut gates = String::new();
-    for dir in ["wt-a", "wt-b"] {
-        gates.push_str(&format!(
-            "if [ -e '{go}' ] && [ \"$PWD\" = '{wt}' ]; then\n  touch '{checking}'\n{pause}\nfi\n",
-            go = sb.at("go").display(),
-            wt = sb.at(dir).display(),
-            checking = sb.at(&format!("checking-{dir}")).display(),
-            pause = sb.group.until(&format!("[ -e '{}' ]", sb.at(&format!("resume-{dir}")).display())),
-        ));
-    }
-    fs::write(&git, format!("#!/bin/sh\ncase \" $* \" in *' config --list -z '*)\n{gates};;\nesac\n{script}")).unwrap();
+    pause_joiners(
+        &sb,
+        &git,
+        &[
+            ("wt-a", "config --list -z", "checking-wt-a", "resume-wt-a"),
+            ("wt-b", "config --list -z", "checking-wt-b", "resume-wt-b"),
+        ],
+    );
     let _daemon = sb.daemon();
     let fetch = |dir| {
         let mut cmd = fetch_from(&sb, &git, dir, &["origin"]);
@@ -1454,4 +1450,134 @@ fn a_failed_joiner_write_releases_the_lease_before_retrying() {
     assert_eq!(failed, direct);
     assert_eq!(sb.starts(), 2);
     assert_eq!(field(&drawbard_records(&sb, 2), "narrow"), ["-", "reseated"]);
+}
+
+fn pause_joiners(sb: &Sandbox, git: &Path, gates: &[(&str, &str, &str, &str)]) {
+    let original = fs::read_to_string(git).unwrap();
+    let mut wrapper = format!("#!/bin/sh\nif [ -f '{}' ]; then\n", sb.at("go").display());
+    for (dir, command, marker, resume) in gates {
+        wrapper.push_str(&format!(
+            "if [ \"$PWD\" = '{}' ]; then\ncase \" $* \" in *' {command} '*)\ntouch '{}'\n{}\n;; esac\nfi\n",
+            sb.at(dir).display(),
+            sb.at(marker).display(),
+            sb.group.until(&format!("[ -e '{}' ]", sb.at(resume).display()))
+        ));
+    }
+    fs::write(git, format!("{wrapper}fi\n{original}")).unwrap();
+}
+
+#[test]
+fn switching_upstreams_while_queued_never_replays_the_old_merge_target() {
+    queued_upstream_change(&["switch", "-q", "other"], 2);
+}
+
+#[test]
+fn rewriting_branch_config_while_queued_never_replays_the_old_merge_target() {
+    queued_upstream_change(&["config", "branch.b.merge", "refs/heads/topic"], 3);
+}
+
+fn queued_upstream_change(change: &[&str], expected_fetches: usize) {
+    let sb = Sandbox::new();
+    sb.real(&["push", "-q", "origin", "HEAD:topic"], "seed");
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "advance main"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    let git = linked(&sb, SHARING);
+    sb.real(&["branch", "--track", "other", "origin/topic"], "shared");
+    pause_joiners(
+        &sb,
+        &git,
+        &[
+            ("wt-a", "for-each-ref", "writing", "resume"),
+            ("wt-b", "config --list -z", "reading", "writing"),
+            ("wt-b", "ls-remote --get-url", "read-upstream", "go"),
+        ],
+    );
+    let _daemon = sb.daemon();
+    let fetch = |dir| fetch_from(&sb, &git, dir, &[]);
+    let leader = Clients::of([fetch("shared")]);
+    wait_for_file(&sb, "fetches");
+    let joiners = Clients::of([fetch("wt-a"), fetch("wt-b")]);
+    thread::sleep(SEATED);
+    sb.go();
+    wait_for_file(&sb, "read-upstream");
+    sb.real(change, "wt-b");
+    fs::write(sb.at("resume"), "").unwrap();
+    assert_clean(&leader.outputs());
+    assert_clean(&joiners.outputs());
+    let actual = fetch_head(&sb, "wt-b");
+    let direct = own_fetch_head(&sb, "wt-b", &[]);
+    assert!(direct.starts_with(&format!("{}\t\tbranch 'topic'", sb.rev("remote.git", "refs/heads/topic"))), "{direct}");
+    assert_eq!(actual, direct);
+    assert_eq!(fetch_head(&sb, "wt-a"), own_fetch_head(&sb, "wt-a", &[]));
+    assert_eq!(sb.starts(), expected_fetches);
+}
+
+#[test]
+fn a_changed_common_directory_requires_the_new_repository_lease_even_with_identical_refs() {
+    use rustix::fs::{FlockOperation, flock};
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["clone", "-q", &format!("file://{}", sb.at("remote.git").display()), "other"], "");
+    fs::copy(sb.at("shared/.git/config"), sb.at("other/.git/config")).unwrap();
+    let other_lock = File::create(sb.at("other/.git/drawbar-lease.lock")).unwrap();
+    flock(&other_lock, FlockOperation::LockExclusive).unwrap();
+    pause_joiners(&sb, &git, &[("wt-b", "for-each-ref", "checking-refs", "resume")]);
+    let _daemon = sb.daemon();
+    let fetch = |dir| {
+        let mut cmd = fetch_from(&sb, &git, dir, &["origin"]);
+        cmd.env("DRAWBAR_LEASE_WAIT", "0");
+        cmd
+    };
+    let leader = Clients::of([fetch("wt-a")]);
+    wait_for_file(&sb, "fetches");
+    let other = Clients::of([fetch("wt-b")]);
+    thread::sleep(SEATED);
+    sb.go();
+    wait_for_file(&sb, "checking-refs");
+    let admin = sb.at("shared/.git/worktrees/wt-b");
+    fs::write(admin.join("commondir"), format!("{}\n", sb.at("other/.git").display())).unwrap();
+    fs::write(sb.at("resume"), "").unwrap();
+    assert_clean(&leader.outputs());
+    let out = other.output();
+    assert_eq!(out.status.code(), Some(75), "{}", stderr(&out));
+    assert!(stderr(&out).contains("other/.git/drawbar-lease.lock"), "{}", stderr(&out));
+    assert!(!admin.join("FETCH_HEAD").exists());
+}
+
+#[test]
+fn eight_joiners_check_concurrently_and_the_ninth_waits_for_a_permit() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    let dirs: Vec<_> = (0..9).map(|n| format!("joiner-{n}")).collect();
+    for dir in &dirs {
+        sb.real(&["worktree", "add", "-q", "--track", "-b", dir, &format!("../{dir}"), "origin/main"], "shared");
+    }
+    fs::create_dir(sb.at("checking")).unwrap();
+    let markers: Vec<_> = dirs.iter().map(|dir| format!("checking/{dir}")).collect();
+    let gates: Vec<_> = dirs
+        .iter()
+        .zip(&markers)
+        .map(|(dir, marker)| (dir.as_str(), "config --list -z", marker.as_str(), "resume"))
+        .collect();
+    pause_joiners(&sb, &git, &gates);
+    let _daemon = sb.daemon();
+    let fetch = |dir: &str| fetch_from(&sb, &git, dir, &["origin"]);
+    let leader = Clients::of([fetch("shared")]);
+    wait_for_file(&sb, "fetches");
+    let others = Clients::of(dirs.iter().map(|dir| fetch(dir)));
+    thread::sleep(SEATED);
+    sb.go();
+    assert_clean(&leader.outputs());
+    let entered = || fs::read_dir(sb.at("checking")).unwrap().count();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while entered() < 8 {
+        assert!(Instant::now() < deadline, "only {} joiners checking", entered());
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(entered(), 8);
+    fs::write(sb.at("resume"), "").unwrap();
+    assert_clean(&others.outputs());
+    assert_eq!(entered(), 9);
+    assert_eq!(sb.starts(), 1);
 }
