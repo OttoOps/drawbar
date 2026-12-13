@@ -1527,10 +1527,24 @@ fn pause_after(sb: &Sandbox, git: &Path, trigger: &str, gates: &[(&str, &str, &s
 
 #[test]
 fn a_ref_change_during_the_final_index_scan_invalidates_the_fetch() {
+    move_ref_during("ls-files");
+}
+
+#[test]
+fn a_ref_change_during_config_confirmation_invalidates_the_fetch() {
+    move_ref_during("config --list -z");
+}
+
+#[test]
+fn a_ref_change_during_upstream_confirmation_invalidates_the_fetch() {
+    move_ref_during("symbolic-ref -q HEAD");
+}
+
+fn move_ref_during(command: &str) {
     let sb = Sandbox::new();
     let git = linked(&sb, SHARING);
     pause_joiners(&sb, &git, &[("wt-b", "ls-remote --get-url", "transport", "go")]);
-    pause_after(&sb, &git, "transport", &[("wt-b", "ls-files", "scanning", "resume")]);
+    pause_after(&sb, &git, "transport", &[("wt-b", command, "scanning", "resume")]);
     let _daemon = sb.observed_daemon();
     let fetch = |dir| fetch_from(&sb, &git, dir, &["origin"]);
     let leader = Clients::of([fetch("wt-a")]);
@@ -1541,12 +1555,25 @@ fn a_ref_change_during_the_final_index_scan_invalidates_the_fetch() {
     wait_for_file(&sb, "scanning");
     sb.real(&["commit", "-q", "--allow-empty", "-m", "advance main"], "seed");
     sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
-    sb.real(&["update-ref", "refs/remotes/origin/other", "HEAD"], "shared");
+    sb.real(&["fetch", "-q", "origin"], "shared");
     fs::write(sb.at("resume"), "").unwrap();
     assert_clean(&leader.outputs());
     assert_clean(&other.outputs());
     assert_eq!(fetch_head(&sb, "wt-b"), own_fetch_head(&sb, "wt-b", &["origin"]));
     assert_eq!(sb.starts(), 2);
+}
+
+#[test]
+fn a_modules_directory_disqualifies_sharing_before_git_scans_the_index() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    fs::create_dir_all(sb.at("shared/.git/modules")).unwrap();
+    pause_joiners(&sb, &git, &[("wt-b", "ls-files", "scanned", "go")]);
+    sb.go();
+    let _daemon = sb.daemon();
+    assert_clean(&[fetch_from(&sb, &git, "wt-b", &["origin"]).output().unwrap()]);
+    assert_eq!(field(&drawbard_records(&sb, 1), "narrow"), ["submodules"]);
+    assert!(!sb.at("scanned").exists());
 }
 
 #[test]
