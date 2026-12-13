@@ -2,19 +2,27 @@ name: ai-review gate
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled, closed]
   pull_request_review:
     types: [submitted, dismissed]
   issue_comment:
     types: [created, edited]
   check_run:
     types: [completed]
+  merge_group:
+    types: [checks_requested]
   workflow_call:
 
 permissions: {}
 
 concurrency:
-  group: ai-review-gate-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
+  group: >-
+    ai-review-gate-${{
+      (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') &&
+        format('skip-{0}', github.event.comment.id)) ||
+      github.event.pull_request.number || github.event.issue.number ||
+      github.event.check_run.pull_requests[0].number || github.event.merge_group.head_sha ||
+      github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
   cancel-in-progress: true
 
 jobs:
@@ -23,15 +31,16 @@ jobs:
       ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') &&
         github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'check_run' && github.event.check_run.name == 'HeyDeer Review') ||
+      github.event_name == 'merge_group' ||
       (github.event_name == 'workflow_run' &&
         contains(fromJSON('["pull_request","pull_request_review"]'), github.event.workflow_run.event) &&
         github.event.workflow_run.head_repository.full_name != github.repository) ||
       (github.event.issue.pull_request && (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' ||
-        (startsWith(github.event.comment.body, '/ai-review skip') &&
-         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
+        startsWith(github.event.comment.body, '/ai-review skip')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       statuses: write
       pull-requests: read
       issues: read
@@ -42,37 +51,92 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number || github.event.check_run.pull_requests[0].number }}
           CHECK_HEAD_SHA: ${{ github.event.check_run.head_sha }}
-          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
-          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          QUEUE_HEAD_REF: ${{ github.event.merge_group.head_ref }}
           REVIEWER: ${{ vars.AI_REVIEWER || 'coderabbit' }}
           SKIP_COMMAND: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') }}
+          SKIP_BY: ${{ github.event.sender.login }}
+          SKIP_AT: ${{ github.event.comment.updated_at }}
         run: |
           set -euo pipefail
-          if [[ -z $PR && -n $CHECK_HEAD_SHA ]]; then
-            PR=$(gh api --paginate -X GET "repos/$REPO/pulls" -f state=open \
-              --jq ".[] | select(.head.sha == \"$CHECK_HEAD_SHA\") | .number" | head -n 1)
-            if [[ -z $PR ]]; then echo "No open pull request has head $CHECK_HEAD_SHA"; exit 0; fi
+          post_on() {
+            gh api -X POST "repos/$REPO/statuses/$1" -f state="$2" -f context=ai-review \
+              -f description="${3:0:140}" -f target_url="$4" >/dev/null
+            echo "ai-review on ${1:0:7}: $2 - $3"
+          }
+
+          if [[ -n $QUEUE_HEAD_SHA ]]; then
+            queued=$(sed -nE 's#^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$#\1#p' <<<"$QUEUE_HEAD_REF")
+            if [[ -z $queued ]]; then
+              post_on "$QUEUE_HEAD_SHA" failure "No pull request found in merge queue ref $QUEUE_HEAD_REF" \
+                "https://github.com/$REPO/queue"
+              exit 0
+            fi
+            queued_head=$(gh api "repos/$REPO/pulls/$queued" --jq .head.sha)
+            state=$(gh api "repos/$REPO/commits/$queued_head/statuses?per_page=100" \
+              --jq '[.[] | select(.context == "ai-review")][0].state // ""')
+            if [[ $state == success ]]; then
+              post_on "$QUEUE_HEAD_SHA" success "Queued #$queued passed ai-review on ${queued_head:0:7}" \
+                "https://github.com/$REPO/pull/$queued"
+            else
+              post_on "$QUEUE_HEAD_SHA" failure "Queued #$queued has no passing ai-review on ${queued_head:0:7}" \
+                "https://github.com/$REPO/pull/$queued"
+            fi
+            exit 0
           fi
-          if [[ -z $PR ]]; then
-            PR=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="${RUN_HEAD_REPO%%/*}:$RUN_HEAD_BRANCH" \
-              --jq ".[] | select(.head.sha == \"$RUN_HEAD_SHA\") | .number" | head -n 1)
-            if [[ -z $PR ]]; then echo "No open pull request has head $RUN_HEAD_SHA"; exit 0; fi
+
+          event_pr=$PR
+          if [[ -n $event_pr ]]; then
+            read -r head event_state < <(gh api "repos/$REPO/pulls/$event_pr" --jq '"\(.head.sha) \(.state)"')
+          else
+            head=${CHECK_HEAD_SHA:-$RUN_HEAD_SHA}
+            event_state=closed
           fi
-          pr=$(gh api "repos/$REPO/pulls/$PR")
-          head=$(jq -r .head.sha <<<"$pr")
-          author=$(jq -r .user.login <<<"$pr")
-          skip=$(jq -r 'any(.labels[]; .name == "ai-review-skip")' <<<"$pr")
+          sharing=$( { [[ $event_state == open ]] && echo "$event_pr"
+            gh api --paginate -X GET "repos/$REPO/pulls" -f state=open -f per_page=100 \
+              --jq ".[] | select(.head.sha == \"$head\") | .number"; } | sort -nu)
+          if [[ -z $sharing ]]; then echo "No open pull request has head $head"; exit 0; fi
+          PR=$(head -n 1 <<<"$sharing")
           url="https://github.com/$REPO/pull/$PR"
           short=${head:0:7}
-          post() {
-            gh api -X POST "repos/$REPO/statuses/$head" -f state="$1" -f context=ai-review \
-              -f description="${2:0:140}" -f target_url="$url" >/dev/null
-            echo "ai-review: $1 - $2"
+          post() { post_on "$head" "$1" "$2" "$url"; }
+          if [[ $(wc -l <<<"$sharing") -gt 1 ]]; then
+            post failure "Open pull requests $(printf '#%s ' $sharing)share head $short; close all but one"
+            exit 0
+          fi
+
+          skip_mark="Skipped by /ai-review skip on #$PR "
+          skipped() {
+            gh api --paginate "repos/$REPO/commits/$head/statuses?per_page=100" \
+              --jq ".[] | select(.context == \"ai-review\" and .creator.login == \"github-actions[bot]\"
+                      and (.description // \"\" | startswith(\"$skip_mark\"))) | .description" | sed -n 1p
           }
-          if [[ $skip == true ]]; then post success "Skipped by the ai-review-skip label"; exit 0; fi
-          if [[ $SKIP_COMMAND == true ]]; then post success "Skipped by a maintainer's /ai-review skip"; exit 0; fi
+
+          if [[ $SKIP_COMMAND == true ]]; then
+            if [[ $PR != "$event_pr" ]]; then echo "#$event_pr is not open; skip ignored"; exit 0; fi
+            permission=$(gh api "repos/$REPO/collaborators/$SKIP_BY/permission" --jq .permission || echo none)
+            if [[ $permission != admin && $permission != write ]]; then
+              echo "@$SKIP_BY has $permission permission, not write; skip ignored"
+              exit 0
+            fi
+            last_push=$(gh api --paginate -X GET "repos/$REPO/actions/runs" -f head_sha="$head" \
+              -f event=pull_request -f per_page=100 --jq '.workflow_runs[].created_at' | sort | tail -n 1)
+            if [[ -z $last_push || ! $last_push < $SKIP_AT ]]; then
+              echo "Head $short arrived at ${last_push:-an unknown time}, not before the skip at $SKIP_AT; skip ignored"
+              exit 0
+            fi
+            post success "${skip_mark}from @$SKIP_BY"
+            exit 0
+          fi
+
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          author=$(jq -r .user.login <<<"$pr")
+          label=$(jq -r 'any(.labels[]; .name == "ai-review-skip")' <<<"$pr")
+          if [[ $label == true ]]; then post success "Skipped by the ai-review-skip label"; exit 0; fi
           if [[ $author == "ottoops-release-bot[bot]" ]]; then post success "Release PR: no AI review needed"; exit 0; fi
+          recorded=$(skipped)
+          if [[ -n $recorded ]]; then post success "$recorded"; exit 0; fi
 
           coderabbit() {
             local state
@@ -132,3 +196,5 @@ jobs:
             heydeer) heydeer ;;
             *) post failure "Unknown AI_REVIEWER '$REVIEWER'; use coderabbit, codex or heydeer" ;;
           esac
+          recorded=$(skipped)
+          if [[ -n $recorded ]]; then post success "$recorded"; fi

@@ -234,9 +234,29 @@ workflow sets it on the head commit from the configured AI reviewer: pending
 until that reviewer has accepted the head commit, success once it has, and
 failure if it rejects it. A push resets it to pending. The workflow passes
 release pull requests from `ottoops-release-bot`, whose changes were reviewed
-before they merged. When the reviewer is unavailable, a maintainer adds the
-`ai-review-skip` label to pass the check, or, on a pull request from a fork,
-comments `/ai-review skip`.
+before they merged.
+
+When the reviewer is unavailable, a maintainer passes the check by hand in one
+of two ways:
+
+- The `ai-review-skip` label passes every commit of the pull request while it
+  is on.
+- A `/ai-review skip` comment passes the head commit the pull request had when
+  the comment was posted, and no later push. The workflow records the skip on
+  that commit's status, so a later review or event does not undo it. It counts
+  only from someone with write, maintain or admin permission on the
+  repository, whatever their organization membership shows, and it is ignored
+  when the head changed after the comment was posted: comment again on the new
+  head.
+
+A commit status belongs to the commit, not the pull request. When two open
+pull requests share a head commit, the status fails on both until all but one
+are closed, so one pull request's review or skip never passes another. The
+gate runs again when one of them closes.
+
+In a merge queue, the workflow sets `ai-review` on the queue's merge commit:
+success when the queued pull request's head commit has a passing `ai-review`
+status, failure otherwise.
 
 The repository variable `AI_REVIEWER` picks the reviewer, `coderabbit` when it
 is unset. It is set to `heydeer`.
