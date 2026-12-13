@@ -387,7 +387,8 @@ drawbard writes one of these events per request:
   shared fetch failed, or whose `FETCH_HEAD` write failed), or `unread`
   (drawbard could not read what a rule needs).
 - `fetch_head` is `written` when drawbard wrote the caller's `FETCH_HEAD` from
-  another worktree's fetch.
+  a fetch shared under the repository key, whether that fetch ran in the
+  caller's worktree or another one.
 - `reason` names why, without the paths drawbard's message to the caller can
   hold: `git-not-absolute`, `cwd-not-absolute`, `not-a-fetch`, `reads-stdin`,
   `cwd-not-private`, `bad-request`, `git-is-shim`, `cwd-replaced`,

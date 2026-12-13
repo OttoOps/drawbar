@@ -305,7 +305,8 @@ carried a key of its own. They are not agent work, so the counts below leave
 them out.
 
 That leaves 495 requests: 489 fetches and 6 reused answers, in 8 repositories
-and 80 worktrees. 487 fetches exited `0` and 2 exited `128`. One of the two
+and 80 working directories, counted per drawbard run since their ids change
+at each restart. 487 fetches exited `0` and 2 exited `128`. One of the two
 asked for a branch already deleted on the remote. The other has no known
 cause: the same arguments succeeded 4 other times, and drawbard logs no
 stderr, so [#184](https://github.com/OttoOps/drawbar/issues/184) tracks
@@ -337,9 +338,13 @@ whole.
 | Reused | 4 | 2 | 6 |
 
 No request joined a running fetch. Six were answered by a finished one within
-the TTL. The 4 on the repository key each answered a caller in a worktree
-other than the fetch's, and drawbard wrote that caller's `FETCH_HEAD`. The 2
-on the per-worktree key came from the fetch's own worktree. The fetches they
+the TTL, all from the worktree of the fetch that answered them, so no
+request in the window was answered by another worktree's fetch. The 4 on the
+repository key differed from their fetch only in variables that key leaves
+out, such as the agent harnesses' session ids, so the per-worktree key would
+have kept them apart; drawbard wrote each of their `FETCH_HEAD`s, as it does
+for every answer under the repository key. The 2 on the per-worktree key
+carried the same key as their fetch. The fetches they
 reused had run git for about 6 s in all, which is what the TTL saved in the
 window.
 
@@ -406,9 +411,9 @@ repository, the share within 30 s fell from 32% to 23%.
 
 [Which key parts split equivalent fetches](#which-key-parts-split-equivalent-fetches),
 re-run on the 203 fetches seated under the repository key. They came from 5
-repositories and 69 worktrees, in 11 groups of one drawbard process and one
+repositories and 69 working directories, counted per run, in 11 groups of one drawbard process and one
 repository, and carried 187 keys. Only 1 of those keys spanned more than one
-worktree. The environment is compared as the repository key holds it, without
+worktree, and none of its fetches answered another. The environment is compared as the repository key holds it, without
 the variables drawbard leaves out. The repository key also holds a digest of
 the effective config and the upstream of the current branch, which the log
 records no id for. So when every part the log records is equal and the `key`
@@ -468,7 +473,7 @@ Applied to all 495 requests, with the gaps as above:
 
 | Key | Keys | In flight | Within 5 s | Within 15 s | Within 30 s | git time within 30 s |
 | --- | --- | --- | --- | --- | --- | --- |
-| Per-worktree, from the part ids | 468 | 0 | 4 | 5 | 5 | 1 s |
+| Per-worktree, from the part ids | 472 | 0 | 4 | 5 | 5 | 1 s |
 | As it ran | 466 | 0 | 7 | 8 | 9 | 1 s |
 | As it ran, without config and upstream | 322 | 0 | 9 | 10 | 24 | 10 s |
 | Repository only | 17 | 10 | 37 | 62 | 112 | 64 s |
