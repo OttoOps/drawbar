@@ -1569,9 +1569,30 @@ fn queued_upstream_change(change: &[&str], expected_fetches: usize) {
 
 #[test]
 fn a_changed_common_directory_requires_the_new_repository_lease_even_with_identical_refs() {
+    replace_lease(Replacement::CommonFile);
+}
+
+#[test]
+fn a_retargeted_git_common_dir_requires_the_new_repository_lease() {
+    replace_lease(Replacement::CommonLink);
+}
+
+#[test]
+fn a_replaced_lock_file_cannot_authorize_a_joiner_write() {
+    replace_lease(Replacement::Lock);
+}
+
+enum Replacement {
+    CommonFile,
+    CommonLink,
+    Lock,
+}
+
+fn replace_lease(replacement: Replacement) {
     use rustix::fs::{FlockOperation, flock};
     let sb = Sandbox::new();
     let git = linked(&sb, SHARING);
+    symlink(sb.at("shared/.git"), sb.at("common")).unwrap();
     sb.real(&["clone", "-q", &format!("file://{}", sb.at("remote.git").display()), "other"], "");
     fs::copy(sb.at("shared/.git/config"), sb.at("other/.git/config")).unwrap();
     let other_lock = File::create(sb.at("other/.git/drawbar-lease.lock")).unwrap();
@@ -1580,6 +1601,9 @@ fn a_changed_common_directory_requires_the_new_repository_lease_even_with_identi
     let _daemon = sb.observed_daemon();
     let fetch = |dir| {
         let mut cmd = fetch_from(&sb, &git, dir, &["origin"]);
+        if matches!(replacement, Replacement::CommonLink) {
+            cmd.env("GIT_COMMON_DIR", sb.at("common"));
+        }
         cmd.env("DRAWBAR_LEASE_WAIT", "0");
         cmd
     };
@@ -1590,13 +1614,29 @@ fn a_changed_common_directory_requires_the_new_repository_lease_even_with_identi
     sb.go();
     wait_for_file(&sb, "checking-refs");
     let admin = sb.at("shared/.git/worktrees/wt-b");
-    fs::write(admin.join("commondir"), format!("{}\n", sb.at("other/.git").display())).unwrap();
+    let expected_lock = match replacement {
+        Replacement::CommonFile => {
+            fs::write(admin.join("commondir"), format!("{}\n", sb.at("other/.git").display())).unwrap();
+            "other/.git/drawbar-lease.lock"
+        }
+        Replacement::CommonLink => {
+            symlink(sb.at("other/.git"), sb.at("new-common")).unwrap();
+            fs::rename(sb.at("new-common"), sb.at("common")).unwrap();
+            "other/.git/drawbar-lease.lock"
+        }
+        Replacement::Lock => {
+            let lock = "shared/.git/drawbar-lease.lock";
+            fs::rename(sb.at("other/.git/drawbar-lease.lock"), sb.at(lock)).unwrap();
+            lock
+        }
+    };
     fs::write(sb.at("resume"), "").unwrap();
     assert_clean(&leader.outputs());
     let out = other.output();
     assert_eq!(out.status.code(), Some(75), "{}", stderr(&out));
-    assert!(stderr(&out).contains("other/.git/drawbar-lease.lock"), "{}", stderr(&out));
+    assert!(stderr(&out).contains(expected_lock), "{}", stderr(&out));
     assert!(!admin.join("FETCH_HEAD").exists());
+    assert_eq!(sb.starts(), 1);
 }
 
 #[test]
