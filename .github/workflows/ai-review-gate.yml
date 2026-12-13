@@ -6,7 +6,7 @@ run-name: >-
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled, closed]
+    types: [opened, reopened, synchronize, ready_for_review, edited, labeled, unlabeled, closed]
   pull_request_review:
     types: [submitted, dismissed]
   issue_comment:
@@ -24,12 +24,14 @@ jobs:
     if: >-
       ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') &&
         github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'check_run' && github.event.check_run.name == 'HeyDeer Review') ||
+      (github.event_name == 'check_run' &&
+        (github.event.check_run.name == 'HeyDeer Review' || github.event.check_run.name == 'CodeRabbit')) ||
       github.event_name == 'merge_group' ||
       (github.event_name == 'workflow_run' &&
         contains(fromJSON('["pull_request","pull_request_review"]'), github.event.workflow_run.event) &&
         github.event.workflow_run.head_repository.full_name != github.repository) ||
       (github.event.issue.pull_request && (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' ||
+        github.event.comment.user.login == 'coderabbitai[bot]' ||
         startsWith(github.event.comment.body, '/ai-review skip')))
     strategy:
       fail-fast: false
@@ -299,12 +301,7 @@ jobs:
             elif [[ -n $recorded ]]; then
               verdict success "$recorded"
             else
-              case $REVIEWER in
-                coderabbit) coderabbit ;;
-                codex) codex ;;
-                heydeer) heydeer ;;
-                *) verdict failure "Unknown AI_REVIEWER '$REVIEWER'; use coderabbit, codex or heydeer" ;;
-              esac
+              eval_chain
             fi
           }
 
@@ -315,63 +312,220 @@ jobs:
             settle "$head" head
           }
 
-          coderabbit() {
+          is_credit_or_rate_limited() {
+            grep -Eiq '(not enough credits|out of credits|insufficient credits|credit limit|usage limit|quota|rate[- ]?limit|too many requests|throttl)' <<<"$1"
+          }
+          is_first_party_pr() {
+            local head_repo pr_author pr_type permission
+            head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr")
+            if [[ $head_repo != "$REPO" ]]; then
+              return 1
+            fi
+            pr_author=$(jq -r '.user.login // ""' <<<"$pr")
+            pr_type=$(jq -r '.user.type // ""' <<<"$pr")
+            if [[ $pr_author == "ottoops-agents[bot]" ]]; then
+              return 0
+            fi
+            if [[ -z $pr_author || $pr_type == Bot || $pr_author == *'[bot]' ]]; then
+              return 1
+            fi
+            permission=$(permission_of "$pr_author") || return 1
+            can_write "$permission"
+          }
+          review_loop_rounds() {
+            local body line
+            body=$(jq -r '.body // ""' <<<"$pr")
+            line=$(awk '
+              /^[[:space:]]{0,3}(```|~~~)/ {
+                c = substr($0, match($0, /(`|~)/), 1)
+                if (fence == "") { fence = c; next }
+                if (fence == c) { fence = ""; next }
+              }
+              fence == "" { print }
+            ' <<<"$body" | sed 's/\r$//' | grep -E '^Reviewed with review-loop: [1-9][0-9]* rounds? with [^[:space:]]' | tail -n 1 || true)
+            if [[ -z $line ]]; then
+              return 1
+            fi
+            sed -E 's/^Reviewed with review-loop: ([1-9][0-9]*) rounds? with .*/\1/' <<<"$line"
+          }
+          reviewer_hint() {
+            case $1 in
+              coderabbit) echo "@coderabbitai review" ;;
+              heydeer) echo "@heydeer review" ;;
+              codex) echo "@codex review" ;;
+              copilot) echo "request Copilot review" ;;
+              *) echo "$1" ;;
+            esac
+          }
+          set_result() { r_kind=$1; r_msg=$2; }
+
+          coderabbit_throttled() {
+            local run title summary commit_date comment
+            run=$(gh api "repos/$REPO/commits/$head/check-runs" -X GET -f filter=latest \
+              --jq '[.check_runs[] | select(.app.slug | test("coderabbit"; "i"))] | sort_by(.started_at) | last // empty' || true)
+            if [[ -n $run ]]; then
+              title=$(jq -r '.output.title // ""' <<<"$run")
+              summary=$(jq -r '.output.summary // ""' <<<"$run")
+              if is_credit_or_rate_limited "$title $summary"; then
+                return 0
+              fi
+            fi
+            commit_date=$(gh api "repos/$REPO/commits/$head" --jq '.commit.committer.date // ""' || true)
+            comment=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+              --jq "[.[] | select(.user.login == \"coderabbitai[bot]\" and (.created_at >= \"$commit_date\"))] | last | .body // \"\"" || true)
+            [[ -n $comment ]] && is_credit_or_rate_limited "$comment"
+          }
+
+          eval_coderabbit() {
             local state
             state=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
               --jq ".[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$head\")
                     | select(.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\") | .state" \
               | tail -n 1)
             case $state in
-              APPROVED) verdict success "CodeRabbit approved $short" ;;
-              CHANGES_REQUESTED) verdict failure "CodeRabbit requested changes on $short; fix or resolve its threads" ;;
-              *) verdict pending "Waiting for CodeRabbit to approve $short; comment @coderabbitai review if paused" ;;
+              APPROVED) set_result pass "CodeRabbit approved $short" ;;
+              CHANGES_REQUESTED) set_result fail "CodeRabbit requested changes on $short; fix or resolve its threads" ;;
+              *)
+                if coderabbit_throttled; then
+                  set_result throttled "CodeRabbit credit/rate-limited on $short"
+                else
+                  set_result pending "Waiting for CodeRabbit to approve $short; comment @coderabbitai review if paused"
+                fi
+                ;;
             esac
           }
 
-          codex() {
-            local comments state sha status
-            comments=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-              --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body')
+          eval_codex() {
+            local comments state sha status commit_date recent_body
+            comments=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+              --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body' || true)
             state=$(grep -o 'codex-review-state:v1 {.*} -->' <<<"$comments" | tail -n 1 \
               | sed -E 's/^codex-review-state:v1 //; s/ -->$//' || true)
             [[ -n $state ]] || state='{}'
             sha=$(jq -r '.code_review.commit_sha // ""' <<<"$state")
             status=$(jq -r '.code_review.status // ""' <<<"$state")
-            if [[ $sha != "$head" ]]; then
-              verdict pending "Waiting for Codex to review $short"
-            elif [[ $status == completed ]]; then
-              verdict success "Codex reviewed $short; resolve its threads to merge"
-            elif [[ $status =~ ^(failed|error|errored|cancelled|canceled|skipped)$ ]]; then
-              verdict failure "Codex review $status on $short; comment @codex review to retry"
+            commit_date=$(gh api "repos/$REPO/commits/$head" --jq '.commit.committer.date // ""' || true)
+            recent_body=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+              --jq "[.[] | select(.user.login == \"chatgpt-codex-connector[bot]\" and (.created_at >= \"$commit_date\"))] | last | .body // \"\"" || true)
+            if [[ $sha == "$head" && $status == completed ]]; then
+              set_result pass "Codex reviewed $short; resolve its threads to merge"
+            elif [[ $sha == "$head" && $status =~ ^(failed|error|errored|cancelled|canceled|skipped)$ ]]; then
+              if [[ -n $recent_body ]] && is_credit_or_rate_limited "$recent_body"; then
+                set_result throttled "Codex credit/rate-limited on $short"
+              else
+                set_result fail "Codex review $status on $short; comment @codex review to retry"
+              fi
+            elif [[ -n $recent_body ]] && is_credit_or_rate_limited "$recent_body"; then
+              set_result throttled "Codex credit/rate-limited on $short"
+            elif [[ $sha != "$head" ]]; then
+              set_result pending "Waiting for Codex to review $short"
             else
-              verdict pending "Codex is reviewing $short"
+              set_result pending "Codex is reviewing $short"
             fi
           }
 
-          heydeer() {
-            local run status conclusion title reviewed
+          eval_heydeer() {
+            local run status conclusion title summary reviewed
             run=$(gh api "repos/$REPO/commits/$head/check-runs" \
               -X GET -f check_name='HeyDeer Review' -f filter=latest \
-              --jq '[.check_runs[] | select(.app.slug | test("heydeer"; "i"))] | sort_by(.started_at) | last
-                    | [.status // "", .conclusion // "", .output.title // ""] | @tsv')
-            IFS=$'\t' read -r status conclusion title <<<"$run"
-            if [[ -z $status ]]; then
-              verdict pending "Waiting for HeyDeer to review $short; comment @heydeer review if it has not started"
-            elif [[ $status != completed ]]; then
-              verdict pending "HeyDeer is reviewing $short"
+              --jq '[.check_runs[] | select(.app.slug | test("heydeer"; "i"))] | sort_by(.started_at) | last // empty')
+            if [[ -z $run ]]; then
+              set_result pending "Waiting for HeyDeer to review $short; comment @heydeer review if it has not started"
+              return
+            fi
+            status=$(jq -r '.status // ""' <<<"$run")
+            conclusion=$(jq -r '.conclusion // ""' <<<"$run")
+            title=$(jq -r '.output.title // ""' <<<"$run")
+            summary=$(jq -r '.output.summary // ""' <<<"$run")
+            if [[ $status != completed ]]; then
+              set_result pending "HeyDeer is reviewing $short"
             elif [[ $conclusion == success ]]; then
               reviewed=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" \
                 --jq ".[] | select(.user.login == \"heydeer[bot]\" and .commit_id == \"$head\" and .state != \"PENDING\")
                       | .id" | sed -n 1p)
               if [[ -n $reviewed ]]; then
-                verdict success "HeyDeer reviewed $short; resolve its threads to merge"
+                set_result pass "HeyDeer reviewed $short; resolve its threads to merge"
               else
-                verdict pending "Waiting for HeyDeer's review of #$PR at $short; comment @heydeer review if none comes"
+                set_result pending "Waiting for HeyDeer's review of #$PR at $short; comment @heydeer review if none comes"
               fi
+            elif is_credit_or_rate_limited "$title $summary"; then
+              set_result throttled "HeyDeer credit/rate-limited on $short"
             elif [[ $conclusion =~ ^(cancelled|skipped)$ ]]; then
-              verdict pending "HeyDeer review $conclusion on $short; comment @heydeer review to retry"
+              set_result pending "HeyDeer review $conclusion on $short; comment @heydeer review to retry"
             else
-              verdict failure "HeyDeer: ${title:-$conclusion} on $short"
+              set_result fail "HeyDeer: ${title:-$conclusion} on $short"
+            fi
+          }
+
+          eval_copilot() {
+            local reviewed
+            reviewed=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" \
+              --jq ".[] | select(.user.login == \"copilot-pull-request-reviewer[bot]\" and .commit_id == \"$head\" and .state != \"PENDING\")
+                    | .id" | sed -n 1p || true)
+            if [[ -n $reviewed ]]; then
+              set_result pass "Copilot reviewed $short; resolve its threads to merge"
+            else
+              set_result pending "Waiting for Copilot to review $short"
+            fi
+          }
+
+          eval_chain() {
+            local raw r rounds r_kind r_msg first_pass='' first_fail='' first_pending='' first_pending_name=''
+            local -a reviewers=() throttled_names=()
+            IFS=',' read -r -a raw <<<"$REVIEWER"
+            for r in "${raw[@]}"; do
+              r=${r//[[:space:]]/}
+              r=${r,,}
+              [[ -n $r ]] || continue
+              case $r in
+                coderabbit|codex|heydeer|copilot) reviewers+=("$r") ;;
+                *) verdict failure "Unknown AI_REVIEWER '$r'; use coderabbit, codex, heydeer or copilot"; return ;;
+              esac
+            done
+            if [[ ${#reviewers[@]} -eq 0 ]]; then
+              verdict failure "Empty AI_REVIEWER; use coderabbit, codex, heydeer or copilot"
+              return
+            fi
+            for r in "${reviewers[@]}"; do
+              r_kind='' r_msg=''
+              "eval_$r"
+              case $r_kind in
+                fail)
+                  if [[ -z $first_fail ]]; then first_fail=$r_msg; fi
+                  ;;
+                pass)
+                  if [[ -z $first_pass ]]; then first_pass=$r_msg; fi
+                  ;;
+                throttled)
+                  throttled_names+=("$r")
+                  ;;
+                pending)
+                  if [[ -z $first_pending ]]; then
+                    first_pending=$r_msg
+                    first_pending_name=$r
+                  fi
+                  ;;
+              esac
+            done
+            if [[ -n $first_fail ]]; then
+              verdict failure "$first_fail"
+            elif [[ -n $first_pass ]]; then
+              verdict success "$first_pass"
+            elif [[ ${#throttled_names[@]} -eq ${#reviewers[@]} ]]; then
+              local names
+              names=$(IFS=','; echo "${throttled_names[*]}")
+              if is_first_party_pr && rounds=$(review_loop_rounds); then
+                verdict success "$names credit/rate-limited on $short; passed via review-loop ($rounds rounds)"
+              else
+                verdict pending "$names credit/rate-limited on $short; needs review-loop provenance or maintainer skip"
+              fi
+            elif [[ ${#throttled_names[@]} -gt 0 && -n $first_pending_name ]]; then
+              local names hint
+              names=$(IFS=','; echo "${throttled_names[*]}")
+              hint=$(reviewer_hint "$first_pending_name")
+              verdict pending "$names credit/rate-limited on $short; try $first_pending_name ($hint)"
+            else
+              verdict pending "$first_pending"
             fi
           }
 
