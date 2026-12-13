@@ -62,10 +62,11 @@ cargo test --release --test coalesce parallel_fetch_scaling -- --ignored --nocap
 
 The test starts its own daemon with worktree sharing on and the cache TTL at
 zero. Each round pushes a new commit to a local bare remote. With 8, 32 or 64
-linked worktrees, the test holds the repository lease while callers join,
-then times each shim's exit from the instant it releases the lease. This
-includes Git's fetch and the work to update each caller. It excludes the
-600 ms used to assemble the burst. The single-caller control runs without
+linked worktrees, the test holds the repository lease for at least 600 ms.
+An observer in the test process running the daemon confirms that every
+caller has joined the same fetch before the test releases the lease and
+starts timing. The interval ends as each shim exits. It includes Git's fetch
+and the work to update each caller. The single-caller control runs without
 contention and includes starting the shim.
 
 Times are in microseconds. Compare the median of five rounds' p95 times at
