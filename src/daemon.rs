@@ -1375,6 +1375,15 @@ struct Snapshot {
     upstream: share::Upstream,
 }
 
+fn read_head(request: &Request) -> Result<Option<Vec<u8>>, String> {
+    let head = query(request, &["symbolic-ref", "-q", "HEAD"])?;
+    match head.status.code() {
+        Some(0) if !head.stdout.is_empty() && head.stdout.len() <= MAX_OUTPUT => Ok(Some(head.stdout)),
+        Some(1) if head.stdout.is_empty() => Ok(None),
+        _ => Err("git cannot resolve HEAD".to_owned()),
+    }
+}
+
 /// Reads the repository a fetch's result depends on, and what a repository key holds of it. The
 /// config is read as `git fetch` reads it, without `GIT_CONFIG`, which only `git config` honours;
 /// relative config paths are git's, from the top of the worktree.
@@ -1393,8 +1402,7 @@ fn snapshot(request: &Request) -> Result<(View, Snapshot), String> {
     for file in config_files(request, &config.stdout) {
         digest.update(format!("{:?}\0", stamp(&file)));
     }
-    let head = query(request, &["symbolic-ref", "-q", "HEAD"])?;
-    let head = head.status.success().then_some(head.stdout);
+    let head = read_head(request)?;
     let entries = share::entries(&config.stdout, true);
     let keyed =
         Snapshot { config: share::config_digest(&entries), upstream: share::upstream(&entries, head.as_deref()) };
