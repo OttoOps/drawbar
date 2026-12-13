@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.3](https://github.com/OttoOps/drawbar/compare/v0.24.2...v0.24.3) - 2026-12-13
+
+### Fixed
+
+- *(ci)* reject any App-made skip label event
+- *(ci)* honor ai-review-skip from maintainers
+
 ## [0.24.2](https://github.com/OttoOps/drawbar/compare/v0.24.1...v0.24.2) - 2026-12-13
 
 ### Other
