@@ -1140,6 +1140,15 @@ fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
 ///
 /// The first rule it fails, or [`Narrow::Unread`] when a git query a rule needs fails.
 pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
+    inspect(request, None).map(|(eligible, _)| eligible)
+}
+
+pub(super) fn confirm(request: &Request, expected: &Eligible) -> Option<super::Pinned> {
+    let (current, common) = inspect(request, Some(&expected.key)).ok()?;
+    (current.key == expected.key && current.fetch_head == expected.fetch_head).then_some(common)
+}
+
+fn inspect(request: &Request, checked_transport: Option<&RepoKey>) -> Result<(Eligible, super::Pinned), Narrow> {
     let at = global_options(&request.args)?;
     let fetch = fetch_options(&request.args[at + 1..])?;
     if fetch.refspecs.iter().any(|refspec| names_destination(refspec)) {
@@ -1151,22 +1160,33 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
     if configured.filter_map(|entry| entry.value.as_deref()).any(|refspec| !configured_destination_ok(refspec)) {
         return Err(Narrow::RefspecDestination);
     }
+    let recurse = !recursion_off(fetch.recurse, &entries);
+    if recurse && (entries.iter().any(|entry| entry.name.starts_with(b"submodule.")) || has_gitlinks(request)?) {
+        return Err(Narrow::Submodules);
+    }
     let [git_dir, common, hooks, fetch_head] = repository_paths(request).map_err(unread)?;
-    if !recursion_off(fetch.recurse, &entries) && has_submodules(request, &entries, &[&git_dir, &common])? {
+    if recurse && [&git_dir, &common].iter().any(|dir| may_exist(&dir.join("modules"))) {
         return Err(Narrow::Submodules);
     }
     let proxy = request.env.iter().any(|(name, _)| name == "GIT_PROXY_COMMAND");
     if proxy || starts_transport_programs(&entries) {
         return Err(Narrow::Transport);
     }
-    let tracked: Vec<&OsStr> = upstream.0.iter().map(|remote| OsStr::from_bytes(remote)).collect();
-    let named = if fetch.remotes.is_empty() { &tracked } else { &fetch.remotes };
-    for remote in remotes_to_check(&entries, named) {
-        let words = [OsStr::new("ls-remote"), OsStr::new("--get-url"), OsStr::from_bytes(&remote)];
-        let out = super::query_os(request, &words).map_err(unread)?;
-        let url = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
-        if !out.status.success() || !own_transport(url) {
-            return Err(Narrow::Transport);
+    let config = config_digest(&entries);
+    if let Some(key) = checked_transport {
+        if key.config != config || key.upstream != upstream {
+            return Err(Narrow::Reseated);
+        }
+    } else {
+        let tracked: Vec<&OsStr> = upstream.0.iter().map(|remote| OsStr::from_bytes(remote)).collect();
+        let named = if fetch.remotes.is_empty() { &tracked } else { &fetch.remotes };
+        for remote in remotes_to_check(&entries, named) {
+            let words = [OsStr::new("ls-remote"), OsStr::new("--get-url"), OsStr::from_bytes(&remote)];
+            let out = super::query_os(request, &words).map_err(unread)?;
+            let url = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+            if !out.status.success() || !own_transport(url) {
+                return Err(Narrow::Transport);
+            }
         }
     }
     let legacy = ["remotes", "branches"].map(|dir| common.join(dir));
@@ -1179,7 +1199,7 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         return Err(Narrow::Hook);
     }
     classify(&entries, &request.env)?;
-    let repo = super::pin(&common).map_err(|_| Narrow::Unread)?.id;
+    let common = super::pin(&common).map_err(|_| Narrow::Unread)?;
     let fetch_head = super::canonical_fetch_head(&fetch_head).map_err(unread)?;
     let key = RepoKey {
         git: request.git.clone(),
@@ -1187,11 +1207,11 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         env: request.env.clone(),
         umask: request.umask,
         wait_secs: request.wait_secs,
-        repo,
-        config: config_digest(&entries),
+        repo: common.id,
+        config,
         upstream,
     };
-    Ok(Eligible { key, fetch_head })
+    Ok((Eligible { key, fetch_head }, common))
 }
 
 /// Whether git could find something at `path`: false only when the daemon sees that nothing is
@@ -1211,15 +1231,7 @@ fn gone(err: &io::Error) -> bool {
     matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
-/// Whether the caller has a submodule for git to recurse into: a gitlink in its index, a
-/// `submodule.*` setting, or a `modules/` directory in its git directory or the common directory.
-fn has_submodules(request: &Request, entries: &[Entry], dirs: &[&Path]) -> Result<bool, Narrow> {
-    if entries.iter().any(|entry| entry.name.starts_with(b"submodule.")) {
-        return Ok(true);
-    }
-    if dirs.iter().any(|dir| may_exist(&dir.join("modules"))) {
-        return Ok(true);
-    }
+fn has_gitlinks(request: &Request) -> Result<bool, Narrow> {
     let modes =
         super::query_os(request, &["-c", "core.fsmonitor=", "ls-files", "--format=%(objectmode)"].map(OsStr::new))
             .map_err(|_| Narrow::Unread)?;

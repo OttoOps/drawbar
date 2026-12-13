@@ -887,11 +887,11 @@ impl Daemon {
             return Adopted::Stale;
         }
         let _write = lock(&batch.writes);
-        if refs_state(request, &common.path) != Some(adopt.refs)
-            || !fetch_head_path(request).is_ok_and(|path| path == eligible.fetch_head)
-            || !batch.holds(&path)
-            || same_dir(caller, request.cwd_id).is_err()
-        {
+        if refs_state(request, &common.path) != Some(adopt.refs) {
+            return Adopted::Stale;
+        }
+        let Some(live) = share::confirm(request, eligible) else { return Adopted::Stale };
+        if !batch.holds(&live.path.join(lease::LOCK_FILE)) || same_dir(caller, request.cwd_id).is_err() {
             return Adopted::Stale;
         }
         let Some(bytes) = &adopt.fetch_head else { return Adopted::Yes(false) };
