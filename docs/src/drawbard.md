@@ -276,14 +276,20 @@ paths, repository and lock identities and checks whether the files it
 recorded during validation have changed.
 
 Those files include the worktree's `.git`, `commondir` and `HEAD`,
-intermediate symbolic branch refs, reftable manifests, the system
-config path reported by `git var GIT_CONFIG_SYSTEM`, global and
-repository configs, and included config files. A missing file that
+intermediate symbolic branch refs, reftable manifests, system, global
+and repository configs, and included config files. A missing file that
 appears can also invalidate the result.
+
+Drawbard asks `git var GIT_CONFIG_SYSTEM` for the system config path.
+On older Git, it checks whether Git has disabled system config, then
+looks for the file in Git's system config origins or an explicit
+`GIT_CONFIG_SYSTEM` override. If the default file is empty or missing
+and Git cannot name it, the caller fetches separately.
+
 Git decides which conditional includes apply. An inactive relative include
-on the command line still allows sharing. If drawbard cannot establish
-the system config location or follow a branch chain within eight queries,
-the caller retries without adopting the shared result.
+on the command line still allows sharing. If drawbard cannot follow a branch
+chain within eight queries, the caller retries without adopting the shared
+result.
 
 Git processes outside the lease can still make changes after these checks.
 A fetch with `--dry-run` or `--no-write-fetch-head` leaves the file alone.

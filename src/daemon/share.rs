@@ -1132,17 +1132,41 @@ fn include_paths(request: &Request) -> Option<BTreeSet<PathBuf>> {
     Some(paths)
 }
 
+fn legacy_system_config(request: &Request, paths: &mut BTreeSet<PathBuf>) -> Option<()> {
+    // Ask Git about its environment because a wrapper can change it before exec.
+    let disabled =
+        ["--config-env=drawbar.nosystem=GIT_CONFIG_NOSYSTEM", "config", "--bool", "--get", "drawbar.nosystem"];
+    if read_config(request, &disabled).is_ok_and(|value| value == b"true\n") {
+        return Some(());
+    }
+    let list = ["config", "--system", "--no-includes", "--show-origin", "--name-only", "-z", "--list"];
+    let origins = read_config(request, &list).unwrap_or_default();
+    if let Some(origin) = origins.strip_prefix(b"file:") {
+        let file = &origin[..origin.iter().position(|b| *b == 0)?];
+        return record_system_path(paths, file);
+    }
+    let args = ["--config-env=drawbar.system=GIT_CONFIG_SYSTEM", "config", "-z", "--get", "drawbar.system"];
+    let explicit = read_config(request, &args).ok()?;
+    record_system_path(paths, explicit.strip_suffix(&[0])?)
+}
+
+fn record_system_path(paths: &mut BTreeSet<PathBuf>, bytes: &[u8]) -> Option<()> {
+    let path = Path::new(OsStr::from_bytes(bytes));
+    if !path.is_absolute() || bytes.contains(&0) {
+        return None;
+    }
+    paths.insert(path.to_owned());
+    Some(())
+}
+
 fn config_locations(request: &Request, paths: &mut BTreeSet<PathBuf>) -> Option<()> {
     let system = query(request, &["var", "GIT_CONFIG_SYSTEM"]).ok()?;
     match system.status.code() {
         Some(0) if system.stdout.len() <= super::MAX_OUTPUT => {
-            let path = Path::new(OsStr::from_bytes(system.stdout.strip_suffix(b"\n")?));
-            if !path.is_absolute() {
-                return None;
-            }
-            paths.insert(path.to_owned());
+            record_system_path(paths, system.stdout.strip_suffix(b"\n")?)?;
         }
         Some(1) if system.stdout.is_empty() => {}
+        Some(129) if system.stdout.is_empty() => legacy_system_config(request, paths)?,
         _ => return None,
     }
     let value = |name| super::lookup(&request.env, name).map(PathBuf::from);

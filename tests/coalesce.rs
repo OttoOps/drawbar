@@ -1702,6 +1702,17 @@ fn creating_a_missing_include_during_the_last_ref_scan_invalidates_the_fetch() {
 
 #[test]
 fn rewriting_system_config_during_the_last_ref_scan_invalidates_the_fetch() {
+    rewrite_system_config("");
+}
+
+const LEGACY_GIT: &str = "case \" $* \" in *' var GIT_CONFIG_SYSTEM '*) exit 129;; esac\n";
+
+#[test]
+fn older_git_detects_a_rewritten_system_config_without_any_initial_settings() {
+    rewrite_system_config(LEGACY_GIT);
+}
+
+fn rewrite_system_config(probe: &str) {
     let sb = Sandbox::new();
     let git = linked_with_topic(&sb);
     for key in ["branch.a.merge", "branch.b.merge"] {
@@ -1712,7 +1723,10 @@ fn rewriting_system_config_during_the_last_ref_scan_invalidates_the_fetch() {
     let wrapper = fs::read_to_string(&git).unwrap();
     fs::write(
         &git,
-        format!("#!/bin/sh\nunset GIT_CONFIG_NOSYSTEM\nexport GIT_CONFIG_SYSTEM='{}'\n{wrapper}", system.display()),
+        format!(
+            "#!/bin/sh\n{probe}unset GIT_CONFIG_NOSYSTEM\nexport GIT_CONFIG_SYSTEM='{}'\n{wrapper}",
+            system.display()
+        ),
     )
     .unwrap();
     change_during_confirmation(
@@ -1737,6 +1751,46 @@ fn rewriting_system_config_during_the_last_ref_scan_invalidates_the_fetch() {
     assert!(expected.starts_with(&format!("{}\t\tbranch 'topic'", sb.rev("remote.git", "refs/heads/topic"))));
     assert_eq!(actual, expected);
     assert_eq!(sb.starts(), 2);
+}
+
+#[test]
+fn older_git_shares_when_system_config_is_disabled() {
+    legacy_fetches(None, 1);
+}
+
+#[test]
+fn older_git_shares_when_the_system_config_has_an_origin() {
+    legacy_fetches(Some("[fetch]\n\tprune = false\n"), 1);
+}
+
+#[test]
+fn older_git_retries_when_the_default_system_path_is_unknown() {
+    legacy_fetches(Some("# no settings yet\n"), 2);
+}
+
+fn legacy_fetches(default_config: Option<&str>, expected: usize) {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    let wrapper = fs::read_to_string(&git).unwrap();
+    let mut script = format!("#!/bin/sh\n{LEGACY_GIT}");
+    if let Some(config) = default_config {
+        let file = sb.at("system.config");
+        fs::write(&file, config).unwrap();
+        script.push_str(&format!(
+            "unset GIT_CONFIG_NOSYSTEM\ncase \" $* \" in *'=GIT_CONFIG_SYSTEM '*) exit 128;; esac\nexport GIT_CONFIG_SYSTEM='{}'\n",
+            file.display()
+        ));
+    }
+    fs::write(&git, script + &wrapper).unwrap();
+    let _daemon = sb.observed_daemon();
+    let clients = Clients::of(["wt-a", "wt-b"].map(|dir| fetch_from(&sb, &git, dir, &["origin"])));
+    wait_for_flight(&sb, 2);
+    sb.go();
+    assert_clean(&clients.outputs());
+    assert_eq!(sb.starts(), expected);
+    for dir in ["wt-a", "wt-b"] {
+        assert_eq!(fetch_head(&sb, dir), own_fetch_head(&sb, dir, &["origin"]));
+    }
 }
 
 #[test]
