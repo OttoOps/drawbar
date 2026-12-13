@@ -273,6 +273,209 @@ transports fall outside the cases it can share safely, and it shares a result
 only while the repository's remote-tracking refs and tags are as the fetch
 left them. The log cannot show any of that, since arguments, config and paths
 appear in it only as ids. A fetch counted within 30 s shares only with a TTL
-of at least 30 s; in flight, it joins whatever the TTL. Re-measuring under the
-new key is the last step of
-[#143](https://github.com/OttoOps/drawbar/issues/143).
+of at least 30 s; in flight, it joins whatever the TTL.
+[Under the wider key](#under-the-wider-key), below, measures the key as it
+ran.
+
+## Under the wider key
+
+With `drawbard.share_worktrees` on, the repository key of ADR 0037 ran on the
+same desktop. This section measures it with the method of
+[The day measured](#the-day-measured), so the windows compare, and reads which
+fetches stayed on the per-worktree key and why.
+
+### The window measured
+
+The window runs from 2026-12-12T22:05:00Z, when sharing was turned on, to
+2026-12-13T22:57:26Z, about 25 hours. drawbard ran with
+`coalesce_ttl_secs = 15` and `share_worktrees = true` throughout, with
+`key_ignore_env` set to `CLAUDE*`, `T3CODE_*`, `T3_ACP_*`, `MCP_*`,
+`ANTIGRAVITY_*`, `AGY_*`, `IMPECCABLE_SESSION_ID`, `HCOM`, `AI_AGENT`,
+`PLAYWRIGHT_MCP_HEADLESS` and `ENABLE_LSP_TOOL`. The window covers a Saturday
+afternoon and evening and most of Sunday, and it reads lighter than the day
+measured above: about half as many fetches, and none of that day's polling
+runs.
+
+The window holds 600 drawbard records: 594 `fetch` and 6 `reused`, with no
+`joined`, `refused`, `lease` or `fallback` record. Every fetch had 1 waiter.
+105 of the fetches came from a test suite's throwaway repositories: 21 of
+them, each fetched about five times within a second, with git running a
+median of 7 ms. They were all seated under the repository key, and each
+carried a key of its own. They are not agent work, so the counts below leave
+them out.
+
+That leaves 495 requests: 489 fetches and 6 reused answers, in 8 repositories
+and 80 worktrees. 487 fetches exited `0` and 2 exited `128`. One of the two
+asked for a branch already deleted on the remote. The other has no known
+cause: the same arguments succeeded 4 other times, and drawbard logs no
+stderr, so [#184](https://github.com/OttoOps/drawbar/issues/184) tracks
+logging a class of error. git ran for a median of 614 ms and a p95 of 980 ms,
+329 s in all.
+
+drawbard ran as 3 processes, each restarted by an update:
+
+| Process | From | Fetches | Repository key | Per-worktree key |
+| --- | --- | --- | --- | --- |
+| 1 | 2026-12-12 22:05Z, version 0.24.1 | 292 | 157 | 135 |
+| 2 | 2026-12-13 17:37Z | 169 | 35 | 134 |
+| 3 | 2026-12-13 21:18Z, version 0.24.7 | 28 | 11 | 17 |
+
+Releases 0.24.2 to 0.24.6 changed nothing under `src/`, so process 2 ran the
+same drawbard as process 1. Release 0.24.7 changed when a shared result may be
+reused and the order in which the path rules run, not which callers they
+narrow: in every process, each fetch left on the per-worktree key failed one
+of the same three rules, below. The share seated under the repository key
+moves with the mix of callers, not with the version, so the window is counted
+whole.
+
+### What the wider key shared
+
+| | Repository key | Per-worktree key | All |
+| --- | --- | --- | --- |
+| Fetches | 203 | 286 | 489 |
+| Joined (fetches with more than 1 waiter) | 0 | 0 | 0 |
+| Reused | 4 | 2 | 6 |
+
+No request joined a running fetch. Six were answered by a finished one within
+the TTL. The 4 on the repository key each answered a caller in a worktree
+other than the fetch's, and drawbard wrote that caller's `FETCH_HEAD`. The 2
+on the per-worktree key came from the fetch's own worktree. The fetches they
+reused had run git for about 6 s in all, which is what the TTL saved in the
+window.
+
+### Why fetches stayed on the per-worktree key
+
+| `narrow` | Fetches | Repositories |
+| --- | --- | --- |
+| `global-option` | 232 | 7 |
+| `refspec-destination` | 51 | 5 |
+| `relative-path` | 3 | 1 |
+
+No fetch narrowed for `disabled`, `option`, `submodules`, `transport`,
+`hook`, `unclassified`, `reseated` or `unread`.
+
+- **`global-option`.** 222 of the 232 came from the caller that sets
+  `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`, along with
+  three `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*` pairs, `GIT_ASKPASS` and
+  `GIT_SSH_COMMAND`. It passes a global option other than `-c`.
+  `GIT_OBJECT_DIRECTORY` had a new value on each of the 222 fetches, as it
+  did in the earlier log, and no key may leave it out, so no rule change
+  would let them share. They ran 153 s of git, 46% of the window's. The other
+  10 came from agent shells in 3 repositories, and none of them came within
+  30 s of an equivalent fetch even under the repository key.
+- **`refspec-destination`.** All 51 came from the same caller, when it
+  fetches without `GIT_OBJECT_DIRECTORY`: a command-line refspec that names a
+  destination. Under the repository key they would have carried 44 keys, as
+  many as they did, so relaxing the rule would not share them either.
+- **`relative-path`.** The 3 were every fetch of one repository, from two
+  kinds of caller, so the value that could name a relative path most likely
+  sits in that repository's config, not in a caller's environment.
+
+So the fetches that stayed on the per-worktree key would not have shared under
+the repository key either. No narrowing rule, and no environment variable,
+needs to change for them.
+
+### Repeat fetches under the wider key
+
+The gaps are measured as in [Method](#method), with one addition: a `reused`
+record is a request that started at its `t` and ran no git, and it never
+counts as the earlier fetch for a later request, since a reused answer does
+not restart the TTL. Grouping (a) uses the `key` drawbard recorded, which is
+the repository key for a fetch seated under it. No fetches came in polling
+runs.
+
+| Grouping | Requests | In flight | Within 5 s | Within 15 s | Within 30 s | git time within 30 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| (a) same process and `key` | 495 | 0 | 7 (1.4%) | 8 (1.6%) | 9 (1.8%) | 1 s |
+| (b) same repository | 495 | 10 (2.0%) | 37 (7.5%) | 62 (12.5%) | 112 (22.6%) | 64 s |
+
+The 9 requests within 30 s are the 6 reused answers and 3 fetches. One reused
+answer measures 15 s, inside the TTL once the 1 s cut in `t` is allowed for.
+The 3 fetches came within 6 s of an equivalent fetch from their own worktree,
+under the per-worktree key, and ran git anyway. drawbard reuses a result only
+while the repository is as the fetch left it, and the log does not record that
+check. Apart from that one reuse, no request came between 6 s and 30 s after
+an equivalent fetch. A TTL of 5 s would have reused 5 of the 6, and one above
+15 s nothing more.
+
+Against the day measured, the key as it ran found twice the share of repeats
+within 30 s, 1.8% against 0.9%, still about 1 request in 55. Grouped by
+repository, the share within 30 s fell from 32% to 23%.
+
+### What still splits fetches under the wider key
+
+[Which key parts split equivalent fetches](#which-key-parts-split-equivalent-fetches),
+re-run on the 203 fetches seated under the repository key. They came from 5
+repositories and 69 worktrees, in 11 groups of one drawbard process and one
+repository, and carried 187 keys. Only 1 of those keys spanned more than one
+worktree. The environment is compared as the repository key holds it, without
+the variables drawbard leaves out. The repository key also holds a digest of
+the effective config and the upstream of the current branch, which the log
+records no id for. So when every part the log records is equal and the `key`
+still differs, the config or the upstream differs.
+
+| Part | Groups where it varies | Distinct ids, summed over the groups |
+| --- | --- | --- |
+| `git` | 0 | 11 |
+| `args` | 5 | 42 |
+| `env`, as the repository key holds it | 2 | 15 |
+| `umask` | 0 | 11 |
+| `wait` | 0 | 11 |
+| worktree, which the key leaves out | 8 | 69 |
+| whole `key` | 8 | 187 |
+
+The parts that differ between each fetch and the one before it in its group,
+192 pairs:
+
+| Parts that differ | Pairs |
+| --- | --- |
+| config or upstream only | 107 |
+| `args` | 69 |
+| `args`, `env` | 7 |
+| none | 9 |
+
+Of the 107 pairs that differ only in config or upstream, 88 came from two
+worktrees and 19 from the same one. Dropping parts from the key, the 203
+fetches would have carried this many keys:
+
+| Key without | Keys |
+| --- | --- |
+| nothing | 187 |
+| config and upstream | 43 |
+| config, upstream and `env` | 42 |
+| config, upstream and `args` | 15 |
+| everything but the repository | 11 |
+
+The environment, which split 908 of 935 pairs in the earlier log, now splits
+7 of 192, and each of those pairs differs in its arguments too: two kinds of
+caller in 2 groups, one of which sets `PATH`, `SHELL`, `TERM`,
+`SSL_CERT_FILE`, `FNM_MULTISHELL_PATH`, `BROWSER`, `COREPACK_ENABLE_AUTO_PIN`,
+`ELECTRON_RUN_AS_NODE`, `GEMINI_HOME`, `PYTHONUNBUFFERED` and
+`SSH_CONNECTION` differently from the other. Leaving the environment out
+altogether would merge 1 more key. The arguments differ in 76 pairs, and the
+key has to keep them.
+
+What splits equivalent fetches now is the config or the upstream. The log
+cannot say which, but the 19 pairs from one worktree point at the config: a
+worktree usually keeps its branch, and its upstream with it, between two fetches a
+short time apart. The config digest covers all of `git config --list`, which
+includes every branch's `branch.<name>.*` settings in the shared config, and
+agents rewrite those whenever they create a branch, push one with `-u` or
+delete one. A worktree on its own pushed branch also has an upstream of its
+own.
+
+Applied to all 495 requests, with the gaps as above:
+
+| Key | Keys | In flight | Within 5 s | Within 15 s | Within 30 s | git time within 30 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| Per-worktree, from the part ids | 468 | 0 | 4 | 5 | 5 | 1 s |
+| As it ran | 466 | 0 | 7 | 8 | 9 | 1 s |
+| As it ran, without config and upstream | 322 | 0 | 9 | 10 | 24 | 10 s |
+| Repository only | 17 | 10 | 37 | 62 | 112 | 64 s |
+
+The third row is an upper bound: the key has to keep some of the config and,
+for some fetches, the upstream. Even so, a key that left them out entirely
+would have found 24 repeats within 30 s, against 9 as it ran, and no fetch in
+flight. [#183](https://github.com/OttoOps/drawbar/issues/183) tracks
+recording ids for the config and the upstream, and leaving other branches'
+settings out of the config digest.
