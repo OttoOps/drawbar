@@ -907,10 +907,15 @@ impl Daemon {
             return Adopted::Stale;
         }
         let _write = lock(&batch.writes);
-        if !eligible.index_matches(request) || refs_state(request, &common.path) != Some(adopt.refs) {
+        let refs_match = || refs_state(request, &common.path) == Some(adopt.refs);
+        if !eligible.index_matches(request) || !refs_match() {
             return Adopted::Stale;
         }
-        let Some(live) = eligible.confirm(request) else { return Adopted::Stale };
+        // Git outside the lease can advance refs while we read config and HEAD.
+        if !eligible.config_matches(request) || !refs_match() {
+            return Adopted::Stale;
+        }
+        let Some(live) = eligible.live_repository(request) else { return Adopted::Stale };
         if !batch.holds(&live.path.join(lease::LOCK_FILE)) || same_dir(caller, request.cwd_id).is_err() {
             return Adopted::Stale;
         }

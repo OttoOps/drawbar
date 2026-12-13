@@ -267,11 +267,11 @@ worktree use the same file.
 For callers that joined from other worktrees, drawbard keeps the original
 fetch's exclusive lease. It rechecks up to eight worktrees at once. Each must
 still pass the sharing rules under the same key. Callers then take turns.
-During each turn, drawbard checks the remote-tracking refs, tags and shallow
-file, rereads the config and upstream, and asks Git again for the common
-directory and destination. It verifies that the current repository still
-names the lock it holds before writing that caller's `FETCH_HEAD` in place.
-A fetch with
+During each turn, drawbard checks for gitlinks if the fetch can recurse.
+It compares the remote-tracking refs, tags and shallow file both before and
+after rereading the config and upstream. It then asks Git for the current
+common directory and destination and verifies the repository and lock
+identities before writing that caller's `FETCH_HEAD` in place. A fetch with
 `--dry-run` or `--no-write-fetch-head` leaves the file alone.
 
 Once the last joining caller finishes those checks and any write, the lease
