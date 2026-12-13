@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.2](https://github.com/OttoOps/drawbar/compare/v0.24.1...v0.24.2) - 2026-12-13
+
+### Other
+
+- gate the commit the event names
+- serialize ai-review runs per head commit
+- fail the gate when a reviewer read fails
+- recheck a vacated head in its own job
+- require HeyDeer's review on the PR at head
+- fail the ai-review gate on API errors
+- recheck shared heads after each status post
+- pin skips to pushes, fail on API errors
+- harden ai-review gate skips and statuses
+
 ## [0.24.1](https://github.com/OttoOps/drawbar/compare/v0.24.0...v0.24.1) - 2026-12-12
 
 ### Fixed
