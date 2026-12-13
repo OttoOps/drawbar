@@ -67,7 +67,8 @@ jobs:
           set -euo pipefail
           post_on() {
             gh api -X POST "repos/$REPO/statuses/$1" -f state="$2" -f context=ai-review \
-              -f description="${3:0:140}" -f target_url="$4" >/dev/null
+              -f description="${3:0:140}" -f target_url="$4" >/dev/null ||
+              { echo "Could not set ai-review on ${1:0:7} to $2" >&2; exit 1; }
             echo "ai-review on ${1:0:7}: $2 - $3"
           }
 
@@ -93,7 +94,8 @@ jobs:
 
           event_pr=$PR
           if [[ -n $event_pr ]]; then
-            read -r event_head event_state < <(gh api "repos/$REPO/pulls/$event_pr" --jq '"\(.head.sha) \(.state)"')
+            event_pull=$(gh api "repos/$REPO/pulls/$event_pr" --jq '"\(.head.sha) \(.state)"')
+            read -r event_head event_state <<<"$event_pull"
           else
             event_head=${CHECK_HEAD_SHA:-$RUN_HEAD_SHA}
             event_state=closed
@@ -105,11 +107,16 @@ jobs:
               gh api --paginate -X GET "repos/$REPO/pulls" -f state=open -f per_page=100 \
                 --jq ".[] | select(.head.sha == \"$head\") | .number"; } | sort -nu
           }
+          list_open_prs() {
+            local list
+            list=$(open_with_head) || { echo "Could not list the open pull requests with head $short" >&2; exit 1; }
+            open_prs=()
+            if [[ -n $list ]]; then mapfile -t open_prs <<<"$list"; fi
+          }
           shared() {
-            local prs
-            mapfile -t prs < <(open_with_head)
-            if [[ ${#prs[@]} -le 1 ]]; then return 1; fi
-            post failure "Open pull requests $(printf '#%s ' "${prs[@]}")share head $short; close all but one"
+            list_open_prs
+            if [[ ${#open_prs[@]} -le 1 ]]; then return 1; fi
+            post failure "Open pull requests $(printf '#%s ' "${open_prs[@]}")share head $short; close all but one"
           }
           skipped() {
             gh api --paginate "repos/$REPO/commits/$head/statuses?per_page=100" \
@@ -120,9 +127,9 @@ jobs:
           gate() {
             head=$1
             short=${head:0:7}
-            mapfile -t sharing_prs < <(open_with_head)
-            if [[ ${#sharing_prs[@]} -eq 0 ]]; then echo "No open pull request has head $head"; return; fi
-            PR=${sharing_prs[0]}
+            list_open_prs
+            if [[ ${#open_prs[@]} -eq 0 ]]; then echo "No open pull request has head $head"; return; fi
+            PR=${open_prs[0]}
             url="https://github.com/$REPO/pull/$PR"
             skip_mark="Skipped by /ai-review skip on #$PR "
             if shared; then return; fi
