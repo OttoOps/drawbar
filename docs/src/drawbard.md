@@ -157,12 +157,14 @@ With `drawbard.share_worktrees` on and a 15 s TTL, about 25 hours of agent
 work over a weekend reused a finished fetch for 6 of 495 requests, about 6 s
 of git, and no request joined a running fetch. Every request that came within
 30 s of an equivalent fetch came within 6 s of it, except one reuse at the
-edge of the TTL, so a TTL of 5 s would have reused 5 of those 6, and one longer
-than 15 s nothing more. What keeps fetches from different worktrees
+edge of the TTL, so a TTL of 5 s would have reused at least 5 of those 6, and
+one between 15 s and 30 s nothing more; the measurement does not cover a TTL
+above 30 s. What keeps fetches from different worktrees
 apart under the repository key is the config and the upstream it holds, not
 the TTL ([Under the wider key](fetch-spacing.md#under-the-wider-key)). If you
-want reuse on top of sharing, set the TTL to a few seconds, such as `5`;
-a longer one serves older answers for no measured gain.
+want reuse on top of sharing, set the TTL to a few seconds, such as `5`.
+A 15 s TTL caught one more reuse in the window, and a longer one serves older
+answers.
 
 A TTL pays off when one caller in one worktree runs the same fetch several
 times within seconds, such as a script that fetches before each of its steps.
