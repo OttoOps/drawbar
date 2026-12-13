@@ -1508,8 +1508,12 @@ fn a_failed_joiner_write_releases_the_lease_before_retrying() {
 }
 
 fn pause_joiners(sb: &Sandbox, git: &Path, gates: &[(&str, &str, &str, &str)]) {
+    pause_after(sb, git, "go", gates);
+}
+
+fn pause_after(sb: &Sandbox, git: &Path, trigger: &str, gates: &[(&str, &str, &str, &str)]) {
     let original = fs::read_to_string(git).unwrap();
-    let mut wrapper = format!("#!/bin/sh\nif [ -f '{}' ]; then\n", sb.at("go").display());
+    let mut wrapper = format!("#!/bin/sh\nif [ -f '{}' ]; then\n", sb.at(trigger).display());
     for (dir, command, marker, resume) in gates {
         wrapper.push_str(&format!(
             "if [ \"$PWD\" = '{}' ]; then\ncase \" $* \" in *' {command} '*)\ntouch '{}'\n{}\n;; esac\nfi\n",
@@ -1519,6 +1523,30 @@ fn pause_joiners(sb: &Sandbox, git: &Path, gates: &[(&str, &str, &str, &str)]) {
         ));
     }
     fs::write(git, format!("{wrapper}fi\n{original}")).unwrap();
+}
+
+#[test]
+fn a_ref_change_during_the_final_index_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    pause_joiners(&sb, &git, &[("wt-b", "ls-remote --get-url", "transport", "go")]);
+    pause_after(&sb, &git, "transport", &[("wt-b", "ls-files", "scanning", "resume")]);
+    let _daemon = sb.observed_daemon();
+    let fetch = |dir| fetch_from(&sb, &git, dir, &["origin"]);
+    let leader = Clients::of([fetch("wt-a")]);
+    wait_for_file(&sb, "fetches");
+    let other = Clients::of([fetch("wt-b")]);
+    wait_for_flight(&sb, 2);
+    sb.go();
+    wait_for_file(&sb, "scanning");
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "advance main"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    sb.real(&["update-ref", "refs/remotes/origin/other", "HEAD"], "shared");
+    fs::write(sb.at("resume"), "").unwrap();
+    assert_clean(&leader.outputs());
+    assert_clean(&other.outputs());
+    assert_eq!(fetch_head(&sb, "wt-b"), own_fetch_head(&sb, "wt-b", &["origin"]));
+    assert_eq!(sb.starts(), 2);
 }
 
 #[test]
