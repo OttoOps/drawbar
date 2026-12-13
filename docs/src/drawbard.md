@@ -270,9 +270,14 @@ still pass the sharing rules under the same key. Callers then take turns.
 During each turn, drawbard checks for gitlinks if the fetch can recurse.
 It compares the remote-tracking refs, tags and shallow file both before and
 after rereading the config and upstream. It then asks Git for the current
-common directory and destination and verifies the repository and lock
-identities before writing that caller's `FETCH_HEAD` in place. A fetch with
-`--dry-run` or `--no-write-fetch-head` leaves the file alone.
+common directory and destination. If the worktree's `HEAD`, reftable
+manifest or a config file Git read changed during the last ref scan,
+drawbard discards the result for that caller. It checks declared include
+paths and global config locations even when the files are initially
+missing. It verifies the repository and lock identities before writing
+that caller's `FETCH_HEAD` in place.
+Git processes outside the lease can still make changes after these checks.
+A fetch with `--dry-run` or `--no-write-fetch-head` leaves the file alone.
 
 Once the last joining caller finishes those checks and any write, the lease
 is free. A cached result never holds it. Each caller reusing a result within

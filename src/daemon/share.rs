@@ -1089,28 +1089,65 @@ pub struct Eligible {
     /// The caller's own `FETCH_HEAD`, to tell whether it is the first caller's.
     pub fetch_head: PathBuf,
     recurse: bool,
+    includes: bool,
 }
 
-/// The repository's config as `git fetch` reads it, its current branch, and the upstream.
-struct Read {
-    entries: Vec<Entry>,
-    upstream: Upstream,
-}
-
-/// Reads the config and the upstream from `request`'s directory.
-fn read(request: &Request) -> Result<Read, String> {
+fn read_config(request: &Request, args: &[&str]) -> Result<Vec<u8>, String> {
     let as_fetch_reads_it = Request {
         env: request.env.iter().filter(|(name, _)| name != "GIT_CONFIG").cloned().collect(),
         ..request.clone()
     };
-    let config = query(&as_fetch_reads_it, &["config", "--list", "-z"])?;
-    if !config.status.success() {
+    let config = query(&as_fetch_reads_it, args)?;
+    if !config.status.success() || config.stdout.len() > super::MAX_OUTPUT {
         return Err("git cannot read the config".to_owned());
     }
-    let entries = entries(&config.stdout, false);
+    Ok(config.stdout)
+}
+
+fn include_paths(request: &Request) -> Option<BTreeSet<PathBuf>> {
+    let args = ["config", "--show-origin", "-z", "--type=path", "--get-regexp", r"^include(if\..*)?\.path$"];
+    let out = read_config(request, &args).ok()?;
+    let mut paths = BTreeSet::new();
+    let mut top = None;
+    let mut fields = out.strip_suffix(&[0])?.split(|b| *b == 0);
+    while let Some(origin) = fields.next() {
+        let setting = fields.next()?;
+        let value = setting.splitn(2, |b| *b == b'\n').nth(1)?;
+        let path = Path::new(OsStr::from_bytes(value));
+        if path.is_absolute() {
+            paths.insert(path.to_owned());
+        } else {
+            let source = Path::new(OsStr::from_bytes(origin.strip_prefix(b"file:")?));
+            let mut path = source.parent()?.join(path);
+            if path.is_relative() {
+                let root = top.get_or_insert_with(|| super::config_root(request));
+                path = root.join(path);
+            }
+            paths.insert(path);
+        }
+    }
+    Some(paths)
+}
+
+fn config_locations(request: &Request, paths: &mut BTreeSet<PathBuf>) {
+    let value = |name| super::lookup(&request.env, name).map(PathBuf::from);
+    paths.extend(value("GIT_CONFIG_SYSTEM"));
+    if let Some(path) = value("GIT_CONFIG_GLOBAL") {
+        paths.insert(path);
+        return;
+    }
+    let home = value("HOME");
+    if let Some(dir) = value("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config"))) {
+        paths.insert(dir.join("git/config"));
+    }
+    if let Some(home) = home {
+        paths.insert(home.join(".gitconfig"));
+    }
+}
+
+fn read_upstream(request: &Request, entries: &[Entry]) -> Result<Upstream, String> {
     let head = query(request, &["symbolic-ref", "-q", "HEAD"])?;
-    let upstream = upstream(&entries, head.status.success().then_some(head.stdout.as_slice()));
-    Ok(Read { entries, upstream })
+    Ok(upstream(entries, head.status.success().then_some(head.stdout.as_slice())))
 }
 
 fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
@@ -1147,7 +1184,8 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         return Err(Narrow::RefspecDestination);
     }
     let unread = |_| Narrow::Unread;
-    let Read { entries, upstream } = read(request).map_err(unread)?;
+    let entries = entries(&read_config(request, &["config", "--list", "-z"]).map_err(unread)?, false);
+    let upstream = read_upstream(request, &entries).map_err(unread)?;
     let configured = entries.iter().filter(|entry| matches!(entry.parts(), (b"remote", Some(_), b"fetch")));
     if configured.filter_map(|entry| entry.value.as_deref()).any(|refspec| !configured_destination_ok(refspec)) {
         return Err(Narrow::RefspecDestination);
@@ -1185,7 +1223,9 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         config: config_digest(&entries),
         upstream,
     };
-    Ok(Eligible { key, fetch_head, recurse })
+    let includes =
+        entries.iter().any(|e| matches!(e.parts(), (b"include", None, b"path") | (b"includeif", Some(_), b"path")));
+    Ok(Eligible { key, fetch_head, recurse, includes })
 }
 
 impl Eligible {
@@ -1193,15 +1233,47 @@ impl Eligible {
         !self.recurse || has_gitlinks(request) == Ok(false)
     }
 
-    pub(super) fn config_matches(&self, request: &Request) -> bool {
-        read(request).is_ok_and(|current| {
-            current.upstream == self.key.upstream && config_digest(&current.entries) == self.key.config
-        })
+    pub(super) fn confirm_config(&self, request: &Request, common: &Path) -> Option<ConfigInputs> {
+        let git_dir = self.fetch_head.parent()?;
+        let mut paths = if self.includes { include_paths(request)? } else { BTreeSet::new() };
+        config_locations(request, &mut paths);
+        paths.extend([
+            git_dir.join("HEAD"),
+            git_dir.join("config.worktree"),
+            common.join("config"),
+            git_dir.join("reftable/tables.list"),
+            common.join("reftable/tables.list"),
+        ]);
+        let mut files: Vec<_> = paths
+            .into_iter()
+            .map(|path| {
+                let stamp = super::stamp(&path);
+                (path, stamp)
+            })
+            .collect();
+        let config = read_config(request, &["config", "--list", "-z", "--show-origin"]).ok()?;
+        for path in super::config_files(request, &config) {
+            let stamp = super::stamp(&path)?;
+            files.push((path, Some(stamp)));
+        }
+        let entries = entries(&config, true);
+        if config_digest(&entries) != self.key.config || read_upstream(request, &entries).ok()? != self.key.upstream {
+            return None;
+        }
+        Some(ConfigInputs(files))
     }
 
     pub(super) fn live_repository(&self, request: &Request) -> Option<super::Pinned> {
         let (common, fetch_head) = check_paths(request, self.recurse).ok()?;
         (common.id == self.key.repo && fetch_head == self.fetch_head).then_some(common)
+    }
+}
+
+pub(super) struct ConfigInputs(Vec<(PathBuf, Option<super::Stamp>)>);
+
+impl ConfigInputs {
+    pub(super) fn unchanged(&self) -> bool {
+        self.0.iter().all(|(path, stamp)| super::stamp(path) == *stamp)
     }
 }
 
