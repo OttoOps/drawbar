@@ -1924,6 +1924,77 @@ fn a_replaced_lock_file_cannot_authorize_a_joiner_write() {
 }
 
 #[test]
+fn unchanged_gitfile_and_commondir_aliases_below_a_skipped_marker_share_one_fetch() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    fs::create_dir_all(sb.at("wt-b/sub/.git")).unwrap();
+    symlink(sb.at("shared/.git/worktrees/wt-b"), sb.at("admin")).unwrap();
+    fs::write(sb.at("wt-b/.git"), "gitdir: ../admin\n").unwrap();
+    symlink(sb.at("shared/.git"), sb.at("common")).unwrap();
+    fs::write(sb.at("admin/commondir"), "../../../../common\n").unwrap();
+    let _daemon = sb.observed_daemon();
+    let leader = Clients::of([fetch_from(&sb, &git, "wt-a", &["origin"])]);
+    wait_for_file(&sb, "fetches");
+    let joiner = Clients::of([fetch_from(&sb, &git, "wt-b/sub", &["origin"])]);
+    wait_for_flight(&sb, 2);
+    sb.go();
+    assert_clean(&leader.outputs());
+    assert_clean(&joiner.outputs());
+    assert_eq!(sb.starts(), 1);
+    assert_eq!(fetch_head(&sb, "wt-b/sub"), own_fetch_head(&sb, "wt-b/sub", &["origin"]));
+}
+
+#[test]
+fn a_skipped_dot_git_directory_cannot_hide_a_redirected_worktree() {
+    redirect_joiner(false);
+}
+
+#[test]
+fn a_retargeted_gitfile_alias_cannot_write_the_old_worktree() {
+    redirect_joiner(true);
+}
+
+fn redirect_joiner(alias: bool) {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["worktree", "add", "-q", "--track", "-b", "c", "../wt-c", "origin/main"], "shared");
+    let old = sb.at("shared/.git/worktrees/wt-b");
+    let new = sb.at("shared/.git/worktrees/wt-c");
+    let marker = sb.at("wt-b/.git");
+    if alias {
+        fs::create_dir(sb.at("wt-b/sub")).unwrap();
+        symlink(&old, sb.at("admin")).unwrap();
+        fs::write(&marker, "gitdir: ../admin\n").unwrap();
+    } else {
+        fs::create_dir_all(sb.at("wt-b/sub/.git")).unwrap();
+    }
+    let joiner = "wt-b/sub";
+    pause_joiners(&sb, &git, &[(joiner, "ls-remote --get-url", "transport", "go")]);
+    pause_after(&sb, &git, "transport", &[(joiner, "symbolic-ref -q HEAD", "confirmed", "go")]);
+    pause_after(&sb, &git, "confirmed", &[(joiner, "for-each-ref", "scanning", "resume")]);
+    let _daemon = sb.observed_daemon();
+    let leader = Clients::of([fetch_from(&sb, &git, "wt-a", &["origin"])]);
+    wait_for_file(&sb, "fetches");
+    let other = Clients::of([fetch_from(&sb, &git, joiner, &["origin"])]);
+    wait_for_flight(&sb, 2);
+    sb.go();
+    wait_for_file(&sb, "scanning");
+    if alias {
+        symlink(&new, sb.at("redirect")).unwrap();
+        fs::rename(sb.at("redirect"), sb.at("admin")).unwrap();
+    } else {
+        fs::copy(sb.at("wt-c/.git"), marker).unwrap();
+    }
+    fs::write(sb.at("resume"), "").unwrap();
+    assert_clean(&leader.outputs());
+    assert_clean(&other.outputs());
+    assert!(!old.join("FETCH_HEAD").exists());
+    let actual = fs::read_to_string(new.join("FETCH_HEAD")).unwrap();
+    assert_eq!(actual, own_fetch_head(&sb, joiner, &["origin"]));
+    assert_eq!(sb.starts(), 2);
+}
+
+#[test]
 fn a_redirected_worktree_during_the_last_ref_scan_requires_the_new_lease() {
     replace_during_scan(Replacement::GitFile, true);
 }
@@ -1938,10 +2009,16 @@ fn a_retargeted_git_common_dir_during_the_last_ref_scan_requires_the_new_lease()
     replace_during_scan(Replacement::CommonLink, true);
 }
 
+#[test]
+fn a_retargeted_commondir_alias_during_the_last_ref_scan_requires_the_new_lease() {
+    replace_during_scan(Replacement::CommonAlias, true);
+}
+
 enum Replacement {
     GitFile,
     CommonFile,
     CommonLink,
+    CommonAlias,
     Lock,
 }
 
@@ -1954,6 +2031,9 @@ fn replace_during_scan(replacement: Replacement, last: bool) {
     let sb = Sandbox::new();
     let git = linked(&sb, SHARING);
     symlink(sb.at("shared/.git"), sb.at("common")).unwrap();
+    if matches!(replacement, Replacement::CommonAlias) {
+        fs::write(sb.at("shared/.git/worktrees/wt-b/commondir"), "../../../../common\n").unwrap();
+    }
     sb.real(&["clone", "-q", &format!("file://{}", sb.at("remote.git").display()), "other"], "");
     fs::copy(sb.at("shared/.git/config"), sb.at("other/.git/config")).unwrap();
     let other_lock = File::create(sb.at("other/.git/drawbar-lease.lock")).unwrap();
@@ -1997,7 +2077,7 @@ fn replace_during_scan(replacement: Replacement, last: bool) {
             fs::write(admin.join("commondir"), format!("{}\n", sb.at("other/.git").display())).unwrap();
             "other/.git/drawbar-lease.lock"
         }
-        Replacement::CommonLink => {
+        Replacement::CommonLink | Replacement::CommonAlias => {
             symlink(sb.at("other/.git"), sb.at("new-common")).unwrap();
             fs::rename(sb.at("new-common"), sb.at("common")).unwrap();
             "other/.git/drawbar-lease.lock"

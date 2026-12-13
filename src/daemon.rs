@@ -906,7 +906,7 @@ impl Daemon {
         if !still_eligible(request, eligible) {
             return Adopted::Stale;
         }
-        let Some(mut inputs) = eligible.config_inputs(request, &common.path) else { return Adopted::Stale };
+        let Some(mut inputs) = eligible.adoption_inputs(request, &common.path) else { return Adopted::Stale };
         let _write = lock(&batch.writes);
         let refs_match = || refs_state(request, &common.path) == Some(adopt.refs);
         if !eligible.index_matches(request) || !refs_match() {
@@ -920,11 +920,8 @@ impl Daemon {
         if !refs_match() {
             return Adopted::Stale;
         }
-        let Some(live) = eligible.live_repository(paths) else { return Adopted::Stale };
-        if !inputs.unchanged()
-            || !batch.holds(&live.path.join(lease::LOCK_FILE))
-            || same_dir(caller, request.cwd_id).is_err()
-        {
+        let Some(live) = eligible.live_repository(paths, &inputs) else { return Adopted::Stale };
+        if !batch.holds(&live.path.join(lease::LOCK_FILE)) || same_dir(caller, request.cwd_id).is_err() {
             return Adopted::Stale;
         }
         let Some(bytes) = &adopt.fetch_head else { return Adopted::Yes(false) };
