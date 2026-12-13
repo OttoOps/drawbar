@@ -81,6 +81,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs the daemon until a signal stops it.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    run_observed(args, |_| {})
+}
+
+/// Runs the same server with an in-process observer attached before it accepts connections.
+pub fn run_observed(args: impl IntoIterator<Item = OsString>, observe: impl FnOnce(Arc<Daemon>)) -> ExitCode {
     match args.into_iter().next() {
         None => {}
         Some(arg) if arg == "-h" || arg == "--help" => {
@@ -116,7 +121,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     if daemon.ids.is_none() {
         eprintln!("drawbard: cannot read /dev/urandom, so the event log's records carry no key");
     }
-    server.serve(Arc::new(daemon))
+    let daemon = Arc::new(daemon);
+    observe(Arc::clone(&daemon));
+    server.serve(daemon)
 }
 
 /// The bound socket and the lock that makes this daemon its only owner.
@@ -705,6 +712,19 @@ impl Daemon {
             events: None,
             ids: KeyIds::random().ok(),
         }
+    }
+
+    /// The most callers seated on any one running fetch, including its leader.
+    #[must_use]
+    pub fn largest_flight(&self) -> usize {
+        lock(&self.table.slots)
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Running(flight) => Some(1 + flight.joiners.load(Ordering::Relaxed)),
+                Slot::Done(_, _) => None,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Answers one connection, then appends its record to the event log, so the caller never waits

@@ -129,7 +129,23 @@ impl Sandbox {
 
     fn daemon(&self) -> Daemon {
         let mut drawbard = Command::new(DRAWBAR);
-        drawbard.arg("daemon").env_clear().envs(self.env()).current_dir(&self.dir);
+        drawbard.env_clear().arg("daemon");
+        self.start_daemon(drawbard)
+    }
+
+    fn observed_daemon(&self) -> Daemon {
+        let mut drawbard = Command::new(std::env::current_exe().unwrap());
+        drawbard.env_clear().env("DRAWBAR_TEST_FLIGHTS", "1").args([
+            "observe_flights",
+            "--exact",
+            "--ignored",
+            "--test-threads=1",
+        ]);
+        self.start_daemon(drawbard)
+    }
+
+    fn start_daemon(&self, mut drawbard: Command) -> Daemon {
+        drawbard.envs(self.env()).current_dir(&self.dir);
         let mut daemon = Daemon::start(&self.group, &drawbard, File::create(self.at("daemon.log")).unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         while UnixStream::connect(self.socket()).is_err() {
@@ -1208,6 +1224,44 @@ fn an_unlistable_legacy_directory_keeps_each_worktree_to_itself() {
     }
 }
 
+#[test]
+#[ignore = "runs the daemon for tests that wait for a specific number of callers"]
+fn observe_flights() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    if std::env::var_os("DRAWBAR_TEST_FLIGHTS").is_none() {
+        return;
+    }
+    let listener = UnixListener::bind("run/flights").unwrap();
+    let code = drawbar::daemon::run_observed([], |daemon| {
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut expected = [0];
+                stream.read_exact(&mut expected).unwrap();
+                while daemon.largest_flight() < usize::from(expected[0]) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                stream.write_all(&expected).unwrap();
+            }
+        });
+    });
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+}
+
+fn wait_for_flight(sb: &Sandbox, count: usize) {
+    use std::io::{Read, Write};
+
+    let mut stream = UnixStream::connect(sb.at("run/flights")).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let expected = [u8::try_from(count).unwrap()];
+    stream.write_all(&expected).unwrap();
+    let mut ready = [0];
+    stream.read_exact(&mut ready).expect("callers did not join one fetch");
+    assert_eq!(ready, expected);
+}
+
 fn timed_burst(sb: &Sandbox, dirs: &[String], trace: &Path) -> (Vec<u128>, Vec<Output>) {
     use rustix::fs::{FlockOperation, flock};
 
@@ -1224,6 +1278,7 @@ fn timed_burst(sb: &Sandbox, dirs: &[String], trace: &Path) -> (Vec<u128>, Vec<O
     }));
     if let Some(held) = gate {
         thread::sleep(Duration::from_millis(600));
+        wait_for_flight(sb, dirs.len());
         assert!(clients.0.iter_mut().all(|p| p.try_wait().unwrap().is_none()));
         start = Instant::now();
         drop(held);
@@ -1256,7 +1311,7 @@ fn parallel_fetch_scaling() {
             sb.real(&["worktree", "add", "-q", "--track", "-b", dir, &format!("../{dir}"), "origin/main"], "shared");
             fs::set_permissions(sb.at(dir), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let _daemon = sb.daemon();
+        let _daemon = if count == 1 { sb.daemon() } else { sb.observed_daemon() };
         let mut samples = Vec::new();
         let rounds = if count == 1 { 21 } else { 5 };
         for round in 0..rounds {
@@ -1492,12 +1547,12 @@ fn queued_upstream_change(change: &[&str], expected_fetches: usize) {
             ("wt-b", "ls-remote --get-url", "read-upstream", "go"),
         ],
     );
-    let _daemon = sb.daemon();
+    let _daemon = sb.observed_daemon();
     let fetch = |dir| fetch_from(&sb, &git, dir, &[]);
     let leader = Clients::of([fetch("shared")]);
     wait_for_file(&sb, "fetches");
     let joiners = Clients::of([fetch("wt-a"), fetch("wt-b")]);
-    thread::sleep(SEATED);
+    wait_for_flight(&sb, 3);
     sb.go();
     wait_for_file(&sb, "read-upstream");
     sb.real(change, "wt-b");
@@ -1522,7 +1577,7 @@ fn a_changed_common_directory_requires_the_new_repository_lease_even_with_identi
     let other_lock = File::create(sb.at("other/.git/drawbar-lease.lock")).unwrap();
     flock(&other_lock, FlockOperation::LockExclusive).unwrap();
     pause_joiners(&sb, &git, &[("wt-b", "for-each-ref", "checking-refs", "resume")]);
-    let _daemon = sb.daemon();
+    let _daemon = sb.observed_daemon();
     let fetch = |dir| {
         let mut cmd = fetch_from(&sb, &git, dir, &["origin"]);
         cmd.env("DRAWBAR_LEASE_WAIT", "0");
@@ -1531,7 +1586,7 @@ fn a_changed_common_directory_requires_the_new_repository_lease_even_with_identi
     let leader = Clients::of([fetch("wt-a")]);
     wait_for_file(&sb, "fetches");
     let other = Clients::of([fetch("wt-b")]);
-    thread::sleep(SEATED);
+    wait_for_flight(&sb, 2);
     sb.go();
     wait_for_file(&sb, "checking-refs");
     let admin = sb.at("shared/.git/worktrees/wt-b");
@@ -1560,12 +1615,12 @@ fn eight_joiners_check_concurrently_and_the_ninth_waits_for_a_permit() {
         .map(|(dir, marker)| (dir.as_str(), "config --list -z", marker.as_str(), "resume"))
         .collect();
     pause_joiners(&sb, &git, &gates);
-    let _daemon = sb.daemon();
+    let _daemon = sb.observed_daemon();
     let fetch = |dir: &str| fetch_from(&sb, &git, dir, &["origin"]);
     let leader = Clients::of([fetch("shared")]);
     wait_for_file(&sb, "fetches");
     let others = Clients::of(dirs.iter().map(|dir| fetch(dir)));
-    thread::sleep(SEATED);
+    wait_for_flight(&sb, 10);
     sb.go();
     assert_clean(&leader.outputs());
     let entered = || fs::read_dir(sb.at("checking")).unwrap().count();
