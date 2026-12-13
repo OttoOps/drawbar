@@ -907,10 +907,10 @@ impl Daemon {
             return Adopted::Stale;
         }
         let _write = lock(&batch.writes);
-        if refs_state(request, &common.path) != Some(adopt.refs) {
+        if !eligible.index_matches(request) || refs_state(request, &common.path) != Some(adopt.refs) {
             return Adopted::Stale;
         }
-        let Some(live) = share::confirm(request, eligible) else { return Adopted::Stale };
+        let Some(live) = eligible.confirm(request) else { return Adopted::Stale };
         if !batch.holds(&live.path.join(lease::LOCK_FILE)) || same_dir(caller, request.cwd_id).is_err() {
             return Adopted::Stale;
         }
