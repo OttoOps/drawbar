@@ -19,16 +19,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: >-
-    ai-review-gate-${{
-      (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') &&
-        format('skip-{0}', github.event.comment.id)) ||
-      github.event.pull_request.number || github.event.issue.number ||
-      github.event.check_run.pull_requests[0].number || github.event.merge_group.head_sha ||
-      github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
-  cancel-in-progress: true
-
 jobs:
   gate:
     if: >-
@@ -41,6 +31,22 @@ jobs:
         github.event.workflow_run.head_repository.full_name != github.repository) ||
       (github.event.issue.pull_request && (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' ||
         startsWith(github.event.comment.body, '/ai-review skip')))
+    strategy:
+      fail-fast: false
+      matrix:
+        target: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+            '["head","before"]' || '["head"]') }}
+    concurrency:
+      group: >-
+        ai-review-gate-${{
+          (matrix.target == 'before' && format('before-{0}', github.event.before)) ||
+          (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') &&
+            format('skip-{0}', github.event.comment.id)) ||
+          github.event.pull_request.number || github.event.issue.number ||
+          github.event.check_run.pull_requests[0].number || github.event.merge_group.head_sha ||
+          github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -62,7 +68,7 @@ jobs:
           SKIP_COMMAND: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') }}
           SKIP_BY: ${{ github.event.sender.login }}
           SKIP_AT: ${{ github.event.comment.updated_at }}
-          BEFORE_SHA: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.before || '' }}
+          BEFORE_SHA: ${{ matrix.target == 'before' && github.event.before || '' }}
         run: |
           set -euo pipefail
           post_on() {
@@ -239,8 +245,9 @@ jobs:
             fi
           }
 
-          gate "$event_head"
-          if [[ -n $BEFORE_SHA && $BEFORE_SHA != "$event_head" ]]; then
+          if [[ -z $BEFORE_SHA ]]; then
+            gate "$event_head"
+          elif [[ $BEFORE_SHA != "$event_head" ]]; then
             SKIP_COMMAND=false
             gate "$BEFORE_SHA"
           fi
