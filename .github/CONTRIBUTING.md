@@ -240,7 +240,11 @@ When the reviewer is unavailable, a maintainer passes the check by hand in one
 of two ways:
 
 - The `ai-review-skip` label passes every commit of the pull request while it
-  is on.
+  is on. It counts only when the person who added it last has write, maintain
+  or admin permission on the repository and added it themselves. A label added
+  by a bot or GitHub App, through a GitHub App acting for a person, or by
+  anyone without write permission is ignored, and the reviewer's verdict
+  stands. The run log says why the label was ignored.
 - A `/ai-review skip` comment passes the head commit the pull request had when
   the comment was posted, and no later push. The workflow records the skip on
   that commit's status, so a later review or event does not undo it. It counts
