@@ -200,10 +200,10 @@ jobs:
           }
 
           codex() {
-            local state sha status
-            state=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-              --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body' \
-              | grep -o 'codex-review-state:v1 {.*} -->' | tail -n 1 \
+            local comments state sha status
+            comments=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+              --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body')
+            state=$(grep -o 'codex-review-state:v1 {.*} -->' <<<"$comments" | tail -n 1 \
               | sed -E 's/^codex-review-state:v1 //; s/ -->$//' || true)
             [[ -n $state ]] || state='{}'
             sha=$(jq -r '.code_review.commit_sha // ""' <<<"$state")
@@ -220,11 +220,12 @@ jobs:
           }
 
           heydeer() {
-            local status conclusion title reviewed
-            IFS=$'\t' read -r status conclusion title < <(gh api "repos/$REPO/commits/$head/check-runs" \
+            local run status conclusion title reviewed
+            run=$(gh api "repos/$REPO/commits/$head/check-runs" \
               -X GET -f check_name='HeyDeer Review' -f filter=latest \
               --jq '[.check_runs[] | select(.app.slug | test("heydeer"; "i"))] | sort_by(.started_at) | last
-                    | [.status // "", .conclusion // "", .output.title // ""] | @tsv') || true
+                    | [.status // "", .conclusion // "", .output.title // ""] | @tsv')
+            IFS=$'\t' read -r status conclusion title <<<"$run"
             if [[ -z $status ]]; then
               post pending "Waiting for HeyDeer to review $short; comment @heydeer review if it has not started"
             elif [[ $status != completed ]]; then
