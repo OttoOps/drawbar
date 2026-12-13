@@ -253,8 +253,10 @@ A commit status belongs to the commit, not the pull request. When two open
 pull requests share a head commit, the status fails on both until all but one
 are closed, so one pull request's review or skip never passes another. The
 gate checks the one left again when another closes, or when another's branch
-in this repository moves to a new commit. After a push from a fork, the next
-event on the one left, such as a review or a label change, checks it again.
+in this repository moves to a new commit. That check of the commit a branch
+left runs as its own job, so a later event on the pull request that moved does
+not cancel it. After a push from a fork, the next event on the one left, such
+as a review or a label change, checks it again.
 
 When the workflow cannot read pull requests, reviews or statuses from the
 GitHub API, or cannot set the status, the run fails, and `ai-review` keeps the
