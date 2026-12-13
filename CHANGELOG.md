@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.5](https://github.com/OttoOps/drawbar/compare/v0.24.4...v0.24.5) - 2026-12-13
+
+### Other
+
+- protect .inspan.json with CODEOWNERS
+- enable autonomous merge via inspan-merger
+
 ## [0.24.4](https://github.com/OttoOps/drawbar/compare/v0.24.3...v0.24.4) - 2026-12-13
 
 ### Fixed
