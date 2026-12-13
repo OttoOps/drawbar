@@ -1586,13 +1586,25 @@ fn rewriting_branch_config_while_queued_never_replays_the_old_merge_target() {
     queued_upstream_change(&["config", "branch.b.merge", "refs/heads/topic"], 3);
 }
 
-fn queued_upstream_change(change: &[&str], expected_fetches: usize) {
-    let sb = Sandbox::new();
+fn linked_with_topic(sb: &Sandbox) -> PathBuf {
     sb.real(&["push", "-q", "origin", "HEAD:topic"], "seed");
     sb.real(&["commit", "-q", "--allow-empty", "-m", "advance main"], "seed");
     sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
-    let git = linked(&sb, SHARING);
+    let git = linked(sb, SHARING);
     sb.real(&["branch", "--track", "other", "origin/topic"], "shared");
+    git
+}
+
+fn assert_topic(sb: &Sandbox) {
+    let actual = fetch_head(sb, "wt-b");
+    let direct = own_fetch_head(sb, "wt-b", &[]);
+    assert!(direct.starts_with(&format!("{}\t\tbranch 'topic'", sb.rev("remote.git", "refs/heads/topic"))), "{direct}");
+    assert_eq!(actual, direct);
+}
+
+fn queued_upstream_change(change: &[&str], expected_fetches: usize) {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
     pause_joiners(
         &sb,
         &git,
@@ -1614,12 +1626,112 @@ fn queued_upstream_change(change: &[&str], expected_fetches: usize) {
     fs::write(sb.at("resume"), "").unwrap();
     assert_clean(&leader.outputs());
     assert_clean(&joiners.outputs());
-    let actual = fetch_head(&sb, "wt-b");
-    let direct = own_fetch_head(&sb, "wt-b", &[]);
-    assert!(direct.starts_with(&format!("{}\t\tbranch 'topic'", sb.rev("remote.git", "refs/heads/topic"))), "{direct}");
-    assert_eq!(actual, direct);
+    assert_topic(&sb);
     assert_eq!(fetch_head(&sb, "wt-a"), own_fetch_head(&sb, "wt-a", &[]));
     assert_eq!(sb.starts(), expected_fetches);
+}
+
+#[test]
+fn switching_branches_during_the_last_ref_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    change_during_last_scan(&sb, &git, &["switch", "-q", "other"]);
+}
+
+#[test]
+fn switching_reftable_branches_during_the_last_ref_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    fs::write(sb.at("home/.gitconfig"), "[init]\n  defaultRefFormat = reftable\n").unwrap();
+    let git = linked_with_topic(&sb);
+    if !sb.at("shared/.git/reftable").is_dir() {
+        eprintln!("skipped: this git has no reftable support");
+        return;
+    }
+    change_during_last_scan(&sb, &git, &["switch", "-q", "other"]);
+}
+
+#[test]
+fn rewriting_the_upstream_during_the_last_ref_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    change_during_last_scan(&sb, &git, &["config", "branch.b.merge", "refs/heads/topic"]);
+}
+
+#[test]
+fn rewriting_an_include_during_the_last_ref_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    let file = sb.at("upstream.inc");
+    let file = file.to_str().unwrap();
+    sb.real(&["config", "--unset", "branch.b.merge"], "shared");
+    sb.real(&["config", "--file", file, "branch.b.merge", "refs/heads/main"], "shared");
+    sb.real(&["config", "include.path", file], "shared");
+    change_during_last_scan(&sb, &git, &["config", "--file", file, "branch.b.merge", "refs/heads/topic"]);
+}
+
+#[test]
+fn creating_a_missing_include_during_the_last_ref_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    sb.real(&["config", "include.path", "later.inc"], "shared");
+    create_merge_config(&sb, &git, "shared/.git/later.inc");
+}
+
+#[test]
+fn creating_global_config_during_the_last_ref_scan_invalidates_the_fetch() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    create_merge_config(&sb, &git, "home/.gitconfig");
+}
+
+fn create_merge_config(sb: &Sandbox, git: &Path, file: &str) {
+    for key in ["branch.a.merge", "branch.b.merge"] {
+        sb.real(&["config", "--unset", key], "shared");
+    }
+    let file = sb.at(file);
+    change_during_last_scan(
+        sb,
+        git,
+        &["config", "--file", file.to_str().unwrap(), "branch.b.merge", "refs/heads/topic"],
+    );
+}
+
+#[test]
+fn an_unchanged_missing_include_still_allows_sharing() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["config", "include.path", "later.inc"], "shared");
+    sb.real(&["config", "includeIf.onbranch:*.path", "~/missing.inc"], "shared");
+    let _daemon = sb.observed_daemon();
+    let fetch = |dir| fetch_from(&sb, &git, dir, &[]);
+    let clients = Clients::of([fetch("wt-a"), fetch("wt-b")]);
+    wait_for_flight(&sb, 2);
+    sb.go();
+    assert_clean(&clients.outputs());
+    assert_eq!(sb.starts(), 1);
+    for dir in ["wt-a", "wt-b"] {
+        assert_eq!(fetch_head(&sb, dir), own_fetch_head(&sb, dir, &[]));
+    }
+}
+
+fn change_during_last_scan(sb: &Sandbox, git: &Path, change: &[&str]) {
+    pause_joiners(sb, git, &[("wt-b", "ls-remote --get-url", "transport", "go")]);
+    pause_after(sb, git, "transport", &[("wt-b", "symbolic-ref -q HEAD", "confirmed", "go")]);
+    pause_after(sb, git, "confirmed", &[("wt-b", "for-each-ref", "scanning", "resume")]);
+    let _daemon = sb.observed_daemon();
+    let fetch = |dir| fetch_from(sb, git, dir, &[]);
+    let leader = Clients::of([fetch("wt-a")]);
+    wait_for_file(sb, "fetches");
+    let other = Clients::of([fetch("wt-b")]);
+    wait_for_flight(sb, 2);
+    sb.go();
+    wait_for_file(sb, "scanning");
+    sb.real(change, "wt-b");
+    fs::write(sb.at("resume"), "").unwrap();
+    assert_clean(&leader.outputs());
+    assert_clean(&other.outputs());
+    assert_topic(sb);
+    assert_eq!(sb.starts(), 2);
 }
 
 #[test]

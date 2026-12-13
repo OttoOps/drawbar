@@ -912,11 +912,15 @@ impl Daemon {
             return Adopted::Stale;
         }
         // Git outside the lease can advance refs while we read config and HEAD.
-        if !eligible.config_matches(request) || !refs_match() {
+        let Some(inputs) = eligible.confirm_config(request, &common.path) else { return Adopted::Stale };
+        if !refs_match() {
             return Adopted::Stale;
         }
         let Some(live) = eligible.live_repository(request) else { return Adopted::Stale };
-        if !batch.holds(&live.path.join(lease::LOCK_FILE)) || same_dir(caller, request.cwd_id).is_err() {
+        if !inputs.unchanged()
+            || !batch.holds(&live.path.join(lease::LOCK_FILE))
+            || same_dir(caller, request.cwd_id).is_err()
+        {
             return Adopted::Stale;
         }
         let Some(bytes) = &adopt.fetch_head else { return Adopted::Yes(false) };
@@ -1382,15 +1386,8 @@ fn snapshot(request: &Request) -> Result<(View, Snapshot), String> {
     }
     let mut digest = Sha256::new();
     digest.update(&config.stdout);
-    let files: BTreeSet<_> =
-        config.stdout.split(|b| *b == 0).step_by(2).filter_map(|origin| origin.strip_prefix(b"file:")).collect();
-    let top = if files.iter().any(|file| !file.starts_with(b"/")) {
-        path_query(request, &["rev-parse", "--show-toplevel"]).unwrap_or_else(|_| start_dir(request))
-    } else {
-        PathBuf::new()
-    };
-    for file in files {
-        digest.update(format!("{:?}\0", stamp(&top.join(OsStr::from_bytes(file)))));
+    for file in config_files(request, &config.stdout) {
+        digest.update(format!("{:?}\0", stamp(&file)));
     }
     let head = query(request, &["symbolic-ref", "-q", "HEAD"])?;
     let head = head.status.success().then_some(head.stdout);
@@ -1398,6 +1395,17 @@ fn snapshot(request: &Request) -> Result<(View, Snapshot), String> {
     let keyed =
         Snapshot { config: share::config_digest(&entries), upstream: share::upstream(&entries, head.as_deref()) };
     Ok((View { fetch_head, config: digest.finalize().into(), head }, keyed))
+}
+
+fn config_root(request: &Request) -> PathBuf {
+    path_query(request, &["rev-parse", "--show-toplevel"]).unwrap_or_else(|_| start_dir(request))
+}
+
+fn config_files(request: &Request, config: &[u8]) -> Vec<PathBuf> {
+    let files: BTreeSet<_> =
+        config.split(|b| *b == 0).step_by(2).filter_map(|origin| origin.strip_prefix(b"file:")).collect();
+    let top = if files.iter().any(|file| !file.starts_with(b"/")) { config_root(request) } else { PathBuf::new() };
+    files.into_iter().map(|file| top.join(OsStr::from_bytes(file))).collect()
 }
 
 /// The `FETCH_HEAD` a fetch from `request`'s directory writes, with every symlink in its directory
