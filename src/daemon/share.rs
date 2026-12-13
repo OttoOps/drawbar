@@ -1088,6 +1088,7 @@ pub struct Eligible {
     pub key: RepoKey,
     /// The caller's own `FETCH_HEAD`, to tell whether it is the first caller's.
     pub fetch_head: PathBuf,
+    recurse: bool,
 }
 
 /// The repository's config as `git fetch` reads it, its current branch, and the upstream.
@@ -1140,15 +1141,6 @@ fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
 ///
 /// The first rule it fails, or [`Narrow::Unread`] when a git query a rule needs fails.
 pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
-    inspect(request, None).map(|(eligible, _)| eligible)
-}
-
-pub(super) fn confirm(request: &Request, expected: &Eligible) -> Option<super::Pinned> {
-    let (current, common) = inspect(request, Some(&expected.key)).ok()?;
-    (current.key == expected.key && current.fetch_head == expected.fetch_head).then_some(common)
-}
-
-fn inspect(request: &Request, checked_transport: Option<&RepoKey>) -> Result<(Eligible, super::Pinned), Narrow> {
     let at = global_options(&request.args)?;
     let fetch = fetch_options(&request.args[at + 1..])?;
     if fetch.refspecs.iter().any(|refspec| names_destination(refspec)) {
@@ -1164,43 +1156,25 @@ fn inspect(request: &Request, checked_transport: Option<&RepoKey>) -> Result<(El
     if recurse && (entries.iter().any(|entry| entry.name.starts_with(b"submodule.")) || has_gitlinks(request)?) {
         return Err(Narrow::Submodules);
     }
-    let [git_dir, common, hooks, fetch_head] = repository_paths(request).map_err(unread)?;
-    if recurse && [&git_dir, &common].iter().any(|dir| may_exist(&dir.join("modules"))) {
-        return Err(Narrow::Submodules);
-    }
     let proxy = request.env.iter().any(|(name, _)| name == "GIT_PROXY_COMMAND");
     if proxy || starts_transport_programs(&entries) {
         return Err(Narrow::Transport);
     }
-    let config = config_digest(&entries);
-    if let Some(key) = checked_transport {
-        if key.config != config || key.upstream != upstream {
-            return Err(Narrow::Reseated);
-        }
-    } else {
-        let tracked: Vec<&OsStr> = upstream.0.iter().map(|remote| OsStr::from_bytes(remote)).collect();
-        let named = if fetch.remotes.is_empty() { &tracked } else { &fetch.remotes };
-        for remote in remotes_to_check(&entries, named) {
-            let words = [OsStr::new("ls-remote"), OsStr::new("--get-url"), OsStr::from_bytes(&remote)];
-            let out = super::query_os(request, &words).map_err(unread)?;
-            let url = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
-            if !out.status.success() || !own_transport(url) {
-                return Err(Narrow::Transport);
-            }
+    let tracked: Vec<&OsStr> = upstream.0.iter().map(|remote| OsStr::from_bytes(remote)).collect();
+    let named = if fetch.remotes.is_empty() { &tracked } else { &fetch.remotes };
+    for remote in remotes_to_check(&entries, named) {
+        let words = [OsStr::new("ls-remote"), OsStr::new("--get-url"), OsStr::from_bytes(&remote)];
+        let out = super::query_os(request, &words).map_err(unread)?;
+        let url = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        if !out.status.success() || !own_transport(url) {
+            return Err(Narrow::Transport);
         }
     }
-    let legacy = ["remotes", "branches"].map(|dir| common.join(dir));
-    if legacy.iter().any(|dir| may_hold_files(dir)) {
-        return Err(Narrow::Transport);
-    }
-    let has_hook =
-        [hooks, common.join("hooks")].iter().any(|dir| FETCH_HOOKS.iter().any(|hook| may_exist(&dir.join(hook))));
-    if has_hook || configures_fetch_hook(&entries) {
+    let (common, fetch_head) = check_paths(request, recurse)?;
+    if configures_fetch_hook(&entries) {
         return Err(Narrow::Hook);
     }
     classify(&entries, &request.env)?;
-    let common = super::pin(&common).map_err(|_| Narrow::Unread)?;
-    let fetch_head = super::canonical_fetch_head(&fetch_head).map_err(unread)?;
     let key = RepoKey {
         git: request.git.clone(),
         args: request.args.clone(),
@@ -1208,10 +1182,45 @@ fn inspect(request: &Request, checked_transport: Option<&RepoKey>) -> Result<(El
         umask: request.umask,
         wait_secs: request.wait_secs,
         repo: common.id,
-        config,
+        config: config_digest(&entries),
         upstream,
     };
-    Ok((Eligible { key, fetch_head }, common))
+    Ok(Eligible { key, fetch_head, recurse })
+}
+
+impl Eligible {
+    pub(super) fn index_matches(&self, request: &Request) -> bool {
+        !self.recurse || has_gitlinks(request) == Ok(false)
+    }
+
+    pub(super) fn confirm(&self, request: &Request) -> Option<super::Pinned> {
+        let Read { entries, upstream } = read(request).ok()?;
+        if upstream != self.key.upstream || config_digest(&entries) != self.key.config {
+            return None;
+        }
+        let (common, fetch_head) = check_paths(request, self.recurse).ok()?;
+        (common.id == self.key.repo && fetch_head == self.fetch_head).then_some(common)
+    }
+}
+
+fn check_paths(request: &Request, recurse: bool) -> Result<(super::Pinned, PathBuf), Narrow> {
+    let unread = |_| Narrow::Unread;
+    let [git_dir, common, hooks, fetch_head] = repository_paths(request).map_err(unread)?;
+    if recurse && [&git_dir, &common].iter().any(|dir| may_exist(&dir.join("modules"))) {
+        return Err(Narrow::Submodules);
+    }
+    let legacy = ["remotes", "branches"].map(|dir| common.join(dir));
+    if legacy.iter().any(|dir| may_hold_files(dir)) {
+        return Err(Narrow::Transport);
+    }
+    let has_hook =
+        [hooks, common.join("hooks")].iter().any(|dir| FETCH_HOOKS.iter().any(|hook| may_exist(&dir.join(hook))));
+    if has_hook {
+        return Err(Narrow::Hook);
+    }
+    let common = super::pin(&common).map_err(|_| Narrow::Unread)?;
+    let fetch_head = super::canonical_fetch_head(&fetch_head).map_err(unread)?;
+    Ok((common, fetch_head))
 }
 
 /// Whether git could find something at `path`: false only when the daemon sees that nothing is
