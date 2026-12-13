@@ -291,8 +291,16 @@ from, and GitHub does not document that a push takes a pull request out of the
 queue, so the workflow checks each pull request's head as the queue reports it
 and reads the queue again afterwards. Use the merge method for an exact check.
 
-The repository variable `AI_REVIEWER` picks the reviewer, `coderabbit` when it
-is unset. It is set to `heydeer`.
+The repository variable `AI_REVIEWER` picks one reviewer or a comma-separated
+fallback chain (for example `heydeer,coderabbit` or
+`heydeer,coderabbit,codex,copilot`), defaulting to `coderabbit` when unset.
+Any reviewer in the chain passing on the head commit passes `ai-review` as
+long as no reviewer in the chain rejected that commit. When every reviewer in
+the chain is verified as credit-limited or rate-limited on the head commit,
+the gate passes automatically for first-party same-repository pull requests
+whose description carries a `Reviewed with review-loop: <N> rounds with ...`
+line (`N >= 1`, outside fenced code blocks). External and fork pull requests
+never use this fallback.
 
 - `heydeer`: [HeyDeer](https://heydeer.ai/) reviews pull requests that are
   ready for review, and again after each push, up to five automatic reviews per
@@ -303,7 +311,8 @@ is unset. It is set to `heydeer`.
   status passes when that check succeeds on the head commit and HeyDeer has
   posted its review of this pull request at that commit, which it does on a
   clean review too, and fails when the check fails; a skipped or cancelled
-  review leaves it pending. The check run belongs to the commit, so the review
+  review leaves it pending unless it reports credit or rate-limit exhaustion
+  and a fallback applies. The check run belongs to the commit, so the review
   ties the pass to the pull request it reviewed. It reads `AGENTS.md`
   and `CLAUDE.md` from the pull request and `REVIEW.md` from `main`; its other
   settings are in the HeyDeer app.
@@ -320,6 +329,9 @@ is unset. It is set to `heydeer`.
   comments with P0 and P1 findings and keeps a summary comment that records
   which commit it reviewed. The status passes once that review of the head
   commit has finished; comment `@codex review` to ask again.
+- `copilot`: [GitHub Copilot code review](https://docs.github.com/en/copilot/using-github-copilot/code-review/using-copilot-code-review)
+  posts its review as `copilot-pull-request-reviewer[bot]`. The status passes
+  once that review of the head commit is submitted.
 
 Switching reviewers also means turning automatic reviews on for the new one
 (`reviews.auto_review.enabled` in `.coderabbit.yaml`, Codex code review in the
@@ -328,9 +340,9 @@ Every reviewer's inline comments
 are review conversations, so resolve each one, with a fix or a reply, before
 merge.
 
-Changes to the CodeRabbit configuration and to `.github/`, which holds the CI
-workflows and `CODEOWNERS`, also need approval from a code owner listed in
-`.github/CODEOWNERS`.
+Changes to the CodeRabbit configuration, `.inspan.json`, `AGENTS.md`, and
+`.github/`, which holds the CI workflows and `CODEOWNERS`, also need approval
+from a code owner listed in `.github/CODEOWNERS`.
 
 Repository admins are bypass actors on the `main` ruleset and can merge
 without a passing `ai-review` status.
