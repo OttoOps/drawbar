@@ -50,3 +50,26 @@ whole microseconds. The text report shows the same values in milliseconds.
 Bench exits `0` once the report is printed, `1` when the shim is not
 installed, no real git resolves, the path is not in a git repository, or a
 timed git command fails, and `2` for a bad argument.
+
+## Parallel fetches from linked worktrees
+
+To measure how quickly a shared fetch reaches its callers, run the release
+integration test from a source checkout on an otherwise quiet machine.
+
+```sh
+cargo test --release --test coalesce parallel_fetch_scaling -- --ignored --nocapture
+```
+
+The test starts its own daemon with worktree sharing on and the cache TTL at
+zero. Each round pushes a new commit to a local bare remote. With 8, 32 or 64
+linked worktrees, the test holds the repository lease while callers join,
+then times each shim's exit from the instant it releases the lease. This
+includes Git's fetch and the work to update each caller. It excludes the
+600 ms used to assemble the burst. The single-caller control runs without
+contention and includes starting the shim.
+
+Times are in microseconds. Compare the median of five rounds' p95 times at
+each burst size and the median of 21 single calls on the same machine. The
+test checks Git's trace for one fetch and one upload-pack per round, checks
+the new ref and the callers' output, and compares every worktree's
+`FETCH_HEAD` with an independent Git fetch after timing ends.

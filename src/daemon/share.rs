@@ -1112,6 +1112,27 @@ fn read(request: &Request) -> Result<Read, String> {
     Ok(Read { entries, upstream })
 }
 
+fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
+    let args = ["rev-parse", "--git-dir", "--git-common-dir", "--git-path", "hooks", "--git-path", "FETCH_HEAD"];
+    let out = query(request, &args)?;
+    let mut fields = out.stdout.split(|byte| *byte == b'\n');
+    let paths: [_; 4] = std::array::from_fn(|_| fields.next().unwrap_or_default());
+    if out.status.success()
+        && out.stdout.len() <= super::MAX_OUTPUT
+        && paths.iter().all(|path| !path.is_empty())
+        && fields.eq([b"".as_slice()])
+    {
+        let start = super::start_dir(request);
+        return Ok(paths.map(|path| start.join(OsStr::from_bytes(path))));
+    }
+    Ok([
+        path_query(request, &["rev-parse", "--git-dir"])?,
+        path_query(request, super::COMMON_DIR)?,
+        path_query(request, &["rev-parse", "--git-path", "hooks"])?,
+        path_query(request, &["rev-parse", "--git-path", "FETCH_HEAD"])?,
+    ])
+}
+
 /// Runs ADR 0037's rules on `request`, which runs in the caller's pinned directory with the
 /// environment [`repo_env`] gives it, and returns its repository key when it passes them all.
 ///
@@ -1130,8 +1151,7 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
     if configured.filter_map(|entry| entry.value.as_deref()).any(|refspec| !configured_destination_ok(refspec)) {
         return Err(Narrow::RefspecDestination);
     }
-    let git_dir = path_query(request, &["rev-parse", "--git-dir"]).map_err(unread)?;
-    let common = path_query(request, super::COMMON_DIR).map_err(unread)?;
+    let [git_dir, common, hooks, fetch_head] = repository_paths(request).map_err(unread)?;
     if !recursion_off(fetch.recurse, &entries) && has_submodules(request, &entries, &[&git_dir, &common])? {
         return Err(Narrow::Submodules);
     }
@@ -1153,7 +1173,6 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
     if legacy.iter().any(|dir| may_hold_files(dir)) {
         return Err(Narrow::Transport);
     }
-    let hooks = path_query(request, &["rev-parse", "--git-path", "hooks"]).map_err(unread)?;
     let has_hook =
         [hooks, common.join("hooks")].iter().any(|dir| FETCH_HOOKS.iter().any(|hook| may_exist(&dir.join(hook))));
     if has_hook || configures_fetch_hook(&entries) {
@@ -1161,7 +1180,7 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
     }
     classify(&entries, &request.env)?;
     let repo = super::pin(&common).map_err(|_| Narrow::Unread)?.id;
-    let fetch_head = super::fetch_head_path(request).map_err(unread)?;
+    let fetch_head = super::canonical_fetch_head(&fetch_head).map_err(unread)?;
     let key = RepoKey {
         git: request.git.clone(),
         args: request.args.clone(),
