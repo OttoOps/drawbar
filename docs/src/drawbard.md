@@ -261,20 +261,28 @@ writes that worktree's `FETCH_HEAD`. Under the lease, drawbard checks every
 rule above again and reads the repository before git runs, reads it again
 after, and keeps the `FETCH_HEAD` it wrote, up to 1 MiB. A fetch whose first
 caller no longer passes the rules, as when a hook appeared while it waited for
-the lease, answers only that caller's worktree. A caller that joins the fetch from the first caller's
-worktree is served as before. Any other caller that joins it, and every caller
-that reuses its result within `drawbard.coalesce_ttl_secs`, then takes the
-lease with its own wait, checks that it still passes every rule above under
-the same key and that every remote-tracking ref, tag and the shallow file are
-as the fetch left them, and gets its own `FETCH_HEAD` written with those bytes,
-in place, as git writes it. A fetch run with `--dry-run` or
-`--no-write-fetch-head` leaves `FETCH_HEAD` alone, and so does drawbard. A
-caller that finds the repository changed, or cannot take the lease in time, is
-seated again and joins a newer fetch or runs its own. A caller from another
-worktree whose shared fetch failed, or whose `FETCH_HEAD` write failed, runs
-its own fetch under the per-worktree key.
+the lease, answers only that caller's worktree. Other callers in that
+worktree use the same file.
 
-See [ADR 0037](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0037-share-fetches-across-worktrees-under-a-repository-key.md).
+For callers that joined from other worktrees, drawbard keeps the original
+fetch's exclusive lease. It rechecks up to eight worktrees at once. Each must
+still pass the sharing rules under the same key. Callers then take turns
+checking the remote-tracking refs, tags, shallow file and destination before
+drawbard writes each caller's own `FETCH_HEAD` in place. A fetch with
+`--dry-run` or `--no-write-fetch-head` leaves the file alone.
+
+Once the last joining caller finishes those checks and any write, the lease
+is free. A cached result never holds it. Each caller reusing a result within
+`drawbard.coalesce_ttl_secs` takes the lease with its own wait and goes through
+the same checks. If the repository changed or the lease wait expired, the
+caller joins a newer fetch or runs its own. If the shared fetch or the
+caller's write failed, a caller from another worktree runs its own fetch
+under the per-worktree key.
+
+See [ADR 0037](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0037-share-fetches-across-worktrees-under-a-repository-key.md)
+and [ADR 0038](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0038-keep-the-fetch-lease-for-joining-worktrees.md).
+The [parallel fetch benchmark](bench.md#parallel-fetches-from-linked-worktrees)
+measures how long the callers wait.
 
 ## The event log
 

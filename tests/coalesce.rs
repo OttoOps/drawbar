@@ -1300,3 +1300,158 @@ fn parallel_fetch_scaling() {
         println!("agents={count} median_round_p95_us={}", samples[rounds / 2]);
     }
 }
+
+fn wait_for_file(sb: &Sandbox, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sb.at(name).exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {name}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn joiners_recheck_in_parallel_under_one_lease_and_retry_after_a_ref_moves() {
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::io::Errno;
+
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    let script = fs::read_to_string(&git).unwrap();
+    let mut gates = String::new();
+    for dir in ["wt-a", "wt-b"] {
+        gates.push_str(&format!(
+            "if [ -e '{go}' ] && [ \"$PWD\" = '{wt}' ]; then\n  touch '{checking}'\n{pause}\nfi\n",
+            go = sb.at("go").display(),
+            wt = sb.at(dir).display(),
+            checking = sb.at(&format!("checking-{dir}")).display(),
+            pause = sb.group.until(&format!("[ -e '{}' ]", sb.at(&format!("resume-{dir}")).display())),
+        ));
+    }
+    fs::write(&git, format!("#!/bin/sh\ncase \" $* \" in *' config --list -z '*)\n{gates};;\nesac\n{script}")).unwrap();
+    let _daemon = sb.daemon();
+    let fetch = |dir| {
+        let mut cmd = fetch_from(&sb, &git, dir, &["origin"]);
+        cmd.env("DRAWBAR_LEASE_WAIT", "3");
+        cmd
+    };
+    let leader = Clients::of([fetch("shared")]);
+    wait_for_file(&sb, "fetches");
+    let first = Clients::of([fetch("wt-a")]);
+    let second = Clients::of([fetch("wt-b")]);
+    thread::sleep(SEATED);
+    sb.go();
+    assert_clean(&leader.outputs());
+    wait_for_file(&sb, "checking-wt-a");
+    wait_for_file(&sb, "checking-wt-b");
+    let lease = File::open(sb.at("shared/.git/drawbar-lease.lock")).unwrap();
+    assert_eq!(flock(&lease, FlockOperation::NonBlockingLockExclusive), Err(Errno::WOULDBLOCK));
+    fs::write(sb.at("resume-wt-a"), "").unwrap();
+    assert_clean(&first.outputs());
+    assert_eq!(flock(&lease, FlockOperation::NonBlockingLockExclusive), Err(Errno::WOULDBLOCK));
+    assert_eq!(fetch_head(&sb, "wt-a"), own_fetch_head(&sb, "wt-a", &["origin"]));
+
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "new tip"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    sb.real(&["update-ref", "refs/remotes/origin/other", "HEAD"], "shared");
+    fs::write(sb.at("resume-wt-b"), "").unwrap();
+    assert_clean(&second.outputs());
+    flock(&lease, FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert_eq!(sb.starts(), 2);
+    assert_eq!(field(&drawbard_records(&sb, 3), "event"), ["fetch", "fetch", "joined"]);
+    assert!(fetch_head(&sb, "wt-b").starts_with(&sb.rev("seed", "HEAD")));
+}
+
+#[test]
+fn a_cached_fetch_has_to_acquire_the_lease_again() {
+    use rustix::fs::{FlockOperation, flock};
+
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    sb.go();
+    let _daemon = sb.daemon();
+    let fetch = |dir| fetch_from(&sb, &git, dir, &["origin"]).env("DRAWBAR_LEASE_WAIT", "0").output().unwrap();
+    assert_clean(&[fetch("wt-a")]);
+    let lease = File::open(sb.at("shared/.git/drawbar-lease.lock")).unwrap();
+    flock(&lease, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let before = fetch_head(&sb, "wt-b");
+    let blocked = fetch("wt-b");
+    assert_eq!(blocked.status.code(), Some(75), "{}", stderr(&blocked));
+    assert_eq!(fetch_head(&sb, "wt-b"), before);
+    assert_eq!(sb.starts(), 1);
+    drop(lease);
+    assert_clean(&[fetch("wt-b")]);
+    assert_eq!(fetch_head(&sb, "wt-b"), own_fetch_head(&sb, "wt-b", &["origin"]));
+}
+
+#[test]
+fn a_newline_in_the_hooks_path_preserves_sharing_and_hook_detection() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    let hooks = sb.at("custom\nhooks");
+    fs::create_dir(&hooks).unwrap();
+    sb.real(&["config", "core.hooksPath", hooks.to_str().unwrap()], "shared");
+    sb.go();
+    let _daemon = sb.daemon();
+    let fetch = |dir| fetch_from(&sb, &git, dir, &["origin"]).output().unwrap();
+    assert_clean(&[fetch("wt-a"), fetch("wt-b")]);
+    assert_eq!(sb.starts(), 1);
+    assert_eq!(fetch_head(&sb, "wt-b"), own_fetch_head(&sb, "wt-b", &["origin"]));
+    let hook = hooks.join("reference-transaction");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_clean(&[fetch("wt-b")]);
+    assert_eq!(sb.starts(), 2);
+    assert_eq!(field(&drawbard_records(&sb, 3), "narrow"), ["-", "-", "hook"]);
+}
+
+#[test]
+fn a_shared_fetch_without_a_fetch_head_leaves_each_callers_file_alone() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["fetch", "-q", "origin"], "wt-a");
+    let kept = fetch_head(&sb, "wt-a");
+    assert!(!kept.is_empty());
+    assert_eq!(fetch_head(&sb, "wt-b"), "");
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "fourth"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    let _daemon = sb.daemon();
+    let fetch = |dir| fetch_from(&sb, &git, dir, &["--no-write-fetch-head", "origin"]);
+    assert_clean(&sb.race(vec![fetch("wt-a"), fetch("wt-b")]));
+    assert_eq!(sb.starts(), 1);
+    assert_eq!(sb.rev("shared", "refs/remotes/origin/main"), sb.rev("seed", "HEAD"));
+    assert_eq!(fetch_head(&sb, "wt-a"), kept);
+    assert_eq!(fetch_head(&sb, "wt-b"), "");
+    assert_eq!(field(&drawbard_records(&sb, 2), "fetch_head"), ["-", "-"]);
+}
+
+#[test]
+fn a_failed_joiner_write_releases_the_lease_before_retrying() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    fs::create_dir(sb.at("shared/.git/worktrees/wt-b/FETCH_HEAD")).unwrap();
+    let _daemon = sb.daemon();
+    let fetch = |dir| {
+        let mut cmd = fetch_from(&sb, &git, dir, &["origin"]);
+        cmd.env("DRAWBAR_LEASE_WAIT", "3");
+        cmd
+    };
+    let leader = Clients::of([fetch("wt-a")]);
+    wait_for_file(&sb, "fetches");
+    let other = Clients::of([fetch("wt-b")]);
+    thread::sleep(SEATED);
+    sb.go();
+    assert_clean(&leader.outputs());
+    let failed = other.output();
+    let direct = Command::new(REAL_GIT)
+        .args(["fetch", "origin"])
+        .env_clear()
+        .envs(sb.env())
+        .current_dir(sb.at("wt-b"))
+        .process_group(sb.group.id())
+        .output()
+        .unwrap();
+    assert!(!direct.status.success() && stderr(&direct).contains("FETCH_HEAD"));
+    assert_eq!(failed, direct);
+    assert_eq!(sb.starts(), 2);
+    assert_eq!(field(&drawbard_records(&sb, 2), "narrow"), ["-", "reseated"]);
+}

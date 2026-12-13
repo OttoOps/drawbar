@@ -472,7 +472,7 @@ fn a_written_fetch_head_keeps_its_file_and_a_new_one_gets_the_callers_umask() {
         cwd_id: None,
     };
     let fetch_head = dir.join(".git/FETCH_HEAD");
-    write_fetch_head(&request, b"new\n").unwrap();
+    write_fetch_head(request.umask, &fetch_head_path(&request).unwrap(), b"new\n").unwrap();
     assert_eq!(fs::read(&fetch_head).unwrap(), b"new\n");
     assert_eq!(fs::metadata(&fetch_head).unwrap().mode() & 0o777, 0o640);
 
@@ -482,7 +482,7 @@ fn a_written_fetch_head_keeps_its_file_and_a_new_one_gets_the_callers_umask() {
     let inode = fs::metadata(&target).unwrap().ino();
     fs::remove_file(&fetch_head).unwrap();
     symlink(&target, &fetch_head).unwrap();
-    write_fetch_head(&request, b"short\n").unwrap();
+    write_fetch_head(request.umask, &fetch_head_path(&request).unwrap(), b"short\n").unwrap();
     assert!(fs::symlink_metadata(&fetch_head).unwrap().file_type().is_symlink());
     assert_eq!(fs::read(&target).unwrap(), b"short\n");
     let meta = fs::metadata(&target).unwrap();

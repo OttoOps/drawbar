@@ -38,7 +38,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -399,6 +399,43 @@ struct Flight {
     result: Mutex<Option<Answer>>,
     ready: Condvar,
     joiners: AtomicUsize,
+    // Only callers already waiting on this flight may keep its lease. Cached outcomes outlive it.
+    adoptions: OnceLock<Adoptions>,
+}
+
+struct Adoptions {
+    lease: File,
+    active: Mutex<usize>,
+    available: Condvar,
+    writes: Mutex<()>,
+}
+
+struct AdoptionPermit<'a>(&'a Adoptions);
+
+impl Adoptions {
+    fn new(lease: File) -> Self {
+        Self { lease, active: Mutex::new(0), available: Condvar::new(), writes: Mutex::new(()) }
+    }
+
+    fn enter(&self) -> AdoptionPermit<'_> {
+        const MAX_CHECKS: usize = 8;
+        let mut active =
+            self.available.wait_while(lock(&self.active), |n| *n >= MAX_CHECKS).unwrap_or_else(PoisonError::into_inner);
+        *active += 1;
+        AdoptionPermit(self)
+    }
+
+    fn holds(&self, path: &Path) -> bool {
+        let (Ok(held), Ok(named)) = (self.lease.metadata(), fs::metadata(path)) else { return false };
+        (held.dev(), held.ino()) == (named.dev(), named.ino())
+    }
+}
+
+impl Drop for AdoptionPermit<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.active) -= 1;
+        self.0.available.notify_one();
+    }
 }
 
 impl Flight {
@@ -470,23 +507,34 @@ impl<K: Hash + Eq + Clone> Table<K> {
         joinable: impl Fn(&Outcome) -> bool,
         fetch: impl FnOnce() -> Result<Outcome, String>,
     ) -> (Answer, Served) {
+        let (answer, served, _) = self.serve_in_flight(key, fresh, joinable, |_| fetch());
+        (answer, served)
+    }
+
+    fn serve_in_flight(
+        &self,
+        key: K,
+        fresh: impl Fn(&Outcome) -> bool,
+        joinable: impl Fn(&Outcome) -> bool,
+        fetch: impl FnOnce(&Flight) -> Result<Outcome, String>,
+    ) -> (Answer, Served, Option<Arc<Flight>>) {
         let flight = loop {
             match self.place(&key, &fresh) {
-                Place::Cached(outcome) => return (Ok(outcome), Served::Reused),
+                Place::Cached(outcome) => return (Ok(outcome), Served::Reused, None),
                 Place::Join(flight) => {
                     let answer = flight.wait();
                     if answer.as_ref().is_ok_and(|outcome| !joinable(outcome)) {
                         continue;
                     }
-                    return (answer, Served::Joined);
+                    return (answer, Served::Joined, Some(flight));
                 }
                 Place::Lead(flight) => break flight,
             }
         };
         let mut lead = Lead { table: self, key: Some(key), flight };
-        let answer = fetch().map(Arc::new);
+        let answer = fetch(&lead.flight).map(Arc::new);
         let joiners = lead.finish(answer.clone());
-        (answer, Served::Ran { waiters: joiners + 1 })
+        (answer, Served::Ran { waiters: joiners + 1 }, None)
     }
 
     /// Seats `key`. A finished result is checked with `fresh` outside the table's lock, because the
@@ -771,11 +819,11 @@ impl Daemon {
         let mut rejected: Vec<Arc<Outcome>> = Vec::new();
         loop {
             let mut ran = None;
-            let (answer, served) = self.table.serve(
+            let (answer, served, flight) = self.table.serve_in_flight(
                 Seated::Repository(eligible.key.clone()),
                 |done| done.state.is_some() && !rejected.iter().any(|seen| std::ptr::eq(Arc::as_ptr(seen), done)),
                 |_| true,
-                || self.fetch(request, caller, &mut ran, Some(eligible)),
+                |flight| self.fetch(request, caller, &mut ran, Some((eligible, flight))),
             );
             let outcome = match (&answer, served) {
                 (Ok(outcome), Served::Joined | Served::Reused) => Arc::clone(outcome),
@@ -786,6 +834,7 @@ impl Daemon {
             };
             let leader = outcome.shared.as_ref().map(|shared| &shared.leader);
             if served == Served::Joined && leader == Some(&eligible.fetch_head) {
+                drop(flight);
                 if still_as_found(request, &outcome) {
                     let (response, record) = respond(answer, served, None, false);
                     return Taken::Answer(response, record);
@@ -793,7 +842,7 @@ impl Daemon {
             } else if !outcome.status.success() {
                 return Taken::Reseat;
             } else {
-                match self.adopt(request, eligible, &outcome) {
+                match self.adopt(request, caller, eligible, &outcome, flight) {
                     Adopted::Yes(written) => {
                         let (response, record) = respond(answer, served, None, written);
                         return Taken::Answer(response, record);
@@ -806,31 +855,50 @@ impl Daemon {
         }
     }
 
-    /// Makes another caller's result `outcome` this caller's: under the lease, with this caller's
-    /// own wait, checks that the config and upstream are still as the key has them and the
-    /// repository's state is as the fetch left it, then makes the caller's `FETCH_HEAD` what the
-    /// fetch left in the first caller's.
-    fn adopt(&self, request: &Request, eligible: &Eligible, outcome: &Outcome) -> Adopted {
+    fn adopt(
+        &self,
+        request: &Request,
+        caller: &Path,
+        eligible: &Eligible,
+        outcome: &Outcome,
+        flight: Option<Arc<Flight>>,
+    ) -> Adopted {
         let Some(adopt) = outcome.shared.as_ref().and_then(|shared| shared.adopt.as_ref()) else {
             return Adopted::Stale;
         };
+        let joined = flight.as_ref().and_then(|f| f.adoptions.get());
+        let _check = joined.map(Adoptions::enter);
         let Ok(common) = pin_repository(request) else { return Adopted::Stale };
         if common.id != eligible.key.repo {
             return Adopted::Stale;
         }
-        let wait = self.lease_wait(request, |_| {});
-        let Ok(held) = acquire(&common.path.join(lease::LOCK_FILE), wait) else { return Adopted::Stale };
-        let current = still_eligible(request, eligible) && refs_state(request, &common.path) == Some(adopt.refs);
-        let adopted = match (&adopt.fetch_head, current) {
-            (_, false) => Adopted::Stale,
-            (None, true) => Adopted::Yes(false),
-            (Some(bytes), true) => match write_fetch_head(request, bytes) {
-                Ok(()) => Adopted::Yes(true),
-                Err(_) => Adopted::WriteFailed,
-            },
+        let path = common.path.join(lease::LOCK_FILE);
+        let own;
+        let batch = match joined {
+            Some(batch) => batch,
+            None => {
+                let wait = self.lease_wait(request, |_| {});
+                let Ok(held) = acquire(&path, wait) else { return Adopted::Stale };
+                own = Adoptions::new(held);
+                &own
+            }
         };
-        drop(held);
-        adopted
+        if !still_eligible(request, eligible) {
+            return Adopted::Stale;
+        }
+        let _write = lock(&batch.writes);
+        if refs_state(request, &common.path) != Some(adopt.refs)
+            || !fetch_head_path(request).is_ok_and(|path| path == eligible.fetch_head)
+            || !batch.holds(&path)
+            || same_dir(caller, request.cwd_id).is_err()
+        {
+            return Adopted::Stale;
+        }
+        let Some(bytes) = &adopt.fetch_head else { return Adopted::Yes(false) };
+        match write_fetch_head(request.umask, &eligible.fetch_head, bytes) {
+            Ok(()) => Adopted::Yes(true),
+            Err(_) => Adopted::WriteFailed,
+        }
     }
 
     /// How long `request` may wait for the lease: the wait the shim sent, else the one its
@@ -853,8 +921,9 @@ impl Daemon {
         request: &Request,
         caller: &Path,
         ran: &mut Option<Outcome>,
-        shared: Option<&Eligible>,
+        shared: Option<(&Eligible, &Flight)>,
     ) -> Result<Outcome, String> {
+        let (shared, flight) = shared.unzip();
         if resolve::is_drawbar_binary(&request.git) {
             return Err("the git path is the drawbar shim, not the real git".to_owned());
         }
@@ -925,7 +994,6 @@ impl Daemon {
                 State { view, written }
             }),
         };
-        drop(held);
         let took = Some(Took { repo: common_dir, lease_wait, limit: wait, ran: Ok(ran_for) });
         let status = status_of(output.status);
         *ran = Some(Outcome {
@@ -942,6 +1010,9 @@ impl Daemon {
         }
         stderr.extend_from_slice(&output.stderr);
         let took = ran.as_ref().and_then(|ran| ran.took.clone());
+        if let Some(flight) = flight.filter(|_| adopt.is_some()) {
+            flight.adoptions.get_or_init(|| Adoptions::new(held));
+        }
         let shared = leader(adopt);
         Ok(Outcome { status, stdout: output.stdout, stderr, start: Some(start), state, took, shared })
     }
@@ -1000,11 +1071,10 @@ fn read_kept(path: &Path) -> Option<Vec<u8>> {
 /// --git-path FETCH_HEAD` names from the caller's directory, followed as git follows it, an
 /// existing file truncated in place and a missing one created with mode `0666` less the caller's
 /// umask.
-fn write_fetch_head(request: &Request, bytes: &[u8]) -> io::Result<()> {
+fn write_fetch_head(umask: u32, path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    let path = path_query(request, &["rev-parse", "--git-path", "FETCH_HEAD"]).map_err(io::Error::other)?;
-    let open = || OpenOptions::new().write(true).create(true).truncate(true).mode(0o666).open(&path);
-    let mut file = lease::with_umask(request.umask, open)?;
+    let open = || OpenOptions::new().write(true).create(true).truncate(true).mode(0o666).open(path);
+    let mut file = lease::with_umask(umask, open)?;
     file.write_all(bytes)
 }
 
@@ -1309,6 +1379,10 @@ fn snapshot(request: &Request) -> Result<(View, Snapshot), String> {
 /// resolved.
 fn fetch_head_path(request: &Request) -> Result<PathBuf, String> {
     let fetch_head = path_query(request, &["rev-parse", "--git-path", "FETCH_HEAD"])?;
+    canonical_fetch_head(&fetch_head)
+}
+
+fn canonical_fetch_head(fetch_head: &Path) -> Result<PathBuf, String> {
     Ok(real_path(fetch_head.parent().map_or_else(PathBuf::new, Path::to_path_buf))?.join("FETCH_HEAD"))
 }
 
