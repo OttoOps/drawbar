@@ -83,6 +83,20 @@ jobs:
               sed -n 1p
           }
 
+          verdict() { v_state=$1; v_desc=$2; }
+          settle() {
+            local sha=$1 seen='' now _
+            for _ in 1 2 3 4; do
+              if [[ $2 == queue ]]; then decide_queue; else decide; fi
+              now="$v_state $url $v_desc"
+              if [[ $now == "$seen" ]]; then return; fi
+              post_on "$sha" "$v_state" "$v_desc" "$url"
+              seen=$now
+            done
+            post_on "$sha" failure "ai-review on ${sha:0:7} changed on every check; re-run the workflow" "$url"
+            exit 1
+          }
+
           if [[ -n $QUEUE_HEAD_SHA ]]; then
             base=${QUEUE_BASE_REF#refs/heads/}
             queue_url="https://github.com/$REPO/queue/$base"
@@ -123,31 +137,31 @@ jobs:
                 sha=$base_oid
               done
             }
-            group=$(queue_group)
-            if [[ -z $group ]]; then
-              post_on "$QUEUE_HEAD_SHA" failure "Merge group ${QUEUE_HEAD_SHA:0:7} is not in the $base merge queue" "$queue_url"
-              exit 0
-            fi
-            mapfile -t entries <<<"$group"
-            queued=()
-            for entry in "${entries[@]}"; do
-              IFS=$'\t' read -r number revision <<<"$entry"
-              latest=$(latest_status "$revision")
-              IFS=$'\t' read -r state creator target <<<"$latest"
-              if [[ $state != success || $creator != "github-actions[bot]" ||
-                    $target != "https://github.com/$REPO/pull/$number" ]]; then
-                post_on "$QUEUE_HEAD_SHA" failure "Queued #$number has no passing ai-review on ${revision:0:7}" \
-                  "https://github.com/$REPO/pull/$number"
-                exit 0
+            decide_queue() {
+              local group entries entry number revision latest state creator target
+              local -a queued=()
+              url=$queue_url
+              group=$(queue_group)
+              if [[ -z $group ]]; then
+                verdict failure "Merge group ${QUEUE_HEAD_SHA:0:7} is not in the $base merge queue"
+                return
               fi
-              queued+=("#$number@${revision:0:7}")
-            done
-            again=$(queue_group)
-            if [[ $again != "$group" ]]; then
-              post_on "$QUEUE_HEAD_SHA" failure "The $base merge queue changed while ${QUEUE_HEAD_SHA:0:7} was checked" "$queue_url"
-              exit 0
-            fi
-            post_on "$QUEUE_HEAD_SHA" success "Queued ${queued[*]} passed ai-review" "$queue_url"
+              mapfile -t entries <<<"$group"
+              for entry in "${entries[@]}"; do
+                IFS=$'\t' read -r number revision <<<"$entry"
+                latest=$(latest_status "$revision")
+                IFS=$'\t' read -r state creator target <<<"$latest"
+                if [[ $state != success || $creator != "github-actions[bot]" ||
+                      $target != "https://github.com/$REPO/pull/$number" ]]; then
+                  url="https://github.com/$REPO/pull/$number"
+                  verdict failure "Queued #$number has no passing ai-review on ${revision:0:7}"
+                  return
+                fi
+                queued+=("#$number@${revision:0:7}")
+              done
+              verdict success "Queued ${queued[*]} passed ai-review"
+            }
+            settle "$QUEUE_HEAD_SHA" queue
             exit 0
           fi
 
@@ -157,7 +171,6 @@ jobs:
           event_head=${EVENT_HEAD_SHA:-$pr_head}
           if [[ -z $event_head ]]; then echo "The event names no head commit"; exit 0; fi
 
-          verdict() { v_state=$1; v_desc=$2; }
           open_with_head() {
             { if [[ -n $event_pr ]]; then
                 gh api "repos/$REPO/pulls/$event_pr" --jq "select(.state == \"open\" and .head.sha == \"$head\") | .number"
@@ -296,19 +309,10 @@ jobs:
           }
 
           gate() {
-            local seen='' now _
             head=$1
             short=${head:0:7}
             if [[ $SKIP_COMMAND == true ]]; then skip_command; fi
-            for _ in 1 2 3 4; do
-              decide
-              now="$v_state $url $v_desc"
-              if [[ $now == "$seen" ]]; then return; fi
-              post_on "$head" "$v_state" "$v_desc" "$url"
-              seen=$now
-            done
-            post_on "$head" failure "ai-review on $short changed on every check; re-run the workflow" "$url"
-            exit 1
+            settle "$head" head
           }
 
           coderabbit() {
