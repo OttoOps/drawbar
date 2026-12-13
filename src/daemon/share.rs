@@ -1153,6 +1153,7 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         return Err(Narrow::RefspecDestination);
     }
     let recurse = !recursion_off(fetch.recurse, &entries);
+    let (common, fetch_head) = check_paths(request, recurse)?;
     if recurse && (entries.iter().any(|entry| entry.name.starts_with(b"submodule.")) || has_gitlinks(request)?) {
         return Err(Narrow::Submodules);
     }
@@ -1170,7 +1171,6 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
             return Err(Narrow::Transport);
         }
     }
-    let (common, fetch_head) = check_paths(request, recurse)?;
     if configures_fetch_hook(&entries) {
         return Err(Narrow::Hook);
     }
@@ -1193,11 +1193,13 @@ impl Eligible {
         !self.recurse || has_gitlinks(request) == Ok(false)
     }
 
-    pub(super) fn confirm(&self, request: &Request) -> Option<super::Pinned> {
-        let Read { entries, upstream } = read(request).ok()?;
-        if upstream != self.key.upstream || config_digest(&entries) != self.key.config {
-            return None;
-        }
+    pub(super) fn config_matches(&self, request: &Request) -> bool {
+        read(request).is_ok_and(|current| {
+            current.upstream == self.key.upstream && config_digest(&current.entries) == self.key.config
+        })
+    }
+
+    pub(super) fn live_repository(&self, request: &Request) -> Option<super::Pinned> {
         let (common, fetch_head) = check_paths(request, self.recurse).ok()?;
         (common.id == self.key.repo && fetch_head == self.fetch_head).then_some(common)
     }
