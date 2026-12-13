@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.4](https://github.com/OttoOps/drawbar/compare/v0.24.3...v0.24.4) - 2026-12-13
+
+### Fixed
+
+- *(ci)* recheck merge group passes after posting
+- *(ci)* bind ai-review passes to exact revisions
+
 ## [0.24.3](https://github.com/OttoOps/drawbar/compare/v0.24.2...v0.24.3) - 2026-12-13
 
 ### Fixed
