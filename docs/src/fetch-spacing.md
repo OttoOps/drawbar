@@ -342,8 +342,7 @@ the TTL, all from the worktree of the fetch that answered them, so no
 request in the window was answered by another worktree's fetch. The 4 on the
 repository key differed from their fetch only in variables that key leaves
 out, such as the agent harnesses' session ids, so the per-worktree key would
-have kept them apart; drawbard wrote each of their `FETCH_HEAD`s, as it does
-for every answer under the repository key. The 2 on the per-worktree key
+have kept them apart. drawbard wrote each of their `FETCH_HEAD`s. The 2 on the per-worktree key
 carried the same key as their fetch. The fetches they
 reused had run git for about 6 s in all, which is what the TTL saved in the
 window.
