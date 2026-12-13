@@ -40,12 +40,12 @@ jobs:
     concurrency:
       group: >-
         ai-review-gate-${{
-          (matrix.target == 'before' && format('before-{0}', github.event.before)) ||
+          (matrix.target == 'before' && format('head-{0}', github.event.before)) ||
           (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') &&
             format('skip-{0}', github.event.comment.id)) ||
-          github.event.pull_request.number || github.event.issue.number ||
-          github.event.check_run.pull_requests[0].number || github.event.merge_group.head_sha ||
-          github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
+          (github.event.issue.number && format('pr-{0}', github.event.issue.number)) ||
+          format('head-{0}', github.event.pull_request.head.sha || github.event.check_run.head_sha ||
+            github.event.workflow_run.head_sha || github.event.merge_group.head_sha) }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -119,10 +119,13 @@ jobs:
             open_prs=()
             if [[ -n $list ]]; then mapfile -t open_prs <<<"$list"; fi
           }
+          post_shared() {
+            post failure "Open pull requests $(printf '#%s ' "${open_prs[@]}")share head $short; close all but one"
+          }
           shared() {
             list_open_prs
             if [[ ${#open_prs[@]} -le 1 ]]; then return 1; fi
-            post failure "Open pull requests $(printf '#%s ' "${open_prs[@]}")share head $short; close all but one"
+            post_shared
           }
           skipped() {
             gh api --paginate "repos/$REPO/commits/$head/statuses?per_page=100" \
@@ -138,7 +141,7 @@ jobs:
             PR=${open_prs[0]}
             url="https://github.com/$REPO/pull/$PR"
             skip_mark="Skipped by /ai-review skip on #$PR "
-            if shared; then return; fi
+            if [[ ${#open_prs[@]} -gt 1 ]]; then post_shared; return; fi
 
             if [[ $SKIP_COMMAND == true ]]; then
               if [[ $PR != "$event_pr" ]]; then echo "#$event_pr is not open; skip ignored"; return; fi
