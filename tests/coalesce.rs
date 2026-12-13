@@ -1207,3 +1207,96 @@ fn an_unlistable_legacy_directory_keeps_each_worktree_to_itself() {
         assert_eq!(field(&records, "narrow"), ["transport"; 2], "{legacy}: {records:#?}");
     }
 }
+
+fn timed_burst(sb: &Sandbox, dirs: &[String], trace: &Path) -> (Vec<u128>, Vec<Output>) {
+    use rustix::fs::{FlockOperation, flock};
+
+    let gate = (dirs.len() > 1).then(|| {
+        let held = File::create(sb.at("shared/.git/drawbar-lease.lock")).unwrap();
+        flock(&held, FlockOperation::LockExclusive).unwrap();
+        held
+    });
+    let mut start = Instant::now();
+    let mut clients = Clients::of(dirs.iter().map(|dir| {
+        let mut cmd = sb.git(dir, &["fetch", "origin"]);
+        cmd.env("GIT_TRACE", trace);
+        cmd
+    }));
+    if let Some(held) = gate {
+        thread::sleep(Duration::from_millis(600));
+        assert!(clients.0.iter_mut().all(|p| p.try_wait().unwrap().is_none()));
+        start = Instant::now();
+        drop(held);
+    }
+    let mut elapsed = Vec::new();
+    let mut outputs = Vec::new();
+    while !clients.0.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(30), "fetch burst stalled");
+        for i in (0..clients.0.len()).rev() {
+            if clients.0[i].try_wait().unwrap().is_some() {
+                elapsed.push(start.elapsed().as_micros());
+                outputs.push(clients.0.swap_remove(i).wait_with_output().unwrap());
+            }
+        }
+        thread::sleep(Duration::from_micros(250));
+    }
+    (elapsed, outputs)
+}
+
+#[test]
+#[ignore = "measure a real local fetch burst in isolation with --release --nocapture"]
+fn parallel_fetch_scaling() {
+    for count in [1usize, 8, 32, 64] {
+        let sb = Sandbox::new();
+        fs::set_permissions(&sb.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(sb.at("home"), fs::Permissions::from_mode(0o700)).unwrap();
+        linked(&sb, SHARING);
+        let dirs: Vec<_> = (0..count).map(|i| format!("agent-{i}")).collect();
+        for dir in &dirs {
+            sb.real(&["worktree", "add", "-q", "--track", "-b", dir, &format!("../{dir}"), "origin/main"], "shared");
+            fs::set_permissions(sb.at(dir), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _daemon = sb.daemon();
+        let mut samples = Vec::new();
+        let rounds = if count == 1 { 21 } else { 5 };
+        for round in 0..rounds {
+            sb.real(&["commit", "-q", "--allow-empty", "-m", &format!("change {round}")], "seed");
+            sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+            let tip = sb.rev("seed", "HEAD");
+            assert_ne!(sb.rev("shared", "refs/remotes/origin/main"), tip);
+            let trace = sb.at("trace");
+            fs::write(&trace, "").unwrap();
+            let (elapsed, outputs) = timed_burst(&sb, &dirs, &trace);
+            let p95 = elapsed[(count * 95).div_ceil(100) - 1];
+            samples.push(p95);
+            println!(
+                "agents={count} round={} first_us={} p95_us={p95} last_us={}",
+                round + 1,
+                elapsed[0],
+                elapsed[count - 1]
+            );
+            assert_clean(&outputs);
+            assert!(outputs.iter().all(|out| out == &outputs[0]));
+            assert!(stderr(&outputs[0]).contains("origin/main"));
+            let git = fs::read_to_string(&trace).unwrap();
+            assert_eq!(git.matches("built-in: git fetch origin").count(), 1);
+            assert_eq!(git.matches("built-in: git upload-pack ").count(), 1);
+            assert_eq!(sb.rev("shared", "refs/remotes/origin/main"), tip);
+            let records = drawbard_records(&sb, (round + 1) * count);
+            let burst = &records[round * count..];
+            assert_eq!(burst.len(), count);
+            assert_eq!(burst.iter().filter(|r| r["event"] == "fetch" && r["waiters"] == count).count(), 1);
+            assert_eq!(
+                burst.iter().filter(|r| r["event"] == "joined" && r["fetch_head"] == "written").count(),
+                count - 1
+            );
+            for dir in &dirs {
+                let head = fetch_head(&sb, dir);
+                assert!(head.starts_with(&tip), "{dir}: {head}");
+                assert_eq!(head, own_fetch_head(&sb, dir, &["origin"]), "{dir}");
+            }
+        }
+        samples.sort_unstable();
+        println!("agents={count} median_round_p95_us={}", samples[rounds / 2]);
+    }
+}
