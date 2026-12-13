@@ -274,8 +274,11 @@ is unset. It is set to `heydeer`.
   `@heydeer full review` the whole pull request. It skips pull requests from
   forks unless a maintainer asks it to review. It posts findings as a review
   with inline comments and reports on its `HeyDeer Review` check run. The
-  status passes when that check succeeds on the head commit and fails when it
-  fails; a skipped or cancelled review leaves it pending. It reads `AGENTS.md`
+  status passes when that check succeeds on the head commit and HeyDeer has
+  posted its review of this pull request at that commit, which it does on a
+  clean review too, and fails when the check fails; a skipped or cancelled
+  review leaves it pending. The check run belongs to the commit, so the review
+  ties the pass to the pull request it reviewed. It reads `AGENTS.md`
   and `CLAUDE.md` from the pull request and `REVIEW.md` from `main`; its other
   settings are in the HeyDeer app.
 - `coderabbit`: [CodeRabbit](https://www.coderabbit.ai/) reviews pull requests

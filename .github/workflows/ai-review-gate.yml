@@ -214,7 +214,7 @@ jobs:
           }
 
           heydeer() {
-            local status conclusion title
+            local status conclusion title reviewed
             IFS=$'\t' read -r status conclusion title < <(gh api "repos/$REPO/commits/$head/check-runs" \
               -X GET -f check_name='HeyDeer Review' -f filter=latest \
               --jq '[.check_runs[] | select(.app.slug | test("heydeer"; "i"))] | sort_by(.started_at) | last
@@ -224,7 +224,14 @@ jobs:
             elif [[ $status != completed ]]; then
               post pending "HeyDeer is reviewing $short"
             elif [[ $conclusion == success ]]; then
-              post success "HeyDeer reviewed $short; resolve its threads to merge"
+              reviewed=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" \
+                --jq ".[] | select(.user.login == \"heydeer[bot]\" and .commit_id == \"$head\" and .state != \"PENDING\")
+                      | .id" | sed -n 1p)
+              if [[ -n $reviewed ]]; then
+                post success "HeyDeer reviewed $short; resolve its threads to merge"
+              else
+                post pending "Waiting for HeyDeer's review of #$PR at $short; comment @heydeer review if none comes"
+              fi
             elif [[ $conclusion =~ ^(cancelled|skipped)$ ]]; then
               post pending "HeyDeer review $conclusion on $short; comment @heydeer review to retry"
             else
