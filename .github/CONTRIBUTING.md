@@ -245,32 +245,48 @@ of two ways:
   by a bot or GitHub App, through a GitHub App acting for a person, or by
   anyone without write permission is ignored: the gate then decides as if the
   label were absent, and the run log says why the label was ignored.
-- A `/ai-review skip` comment passes the head commit the pull request had when
-  the comment was posted, and no later push. The workflow records the skip on
-  that commit's status, so a later review or event does not undo it. It counts
-  only from someone with write, maintain or admin permission on the
-  repository, whatever their organization membership shows, and it is ignored
-  when the head changed after the comment was posted: comment again on the new
-  head.
+- A `/ai-review skip <SHA>` comment, where `<SHA>` is the full 40-character
+  SHA of the pull request's head commit, passes that commit and no later push.
+  The workflow records the skip on that commit's status, so a later review or
+  event does not undo it. It counts only from someone with write, maintain or
+  admin permission on the repository, whatever their organization membership
+  shows. A comment that names no commit, a shortened SHA, or a commit that is
+  no longer the head when the workflow runs is ignored: comment again with the
+  new head. Editing the comment counts as a new skip from the person who
+  edited it.
 
 A commit status belongs to the commit, not the pull request. When two open
 pull requests share a head commit, the status fails on both until all but one
-are closed, so one pull request's review or skip never passes another. The
-gate checks the one left again when another closes, or when another's branch
+are closed, so one pull request's review or skip never passes another. A
+commit that no open pull request has gets a failing status, so a pull request
+opened on it later starts from a failure, not from another pull request's pass.
+That failure also shows on the last commit of a closed or merged pull request.
+The gate checks the one left again when another closes, or when another's branch
 in this repository moves to a new commit. After a push from a fork, the next
 event on the one left, such as a review or a label change, checks it again.
 Runs that check the same commit go one at a time, and a newer one cancels an
 older one, so the last check of a commit sees every pull request that moved to
-or from it. Runs started by a comment do not wait for the others.
+or from it. Runs started by a comment do not wait for the others, so every run
+checks the commit again after it sets the status, and sets it again when the
+answer changed in between, such as when the `ai-review-skip` label was removed.
 
-When the workflow cannot read pull requests, reviews, comments, check runs or
-statuses from the GitHub API, or cannot set the status, the run fails, and
-`ai-review` keeps the last status set. Re-run the workflow, or trigger it again
-with any event on the pull request.
+When the workflow cannot read pull requests, reviews, comments, check runs,
+statuses or the merge queue from the GitHub API, or cannot set the status, the
+run fails, and `ai-review` keeps the last status set. Re-run the workflow, or
+trigger it again by adding or removing a label on the pull request.
 
-In a merge queue, the workflow sets `ai-review` on the queue's merge commit:
-success when the queued pull request's head commit has a passing `ai-review`
-status, failure otherwise.
+In a merge queue, the workflow sets `ai-review` on the queue's merge commit.
+That commit holds the pull request it was built for and every pull request
+queued ahead of it, and it passes only when each of them passed on the revision
+the queue took: that commit's latest `ai-review` status is a success the
+workflow set for that pull request. A merge commit that is no longer in the
+queue, or a queue that changed while the workflow read it, fails. With the
+merge method, each queued pull request's revision is the second parent of its
+merge commit in the queue, so the check is exact. With the rebase and squash
+methods, the queue's commits do not name the revision they were built from,
+and GitHub does not document that a push takes a pull request out of the
+queue, so the workflow checks each pull request's head as the queue reports it
+and reads the queue again afterwards. Use the merge method for an exact check.
 
 The repository variable `AI_REVIEWER` picks the reviewer, `coderabbit` when it
 is unset. It is set to `heydeer`.
