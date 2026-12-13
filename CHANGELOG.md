@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.8](https://github.com/OttoOps/drawbar/compare/v0.24.7...v0.24.8) - 2026-12-13
+
+### Other
+
+- bound reuse gaps and narrow inferences
+- drop FETCH_HEAD overstatement
+- correct reuse scope and key counts
+- re-measure fetches under the wider key
+
 ## [0.24.7](https://github.com/OttoOps/drawbar/compare/v0.24.6...v0.24.7) - 2026-12-13
 
 ### Fixed
