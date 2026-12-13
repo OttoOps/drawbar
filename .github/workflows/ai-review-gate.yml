@@ -50,7 +50,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read
+      checks: read
+      contents: read
       statuses: write
       pull-requests: read
       issues: read
@@ -62,11 +63,11 @@ jobs:
           PR: ${{ github.event.pull_request.number || github.event.issue.number || github.event.check_run.pull_requests[0].number }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha || github.event.workflow_run.head_sha }}
           QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-          QUEUE_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_BASE_REF: ${{ github.event.merge_group.base_ref }}
           REVIEWER: ${{ vars.AI_REVIEWER || 'coderabbit' }}
           SKIP_COMMAND: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') }}
+          SKIP_BODY: ${{ github.event.comment.body }}
           SKIP_BY: ${{ github.event.sender.login }}
-          SKIP_AT: ${{ github.event.comment.updated_at }}
           BEFORE_SHA: ${{ matrix.target == 'before' && github.event.before || '' }}
         run: |
           set -euo pipefail
@@ -76,40 +77,91 @@ jobs:
               { echo "Could not set ai-review on ${1:0:7} to $2" >&2; exit 1; }
             echo "ai-review on ${1:0:7}: $2 - $3"
           }
+          latest_status() {
+            gh api --paginate "repos/$REPO/commits/$1/statuses?per_page=100" \
+              --jq '.[] | select(.context == "ai-review") | [.state, (.creator.login // ""), (.target_url // "")] | @tsv' |
+              sed -n 1p
+          }
 
           if [[ -n $QUEUE_HEAD_SHA ]]; then
-            queued=$(sed -nE 's#^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$#\1#p' <<<"$QUEUE_HEAD_REF")
-            if [[ -z $queued ]]; then
-              post_on "$QUEUE_HEAD_SHA" failure "No pull request found in merge queue ref $QUEUE_HEAD_REF" \
-                "https://github.com/$REPO/queue"
+            base=${QUEUE_BASE_REF#refs/heads/}
+            queue_url="https://github.com/$REPO/queue/$base"
+            queue_group() {
+              local entries entry head_oid base_oid number parents live sha
+              local -a parent_oids
+              local -A by_head=()
+              entries=$(gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -f branch="$base" -f query="
+                query(\$owner: String!, \$name: String!, \$branch: String!) {
+                  repository(owner: \$owner, name: \$name) {
+                    mergeQueue(branch: \$branch) {
+                      entries(first: 100) {
+                        nodes {
+                          baseCommit { oid }
+                          headCommit { oid parents(first: 2) { nodes { oid } } }
+                          pullRequest { number headRefOid }
+                        }
+                      }
+                    }
+                  }
+                }" --jq '.data.repository.mergeQueue.entries.nodes[]?
+                  | [.headCommit.oid, .baseCommit.oid, .pullRequest.number,
+                     (.headCommit.parents.nodes | map(.oid) | join(" ")), .pullRequest.headRefOid] | @tsv') || return 1
+              while IFS=$'\t' read -r head_oid base_oid number parents live; do
+                if [[ -n $head_oid ]]; then by_head[$head_oid]="$base_oid"$'\t'"$number"$'\t'"$parents"$'\t'"$live"; fi
+              done <<<"$entries"
+              sha=$QUEUE_HEAD_SHA
+              for _ in {1..100}; do
+                entry=${by_head[$sha]:-}
+                if [[ -z $entry ]]; then return; fi
+                IFS=$'\t' read -r base_oid number parents live <<<"$entry"
+                read -r -a parent_oids <<<"$parents"
+                if [[ ${#parent_oids[@]} -eq 2 && ${parent_oids[0]} == "$base_oid" ]]; then
+                  printf '%s\t%s\n' "$number" "${parent_oids[1]}"
+                else
+                  printf '%s\t%s\n' "$number" "$live"
+                fi
+                sha=$base_oid
+              done
+            }
+            group=$(queue_group)
+            if [[ -z $group ]]; then
+              post_on "$QUEUE_HEAD_SHA" failure "Merge group ${QUEUE_HEAD_SHA:0:7} is not in the $base merge queue" "$queue_url"
               exit 0
             fi
-            queued_head=$(gh api "repos/$REPO/pulls/$queued" --jq .head.sha)
-            state=$(gh api --paginate "repos/$REPO/commits/$queued_head/statuses?per_page=100" \
-              --jq '.[] | select(.context == "ai-review") | .state' | sed -n 1p)
-            if [[ $state == success ]]; then
-              post_on "$QUEUE_HEAD_SHA" success "Queued #$queued passed ai-review on ${queued_head:0:7}" \
-                "https://github.com/$REPO/pull/$queued"
-            else
-              post_on "$QUEUE_HEAD_SHA" failure "Queued #$queued has no passing ai-review on ${queued_head:0:7}" \
-                "https://github.com/$REPO/pull/$queued"
+            mapfile -t entries <<<"$group"
+            queued=()
+            for entry in "${entries[@]}"; do
+              IFS=$'\t' read -r number revision <<<"$entry"
+              latest=$(latest_status "$revision")
+              IFS=$'\t' read -r state creator target <<<"$latest"
+              if [[ $state != success || $creator != "github-actions[bot]" ||
+                    $target != "https://github.com/$REPO/pull/$number" ]]; then
+                post_on "$QUEUE_HEAD_SHA" failure "Queued #$number has no passing ai-review on ${revision:0:7}" \
+                  "https://github.com/$REPO/pull/$number"
+                exit 0
+              fi
+              queued+=("#$number@${revision:0:7}")
+            done
+            again=$(queue_group)
+            if [[ $again != "$group" ]]; then
+              post_on "$QUEUE_HEAD_SHA" failure "The $base merge queue changed while ${QUEUE_HEAD_SHA:0:7} was checked" "$queue_url"
+              exit 0
             fi
+            post_on "$QUEUE_HEAD_SHA" success "Queued ${queued[*]} passed ai-review" "$queue_url"
             exit 0
           fi
 
           event_pr=$PR
-          if [[ -n $event_pr ]]; then
-            event_pull=$(gh api "repos/$REPO/pulls/$event_pr" --jq '"\(.head.sha) \(.state)"')
-            read -r pr_head event_state <<<"$event_pull"
-          else
-            pr_head=
-            event_state=closed
-          fi
+          pr_head=
+          if [[ -n $event_pr ]]; then pr_head=$(gh api "repos/$REPO/pulls/$event_pr" --jq .head.sha); fi
           event_head=${EVENT_HEAD_SHA:-$pr_head}
+          if [[ -z $event_head ]]; then echo "The event names no head commit"; exit 0; fi
 
-          post() { post_on "$head" "$1" "$2" "$url"; }
+          verdict() { v_state=$1; v_desc=$2; }
           open_with_head() {
-            { if [[ $head == "$pr_head" && $event_state == open ]]; then echo "$event_pr"; fi
+            { if [[ -n $event_pr ]]; then
+                gh api "repos/$REPO/pulls/$event_pr" --jq "select(.state == \"open\" and .head.sha == \"$head\") | .number"
+              fi
               gh api --paginate -X GET "repos/$REPO/pulls" -f state=open -f per_page=100 \
                 --jq ".[] | select(.head.sha == \"$head\") | .number"; } | sort -nu
           }
@@ -118,14 +170,6 @@ jobs:
             list=$(open_with_head) || { echo "Could not list the open pull requests with head $short" >&2; exit 1; }
             open_prs=()
             if [[ -n $list ]]; then mapfile -t open_prs <<<"$list"; fi
-          }
-          post_shared() {
-            post failure "Open pull requests $(printf '#%s ' "${open_prs[@]}")share head $short; close all but one"
-          }
-          shared() {
-            list_open_prs
-            if [[ ${#open_prs[@]} -le 1 ]]; then return 1; fi
-            post_shared
           }
           skipped() {
             gh api --paginate "repos/$REPO/commits/$head/statuses?per_page=100" \
@@ -185,57 +229,86 @@ jobs:
             label_by=$login
           }
 
-          gate() {
-            head=$1
-            short=${head:0:7}
+          skip_command() {
+            local named permission
+            named=$(sed -nE '1{s/\r$//; s#^/ai-review skip[[:space:]]+([0-9a-fA-F]{40})([[:space:]].*)?$#\1#p}' <<<"$SKIP_BODY")
+            named=${named,,}
             list_open_prs
-            if [[ ${#open_prs[@]} -eq 0 ]]; then echo "No open pull request has head $head"; return; fi
+            if [[ ${#open_prs[@]} -ne 1 || ${open_prs[0]} != "$event_pr" ]]; then
+              echo "#$event_pr is not the one open pull request with head $short; skip ignored"
+              return
+            fi
+            if [[ -z $named ]]; then
+              echo "The skip names no commit; comment /ai-review skip followed by the full SHA of the head commit"
+              return
+            fi
+            if [[ $named != "$head" ]]; then
+              echo "The skip names ${named:0:7}, but the head of #$event_pr is $short; skip ignored"
+              return
+            fi
+            permission=$(permission_of "$SKIP_BY") || exit 1
+            if ! can_write "$permission"; then
+              echo "@$SKIP_BY has $permission permission, not write; skip ignored"
+              return
+            fi
+            post_on "$head" success "Skipped by /ai-review skip on #$event_pr from @$SKIP_BY" \
+              "https://github.com/$REPO/pull/$event_pr"
+          }
+
+          decide() {
+            local pr author label recorded
+            list_open_prs
+            if [[ ${#open_prs[@]} -eq 0 ]]; then
+              url="https://github.com/$REPO/commit/$head"
+              verdict failure "No open pull request has head $short"
+              return
+            fi
             PR=${open_prs[0]}
             url="https://github.com/$REPO/pull/$PR"
             skip_mark="Skipped by /ai-review skip on #$PR "
-            if [[ ${#open_prs[@]} -gt 1 ]]; then post_shared; return; fi
-
-            if [[ $SKIP_COMMAND == true ]]; then
-              if [[ $PR != "$event_pr" ]]; then echo "#$event_pr is not open; skip ignored"; return; fi
-              permission=$(permission_of "$SKIP_BY") || exit 1
-              if ! can_write "$permission"; then
-                echo "@$SKIP_BY has $permission permission, not write; skip ignored"
-                return
-              fi
-              last_push=$(gh api --paginate -X GET "repos/$REPO/actions/workflows/ai-review-gate.yml/runs" \
-                -f head_sha="$head" -f event=pull_request -f per_page=100 \
-                --jq '.workflow_runs[] | select(.display_title | test("^ai-review gate: (opened|reopened|synchronize) "))
-                      | .created_at' | sort | tail -n 1)
-              if [[ -z $last_push || ! $last_push < $SKIP_AT ]]; then
-                echo "Head $short arrived at ${last_push:-an unknown time}, not before the skip at $SKIP_AT; skip ignored"
-                return
-              fi
-              post success "${skip_mark}from @$SKIP_BY"
-              shared || true
+            if [[ ${#open_prs[@]} -gt 1 ]]; then
+              verdict failure "Open pull requests $(printf '#%s ' "${open_prs[@]}")share head $short; close all but one"
               return
             fi
 
             pr=$(gh api "repos/$REPO/pulls/$PR")
+            if [[ $(jq -r '"\(.state) \(.head.sha)"' <<<"$pr") != "open $head" ]]; then
+              verdict failure "#$PR moved off $short while it was checked"
+              return
+            fi
             author=$(jq -r .user.login <<<"$pr")
             label=$(jq -r 'any(.labels[]; .name == "ai-review-skip")' <<<"$pr")
             recorded=$(skipped)
             if [[ $label == true ]] && skip_label_by; then
-              post success "Skipped by the ai-review-skip label from @$label_by"
+              verdict success "Skipped by the ai-review-skip label from @$label_by"
             elif [[ $author == "ottoops-release-bot[bot]" ]]; then
-              post success "Release PR: no AI review needed"
+              verdict success "Release PR: no AI review needed"
             elif [[ -n $recorded ]]; then
-              post success "$recorded"
+              verdict success "$recorded"
             else
               case $REVIEWER in
                 coderabbit) coderabbit ;;
                 codex) codex ;;
                 heydeer) heydeer ;;
-                *) post failure "Unknown AI_REVIEWER '$REVIEWER'; use coderabbit, codex or heydeer" ;;
+                *) verdict failure "Unknown AI_REVIEWER '$REVIEWER'; use coderabbit, codex or heydeer" ;;
               esac
-              recorded=$(skipped)
-              if [[ -n $recorded ]]; then post success "$recorded"; fi
             fi
-            shared || true
+          }
+
+          gate() {
+            local seen='' now _
+            head=$1
+            short=${head:0:7}
+            if [[ $SKIP_COMMAND == true ]]; then skip_command; fi
+            for _ in 1 2 3 4; do
+              decide
+              now="$v_state $url $v_desc"
+              if [[ $now == "$seen" ]]; then return; fi
+              post_on "$head" "$v_state" "$v_desc" "$url"
+              seen=$now
+            done
+            post_on "$head" failure "ai-review on $short changed on every check; re-run the workflow" "$url"
+            exit 1
           }
 
           coderabbit() {
@@ -245,9 +318,9 @@ jobs:
                     | select(.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\") | .state" \
               | tail -n 1)
             case $state in
-              APPROVED) post success "CodeRabbit approved $short" ;;
-              CHANGES_REQUESTED) post failure "CodeRabbit requested changes on $short; fix or resolve its threads" ;;
-              *) post pending "Waiting for CodeRabbit to approve $short; comment @coderabbitai review if paused" ;;
+              APPROVED) verdict success "CodeRabbit approved $short" ;;
+              CHANGES_REQUESTED) verdict failure "CodeRabbit requested changes on $short; fix or resolve its threads" ;;
+              *) verdict pending "Waiting for CodeRabbit to approve $short; comment @coderabbitai review if paused" ;;
             esac
           }
 
@@ -261,13 +334,13 @@ jobs:
             sha=$(jq -r '.code_review.commit_sha // ""' <<<"$state")
             status=$(jq -r '.code_review.status // ""' <<<"$state")
             if [[ $sha != "$head" ]]; then
-              post pending "Waiting for Codex to review $short"
+              verdict pending "Waiting for Codex to review $short"
             elif [[ $status == completed ]]; then
-              post success "Codex reviewed $short; resolve its threads to merge"
+              verdict success "Codex reviewed $short; resolve its threads to merge"
             elif [[ $status =~ ^(failed|error|errored|cancelled|canceled|skipped)$ ]]; then
-              post failure "Codex review $status on $short; comment @codex review to retry"
+              verdict failure "Codex review $status on $short; comment @codex review to retry"
             else
-              post pending "Codex is reviewing $short"
+              verdict pending "Codex is reviewing $short"
             fi
           }
 
@@ -279,22 +352,22 @@ jobs:
                     | [.status // "", .conclusion // "", .output.title // ""] | @tsv')
             IFS=$'\t' read -r status conclusion title <<<"$run"
             if [[ -z $status ]]; then
-              post pending "Waiting for HeyDeer to review $short; comment @heydeer review if it has not started"
+              verdict pending "Waiting for HeyDeer to review $short; comment @heydeer review if it has not started"
             elif [[ $status != completed ]]; then
-              post pending "HeyDeer is reviewing $short"
+              verdict pending "HeyDeer is reviewing $short"
             elif [[ $conclusion == success ]]; then
               reviewed=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" \
                 --jq ".[] | select(.user.login == \"heydeer[bot]\" and .commit_id == \"$head\" and .state != \"PENDING\")
                       | .id" | sed -n 1p)
               if [[ -n $reviewed ]]; then
-                post success "HeyDeer reviewed $short; resolve its threads to merge"
+                verdict success "HeyDeer reviewed $short; resolve its threads to merge"
               else
-                post pending "Waiting for HeyDeer's review of #$PR at $short; comment @heydeer review if none comes"
+                verdict pending "Waiting for HeyDeer's review of #$PR at $short; comment @heydeer review if none comes"
               fi
             elif [[ $conclusion =~ ^(cancelled|skipped)$ ]]; then
-              post pending "HeyDeer review $conclusion on $short; comment @heydeer review to retry"
+              verdict pending "HeyDeer review $conclusion on $short; comment @heydeer review to retry"
             else
-              post failure "HeyDeer: ${title:-$conclusion} on $short"
+              verdict failure "HeyDeer: ${title:-$conclusion} on $short"
             fi
           }
 
