@@ -1170,7 +1170,7 @@ fn read_upstream(request: &Request, entries: &[Entry]) -> Result<Upstream, Strin
     Ok(upstream(entries, branch))
 }
 
-fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
+pub(super) fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
     let args = ["rev-parse", "--git-dir", "--git-common-dir", "--git-path", "hooks", "--git-path", "FETCH_HEAD"];
     let out = query(request, &args)?;
     let mut fields = out.stdout.split(|byte| *byte == b'\n');
@@ -1211,7 +1211,7 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         return Err(Narrow::RefspecDestination);
     }
     let recurse = !recursion_off(fetch.recurse, &entries);
-    let (common, fetch_head) = check_paths(request, recurse)?;
+    let (common, fetch_head) = check_paths(repository_paths(request).map_err(unread)?, recurse)?;
     if recurse && (entries.iter().any(|entry| entry.name.starts_with(b"submodule.")) || has_gitlinks(request)?) {
         return Err(Narrow::Submodules);
     }
@@ -1257,7 +1257,20 @@ impl Eligible {
         let git_dir = self.fetch_head.parent()?;
         let mut paths = BTreeSet::new();
         config_locations(request, &mut paths)?;
+        if let Some(dir) = super::lookup(&request.env, "GIT_DIR") {
+            paths.insert(PathBuf::from(dir));
+        } else {
+            for directory in super::real_path(super::start_dir(request)).ok()?.ancestors() {
+                let marker = directory.join(".git");
+                let found = may_exist(&marker);
+                paths.insert(marker);
+                if found {
+                    break;
+                }
+            }
+        }
         paths.extend([
+            git_dir.join("commondir"),
             git_dir.join("HEAD"),
             git_dir.join("config.worktree"),
             common.join("config"),
@@ -1295,8 +1308,8 @@ impl Eligible {
         Some(())
     }
 
-    pub(super) fn live_repository(&self, request: &Request) -> Option<super::Pinned> {
-        let (common, fetch_head) = check_paths(request, self.recurse).ok()?;
+    pub(super) fn live_repository(&self, paths: [PathBuf; 4]) -> Option<super::Pinned> {
+        let (common, fetch_head) = check_paths(paths, self.recurse).ok()?;
         (common.id == self.key.repo && fetch_head == self.fetch_head).then_some(common)
     }
 }
@@ -1335,9 +1348,9 @@ impl ConfigInputs {
     }
 }
 
-fn check_paths(request: &Request, recurse: bool) -> Result<(super::Pinned, PathBuf), Narrow> {
+fn check_paths(paths: [PathBuf; 4], recurse: bool) -> Result<(super::Pinned, PathBuf), Narrow> {
     let unread = |_| Narrow::Unread;
-    let [git_dir, common, hooks, fetch_head] = repository_paths(request).map_err(unread)?;
+    let [git_dir, common, hooks, fetch_head] = paths;
     if recurse && [&git_dir, &common].iter().any(|dir| may_exist(&dir.join("modules"))) {
         return Err(Narrow::Submodules);
     }

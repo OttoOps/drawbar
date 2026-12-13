@@ -1540,6 +1540,11 @@ fn a_ref_change_during_upstream_confirmation_invalidates_the_fetch() {
     move_ref_during("symbolic-ref -q HEAD");
 }
 
+#[test]
+fn a_ref_change_during_the_final_path_lookup_invalidates_the_fetch() {
+    move_ref_during("rev-parse --git-dir --git-common-dir");
+}
+
 fn move_ref_during(command: &str) {
     let sb = Sandbox::new();
     let git = linked(&sb, SHARING);
@@ -1833,13 +1838,33 @@ fn a_replaced_lock_file_cannot_authorize_a_joiner_write() {
     replace_lease(Replacement::Lock);
 }
 
+#[test]
+fn a_redirected_worktree_during_the_last_ref_scan_requires_the_new_lease() {
+    replace_during_scan(Replacement::GitFile, true);
+}
+
+#[test]
+fn a_changed_common_directory_during_the_last_ref_scan_requires_the_new_lease() {
+    replace_during_scan(Replacement::CommonFile, true);
+}
+
+#[test]
+fn a_retargeted_git_common_dir_during_the_last_ref_scan_requires_the_new_lease() {
+    replace_during_scan(Replacement::CommonLink, true);
+}
+
 enum Replacement {
+    GitFile,
     CommonFile,
     CommonLink,
     Lock,
 }
 
 fn replace_lease(replacement: Replacement) {
+    replace_during_scan(replacement, false);
+}
+
+fn replace_during_scan(replacement: Replacement, last: bool) {
     use rustix::fs::{FlockOperation, flock};
     let sb = Sandbox::new();
     let git = linked(&sb, SHARING);
@@ -1848,7 +1873,20 @@ fn replace_lease(replacement: Replacement) {
     fs::copy(sb.at("shared/.git/config"), sb.at("other/.git/config")).unwrap();
     let other_lock = File::create(sb.at("other/.git/drawbar-lease.lock")).unwrap();
     flock(&other_lock, FlockOperation::LockExclusive).unwrap();
-    pause_joiners(&sb, &git, &[("wt-b", "for-each-ref", "checking-refs", "resume")]);
+    let joiner = if matches!(replacement, Replacement::GitFile) {
+        fs::create_dir(sb.at("wt-b/sub")).unwrap();
+        "wt-b/sub"
+    } else {
+        "wt-b"
+    };
+    let trigger = if last {
+        pause_joiners(&sb, &git, &[(joiner, "ls-remote --get-url", "transport", "go")]);
+        pause_after(&sb, &git, "transport", &[(joiner, "symbolic-ref -q HEAD", "confirmed", "go")]);
+        "confirmed"
+    } else {
+        "go"
+    };
+    pause_after(&sb, &git, trigger, &[(joiner, "for-each-ref", "checking-refs", "resume")]);
     let _daemon = sb.observed_daemon();
     let fetch = |dir| {
         let mut cmd = fetch_from(&sb, &git, dir, &["origin"]);
@@ -1860,12 +1898,16 @@ fn replace_lease(replacement: Replacement) {
     };
     let leader = Clients::of([fetch("wt-a")]);
     wait_for_file(&sb, "fetches");
-    let other = Clients::of([fetch("wt-b")]);
+    let other = Clients::of([fetch(joiner)]);
     wait_for_flight(&sb, 2);
     sb.go();
     wait_for_file(&sb, "checking-refs");
     let admin = sb.at("shared/.git/worktrees/wt-b");
     let expected_lock = match replacement {
+        Replacement::GitFile => {
+            fs::write(sb.at("wt-b/.git"), format!("gitdir: {}\n", sb.at("other/.git").display())).unwrap();
+            "other/.git/drawbar-lease.lock"
+        }
         Replacement::CommonFile => {
             fs::write(admin.join("commondir"), format!("{}\n", sb.at("other/.git").display())).unwrap();
             "other/.git/drawbar-lease.lock"

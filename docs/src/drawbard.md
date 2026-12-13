@@ -268,16 +268,18 @@ For callers that joined from other worktrees, drawbard keeps the original
 fetch's exclusive lease. It rechecks up to eight worktrees at once. Each must
 still pass the sharing rules under the same key. Callers then take turns.
 During each turn, drawbard checks for gitlinks if the fetch can recurse.
-It compares the remote-tracking refs, tags and shallow file both before and
-after rereading the config and upstream. It then asks Git for the current
-common directory and destination. Before writing the caller's `FETCH_HEAD`
-in place, it verifies the repository and lock identities and checks whether
-the files it recorded during validation have changed.
+It checks the remote-tracking refs, tags and shallow file, rereads the
+config and upstream, and asks Git for the current common directory and
+destination. It scans the refs and shallow file again as its last Git
+query. Before writing the caller's `FETCH_HEAD` in place, it verifies the
+paths, repository and lock identities and checks whether the files it
+recorded during validation have changed.
 
-Those files include the worktree's `HEAD`, intermediate symbolic branch
-refs, reftable manifests, the system config path reported by
-`git var GIT_CONFIG_SYSTEM`, global and repository configs, and included
-config files. A missing file that appears can also invalidate the result.
+Those files include the worktree's `.git`, `commondir` and `HEAD`,
+intermediate symbolic branch refs, reftable manifests, the system
+config path reported by `git var GIT_CONFIG_SYSTEM`, global and
+repository configs, and included config files. A missing file that
+appears can also invalidate the result.
 Git decides which conditional includes apply. An inactive relative include
 on the command line still allows sharing. If drawbard cannot establish
 the system config location or follow a branch chain within eight queries,

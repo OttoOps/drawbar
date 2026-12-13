@@ -912,11 +912,15 @@ impl Daemon {
         if !eligible.index_matches(request) || !refs_match() {
             return Adopted::Stale;
         }
-        // Git outside the lease can advance refs while we read config and HEAD.
-        if eligible.confirm_config(request, &mut inputs).is_none() || !refs_match() {
+        if eligible.confirm_config(request, &mut inputs).is_none() {
             return Adopted::Stale;
         }
-        let Some(live) = eligible.live_repository(request) else { return Adopted::Stale };
+        let Ok(paths) = share::repository_paths(request) else { return Adopted::Stale };
+        // Keep the ref scan last. Git outside the lease can advance refs during any earlier query.
+        if !refs_match() {
+            return Adopted::Stale;
+        }
+        let Some(live) = eligible.live_repository(paths) else { return Adopted::Stale };
         if !inputs.unchanged()
             || !batch.holds(&live.path.join(lease::LOCK_FILE))
             || same_dir(caller, request.cwd_id).is_err()
