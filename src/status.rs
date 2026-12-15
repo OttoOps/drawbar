@@ -52,8 +52,8 @@ and which protocol it speaks, whether the repository in the current
 directory gets core.fsmonitor, and the repositories drawbar maintenance covers
 with when each was last maintained. When the release cache that drawbar update and
 the maintenance timer keep names a newer release, it says so. From the event
-log it counts the last day's drawbard fetches run and requests served, and the
-lease waits logged with their p50 and p95. It counts the linked worktrees, and
+log it counts the last day's drawbard fetches run, requests served, and failed
+fetches by error class, and the lease waits logged with their p50 and p95. It counts the linked worktrees, and
 their size on disk, and the local branches that drawbar worktree prune --merged
 --branches would remove, or says the count is unknown when it takes longer
 than 3 seconds. Status changes nothing and never reaches the network.
@@ -655,6 +655,8 @@ impl Status {
 fn events_json(report: &summary::Report) -> Value {
     let counts = &report.counts;
     let percentiles = counts.lease_wait_percentile(50).zip(counts.lease_wait_percentile(95));
+    let fetch_failures: serde_json::Map<String, Value> =
+        counts.fetch_failures.iter().map(|(class, count)| (class.as_str().to_owned(), json!(count))).collect();
     json!({
         "path": report.path.as_deref().map(output::path),
         "state": report.state_name(),
@@ -662,6 +664,7 @@ fn events_json(report: &summary::Report) -> Value {
         "window_secs": summary::WINDOW_SECS,
         "fetches_run": counts.fetches_run,
         "requests_served": counts.requests_served,
+        "fetch_failures": fetch_failures,
         "lease_waits": counts.lease_waits.len(),
         "lease_wait_ms": percentiles.map(|(p50, p95)| json!({ "p50": p50, "p95": p95 })),
     })
@@ -684,6 +687,14 @@ fn render_events(report: &summary::Report, out: &mut String) {
     }
     let counts = &report.counts;
     line(out, &format!("drawbard: {} fetches run for {} requests served", counts.fetches_run, counts.requests_served));
+    let total_failures = counts.fetch_failure_total();
+    if total_failures == 0 {
+        line(out, "fetch failures: none");
+    } else {
+        let by_class: Vec<String> =
+            counts.fetch_failures.iter().map(|(class, count)| format!("{}: {count}", class.as_str())).collect();
+        line(out, &format!("fetch failures: {total_failures} ({})", by_class.join(", ")));
+    }
     match counts.lease_wait_percentile(50).zip(counts.lease_wait_percentile(95)) {
         Some((p50, p95)) => {
             line(out, &format!("lease waits: {} logged, p50 {p50} ms, p95 {p95} ms", counts.lease_waits.len()))

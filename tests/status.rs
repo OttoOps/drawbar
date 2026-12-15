@@ -669,6 +669,7 @@ fn counts_fetches_requests_and_lease_waits_from_the_last_day_of_the_event_log() 
     assert_eq!(events["window_secs"], 86400);
     assert_eq!(events["fetches_run"], 2);
     assert_eq!(events["requests_served"], 4);
+    assert_eq!(events["fetch_failures"], serde_json::json!({}));
     assert_eq!(events["lease_waits"], 4);
     assert_eq!(events["lease_wait_ms"], serde_json::json!({"p50": 150, "p95": 120000}));
 
@@ -677,10 +678,58 @@ fn counts_fetches_requests_and_lease_waits_from_the_last_day_of_the_event_log() 
         "events, last 24 hours".to_owned(),
         format!("{}: read", event_log(&sb).display()),
         "drawbard: 2 fetches run for 4 requests served".to_owned(),
+        "fetch failures: none".to_owned(),
         "lease waits: 4 logged, p50 150 ms, p95 120000 ms".to_owned(),
     ] {
         assert!(text.contains(&expected), "missing {expected:?} in:\n{text}");
     }
+}
+
+#[test]
+fn counts_fetch_failures_by_class_in_text_and_json() {
+    let sb = Sandbox::new();
+    let t = now() - 60;
+    let record =
+        |event: &str, rest: &str| format!(r#"{{"t":{t},"v":1,"src":"drawbard","pid":7,"event":"{event}"{rest}}}"#);
+    write_log(
+        &PathBuf::from(format!("{}.1", event_log(&sb).display())),
+        &[
+            record(
+                "fetch",
+                r#","repo":"/srv/acme.git","waiters":2,"ms":400,"lease_wait_ms":10,"exit":128,"error":"missing-ref","stderr":"fatal: couldn't find remote ref gone""#,
+            ),
+            record("joined", r#","repo":"/srv/acme.git","exit":128,"error":"missing-ref""#),
+        ],
+    );
+    write_log(
+        &event_log(&sb),
+        &[
+            record(
+                "fetch",
+                r#","repo":"/srv/acme.git","waiters":1,"ms":300,"lease_wait_ms":5,"exit":128,"error":"missing-ref""#,
+            ),
+            record(
+                "fetch",
+                r#","repo":"/srv/acme.git","waiters":1,"ms":200,"lease_wait_ms":5,"exit":128,"error":"auth""#,
+            ),
+            record(
+                "fallback",
+                r#","reason":"output-too-large","repo":"/srv/acme.git","waiters":1,"ms":150,"lease_wait_ms":5,"exit":128,"error":"timeout""#,
+            ),
+            record("fetch", r#","repo":"/srv/acme.git","waiters":1,"ms":100,"lease_wait_ms":5,"exit":0"#),
+            record("lease", r#","cmd":"fetch","wait_ms":1000,"outcome":"timed-out","exit":75"#),
+        ],
+    );
+
+    let events = &sb.json()["events"];
+    assert_eq!(events["fetches_run"], 5);
+    assert_eq!(events["fetch_failures"], serde_json::json!({"auth": 1, "missing-ref": 2, "timeout": 1}));
+
+    let text = sb.text();
+    assert!(
+        text.contains("  fetch failures: 4 (auth: 1, missing-ref: 2, timeout: 1)\n"),
+        "missing failure counts in:\n{text}"
+    );
 }
 
 #[test]

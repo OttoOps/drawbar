@@ -113,12 +113,15 @@ call reads the old entry or the new one, never half of one.
 
 The shim and drawbard append records to `$XDG_STATE_HOME/drawbar/events.jsonl`,
 or `~/.local/state/drawbar/events.jsonl`: the shim after a lease wait of 100
-milliseconds or more, drawbard once per request it answers. A record holds
-times, process IDs, a repository's common directory, a git command name,
-durations, exit statuses, short reason names, the names of a drawbard
-request's environment variables, and keyed ids of a drawbard request's key, its
-parts and each variable's value, never arguments, remote URLs, environment
-values or file contents. The directory is `0700` and the file
+milliseconds or more, drawbard once per request it answers. A record holds times, process IDs, a repository's common directory, a git
+command name, durations, exit statuses, short reason names, the names of a
+drawbard request's environment variables, and keyed ids of a drawbard request's
+key, its parts and each variable's value, never arguments, environment values
+or file contents. Failed fetch records also carry a fixed `error` class and a
+redacted `stderr` line (the first `fatal:` or `error:` line, with URL userinfo
+removed, credentials and token-looking strings replaced by `[redacted]`, and
+the text capped at 200 bytes); successful records carry neither and hold no
+remote URLs. The directory is `0700` and the file
 `0600` whatever the umask; a link, a file with a second hard link, or a
 directory or file another user owns, is never written to, and nothing is
 made, changed or written below a directory another user owns or can write to

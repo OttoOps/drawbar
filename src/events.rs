@@ -17,8 +17,9 @@
 //!
 //! Records hold only what is listed in `docs/src/drawbard.md`: times, process ids, repository
 //! paths, a subcommand name, durations, exit statuses, drawbard's reason names, the names of a
-//! request's environment variables, and drawbard's keyed ids of requests, their parts and each
-//! variable's value. They carry no arguments, remote URLs, environment values or file contents.
+//! request's environment variables, drawbard's keyed ids of requests, their parts and each
+//! variable's value, and on failed fetches a fixed error class and a redacted, capped `fatal:` or
+//! `error:` line. They carry no arguments, environment values, credentials or file contents.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};

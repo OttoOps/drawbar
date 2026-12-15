@@ -49,6 +49,7 @@ maintenance
 events, last 24 hours
   /home/acme/.local/state/drawbar/events.jsonl: read
   drawbard: 14 fetches run for 52 requests served
+  fetch failures: 2 (missing-ref: 1, timeout: 1)
   lease waits: 17 logged, p50 180 ms, p95 4210 ms
 
 reclaimable
@@ -100,7 +101,8 @@ Each section of the report answers one question:
   [Scheduled maintenance](scheduled-maintenance.md#checking-what-it-covers).
 - `events, last 24 hours` counts what the [event log](drawbard.md#the-event-log)
   holds for the last day: the fetches drawbard ran, the requests it served,
-  and the lease waits logged, with their p50 and p95.
+  the failed fetches grouped by error class, and the lease waits logged, with
+  their p50 and p95.
 - `reclaimable` counts what a dry run of
   [`drawbar worktree prune --merged --branches`](worktree-prune.md) would
   remove from the repositories `drawbar worktree` covers: the linked worktrees
@@ -112,7 +114,12 @@ Each section of the report answers one question:
 The event counts follow the log's records. The fetches run are drawbard's
 `fetch` records and its `fallback` records with an `ms`, and the requests
 served are its `fetch`, `joined`, `reused` and `lease` records, so more
-requests than fetches means drawbard coalesced them. A lease wait is the
+requests than fetches means drawbard coalesced them. Fetch failures count each
+failed fetch drawbard ran (`fetch`, or `fallback` with an `ms`, that ended with
+a nonzero exit or a signal), grouped by its `error` class (`auth`, `lock`,
+`missing-ref`, `network`, `not-found`, `other`, `timeout`; an older record with
+a nonzero exit or signal and no `error` counts as `other`), without double-counting
+`joined` callers. A lease wait is the
 `lease_wait_ms` of each fetch drawbard ran and the `wait_ms` of every `lease`
 record, drawbard's and the shim's. The shim logs only waits of 100 milliseconds
 or more and waits that end without the lease
@@ -137,7 +144,9 @@ and monitoring, with the newer release in `update_available`, or `null`. Its
 `events` object holds the log's `path`, its `state` (`read`, `missing`,
 `unreadable`, or `disabled` when neither `XDG_STATE_HOME` nor `HOME` is an
 absolute path), any `error`, the `window_secs` it covers (`86400`),
-`fetches_run`, `requests_served`, the number of `lease_waits`, and
+`fetches_run`, `requests_served`, `fetch_failures` (a JSON object mapping each
+nonzero error class name to its count, or `{}` when none failed), the number of
+`lease_waits`, and
 `lease_wait_ms` with its `p50` and `p95`, or `null` when no wait was logged.
 Its `maintenance` object holds `repos`, each with its `path` and
 `last_maintained` in seconds since the epoch, or `null`, and `problems`, the

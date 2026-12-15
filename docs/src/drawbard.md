@@ -351,12 +351,12 @@ drawbard writes one of these events per request:
 
 | `event` | When | Other fields |
 | --- | --- | --- |
-| `fetch` | drawbard ran git for this request. | the [key fields](#key-fields), `scope`, `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
-| `joined` | The request shared a fetch another request was running. | the key fields, `scope`, `repo`, `exit` or `signal`, and `fetch_head` when drawbard wrote it |
-| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | the key fields, `scope`, `repo`, `exit` or `signal`, and `fetch_head` when drawbard wrote it |
+| `fetch` | drawbard ran git for this request. | the [key fields](#key-fields), `scope`, `repo`, `waiters`, `ms`, `lease_wait_ms`, `exit` or `signal`, and on a failed fetch `error` and `stderr` |
+| `joined` | The request shared a fetch another request was running. | the key fields, `scope`, `repo`, `exit` or `signal`, `fetch_head` when drawbard wrote it, and on a failed fetch `error` and `stderr` |
+| `reused` | A finished fetch answered it within `drawbard.coalesce_ttl_secs`. | the key fields, `scope`, `repo`, `exit` or `signal`, `fetch_head` when drawbard wrote it, and on a failed fetch `error` and `stderr` |
 | `lease` | drawbard's wait for the lease ran out, or the lock file could not be locked, so git did not run and the caller exits `75`. | the key fields, `scope`, `repo`, `cmd`, `waiters`, `wait_ms`, `limit_secs`, `outcome` (`timed-out` or `error`), `exit` (`75`) |
 | `refused` | drawbard did not take the request, so the caller ran its own fetch under the lease. | `reason`, and the key fields unless the reason is `bad-request` |
-| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | the key fields, `scope`, `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, and `exit` or `signal` |
+| `fallback` | drawbard took the request but the caller got no answer from it, so the caller ran its own fetch under the lease: the repository changed during the lease wait, the fetch wrote more output than an answer holds, or the answer could not be written to the caller. | the key fields, `scope`, `reason`; when drawbard ran git for this request, also `repo`, `waiters`, `ms`, `lease_wait_ms`, `exit` or `signal`, and on a failed fetch `error` and `stderr` |
 
 - `key` names the key the request was seated under. Two requests carry the same
   `key` when drawbard would run them as one fetch. Under the per-worktree key,
@@ -379,6 +379,18 @@ drawbard writes one of these events per request:
   waited for the lease, and `limit_secs` the wait it was allowed, all in whole
   units.
 - `exit` is git's exit status and `signal` the signal that killed it.
+- `error` is present only when a fetch git ran ended with a nonzero exit or a
+  signal (`fetch`, `fallback`, `joined`, and `reused`; never on exit `0` or
+  `lease` timeouts where git did not run). It classifies git's stderr into one
+  of seven fixed names: `missing-ref`, `auth`, `not-found`, `network`, `lock`,
+  `timeout`, or `other`. `joined` and `reused` copy the leader's class.
+- `stderr` is present alongside `error` when git's stderr holds a `fatal:` or
+  `error:` line (case-insensitive). It stores the first such line after
+  removing URL userinfo (`https://user:token@host/...` becomes
+  `https://host/...`), replacing credentials in auth headers, query strings,
+  and token-looking strings with `[redacted]`, stripping control characters,
+  and capping the stored text at 200 UTF-8 bytes (ending with `...` when cut).
+  `joined` and `reused` copy the leader's redacted line.
 - `scope` is `repository` for a request seated under the
   [repository key](#sharing-fetches-across-worktrees), or `worktree` for one
   seated under the per-worktree key. A `worktree` record adds `narrow`, the
@@ -402,14 +414,19 @@ The probe that `drawbar status` and `drawbar doctor` send, and a connection
 that closes before a whole request arrives, leave no record. Every request
 drawbard answers is one `fetch`, `joined`, `reused` or `lease` record, so the
 count of those is the requests it served. The fetches it ran are the `fetch`
-records and the `fallback` records with an `ms`. `drawbar status` shows both
-counts for the last day, with the p50 and p95 of the lease waits the log holds
+records and the `fallback` records with an `ms`. `drawbar status` shows those
+counts, failed fetches by error class, and the p50 and p95 of the lease waits
+the log holds for the last day
 ([Status and doctor](status-and-doctor.md#checking-an-install)).
 
-Records carry no command-line arguments, remote URLs, environment values or
-file contents: a request's only paths in the log are its repository's common
-directory, and its key fields are keyed hashes that do not disclose them. The
-names of its environment variables are in the log, but never their values.
+Successful records carry no command-line arguments, remote URLs, environment
+values or file contents: their only path in the log is the repository's common
+directory, and their key fields are keyed hashes that do not disclose them. The
+names of a request's environment variables are in the log, but never their
+values. Failed fetch records additionally carry `error` and a redacted,
+200-byte-capped `stderr` line (which may include a credential-stripped remote
+URL or ref name from git's `fatal:`/`error:` message, never URL userinfo or
+tokens).
 The directory is `0700` and the file `0600` whatever the writer's umask, and a directory or file found with any other mode is set to it. Nothing
 is written to a link, to a file with a second hard link, or to a directory or
 file another user owns, and nothing is made, changed or written below a

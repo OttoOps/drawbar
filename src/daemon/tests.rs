@@ -12,6 +12,7 @@ fn outcome(code: i32, stderr: &str) -> Result<Outcome, String> {
         state: Some(State { view, written: None }),
         took: None,
         shared: None,
+        failure: None,
     })
 }
 
@@ -503,4 +504,107 @@ fn a_fetch_head_over_the_limit_is_not_kept() {
     assert_eq!(read_kept(&path), None);
     assert_eq!(read_kept(&dir.join("missing")), None);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn failed_records_log_error_and_redacted_stderr_for_fetch_joined_reused_and_fallback() {
+    let raw_stderr = b"fatal: Authentication failed for 'https://user:token@host/acme/widgets.git/'\n";
+    let took = Some(Took {
+        repo: PathBuf::from("/srv/acme.git"),
+        lease_wait: Duration::from_millis(5),
+        limit: Duration::from_secs(120),
+        ran: Ok(Duration::from_millis(42)),
+    });
+    let failed = Outcome {
+        status: Status::Exited(128),
+        stdout: Vec::new(),
+        stderr: raw_stderr.to_vec(),
+        start: None,
+        state: None,
+        took: took.clone(),
+        shared: None,
+        failure: Some(Failure::from_stderr(raw_stderr)),
+    };
+    let expected_stderr = "fatal: Authentication failed for 'https://host/acme/widgets.git/'";
+
+    for (served, event) in
+        [(Served::Ran { waiters: 2 }, "fetch"), (Served::Joined, "joined"), (Served::Reused, "reused")]
+    {
+        let record = served_record(&failed, served);
+        assert_eq!(record["event"], event, "{record}");
+        assert_eq!(record["exit"], 128, "{record}");
+        assert_eq!(record["error"], "auth", "{record}");
+        assert_eq!(record["stderr"], expected_stderr, "{record}");
+        assert!(!record.to_string().contains("user:token"), "{record}");
+    }
+
+    // Fallback when git ran but output exceeded MAX_OUTPUT copies error and stderr from `ran`.
+    let ran_only = Outcome { stderr: Vec::new(), ..failed.clone() };
+    let (_, fallback) = respond(
+        Err(format!("the fetch wrote more than {MAX_OUTPUT} bytes of output")),
+        Served::Ran { waiters: 1 },
+        Some(ran_only),
+        false,
+    );
+    assert_eq!(fallback["event"], "fallback", "{fallback}");
+    assert_eq!(fallback["reason"], "output-too-large", "{fallback}");
+    assert_eq!(fallback["exit"], 128, "{fallback}");
+    assert_eq!(fallback["error"], "auth", "{fallback}");
+    assert_eq!(fallback["stderr"], expected_stderr, "{fallback}");
+
+    // Undelivered failed fetch keeps error and stderr on its fallback record.
+    let undelivered_record = undelivered(served_record(&failed, Served::Ran { waiters: 1 }), false);
+    assert_eq!(undelivered_record["event"], "fallback", "{undelivered_record}");
+    assert_eq!(undelivered_record["reason"], "undelivered", "{undelivered_record}");
+    assert_eq!(undelivered_record["error"], "auth", "{undelivered_record}");
+    assert_eq!(undelivered_record["stderr"], expected_stderr, "{undelivered_record}");
+
+    // Signaled fetch with no fatal/error line logs signal and error: "other" with no stderr.
+    let signaled = Outcome {
+        status: Status::Signaled(9),
+        stderr: Vec::new(),
+        failure: Some(Failure::from_stderr(b"")),
+        ..failed.clone()
+    };
+    let sig_record = served_record(&signaled, Served::Ran { waiters: 1 });
+    assert_eq!(sig_record["signal"], 9, "{sig_record}");
+    assert_eq!(sig_record["error"], "other", "{sig_record}");
+    assert!(sig_record.get("stderr").is_none(), "{sig_record}");
+
+    // Exit 0 records never carry error or stderr.
+    let ok = Outcome {
+        status: Status::Exited(0),
+        stderr: b"fatal: should not be logged on exit 0\n".to_vec(),
+        failure: None,
+        ..failed
+    };
+    for served in [Served::Ran { waiters: 1 }, Served::Joined, Served::Reused] {
+        let record = served_record(&ok, served);
+        assert_eq!(record["exit"], 0, "{record}");
+        assert!(record.get("error").is_none(), "{record}");
+        assert!(record.get("stderr").is_none(), "{record}");
+    }
+
+    // Lease records (and joiners of a lease timeout) never carry git error or stderr.
+    let lease_timeout = Outcome {
+        status: Status::Exited(i32::from(lease::TIMED_OUT)),
+        stdout: Vec::new(),
+        stderr: b"drawbar: gave up after 1s waiting for /srv/acme.git/drawbar-lease.lock\n".to_vec(),
+        start: None,
+        state: None,
+        took: Some(Took {
+            repo: PathBuf::from("/srv/acme.git"),
+            lease_wait: Duration::from_secs(1),
+            limit: Duration::from_secs(1),
+            ran: Err("timed-out"),
+        }),
+        shared: None,
+        failure: None,
+    };
+    for served in [Served::Ran { waiters: 2 }, Served::Joined] {
+        let record = served_record(&lease_timeout, served);
+        assert_eq!(record["exit"], 75, "{record}");
+        assert!(record.get("error").is_none(), "{record}");
+        assert!(record.get("stderr").is_none(), "{record}");
+    }
 }

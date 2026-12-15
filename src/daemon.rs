@@ -57,9 +57,11 @@ use crate::resolve::{self, DEPTH_ENV};
 use crate::worktree::trust;
 use crate::{args, events, shim};
 
+pub mod error;
 mod key_id;
 pub mod share;
 
+use error::Failure;
 use key_id::KeyIds;
 use share::{Eligible, Narrow, RepoKey};
 
@@ -328,6 +330,9 @@ pub struct Outcome {
     /// What callers from other worktrees need of a fetch run under a repository key. `None` under
     /// ADR 0014's key.
     pub shared: Option<Shared>,
+    /// The classified error and redacted `fatal:`/`error:` line when a fetch git ran ended with a
+    /// nonzero exit or a signal. `None` for exit 0 or when git did not run.
+    pub failure: Option<Failure>,
 }
 
 /// What a fetch run under a repository key left for callers from other worktrees.
@@ -983,7 +988,16 @@ impl Daemon {
                 let status = Status::Exited(i32::from(lease::TIMED_OUT));
                 let took = took(Err(why));
                 let shared = leader(None);
-                return Ok(Outcome { status, stdout: Vec::new(), stderr, start: None, state: None, took, shared });
+                return Ok(Outcome {
+                    status,
+                    stdout: Vec::new(),
+                    stderr,
+                    start: None,
+                    state: None,
+                    took,
+                    shared,
+                    failure: None,
+                });
             }
         };
         let lease_wait = asked.elapsed();
@@ -1026,6 +1040,7 @@ impl Daemon {
         };
         let took = Some(Took { repo: common_dir, lease_wait, limit: wait, ran: Ok(ran_for) });
         let status = status_of(output.status);
+        let failure = (!status.success()).then(|| Failure::from_stderr(&output.stderr));
         *ran = Some(Outcome {
             status,
             stdout: Vec::new(),
@@ -1034,6 +1049,7 @@ impl Daemon {
             state: None,
             took,
             shared: None,
+            failure: failure.clone(),
         });
         if output.stdout.len() + output.stderr.len() + stderr.len() > MAX_OUTPUT {
             return Err(format!("the fetch wrote more than {MAX_OUTPUT} bytes of output"));
@@ -1044,7 +1060,7 @@ impl Daemon {
             flight.adoptions.get_or_init(|| Adoptions::new(held));
         }
         let shared = leader(adopt);
-        Ok(Outcome { status, stdout: output.stdout, stderr, start: Some(start), state, took, shared })
+        Ok(Outcome { status, stdout: output.stdout, stderr, start: Some(start), state, took, shared, failure })
     }
 }
 
@@ -1070,7 +1086,7 @@ fn respond(answer: Answer, served: Served, ran: Option<Outcome>, written: bool) 
             let mut record = events::record(SRC, "fallback", json!({ "reason": reason_code(&reason) }));
             if let (Some(outcome), Served::Ran { waiters }) = (ran, served) {
                 let ran = served_record(&outcome, served);
-                for field in ["repo", "ms", "lease_wait_ms", "exit", "signal"] {
+                for field in ["repo", "ms", "lease_wait_ms", "exit", "signal", "error", "stderr"] {
                     if let Some(value) = ran.get(field) {
                         record[field] = value.clone();
                     }
@@ -1179,6 +1195,21 @@ fn served_record(outcome: &Outcome, served: Served) -> Value {
     match outcome.status {
         Status::Exited(code) => fields["exit"] = json!(code),
         Status::Signaled(signo) => fields["signal"] = json!(signo),
+    }
+    let lease_failed = matches!(outcome.took, Some(Took { ran: Err(_), .. }));
+    if !lease_failed && !outcome.status.success() {
+        let computed;
+        let failure = match &outcome.failure {
+            Some(failure) => failure,
+            None => {
+                computed = Failure::from_stderr(&outcome.stderr);
+                &computed
+            }
+        };
+        fields["error"] = json!(failure.class.as_str());
+        if let Some(stderr) = &failure.stderr {
+            fields["stderr"] = json!(stderr);
+        }
     }
     let event = match (served, &outcome.took) {
         (Served::Joined, _) => "joined",
