@@ -599,6 +599,12 @@ adds a daily `cargo-lane-golden.timer` for the repositories in
 `golden_repos`; enable it with
 `systemctl --user enable --now cargo-lane-golden.timer`.
 
+A repository whose build needs system packages that `rust-base` lacks (such as
+`-dev` libraries a `build.rs` finds with `pkg-config`) commits
+`.cargo-lane/golden-setup.sh`. The golden build runs it with `bash` from the
+repository root, before compiling; the sandbox user has passwordless `sudo`,
+so the script can `apt-get install` what the build needs.
+
 ## GitHub Actions
 
 `mutants-nightly.yml` grades the whole crate in 8 shards on `ubuntu-latest`
