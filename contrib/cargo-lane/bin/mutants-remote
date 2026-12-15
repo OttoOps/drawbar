@@ -95,8 +95,10 @@ cl_say "grading $slug on $shards x $type from snapshot $from ($(du -h "$work/src
 t0=$(date +%s)
 
 shard() {
-  local k=$1 d=$work/shard-$1 id="" pid st i=0
-  trap '[ -z "$id" ] || timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1; exit 143' TERM
+  local k=$1 d=$work/shard-$1 pid st i=0
+  id=""
+  trap '[ -z "$id" ] || timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1' EXIT
+  trap 'exit 143' TERM
   mkdir -p "$d"
   id=$(cl_create_sandbox "$run-$k" "$type" "$mutants_remote_ttl" "$from")
   local rc=$?
@@ -117,7 +119,7 @@ shard() {
     fi
     if [ "$fails" -ge 15 ] || [ "$(date +%s)" -ge "$deadline" ]; then
       echo "lost track of the shard" > "$d/failed"; boat usage "$id" --json > "$d/usage.json" 2>/dev/null
-      boat delete "$id" --yes --json >/dev/null 2>&1; return
+      boat delete "$id" --yes --json >/dev/null 2>&1; id=""; return
     fi
     i=$((i+1)); [ $((i % 15)) = 0 ] && cl_say "shard $k/$shards still running ($(( ($(date +%s)-t0)/60 )) min)"
     sleep 20 & wait $!
@@ -127,6 +129,7 @@ shard() {
   jq -r '.exitCode // 1' <<<"$st" > "$d/exit"
   jq -e '.total_mutants != null' "$d/mutants.out/outcomes.json" >/dev/null 2>&1 || echo "no result came back" > "$d/failed"
   boat delete "$id" --yes --json >/dev/null 2>&1
+  id=""
 }
 
 case $mutants_remote_start_reserve in

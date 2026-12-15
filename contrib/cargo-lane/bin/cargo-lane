@@ -356,7 +356,8 @@ golden() {
   cl_boat_ready || return 75
   id=""
   trap 'cl_delete_id "$id"; cl_delete_named "'"$name"'"' EXIT
-  id=$(cl_new_sandbox "$name" large 7200 "$snapshot_base") || return 75
+  id=$(cl_create_sandbox "$name" large 7200 "$snapshot_base") || return 75
+  cl_wait_hydrated "$id" >/dev/null || return 75
   cl_say "building golden-$repo from $slug@$branch on $id"
   boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH; set -e; rm -rf ~/$repo; \
     mkdir -p ~/.cargo-lane; echo $slug > ~/.cargo-lane/$repo.owner; \
