@@ -238,6 +238,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXX")
 id=""
 cleanup() {
   if [ -n "$id" ]; then boat usage "$id" --json 2>/dev/null | jq -r '"cargo-lane: boat cost $\(.dollars)"' >&2; fi
+  cl_delete_id "$id"
   cl_delete_named "$name"
   rm -rf "$work"
 }

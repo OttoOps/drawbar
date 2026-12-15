@@ -1068,7 +1068,7 @@ cl_create_sandbox() {
   local name=$1 type=$2 ttl=$3 from=$4 out id
   out=$(timeout -k 10 600 boat new --from "$from" --type "$type" --ttl "$ttl" --no-env --name "$name" --json 2>&1) || {
     cl_say "boat new failed: $(tail -1 <<<"$out")"; return 1; }
-  id=$(jq -r 'select(.event=="ready") | .id' <<<"$out" 2>/dev/null | head -1)
+  id=$(jq -rR 'fromjson? | select(.event=="ready") | .id' <<<"$out" 2>/dev/null | head -1)
   [ -n "$id" ] || { cl_say "boat new gave no ready event: $(tail -1 <<<"$out")"; return 1; }
   printf '%s\n' "$id"
 }
@@ -1081,6 +1081,11 @@ cl_wait_hydrated() {
     sleep 2
   done
   printf '%s\n' "$id"
+}
+
+cl_delete_id() {
+  [ -n "${1:-}" ] || return 0
+  timeout -k 10 60 boat delete "$1" --yes --json >/dev/null 2>&1 && cl_say "deleted sandbox $1"
 }
 
 cl_delete_named() {
