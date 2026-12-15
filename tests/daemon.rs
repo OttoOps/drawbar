@@ -502,6 +502,7 @@ fn the_fetch_runs_under_the_per_repo_lease() {
         (lease["exit"].as_i64(), lease["limit_secs"].as_u64(), lease["waiters"].as_u64()),
         (Some(75), Some(1), Some(1))
     );
+    assert!(lease.get("error").is_none() && lease.get("stderr").is_none(), "{lease}");
     assert!(lease["wait_ms"].as_u64().unwrap() >= 1000, "{lease}");
     drop(held);
     assert_eq!(done(&sb.send(&request)).0, Status::Exited(0));
@@ -822,4 +823,84 @@ fn the_lease_is_taken_in_the_directory_drawbard_opened_after_a_swap() {
     assert!(sb.at("moved/.git/drawbar-lease.lock").exists());
     assert!(!sb.at("clone/.git/drawbar-lease.lock").exists());
     assert_eq!(sb.fetches(), 0);
+}
+
+#[test]
+fn failed_fetches_log_error_class_and_redacted_stderr_without_leaking_credentials() {
+    let sb = Sandbox::new();
+    let _daemon = sb.daemon();
+
+    // Concurrent failed fetch against `broken` remote logs error and stderr on leader and joiners.
+    let responses = sb.race((0..3).map(|_| sb.request("wt", &["fetch", "broken"])).collect());
+    assert!(responses.iter().all(|r| done(r).0 == Status::Exited(128)));
+    let records = sb.events(3);
+    let fetch = records.iter().find(|r| r["event"] == "fetch").unwrap();
+    let joined: Vec<_> = records.iter().filter(|r| r["event"] == "joined").collect();
+    assert_eq!(joined.len(), 2, "{records:?}");
+    assert_eq!(fetch["error"], "not-found", "{fetch}");
+    let leader_stderr = fetch["stderr"].as_str().unwrap();
+    assert!(leader_stderr.starts_with("fatal:"), "{leader_stderr}");
+    for record in joined {
+        assert_eq!(record["exit"], 128, "{record}");
+        assert_eq!(record["error"], "not-found", "{record}");
+        assert_eq!(record["stderr"].as_str(), Some(leader_stderr), "{record}");
+    }
+
+    // Missing remote ref logs exit 128, error: missing-ref, and the fatal line.
+    let missing = sb.send(&sb.request("clone", &["fetch", "origin", "no-such-branch"]));
+    assert_eq!(done(&missing).0, Status::Exited(128));
+    let records = sb.events(4);
+    let missing_rec = &records[3];
+    assert_eq!(missing_rec["event"], "fetch", "{missing_rec}");
+    assert_eq!(missing_rec["exit"], 128, "{missing_rec}");
+    assert_eq!(missing_rec["error"], "missing-ref", "{missing_rec}");
+    assert!(
+        missing_rec["stderr"].as_str().unwrap().contains("couldn't find remote ref no-such-branch"),
+        "{missing_rec}"
+    );
+
+    // Fetch whose stderr carries URL userinfo and a token logs redacted stderr and no credentials.
+    let auth_git = sb.at("auth-git");
+    let auth_script = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) \
+         printf \"%s\\n\" \"fatal: Authentication failed for 'https://user:token@host/acme/widgets.git/' (ghp_1234567890abcdef1234567890abcdef1234)\" >&2; \
+         exit 128;; esac\nexec {REAL_GIT} \"$@\"\n"
+    );
+    fs::write(&auth_git, auth_script).unwrap();
+    fs::set_permissions(&auth_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let auth_req = Request { git: auth_git, ..sb.request("clone", &["fetch", "origin"]) };
+    assert_eq!(done(&sb.send(&auth_req)).0, Status::Exited(128));
+    let records = sb.events(5);
+    let auth_rec = &records[4];
+    assert_eq!(auth_rec["error"], "auth", "{auth_rec}");
+    assert_eq!(
+        auth_rec["stderr"].as_str(),
+        Some("fatal: Authentication failed for 'https://host/acme/widgets.git/' ([redacted])"),
+        "{auth_rec}"
+    );
+
+    // Signaled fetch logs signal and error: other with no stderr when nothing was printed.
+    let sig_git = sb.at("sig-git");
+    let sig_script =
+        format!("#!/bin/sh\ncase \" $* \" in *\" fetch \"*) kill -KILL $$;; esac\nexec {REAL_GIT} \"$@\"\n");
+    fs::write(&sig_git, sig_script).unwrap();
+    fs::set_permissions(&sig_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let sig_req = Request { git: sig_git, ..sb.request("clone", &["fetch", "origin"]) };
+    assert_eq!(done(&sb.send(&sig_req)).0, Status::Signaled(9));
+    let records = sb.events(6);
+    let sig_rec = &records[5];
+    assert_eq!(sig_rec["signal"], 9, "{sig_rec}");
+    assert_eq!(sig_rec["error"], "other", "{sig_rec}");
+    assert!(sig_rec.get("stderr").is_none(), "{sig_rec}");
+
+    // Successful fetch logs neither error nor stderr.
+    assert_eq!(done(&sb.send(&sb.request("clone", &["fetch", "origin"]))).0, Status::Exited(0));
+    let records = sb.events(7);
+    let ok_rec = &records[6];
+    assert_eq!(ok_rec["exit"], 0, "{ok_rec}");
+    assert!(ok_rec.get("error").is_none() && ok_rec.get("stderr").is_none(), "{ok_rec}");
+
+    // The raw event log must never hold the credential or token.
+    let raw = fs::read_to_string(sb.at("home/.local/state/drawbar/events.jsonl")).unwrap();
+    assert!(!raw.contains("user:token") && !raw.contains("ghp_1234567890"), "{raw}");
 }

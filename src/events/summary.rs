@@ -7,6 +7,7 @@
 //! is read for at most [`READ_LIMIT`] bytes from its end, so only the bounded files the writer keeps
 //! are read.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
@@ -17,6 +18,7 @@ use rustix::process::geteuid;
 use serde_json::Value;
 
 use super::{MAX_BYTES, ROTATED, VERSION};
+use crate::daemon::error::ErrorClass;
 use crate::protocol::trusted_dir;
 
 /// The span the counters cover, in seconds.
@@ -31,12 +33,20 @@ pub struct Counts {
     pub fetches_run: u64,
     /// drawbard's `fetch`, `joined`, `reused` and `lease` records.
     pub requests_served: u64,
+    /// Failed fetches drawbard ran, grouped by [`ErrorClass`].
+    pub fetch_failures: BTreeMap<ErrorClass, u64>,
     /// Each logged lease wait in milliseconds, sorted: `lease_wait_ms` from drawbard's `fetch` and
     /// `fallback` records, and `wait_ms` from every `lease` record.
     pub lease_waits: Vec<u64>,
 }
 
 impl Counts {
+    /// Total failed fetches drawbard ran in the window.
+    #[must_use]
+    pub fn fetch_failure_total(&self) -> u64 {
+        self.fetch_failures.values().sum()
+    }
+
     /// The `p`th percentile of the lease waits by nearest rank, or `None` with no waits.
     #[must_use]
     pub fn lease_wait_percentile(&self, p: u64) -> Option<u64> {
@@ -55,6 +65,13 @@ impl Counts {
         let ran = drawbard && (event == "fetch" || (event == "fallback" && record.get("ms").is_some()));
         if ran {
             self.fetches_run += 1;
+            let failed = record["exit"].as_i64().is_some_and(|code| code != 0)
+                || record["signal"].as_i64().is_some()
+                || (record["exit"].is_null() && record["error"].is_string());
+            if failed {
+                let class = record["error"].as_str().map_or(ErrorClass::Other, ErrorClass::from_log_str);
+                *self.fetch_failures.entry(class).or_default() += 1;
+            }
         }
         if drawbard && matches!(event, "fetch" | "joined" | "reused" | "lease") {
             self.requests_served += 1;
@@ -70,6 +87,9 @@ impl Counts {
     fn merge(&mut self, other: Self) {
         self.fetches_run += other.fetches_run;
         self.requests_served += other.requests_served;
+        for (class, count) in other.fetch_failures {
+            *self.fetch_failures.entry(class).or_default() += count;
+        }
         self.lease_waits.extend(other.lease_waits);
     }
 }
@@ -213,7 +233,42 @@ mod tests {
             0..=100,
         );
         assert_eq!((got.fetches_run, got.requests_served), (2, 5));
+        assert!(got.fetch_failures.is_empty(), "{:?}", got.fetch_failures);
         assert_eq!(got.lease_waits, [7, 40, 250, 120_000]);
+    }
+
+    #[test]
+    fn counts_fetch_failures_by_class_without_double_counting_joiners() {
+        let at = |event: &str, fields: Value| {
+            let mut record = json!({"t": 100, "v": 1, "src": "drawbard", "pid": 1, "event": event});
+            record.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            record
+        };
+        let got = counts(
+            &[
+                at("fetch", json!({"ms": 50, "lease_wait_ms": 1, "exit": 0})),
+                at("fetch", json!({"ms": 50, "lease_wait_ms": 1, "exit": 128, "error": "missing-ref"})),
+                at("joined", json!({"exit": 128, "error": "missing-ref"})),
+                at("reused", json!({"exit": 128, "error": "missing-ref"})),
+                at("fetch", json!({"ms": 50, "lease_wait_ms": 1, "exit": 128, "error": "auth"})),
+                at(
+                    "fallback",
+                    json!({"reason": "output-too-large", "ms": 80, "lease_wait_ms": 2, "exit": 128, "error": "missing-ref"}),
+                ),
+                at("fallback", json!({"reason": "undelivered", "exit": 128, "error": "network"})),
+                at("fetch", json!({"ms": 50, "lease_wait_ms": 1, "exit": 128})),
+                at("fetch", json!({"ms": 50, "lease_wait_ms": 1, "signal": 9})),
+                at("fetch", json!({"ms": 50, "lease_wait_ms": 1, "exit": 128, "error": "unrecognized-future"})),
+                at("lease", json!({"wait_ms": 1000, "outcome": "timed-out", "exit": 75})),
+            ],
+            0..=100,
+        );
+        assert_eq!(got.fetches_run, 7);
+        assert_eq!(got.fetch_failure_total(), 6);
+        assert_eq!(
+            got.fetch_failures,
+            BTreeMap::from([(ErrorClass::Auth, 1), (ErrorClass::MissingRef, 2), (ErrorClass::Other, 3)])
+        );
     }
 
     #[test]
