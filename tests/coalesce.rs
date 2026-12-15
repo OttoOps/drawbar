@@ -2134,3 +2134,178 @@ fn eight_joiners_check_concurrently_and_the_ninth_waits_for_a_permit() {
     assert_eq!(entered(), 9);
     assert_eq!(sb.starts(), 1);
 }
+
+#[test]
+fn repository_records_carry_config_and_upstream_part_ids_that_tell_splits_apart() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, SHARING);
+    sb.real(&["config", "extensions.worktreeConfig", "true"], "shared");
+    sb.real(&["config", "--worktree", "http.lowSpeedLimit", "1"], "wt-a");
+    sb.real(&["switch", "-q", "--detach"], "wt-b");
+    sb.go();
+    let _daemon = sb.daemon();
+    let run = |dir: &str, args: &[&str]| fetch_from(&sb, &git, dir, args).output().unwrap();
+    // shared: baseline (tracks origin/main, default config)
+    // wt-a: same upstream as shared, different config
+    // wt-b: same config as shared, different upstream (detached HEAD)
+    // shared with -C .: worktree-scoped record (carries no config/upstream part ids)
+    assert_clean(&[run("shared", &["origin"]), run("wt-a", &["origin"]), run("wt-b", &["origin"])]);
+    let mut narrowed = sb.git("shared", &["-C", ".", "fetch", "origin"]);
+    narrowed.env("DRAWBAR_REAL_GIT", &git);
+    assert_clean(&[narrowed.output().unwrap()]);
+
+    let records = drawbard_records(&sb, 4);
+    assert_eq!(records.len(), 4, "{records:#?}");
+    for record in &records[..3] {
+        assert_eq!(record["scope"], "repository", "{record:#?}");
+        for part in ["config", "upstream"] {
+            let id = record["parts"][part].as_str().unwrap_or("");
+            assert_eq!(id.len(), 16, "{part}: {record:#?}");
+            assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{part}: {id}");
+        }
+    }
+    // shared vs wt-a: config differs, upstream matches.
+    assert_ne!(records[0]["parts"]["config"], records[1]["parts"]["config"], "{records:#?}");
+    assert_eq!(records[0]["parts"]["upstream"], records[1]["parts"]["upstream"], "{records:#?}");
+    // shared vs wt-b: config matches, upstream differs.
+    assert_eq!(records[0]["parts"]["config"], records[2]["parts"]["config"], "{records:#?}");
+    assert_ne!(records[0]["parts"]["upstream"], records[2]["parts"]["upstream"], "{records:#?}");
+    // Worktree-scoped record carries only the ADR 0035 parts.
+    assert_eq!(records[3]["scope"], "worktree", "{records:#?}");
+    assert!(records[3]["parts"].get("config").is_none(), "{records:#?}");
+    assert!(records[3]["parts"].get("upstream").is_none(), "{records:#?}");
+}
+
+#[test]
+fn other_branches_config_does_not_split_the_repository_key() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    sb.go();
+    sb.real(&["commit", "-q", "--allow-empty", "-m", "fourth"], "seed");
+    sb.real(&["push", "-q", "origin", "HEAD:main"], "seed");
+    let _daemon = sb.daemon();
+    let run = |dir: &str| fetch_from(&sb, &git, dir, &["origin"]).output().unwrap();
+
+    assert_clean(&[run("wt-a")]);
+    assert_eq!(sb.starts(), 1);
+
+    // Rewrite another branch's config (including a valueless boolean) and add ignored settings on
+    // the current branch.
+    sb.real(&["config", "branch.other.remote", "origin"], "shared");
+    sb.real(&["config", "branch.other.merge", "refs/heads/other"], "shared");
+    sb.real(&["config", "branch.other.description", "wip"], "shared");
+    sb.real(&["config", "branch.other.custom", "1"], "shared");
+    sb.real(&["config", "branch.b.rebase", "true"], "shared");
+    let mut cfg = fs::read_to_string(sb.at("shared/.git/config")).unwrap();
+    cfg.push_str("\n[branch \"other\"]\n\tdeleteMerged\n[branch \"b\"]\n\tdeleteMerged\n");
+    fs::write(sb.at("shared/.git/config"), cfg).unwrap();
+
+    assert_clean(&[run("wt-b")]);
+    assert_eq!(sb.starts(), 1, "{:?}", sb.fetches());
+    assert_eq!(fetch_head(&sb, "wt-b"), own_fetch_head(&sb, "wt-b", &["origin"]));
+
+    // Deleting that other branch's section also leaves the repository key unchanged.
+    sb.real(&["config", "--remove-section", "branch.other"], "shared");
+    assert_clean(&[run("shared")]);
+    assert_eq!(sb.starts(), 1, "{:?}", sb.fetches());
+    assert_eq!(fetch_head(&sb, "shared"), own_fetch_head(&sb, "shared", &["origin"]));
+
+    let records = drawbard_records(&sb, 3);
+    assert_eq!(field(&records, "event"), ["fetch", "reused", "reused"], "{records:#?}");
+    assert_eq!(field(&records, "scope"), ["repository"; 3], "{records:#?}");
+    assert_eq!(field(&records, "key").iter().collect::<BTreeSet<_>>().len(), 1, "{records:#?}");
+    assert_eq!(records[0]["parts"]["config"], records[1]["parts"]["config"], "{records:#?}");
+    assert_eq!(records[0]["parts"]["config"], records[2]["parts"]["config"], "{records:#?}");
+    assert_eq!(records[0]["parts"]["upstream"], records[1]["parts"]["upstream"], "{records:#?}");
+    assert_eq!(records[0]["parts"]["upstream"], records[2]["parts"]["upstream"], "{records:#?}");
+}
+
+#[test]
+fn fetches_naming_a_remote_and_refspec_share_across_different_upstreams() {
+    let sb = Sandbox::new();
+    let git = linked_with_topic(&sb);
+    sb.real(&["config", "branch.b.merge", "refs/heads/topic"], "shared");
+    sb.real(&["switch", "-q", "--detach"], "shared");
+    let _daemon = sb.daemon();
+
+    let outputs = sb.race(vec![
+        fetch_from(&sb, &git, "wt-a", &["origin", "main"]),
+        fetch_from(&sb, &git, "wt-b", &["origin", "main"]),
+        fetch_from(&sb, &git, "shared", &["origin", "main"]),
+    ]);
+    assert_clean(&outputs);
+    assert_eq!(sb.starts(), 1, "{:?}", sb.fetches());
+    let records = drawbard_records(&sb, 3);
+    assert_eq!(field(&records, "event"), ["fetch", "joined", "joined"], "{records:#?}");
+    assert_eq!(field(&records, "scope"), ["repository"; 3], "{records:#?}");
+    assert_eq!(field(&records, "key").iter().collect::<BTreeSet<_>>().len(), 1, "{records:#?}");
+    assert_eq!(records[0]["parts"]["config"], records[1]["parts"]["config"], "{records:#?}");
+    assert_eq!(records[0]["parts"]["upstream"], records[1]["parts"]["upstream"], "{records:#?}");
+    assert_eq!(records[0]["parts"]["upstream"], records[2]["parts"]["upstream"], "{records:#?}");
+    for dir in ["wt-a", "wt-b", "shared"] {
+        let written = fetch_head(&sb, dir);
+        assert_eq!(written, own_fetch_head(&sb, dir, &["origin", "main"]), "{dir}");
+    }
+}
+
+#[test]
+fn a_malformed_branch_setting_does_not_reuse_a_healthy_fetch() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    sb.real(&["config", "extensions.worktreeConfig", "true"], "shared");
+    let wt_b_config = sb.at("shared/.git/worktrees/wt-b/config.worktree");
+    fs::write(&wt_b_config, "[branch \"broken\"]\n\tremote\n").unwrap();
+    sb.go();
+    let _daemon = sb.daemon();
+
+    let ok = fetch_from(&sb, &git, "wt-a", &["origin"]).output().unwrap();
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    let bad = fetch_from(&sb, &git, "wt-b", &["origin"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(128), "{}", stderr(&bad));
+    assert_eq!(sb.starts(), 2);
+
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "event"), ["fetch", "fetch"], "{records:#?}");
+    assert_eq!(records[0]["scope"], "repository", "{records:#?}");
+    assert_eq!(records[1]["scope"], "worktree", "{records:#?}");
+    assert_eq!(records[1]["narrow"], "transport", "{records:#?}");
+}
+
+#[test]
+fn an_unknown_setting_on_the_current_branch_splits_the_repository_key() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    sb.real(&["config", "branch.b.futurefetch", "1"], "shared");
+    sb.go();
+    let _daemon = sb.daemon();
+
+    let run = |dir: &str| fetch_from(&sb, &git, dir, &["origin"]).output().unwrap();
+    assert_clean(&[run("wt-a"), run("wt-b")]);
+    assert_eq!(sb.starts(), 2);
+
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "scope"), ["repository"; 2], "{records:#?}");
+    assert_ne!(records[0]["parts"]["config"], records[1]["parts"]["config"], "{records:#?}");
+    assert_eq!(records[0]["parts"]["upstream"], records[1]["parts"]["upstream"], "{records:#?}");
+}
+
+#[test]
+fn matching_unknown_branch_settings_share_even_when_interleaved_in_config() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    sb.real(&["config", "branch.a.futurefetch", "1"], "shared");
+    sb.real(&["config", "http.lowSpeedLimit", "1"], "shared");
+    sb.real(&["config", "branch.b.futurefetch", "1"], "shared");
+    sb.go();
+    let _daemon = sb.daemon();
+
+    let run = |dir: &str| fetch_from(&sb, &git, dir, &["origin"]).output().unwrap();
+    assert_clean(&[run("wt-a"), run("wt-b")]);
+    assert_eq!(sb.starts(), 1, "{:?}", sb.fetches());
+
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "event"), ["fetch", "reused"], "{records:#?}");
+    assert_eq!(field(&records, "scope"), ["repository"; 2], "{records:#?}");
+    assert_eq!(records[0]["parts"]["config"], records[1]["parts"]["config"], "{records:#?}");
+    assert_eq!(records[0]["parts"]["upstream"], records[1]["parts"]["upstream"], "{records:#?}");
+}

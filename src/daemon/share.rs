@@ -282,6 +282,13 @@ pub fn fetch_options(words: &[OsString]) -> Result<Fetch<'_>, Narrow> {
     Ok(fetch)
 }
 
+/// Whether the fetch's command line can read the current branch's upstream (`branch.<name>.remote`
+/// and `branch.<name>.merge`): true unless it names both a remote and at least one refspec.
+#[must_use]
+pub fn uses_upstream(fetch: &Fetch<'_>) -> bool {
+    fetch.remotes.is_empty() || fetch.refspecs.is_empty()
+}
+
 /// Whether a command-line refspec names a destination, as `<src>:<dst>` and `tag <name>` do.
 #[must_use]
 pub fn names_destination(refspec: &OsStr) -> bool {
@@ -1033,12 +1040,25 @@ pub fn classify(entries: &[Entry], env: &[(OsString, OsString)]) -> Result<(), N
 /// neither.
 pub type Upstream = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
+/// Documented git 2.56 `branch.<name>.*` keys: `remote` and `merge` live in [`RepoKey::upstream`]
+/// when the fetch can read them, and `git fetch` ignores the rest (except valueless string keys).
+const BRANCH_KNOWN: &[&str] =
+    &["remote", "merge", "pushremote", "mergeoptions", "rebase", "description", "deletemerged"];
+
+/// `branch.<name>.*` keys that git's `remote.c:handle_config` rejects with exit 128 when written
+/// without a value (`value` is `None`).
+const BRANCH_STRING_KEYS: &[&str] = &["remote", "merge", "pushremote"];
+
+/// The branch `head`, the output of `git symbolic-ref -q HEAD`, names, or `None` for a detached
+/// `HEAD` or a ref outside `refs/heads/`.
+fn current_branch(head: Option<&[u8]>) -> Option<&[u8]> {
+    head.map(|head| head.strip_suffix(b"\n").unwrap_or(head)).and_then(|head| head.strip_prefix(b"refs/heads/"))
+}
+
 /// The upstream of `head`, the output of `git symbolic-ref -q HEAD`, as `entries` set it.
 #[must_use]
 pub fn upstream(entries: &[Entry], head: Option<&[u8]>) -> Upstream {
-    let Some(branch) =
-        head.map(|head| head.strip_suffix(b"\n").unwrap_or(head)).and_then(|head| head.strip_prefix(b"refs/heads/"))
-    else {
+    let Some(branch) = current_branch(head) else {
         return (Vec::new(), Vec::new());
     };
     let values = |key: &[u8]| -> Vec<Vec<u8>> {
@@ -1048,14 +1068,29 @@ pub fn upstream(entries: &[Entry], head: Option<&[u8]>) -> Upstream {
     (values(b"remote"), values(b"merge"))
 }
 
-/// A digest of the settings, names and values in order, without the files they came from.
+/// A digest of the settings that can affect `git fetch`, names and values in order, without the
+/// files they came from.
+///
+/// `branch.<name>.*` entries with a non-empty `<name>` (other than valueless `remote`, `merge`, or
+/// `pushremote`, which git's remote config parser rejects) are omitted for branches other than
+/// `head`'s current branch because `git fetch` reads none of them. Documented git 2.56
+/// `branch.<current>.*` entries (except those same valueless string keys) are omitted because
+/// `remote` and `merge` live in [`RepoKey::upstream`] when used and `git fetch` ignores the rest.
+/// Any unknown `branch.<current>.<key>` is hashed without the branch name in a separate ordered
+/// tail after the retained entries so its position in the config file relative to other settings
+/// does not split equivalent branches. Malformed `branch.<name>.*` entries (empty `<name>`, or
+/// valueless `remote`, `merge`, or `pushremote`) are kept verbatim because git's remote config
+/// parser rejects them.
 #[must_use]
-pub fn config_digest(entries: &[Entry]) -> [u8; 32] {
+pub fn config_digest(entries: &[Entry], head: Option<&[u8]>) -> [u8; 32] {
+    let branch = current_branch(head);
     let mut digest = Sha256::new();
-    for entry in entries {
-        digest.update((entry.name.len() as u64).to_be_bytes());
-        digest.update(&entry.name);
-        match &entry.value {
+    let mut current_unknown = Vec::new();
+    let hash_entry = |digest: &mut Sha256, tag: u8, name: &[u8], value: Option<&[u8]>| {
+        digest.update([tag]);
+        digest.update((name.len() as u64).to_be_bytes());
+        digest.update(name);
+        match value {
             None => digest.update([0]),
             Some(value) => {
                 digest.update([1]);
@@ -1063,13 +1098,30 @@ pub fn config_digest(entries: &[Entry]) -> [u8; 32] {
                 digest.update(value);
             }
         }
+    };
+    for entry in entries {
+        match entry.parts() {
+            (b"branch", Some(sub), key)
+                if !sub.is_empty()
+                    && (entry.value.is_some() || !BRANCH_STRING_KEYS.iter().any(|k| k.as_bytes() == key)) =>
+            {
+                if Some(sub) == branch && !BRANCH_KNOWN.iter().any(|known| known.as_bytes() == key) {
+                    current_unknown.push((key, entry.value.as_deref()));
+                }
+            }
+            _ => hash_entry(&mut digest, 0, &entry.name, entry.value.as_deref()),
+        }
+    }
+    for (key, value) in current_unknown {
+        hash_entry(&mut digest, 1, key, value);
     }
     digest.finalize().into()
 }
 
-/// A request's repository key, ADR 0037's equivalence key: two requests share a fetch under it
-/// only when they would start the same git with the same arguments, umask, lease wait and
-/// environment, in the same repository, with the same effective config and upstream.
+/// A request's repository key, ADR 0037's and ADR 0039's equivalence key: two requests share a
+/// fetch under it only when they would start the same git with the same arguments, umask, lease
+/// wait and environment, in the same repository, with the same narrowed config digest and, unless
+/// the command line names both a remote and refspecs, the same upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepoKey {
     pub(super) git: PathBuf,
@@ -1079,7 +1131,7 @@ pub struct RepoKey {
     pub(super) wait_secs: Option<u64>,
     pub(super) repo: (u64, u64),
     pub(super) config: [u8; 32],
-    pub(super) upstream: Upstream,
+    pub(super) upstream: Option<Upstream>,
 }
 
 /// What [`eligible`] learns of a request it seats under the repository key.
@@ -1185,10 +1237,6 @@ fn config_locations(request: &Request, paths: &mut BTreeSet<PathBuf>) -> Option<
     Some(())
 }
 
-fn read_upstream(request: &Request, entries: &[Entry]) -> Result<Upstream, String> {
-    Ok(upstream(entries, super::read_head(request)?.as_deref()))
-}
-
 pub(super) fn repository_paths(request: &Request) -> Result<[PathBuf; 4], String> {
     let args = ["rev-parse", "--git-dir", "--git-common-dir", "--git-path", "hooks", "--git-path", "FETCH_HEAD"];
     let out = query(request, &args)?;
@@ -1224,7 +1272,8 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
     }
     let unread = |_| Narrow::Unread;
     let entries = entries(&read_config(request, &["config", "--list", "-z"]).map_err(unread)?, false);
-    let upstream = read_upstream(request, &entries).map_err(unread)?;
+    let head = super::read_head(request).map_err(unread)?;
+    let tracked_upstream = upstream(&entries, head.as_deref());
     let configured = entries.iter().filter(|entry| matches!(entry.parts(), (b"remote", Some(_), b"fetch")));
     if configured.filter_map(|entry| entry.value.as_deref()).any(|refspec| !configured_destination_ok(refspec)) {
         return Err(Narrow::RefspecDestination);
@@ -1238,7 +1287,7 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
     if proxy || starts_transport_programs(&entries) {
         return Err(Narrow::Transport);
     }
-    let tracked: Vec<&OsStr> = upstream.0.iter().map(|remote| OsStr::from_bytes(remote)).collect();
+    let tracked: Vec<&OsStr> = tracked_upstream.0.iter().map(|remote| OsStr::from_bytes(remote)).collect();
     let named = if fetch.remotes.is_empty() { &tracked } else { &fetch.remotes };
     for remote in remotes_to_check(&entries, named) {
         let words = [OsStr::new("ls-remote"), OsStr::new("--get-url"), OsStr::from_bytes(&remote)];
@@ -1259,8 +1308,8 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         umask: request.umask,
         wait_secs: request.wait_secs,
         repo: common.id,
-        config: config_digest(&entries),
-        upstream,
+        config: config_digest(&entries, head.as_deref()),
+        upstream: uses_upstream(&fetch).then_some(tracked_upstream),
     };
     let includes =
         entries.iter().any(|e| matches!(e.parts(), (b"include", None, b"path") | (b"includeif", Some(_), b"path")));
@@ -1317,7 +1366,10 @@ impl Eligible {
             inputs.files.push((path, Some(stamp)));
         }
         let entries = entries(&config, true);
-        if config_digest(&entries) != self.key.config || read_upstream(request, &entries).ok()? != self.key.upstream {
+        let head = super::read_head(request).ok()?;
+        if config_digest(&entries, head.as_deref()) != self.key.config
+            || self.key.upstream.as_ref().is_some_and(|expected| upstream(&entries, head.as_deref()) != *expected)
+        {
             return None;
         }
         Some(())

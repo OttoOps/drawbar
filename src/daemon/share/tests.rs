@@ -397,10 +397,109 @@ fn the_upstream_is_the_current_branchs_remote_and_merge_values() {
 #[test]
 fn the_config_digest_holds_names_and_values_in_order() {
     let a = [entry("a.b", Some("1")), entry("a.c", None)];
-    assert_eq!(config_digest(&a), config_digest(&a.clone()));
-    assert_ne!(config_digest(&a), config_digest(&[entry("a.b", Some("1")), entry("a.c", Some(""))]));
-    assert_ne!(config_digest(&a), config_digest(&[entry("a.c", None), entry("a.b", Some("1"))]));
-    assert_ne!(config_digest(&[entry("a.b", Some("1c"))]), config_digest(&[entry("a.b1", Some("c"))]));
+    assert_eq!(config_digest(&a, None), config_digest(&a.clone(), None));
+    assert_ne!(config_digest(&a, None), config_digest(&[entry("a.b", Some("1")), entry("a.c", Some(""))], None));
+    assert_ne!(config_digest(&a, None), config_digest(&[entry("a.c", None), entry("a.b", Some("1"))], None));
+    assert_ne!(config_digest(&[entry("a.b", Some("1c"))], None), config_digest(&[entry("a.b1", Some("c"))], None));
+}
+
+#[test]
+fn the_config_digest_leaves_out_other_branches_and_known_branch_settings() {
+    let base = [entry("remote.origin.url", Some("https://example.com/widgets"))];
+    let with_branches = [
+        entry("remote.origin.url", Some("https://example.com/widgets")),
+        entry("branch.a.remote", Some("origin")),
+        entry("branch.a.merge", Some("refs/heads/main")),
+        entry("branch.a.rebase", Some("true")),
+        entry("branch.a.pushremote", Some("fork")),
+        entry("branch.a.mergeoptions", Some("--no-ff")),
+        entry("branch.a.description", Some("worktree a")),
+        entry("branch.a.deletemerged", None),
+        entry("branch.b.remote", Some("origin")),
+        entry("branch.b.merge", Some("refs/heads/main")),
+        entry("branch.b.deletemerged", Some("true")),
+        entry("branch.b.rebase", None),
+        entry("branch.feat/v1.2.remote", Some("origin")),
+        entry("branch.feat/v1.2.custom", Some("ignored")),
+        entry("branch.feat/v1.2.flag", None),
+    ];
+    let head_a = Some(b"refs/heads/a\n".as_slice());
+    let head_b = Some(b"refs/heads/b\n".as_slice());
+    assert_eq!(config_digest(&with_branches, head_a), config_digest(&base, head_a));
+    assert_eq!(config_digest(&with_branches, head_a), config_digest(&with_branches, head_b));
+    assert_eq!(config_digest(&with_branches, head_a), config_digest(&with_branches, None));
+
+    // Top-level branch.* settings without a subsection stay in the digest.
+    let top_level = [
+        entry("remote.origin.url", Some("https://example.com/widgets")),
+        entry("branch.autosetupmerge", Some("simple")),
+    ];
+    assert_ne!(config_digest(&top_level, head_a), config_digest(&base, head_a));
+
+    // Malformed branch settings (empty subsection or valueless remote/merge/pushremote) stay in
+    // the digest because git's remote config parser rejects them.
+    for malformed in [
+        entry("branch..remote", Some("origin")),
+        entry("branch..description", Some("x")),
+        entry("branch.other.remote", None),
+        entry("branch.other.merge", None),
+        entry("branch.other.pushremote", None),
+    ] {
+        let with_bad = [entry("remote.origin.url", Some("https://example.com/widgets")), malformed];
+        assert_ne!(config_digest(&with_bad, head_a), config_digest(&base, head_a));
+    }
+
+    // An unknown setting on the current branch stays in the digest (including valueless boolean
+    // form), normalized without the branch name in a separate tail after retained entries so two
+    // branches with the same unknown setting still match even when interleaved with other config
+    // entries, and never collides with a literal config key of the same name.
+    let unknown_a =
+        [entry("remote.origin.url", Some("https://example.com/widgets")), entry("branch.a.futurefetch", Some("1"))];
+    let unknown_b =
+        [entry("remote.origin.url", Some("https://example.com/widgets")), entry("branch.b.futurefetch", Some("1"))];
+    let unknown_valueless_a =
+        [entry("remote.origin.url", Some("https://example.com/widgets")), entry("branch.a.futurefetch", None)];
+    let unknown_valueless_b =
+        [entry("remote.origin.url", Some("https://example.com/widgets")), entry("branch.b.futurefetch", None)];
+    let interleaved = [
+        entry("branch.a.futurefetch", Some("1")),
+        entry("remote.origin.url", Some("https://example.com/widgets")),
+        entry("branch.b.futurefetch", Some("1")),
+    ];
+    let literal = [entry("remote.origin.url", Some("https://example.com/widgets")), entry("futurefetch", Some("1"))];
+    assert_ne!(config_digest(&unknown_a, head_a), config_digest(&base, head_a));
+    assert_ne!(config_digest(&unknown_valueless_a, head_a), config_digest(&base, head_a));
+    assert_ne!(config_digest(&unknown_valueless_a, head_a), config_digest(&unknown_a, head_a));
+    assert_eq!(config_digest(&unknown_valueless_a, head_a), config_digest(&unknown_valueless_b, head_b));
+    assert_eq!(config_digest(&unknown_a, head_a), config_digest(&unknown_b, head_b));
+    assert_eq!(config_digest(&interleaved, head_a), config_digest(&interleaved, head_b));
+    assert_eq!(config_digest(&interleaved, head_a), config_digest(&unknown_a, head_a));
+    assert_eq!(config_digest(&unknown_a, head_b), config_digest(&base, head_b));
+    assert_ne!(config_digest(&unknown_a, head_a), config_digest(&literal, head_a));
+}
+
+#[test]
+fn upstream_is_only_needed_when_command_line_omits_remote_or_refspecs() {
+    for args in [
+        &[][..],
+        &["--all"],
+        &["origin"],
+        &["--prune", "origin"],
+        &["--multiple", "origin", "upstream"],
+        &["-m", "origin", "upstream"],
+    ] {
+        let parsed = words(args);
+        assert!(uses_upstream(&fetch_options(&parsed).unwrap()), "{args:?}");
+    }
+    for args in [
+        &["origin", "main"][..],
+        &["--prune", "origin", "main", "feat"],
+        &["--tags", "origin", "+refs/heads/main"],
+        &["--", "origin", "main"],
+    ] {
+        let parsed = words(args);
+        assert!(!uses_upstream(&fetch_options(&parsed).unwrap()), "{args:?}");
+    }
 }
 
 #[test]

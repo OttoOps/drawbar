@@ -247,12 +247,26 @@ else it can, and a fetch that fails any check keeps the per-worktree key.
 
 **The repository key** holds the git binary, the arguments, the umask and the
 lease wait, as the per-worktree key does, and in place of the working
-directory: the repository's common directory, the environment, the effective
-config as `git config --list` prints it, and the upstream of the current
-branch, `branch.<name>.remote` and `branch.<name>.merge`. Two worktrees share a
-fetch only when git would fetch the same remotes with the same settings and
-write the same `FETCH_HEAD`, so a worktree on a branch that tracks another
-upstream, or none, or a detached `HEAD`, fetches on its own.
+directory: the repository's common directory, the environment, a narrowed digest
+of the effective config as `git config --list` prints it, and, unless the
+command line names both a remote and at least one refspec, the upstream of the
+current branch, `branch.<name>.remote` and `branch.<name>.merge`. The config
+digest leaves out `branch.<name>.*` settings for other branches and the
+documented Git 2.56 `branch.<current>.*` settings, namely `remote`, `merge`,
+`pushRemote`, `mergeOptions`, `rebase`, `description` and `deleteMerged`,
+including valueless boolean entries such as `deleteMerged`, while keeping
+unknown settings on the current branch without the branch name in a separate
+ordered tail, top-level `branch.*` settings, and malformed `branch.<name>.*`
+entries, namely an empty branch name or valueless `remote`, `merge` or
+`pushRemote`, that make git fail. Two
+worktrees on branches with the same upstream therefore share a key when another
+branch's config changes, and two worktrees on branches with different upstreams
+share a key when their command line names both a remote and refspecs, as in
+`git fetch origin main`, since git writes the same `FETCH_HEAD` regardless of
+the current branch. When the command line omits refspecs, as in `git fetch` or
+`git fetch origin`, a worktree on a branch that tracks another upstream, or
+none, or a detached `HEAD`, fetches on its own so its `FETCH_HEAD` merge
+markers stay exact.
 
 **The environment.** A repository-key fetch leaves out `INVOCATION_ID`,
 `JOURNAL_STREAM`, `GIO_LAUNCHED_DESKTOP_FILE_PID`, `EDITOR`, `VISUAL`, `PAGER`,
@@ -321,8 +335,9 @@ caller joins a newer fetch or runs its own. If the shared fetch or the
 caller's write failed, a caller from another worktree runs its own fetch
 under the per-worktree key.
 
-See [ADR 0037](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0037-share-fetches-across-worktrees-under-a-repository-key.md)
-and [ADR 0038](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0038-keep-the-fetch-lease-for-joining-worktrees.md).
+See [ADR 0037](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0037-share-fetches-across-worktrees-under-a-repository-key.md),
+[ADR 0038](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0038-keep-the-fetch-lease-for-joining-worktrees.md)
+and [ADR 0039](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0039-narrow-repository-key-config-and-record-part-ids.md).
 The [parallel fetch benchmark](bench.md#parallel-fetches-from-linked-worktrees)
 measures how long the callers wait.
 
@@ -434,7 +449,7 @@ of them:
 | Field | Value |
 | --- | --- |
 | `key` | An id of the whole key, above. |
-| `parts` | An id of each part of the per-worktree key: `git` (the git binary), `cwd` (the working directory), `cwd_id` (its device and inode), `args`, `env` (the environment, less the variables the key leaves out), `umask` and `wait` (the lease wait the request carried). A request under the repository key still has these, so the log shows which parts differ between requests whatever key they were seated under. |
+| `parts` | An id of each part of the per-worktree key: `git` (the git binary), `cwd` (the working directory), `cwd_id` (its device and inode), `args`, `env` (the environment, less the variables the key leaves out), `umask` and `wait` (the lease wait the request carried). A request seated under the repository key keeps those seven and adds `config`, an id of its narrowed config digest, and `upstream`, an id of its upstream part that distinguishes an omitted upstream from an untracked branch or detached `HEAD`, so the log tells a config split from an upstream split. |
 | `env_vars` | Each environment variable's name, mapped to an id of its name and value. |
 
 Every id is 16 hex digits made the same way as `key`, under the same secret,
@@ -447,8 +462,8 @@ is when it is 1 to 64 ASCII letters, digits and `_`; any other name is shown as
 `#` and an id of the name. `env_vars` names every variable in the key, so a
 record grows with the request's environment, and one too large for the log is
 dropped. A typical agent shell's 80 or so variables add about
-3 KiB to a record. See
-[ADR 0035](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0035-record-key-part-ids-and-environment-names-in-drawbard-records.md).
+3 KiB to a record. See [ADR 0035](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0035-record-key-part-ids-and-environment-names-in-drawbard-records.md)
+and [ADR 0039](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0039-narrow-repository-key-config-and-record-part-ids.md).
 
 The shim's records have no key fields. Neither does any record when drawbard
 could not read `/dev/urandom` at start, which it reports on its standard
