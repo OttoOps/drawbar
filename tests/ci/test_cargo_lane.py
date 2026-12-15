@@ -226,6 +226,7 @@ case $1 in
     id=bx_$(date +%s%N | tail -c 9)$RANDOM
     sleep "${FAKE_NEW_DELAY:-0}"
     [ -n "${FAKE_NEW_WARN:-}" ] && echo "warning: a newer boat CLI is available" >&2
+    if [ -n "${FAKE_NEW_POOL_NOTE:-}" ]; then echo "boat pool: started a new pool sandbox" >&2; name=pool-any-fake-01; fi
     echo $(( $(cat "$FAKE_LOG/starts.used" 2>/dev/null || echo 0) + 1 )) > "$FAKE_LOG/starts.used"
     if [ -n "${FAKE_NEW_NOT_READY:-}" ]; then
       jq -nc --arg id "$id" --arg n "$name" '{id:$id,name:$n,state:"pending",hydrated:false,createdAt:"2026-12-04T10:00:00Z"}' > "$boxes/$id"
@@ -2750,6 +2751,15 @@ class CargoLanePoolTest(LaneHarness):
             took = time.monotonic() - began
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertLess(took, 4)
+
+    def test_a_pool_note_before_the_ready_event_still_runs_and_releases_the_sandbox(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="off")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_NEW_POOL_NOTE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("no ready event", r.stderr)
+        self.assertTrue(any("--name cargo-lane-run-drawbar-" in c for c in self.boat_calls("new")))
+        self.assertTrue(any(c.startswith("exec bx_") for c in self.calls("boat")))
+        self.assertEqual(self.boxes(), {})
 
     def test_repositories_sharing_a_name_skip_the_pool(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar acme/drawbar", pool="auto", pool_wait="0")
