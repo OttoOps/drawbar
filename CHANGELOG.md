@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0](https://github.com/OttoOps/drawbar/compare/v0.24.8...v0.25.0) - 2026-12-15
+
+### Added
+
+- *(cargo-lane)* run repo golden-setup hook
+
+### Fixed
+
+- *(cargo-lane)* release sandboxes on early exits
+- *(cargo-lane)* parse boat new past pool notes
+
+### Other
+
+- *(cargo-lane)* cover pool note before ready
+
 ## [0.24.8](https://github.com/OttoOps/drawbar/compare/v0.24.7...v0.24.8) - 2026-12-13
 
 ### Other
