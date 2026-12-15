@@ -788,6 +788,11 @@ impl Daemon {
                     record.insert("scope".into(), json!("repository"));
                     if let Some(ids) = &self.ids {
                         record.insert("key".into(), json!(ids.of_repository(&key)));
+                        if let Some(Value::Object(parts)) = record.get_mut("parts") {
+                            for (name, id) in ids.repository_parts(&key) {
+                                parts.insert(name.into(), json!(id));
+                            }
+                        }
                     }
                 }
                 Some(Scope::Worktree(narrow)) => {
@@ -1018,8 +1023,10 @@ impl Daemon {
         let after = (shared.is_some() || !self.table.ttl.is_zero()).then(|| snapshot(request).ok()).flatten();
         let unchanged = after.as_ref().filter(|(view, _)| *view == start).map(|(view, read)| (view.clone(), read));
         let adopt = shared.and_then(|eligible| {
-            let as_keyed =
-                |read: &Snapshot| read.config == eligible.key.config && read.upstream == eligible.key.upstream;
+            let as_keyed = |read: &Snapshot| {
+                read.config == eligible.key.config
+                    && eligible.key.upstream.as_ref().is_none_or(|expected| read.upstream == *expected)
+            };
             let (view, after) = unchanged.as_ref()?;
             if !(keyed && output.status.success() && as_keyed(&before) && as_keyed(after)) {
                 return None;
@@ -1432,8 +1439,10 @@ fn snapshot(request: &Request) -> Result<(View, Snapshot), String> {
     }
     let head = read_head(request)?;
     let entries = share::entries(&config.stdout, true);
-    let keyed =
-        Snapshot { config: share::config_digest(&entries), upstream: share::upstream(&entries, head.as_deref()) };
+    let keyed = Snapshot {
+        config: share::config_digest(&entries, head.as_deref()),
+        upstream: share::upstream(&entries, head.as_deref()),
+    };
     Ok((View { fetch_head, config: digest.finalize().into(), head }, keyed))
 }
 

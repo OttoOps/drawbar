@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::Key;
-use super::share::RepoKey;
+use super::share::{RepoKey, Upstream};
 
 /// How many bytes of the MAC an id keeps.
 const ID_BYTES: usize = 8;
@@ -117,13 +117,20 @@ impl KeyIds {
         out.extend(key.repo.0.to_be_bytes());
         out.extend(key.repo.1.to_be_bytes());
         out.extend(key.config);
-        for values in [&key.upstream.0, &key.upstream.1] {
-            count(&mut out, values.len());
-            for value in values {
-                bytes(&mut out, value);
-            }
-        }
+        encode_upstream(&mut out, key.upstream.as_ref());
         self.id(&out)
+    }
+
+    /// The ids of the parts a repository key adds to `parts`: `config` and `upstream`.
+    #[must_use]
+    pub fn repository_parts(&self, key: &RepoKey) -> [(&'static str, String); 2] {
+        let mut config = Vec::new();
+        bytes(&mut config, b"config");
+        config.extend(key.config);
+        let mut upstream = Vec::new();
+        bytes(&mut upstream, b"upstream");
+        encode_upstream(&mut upstream, key.upstream.as_ref());
+        [("config", self.id(&config)), ("upstream", self.id(&upstream))]
     }
 
     /// The event-log fields that name `key`: `key`, its id; `parts`, the id of each of its parts;
@@ -198,6 +205,21 @@ fn encode(key: &Key) -> Vec<u8> {
         write(&mut out, key);
     }
     out
+}
+
+fn encode_upstream(out: &mut Vec<u8>, upstream: Option<&Upstream>) {
+    match upstream {
+        None => out.push(0),
+        Some((remotes, merges)) => {
+            out.push(1);
+            for values in [remotes, merges] {
+                count(out, values.len());
+                for value in values {
+                    bytes(out, value);
+                }
+            }
+        }
+    }
 }
 
 fn path(out: &mut Vec<u8>, path: &Path) {
@@ -390,7 +412,7 @@ mod tests {
             wait_secs: base.wait_secs,
             repo: (1, 2),
             config: [3; 32],
-            upstream: (vec![b"origin".to_vec()], vec![b"refs/heads/main".to_vec()]),
+            upstream: Some((vec![b"origin".to_vec()], vec![b"refs/heads/main".to_vec()])),
         }
     }
 
@@ -399,7 +421,7 @@ mod tests {
         let id = ids().of_repository(&repository_key());
         assert_eq!(id, ids().of_repository(&repository_key()));
         assert_ne!(id, ids().of(&key()));
-        let changes: [fn(&mut RepoKey); 9] = [
+        let changes: [fn(&mut RepoKey); 11] = [
             |k| k.git = PathBuf::from("/usr/local/bin/git"),
             |k| k.args.push("main".into()),
             |k| k.env[0].1 = OsString::from("hunter3"),
@@ -407,8 +429,10 @@ mod tests {
             |k| k.wait_secs = Some(0),
             |k| k.repo = (1, 3),
             |k| k.config[0] = 4,
-            |k| k.upstream.0.clear(),
-            |k| k.upstream = (vec![b"origin".to_vec()], vec![b"refs/heads/mai".to_vec(), b"n".to_vec()]),
+            |k| k.upstream = Some((vec![], vec![b"refs/heads/main".to_vec()])),
+            |k| k.upstream = Some((vec![b"origin".to_vec()], vec![b"refs/heads/mai".to_vec(), b"n".to_vec()])),
+            |k| k.upstream = Some((vec![], vec![])),
+            |k| k.upstream = None,
         ];
         let mut seen = vec![id];
         for change in changes {
@@ -418,6 +442,45 @@ mod tests {
             assert!(!seen.contains(&id), "{changed:?}");
             seen.push(id);
         }
+    }
+
+    #[test]
+    fn repository_parts_identify_config_and_upstream_independently() {
+        let base = repository_key();
+        let [(_, base_config), (_, base_upstream)] = ids().repository_parts(&base);
+        for id in [&base_config, &base_upstream] {
+            assert_eq!(id.len(), 16);
+            assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{id}");
+        }
+        assert_ne!(base_config, base_upstream);
+        assert_ne!(base_config, ids().of_repository(&base));
+        assert_ne!(base_upstream, ids().of_repository(&base));
+
+        let mut diff_config = base.clone();
+        diff_config.config[0] = 9;
+        let [(_, c_id), (_, u_id)] = ids().repository_parts(&diff_config);
+        assert_ne!(c_id, base_config);
+        assert_eq!(u_id, base_upstream);
+
+        let mut seen_upstreams = vec![base_upstream];
+        for upstream in [
+            Some((vec![b"origin".to_vec()], vec![b"refs/heads/feat".to_vec()])),
+            Some((vec![b"origin".to_vec()], vec![b"refs/heads/mai".to_vec(), b"n".to_vec()])),
+            Some((vec![], vec![])),
+            None,
+        ] {
+            let mut diff_upstream = base.clone();
+            diff_upstream.upstream = upstream;
+            let [(_, c_id), (_, u_id)] = ids().repository_parts(&diff_upstream);
+            assert_eq!(c_id, base_config);
+            assert!(!seen_upstreams.contains(&u_id), "{diff_upstream:?}");
+            seen_upstreams.push(u_id);
+        }
+
+        let other = KeyIds { secret: [8; 32] };
+        let [(_, other_config), (_, other_upstream)] = other.repository_parts(&base);
+        assert_ne!(other_config, base_config);
+        assert_ne!(other_upstream, seen_upstreams[0]);
     }
 
     #[test]
