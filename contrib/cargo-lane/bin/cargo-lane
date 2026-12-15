@@ -350,17 +350,18 @@ route_offload() {
 }
 
 golden() {
-  local slug=$1 branch=${2:-main} repo name id
+  local slug=$1 branch=${2:-main} repo name
   repo=${slug##*/}
   name=cargo-lane-golden-$repo-$(date +%s)
   cl_boat_ready || return 75
-  # shellcheck disable=SC2064
-  trap "cl_delete_named '$name'" EXIT
+  id=""
+  trap 'cl_delete_id "$id"; cl_delete_named "'"$name"'"' EXIT
   id=$(cl_new_sandbox "$name" large 7200 "$snapshot_base") || return 75
   cl_say "building golden-$repo from $slug@$branch on $id"
   boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH; set -e; rm -rf ~/$repo; \
     mkdir -p ~/.cargo-lane; echo $slug > ~/.cargo-lane/$repo.owner; \
     git clone -q --depth 50 --branch $branch https://github.com/$slug ~/$repo; cd ~/$repo; \
+    if [ -f .cargo-lane/golden-setup.sh ]; then bash .cargo-lane/golden-setup.sh; fi; \
     cargo test --locked --no-run -q; cargo clippy --locked --all-targets -q; \
     if [ -f .config/nextest.toml ] || grep -q nextest .cargo/mutants.toml 2>/dev/null; then cargo nextest list --locked >/dev/null; fi; \
     cargo --version; git log -1 --format='%h %s'; du -sh target" \
