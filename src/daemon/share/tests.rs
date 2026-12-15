@@ -397,10 +397,19 @@ fn the_upstream_is_the_current_branchs_remote_and_merge_values() {
 #[test]
 fn the_config_digest_holds_names_and_values_in_order() {
     let a = [entry("a.b", Some("1")), entry("a.c", None)];
-    assert_eq!(config_digest(&a, None), config_digest(&a.clone(), None));
-    assert_ne!(config_digest(&a, None), config_digest(&[entry("a.b", Some("1")), entry("a.c", Some(""))], None));
-    assert_ne!(config_digest(&a, None), config_digest(&[entry("a.c", None), entry("a.b", Some("1"))], None));
-    assert_ne!(config_digest(&[entry("a.b", Some("1c"))], None), config_digest(&[entry("a.b1", Some("c"))], None));
+    assert_eq!(config_digest(&a, None, false), config_digest(&a.clone(), None, false));
+    assert_ne!(
+        config_digest(&a, None, false),
+        config_digest(&[entry("a.b", Some("1")), entry("a.c", Some(""))], None, false)
+    );
+    assert_ne!(
+        config_digest(&a, None, false),
+        config_digest(&[entry("a.c", None), entry("a.b", Some("1"))], None, false)
+    );
+    assert_ne!(
+        config_digest(&[entry("a.b", Some("1c"))], None, false),
+        config_digest(&[entry("a.b1", Some("c"))], None, false)
+    );
 }
 
 #[test]
@@ -425,16 +434,19 @@ fn the_config_digest_leaves_out_other_branches_and_known_branch_settings() {
     ];
     let head_a = Some(b"refs/heads/a\n".as_slice());
     let head_b = Some(b"refs/heads/b\n".as_slice());
-    assert_eq!(config_digest(&with_branches, head_a), config_digest(&base, head_a));
-    assert_eq!(config_digest(&with_branches, head_a), config_digest(&with_branches, head_b));
-    assert_eq!(config_digest(&with_branches, head_a), config_digest(&with_branches, None));
+    assert_eq!(config_digest(&with_branches, head_a, false), config_digest(&base, head_a, false));
+    assert_eq!(config_digest(&with_branches, head_a, false), config_digest(&with_branches, head_b, false));
+    assert_eq!(config_digest(&with_branches, head_a, false), config_digest(&with_branches, None, false));
+    // When keep_branch_config is set (negotiation tips or Trace2 config logging), branch entries
+    // stay in the digest verbatim.
+    assert_ne!(config_digest(&with_branches, head_a, true), config_digest(&base, head_a, true));
 
     // Top-level branch.* settings without a subsection stay in the digest.
     let top_level = [
         entry("remote.origin.url", Some("https://example.com/widgets")),
         entry("branch.autosetupmerge", Some("simple")),
     ];
-    assert_ne!(config_digest(&top_level, head_a), config_digest(&base, head_a));
+    assert_ne!(config_digest(&top_level, head_a, false), config_digest(&base, head_a, false));
 
     // Malformed branch settings (empty subsection or valueless remote/merge/pushremote) stay in
     // the digest because git's remote config parser rejects them.
@@ -446,7 +458,7 @@ fn the_config_digest_leaves_out_other_branches_and_known_branch_settings() {
         entry("branch.other.pushremote", None),
     ] {
         let with_bad = [entry("remote.origin.url", Some("https://example.com/widgets")), malformed];
-        assert_ne!(config_digest(&with_bad, head_a), config_digest(&base, head_a));
+        assert_ne!(config_digest(&with_bad, head_a, false), config_digest(&base, head_a, false));
     }
 
     // An unknown setting on the current branch stays in the digest (including valueless boolean
@@ -467,19 +479,19 @@ fn the_config_digest_leaves_out_other_branches_and_known_branch_settings() {
         entry("branch.b.futurefetch", Some("1")),
     ];
     let literal = [entry("remote.origin.url", Some("https://example.com/widgets")), entry("futurefetch", Some("1"))];
-    assert_ne!(config_digest(&unknown_a, head_a), config_digest(&base, head_a));
-    assert_ne!(config_digest(&unknown_valueless_a, head_a), config_digest(&base, head_a));
-    assert_ne!(config_digest(&unknown_valueless_a, head_a), config_digest(&unknown_a, head_a));
-    assert_eq!(config_digest(&unknown_valueless_a, head_a), config_digest(&unknown_valueless_b, head_b));
-    assert_eq!(config_digest(&unknown_a, head_a), config_digest(&unknown_b, head_b));
-    assert_eq!(config_digest(&interleaved, head_a), config_digest(&interleaved, head_b));
-    assert_eq!(config_digest(&interleaved, head_a), config_digest(&unknown_a, head_a));
-    assert_eq!(config_digest(&unknown_a, head_b), config_digest(&base, head_b));
-    assert_ne!(config_digest(&unknown_a, head_a), config_digest(&literal, head_a));
+    assert_ne!(config_digest(&unknown_a, head_a, false), config_digest(&base, head_a, false));
+    assert_ne!(config_digest(&unknown_valueless_a, head_a, false), config_digest(&base, head_a, false));
+    assert_ne!(config_digest(&unknown_valueless_a, head_a, false), config_digest(&unknown_a, head_a, false));
+    assert_eq!(config_digest(&unknown_valueless_a, head_a, false), config_digest(&unknown_valueless_b, head_b, false));
+    assert_eq!(config_digest(&unknown_a, head_a, false), config_digest(&unknown_b, head_b, false));
+    assert_eq!(config_digest(&interleaved, head_a, false), config_digest(&interleaved, head_b, false));
+    assert_eq!(config_digest(&interleaved, head_a, false), config_digest(&unknown_a, head_a, false));
+    assert_eq!(config_digest(&unknown_a, head_b, false), config_digest(&base, head_b, false));
+    assert_ne!(config_digest(&unknown_a, head_a, false), config_digest(&literal, head_a, false));
 }
 
 #[test]
-fn upstream_is_only_needed_when_command_line_omits_remote_or_refspecs() {
+fn upstream_is_only_needed_when_command_line_omits_remote_or_refspecs_or_uses_negotiation() {
     for args in [
         &[][..],
         &["--all"],
@@ -487,9 +499,12 @@ fn upstream_is_only_needed_when_command_line_omits_remote_or_refspecs() {
         &["--prune", "origin"],
         &["--multiple", "origin", "upstream"],
         &["-m", "origin", "upstream"],
+        &["--negotiation-tip=@{upstream}", "origin", "main"],
+        &["--negotiation-restrict", "topic@{upstream}", "origin", "main"],
+        &["--negotiation-include=@{upstream}", "origin", "main"],
     ] {
         let parsed = words(args);
-        assert!(uses_upstream(&fetch_options(&parsed).unwrap()), "{args:?}");
+        assert!(uses_upstream(&fetch_options(&parsed).unwrap(), &[]), "{args:?}");
     }
     for args in [
         &["origin", "main"][..],
@@ -498,8 +513,25 @@ fn upstream_is_only_needed_when_command_line_omits_remote_or_refspecs() {
         &["--", "origin", "main"],
     ] {
         let parsed = words(args);
-        assert!(!uses_upstream(&fetch_options(&parsed).unwrap()), "{args:?}");
+        assert!(!uses_upstream(&fetch_options(&parsed).unwrap(), &[]), "{args:?}");
     }
+    let explicit = words(&["origin", "main"]);
+    let fetch = fetch_options(&explicit).unwrap();
+    for cfg in [
+        entry("remote.origin.negotiationrestrict", Some("@{upstream}")),
+        entry("remote.origin.negotiationinclude", Some("topic@{upstream}")),
+    ] {
+        assert!(uses_upstream(&fetch, std::slice::from_ref(&cfg)), "{cfg:?}");
+        assert!(keeps_all_branch_config(&fetch, std::slice::from_ref(&cfg), &[]), "{cfg:?}");
+    }
+    assert!(!keeps_all_branch_config(&fetch, &[], &[]));
+    assert!(keeps_all_branch_config(&fetch, &[], &env(&[("GIT_TRACE2_CONFIG_PARAMS", "branch.*.description")])));
+    assert!(keeps_all_branch_config(&fetch, &[entry("trace2.configparams", Some("branch.*"))], &[]));
+    assert!(!keeps_all_branch_config(
+        &fetch,
+        &[entry("trace2.configparams", Some(""))],
+        &env(&[("GIT_TRACE2_CONFIG_PARAMS", "")])
+    ));
 }
 
 #[test]

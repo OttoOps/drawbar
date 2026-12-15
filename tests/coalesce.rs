@@ -2309,3 +2309,63 @@ fn matching_unknown_branch_settings_share_even_when_interleaved_in_config() {
     assert_eq!(records[0]["parts"]["config"], records[1]["parts"]["config"], "{records:#?}");
     assert_eq!(records[0]["parts"]["upstream"], records[1]["parts"]["upstream"], "{records:#?}");
 }
+
+#[test]
+fn negotiation_tip_keeps_upstream_and_branch_config_in_the_repository_key() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    sb.real(&["branch", "--unset-upstream", "b"], "shared");
+    sb.go();
+    let _daemon = sb.daemon();
+
+    let ok = fetch_from(&sb, &git, "wt-a", &["--negotiation-tip=@{upstream}", "origin", "main"]).output().unwrap();
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    let bad = fetch_from(&sb, &git, "wt-b", &["--negotiation-tip=@{upstream}", "origin", "main"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(128), "{}", stderr(&bad));
+    assert_eq!(sb.starts(), 2);
+
+    // A named tip such as a@{upstream} also keeps other branches' config in config_digest.
+    let named_ok =
+        fetch_from(&sb, &git, "wt-b", &["--negotiation-tip=a@{upstream}", "origin", "main"]).output().unwrap();
+    assert!(named_ok.status.success(), "{}", stderr(&named_ok));
+    sb.real(&["branch", "--unset-upstream", "a"], "shared");
+    let named_bad =
+        fetch_from(&sb, &git, "wt-b", &["--negotiation-tip=a@{upstream}", "origin", "main"]).output().unwrap();
+    assert_eq!(named_bad.status.code(), Some(128), "{}", stderr(&named_bad));
+    assert_eq!(sb.starts(), 4);
+
+    let records = drawbard_records(&sb, 4);
+    assert_eq!(field(&records, "scope"), ["repository"; 4], "{records:#?}");
+    assert_ne!(records[0]["parts"]["upstream"], records[1]["parts"]["upstream"], "{records:#?}");
+    assert_ne!(records[2]["parts"]["config"], records[3]["parts"]["config"], "{records:#?}");
+}
+
+#[test]
+fn trace2_config_params_keeps_branch_config_in_the_repository_key() {
+    let sb = Sandbox::new();
+    let git = linked(&sb, "[drawbard]\nshare_worktrees = true\ncoalesce_ttl_secs = 600\n");
+    sb.real(&["config", "branch.other.description", "first"], "shared");
+    sb.go();
+    let _daemon = sb.daemon();
+
+    let run = |dir: &str| {
+        let mut cmd = fetch_from(&sb, &git, dir, &["origin"]);
+        cmd.env("GIT_TRACE2_EVENT", "2").env("GIT_TRACE2_CONFIG_PARAMS", "branch.*.description");
+        cmd.output().unwrap()
+    };
+    let first = run("wt-a");
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(stderr(&first).contains("\"first\""), "{}", stderr(&first));
+
+    sb.real(&["config", "branch.other.description", "second"], "shared");
+    let second = run("wt-b");
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert!(stderr(&second).contains("\"second\""), "{}", stderr(&second));
+    assert!(!stderr(&second).contains("\"first\""), "{}", stderr(&second));
+    assert_eq!(sb.starts(), 2);
+
+    let records = drawbard_records(&sb, 2);
+    assert_eq!(field(&records, "event"), ["fetch", "fetch"], "{records:#?}");
+    assert_eq!(field(&records, "scope"), ["repository"; 2], "{records:#?}");
+    assert_ne!(records[0]["parts"]["config"], records[1]["parts"]["config"], "{records:#?}");
+}

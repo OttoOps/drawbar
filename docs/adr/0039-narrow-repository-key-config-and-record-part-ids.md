@@ -131,6 +131,13 @@ and confirmed with real `git fetch` runs:
   `branch.autoSetupMerge`, `branch.autoSetupRebase`, and `branch.sort`, and
   malformed `branch.<name>.*` entries, namely an empty `<name>` or a valueless
   `remote`, `merge`, or `pushremote`, stay in `config_digest` verbatim.
+- When a negotiation option or config is active (`--negotiation-tip`,
+  `--negotiation-restrict`, `--negotiation-include`,
+  `remote.<name>.negotiationRestrict`, or `remote.<name>.negotiationInclude`),
+  or when Git Trace2 config-parameter logging is active
+  (`GIT_TRACE2_CONFIG_PARAMS` or `trace2.configParams`), `config_digest` keeps
+  every `branch.<name>.*` entry verbatim because revision resolution such as
+  `topic@{upstream}` and Trace2 stderr output can read other branches' config.
 
 ### Optional upstream for explicit remote and refspecs
 
@@ -146,8 +153,13 @@ different branches, no upstream, and detached `HEAD`:
   `FETCH_HEAD`. Different upstreams produce different `FETCH_HEAD` merge markers
   and can fetch different refs when `remote.<name>.fetch` does not cover the
   tracked branch, so `upstream` stays in the repository key as `Some(upstream)`.
-- When the command line names both a remote and at least one refspec, as in
-  `git fetch origin main`, `git fetch --prune origin main`, or
+- When any negotiation-tip option or config is active (`--negotiation-tip`,
+  `--negotiation-restrict`, `--negotiation-include`,
+  `remote.<name>.negotiationRestrict`, or `remote.<name>.negotiationInclude`),
+  Git resolves tip revisions such as `@{upstream}` independently of command-line
+  refspecs, so `upstream` also stays in the repository key as `Some(upstream)`.
+- Otherwise, when the command line names both a remote and at least one
+  refspec, as in `git fetch origin main`, `git fetch --prune origin main`, or
   `git fetch --tags origin main`, `get_ref_map` takes the command-line refspecs
   path and never consults `branch_get(NULL)`. Passing `--multiple` leaves
   `refspecs` empty, so it keeps `Some(upstream)`. Positive command-line
