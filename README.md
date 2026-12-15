@@ -1,4 +1,4 @@
-<img src="docs/assets/brand/avatar.svg" alt="" width="96" align="right">
+<img src="assets/icon.svg" alt="" width="96" align="right">
 
 # drawbar
 
