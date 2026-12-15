@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/OttoOps/drawbar/compare/v0.25.0...v0.26.0) - 2026-12-15
+
+### Added
+
+- *(drawbard)* narrow config digest and log ids
+- *(drawbard)* log error class for failed fetches
+
+### Fixed
+
+- *(drawbard)* guard negotiation tips and trace2
+
 ## [0.25.0](https://github.com/OttoOps/drawbar/compare/v0.24.8...v0.25.0) - 2026-12-15
 
 ### Added
