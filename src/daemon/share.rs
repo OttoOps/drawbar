@@ -160,6 +160,8 @@ pub struct Fetch<'a> {
     pub refspecs: Vec<&'a OsStr>,
     /// Whether the command line turns submodule recursion off (`Some(false)`) or on.
     pub recurse: Option<bool>,
+    /// Whether the command line passes a negotiation-tip/restrict/include option.
+    pub negotiation: bool,
 }
 
 const FLAGS: &[&str] = &[
@@ -249,6 +251,9 @@ pub fn fetch_options(words: &[OsString]) -> Result<Fetch<'_>, Narrow> {
                 if !negated && value.is_none() && words.next().is_none() {
                     return Err(Narrow::Option);
                 }
+                if !negated && matches!(base, b"negotiation-tip" | b"negotiation-restrict" | b"negotiation-include") {
+                    fetch.negotiation = true;
+                }
             } else {
                 return Err(Narrow::Option);
             }
@@ -282,11 +287,43 @@ pub fn fetch_options(words: &[OsString]) -> Result<Fetch<'_>, Narrow> {
     Ok(fetch)
 }
 
-/// Whether the fetch's command line can read the current branch's upstream (`branch.<name>.remote`
-/// and `branch.<name>.merge`): true unless it names both a remote and at least one refspec.
+/// Whether the config names any `remote.<name>.negotiationRestrict` or
+/// `remote.<name>.negotiationInclude` revision/glob.
+fn has_negotiation_config(entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| {
+        matches!(entry.parts(), (b"remote", Some(_), b"negotiationrestrict" | b"negotiationinclude"))
+            && entry.value.as_deref().is_none_or(|v| !v.is_empty())
+    })
+}
+
+/// Whether Git Trace2 is configured to log selected config parameters into trace output.
+fn logs_trace2_config(entries: &[Entry], env: &[(OsString, OsString)]) -> bool {
+    super::lookup(env, "GIT_TRACE2_CONFIG_PARAMS").is_some_and(|v| !v.is_empty())
+        || entries
+            .iter()
+            .any(|entry| entry.name == b"trace2.configparams" && entry.value.as_deref().is_some_and(|v| !v.is_empty()))
+}
+
+/// Whether `config_digest` must retain every `branch.<name>.*` entry verbatim because the fetch
+/// can resolve arbitrary branch revisions (negotiation options or config) or emit config entries
+/// in Trace2 output.
 #[must_use]
-pub fn uses_upstream(fetch: &Fetch<'_>) -> bool {
-    fetch.remotes.is_empty() || fetch.refspecs.is_empty()
+pub fn keeps_all_branch_config(fetch: &Fetch<'_>, entries: &[Entry], env: &[(OsString, OsString)]) -> bool {
+    fetch.negotiation || has_negotiation_config(entries) || logs_trace2_config(entries, env)
+}
+
+pub(super) fn request_keeps_all_branch_config(request: &Request, entries: &[Entry]) -> bool {
+    let Ok(at) = global_options(&request.args) else { return true };
+    let Ok(fetch) = fetch_options(&request.args[at + 1..]) else { return true };
+    keeps_all_branch_config(&fetch, entries, &request.env)
+}
+
+/// Whether the fetch can read the current branch's upstream (`branch.<name>.remote` and
+/// `branch.<name>.merge`): true unless the command line names both a remote and at least one
+/// refspec and no negotiation-tip/restrict/include option or config is active.
+#[must_use]
+pub fn uses_upstream(fetch: &Fetch<'_>, entries: &[Entry]) -> bool {
+    fetch.remotes.is_empty() || fetch.refspecs.is_empty() || fetch.negotiation || has_negotiation_config(entries)
 }
 
 /// Whether a command-line refspec names a destination, as `<src>:<dst>` and `tag <name>` do.
@@ -1081,8 +1118,11 @@ pub fn upstream(entries: &[Entry], head: Option<&[u8]>) -> Upstream {
 /// does not split equivalent branches. Malformed `branch.<name>.*` entries (empty `<name>`, or
 /// valueless `remote`, `merge`, or `pushremote`) are kept verbatim because git's remote config
 /// parser rejects them.
+/// When `keep_branch_config` is true (negotiation tips/restrict/include or Trace2 config-param
+/// logging is active), every entry is hashed verbatim so branch-dependent revision resolution and
+/// Trace2 output remain part of the key.
 #[must_use]
-pub fn config_digest(entries: &[Entry], head: Option<&[u8]>) -> [u8; 32] {
+pub fn config_digest(entries: &[Entry], head: Option<&[u8]>, keep_branch_config: bool) -> [u8; 32] {
     let branch = current_branch(head);
     let mut digest = Sha256::new();
     let mut current_unknown = Vec::new();
@@ -1100,6 +1140,10 @@ pub fn config_digest(entries: &[Entry], head: Option<&[u8]>) -> [u8; 32] {
         }
     };
     for entry in entries {
+        if keep_branch_config {
+            hash_entry(&mut digest, 0, &entry.name, entry.value.as_deref());
+            continue;
+        }
         match entry.parts() {
             (b"branch", Some(sub), key)
                 if !sub.is_empty()
@@ -1143,6 +1187,7 @@ pub struct Eligible {
     pub fetch_head: PathBuf,
     recurse: bool,
     includes: bool,
+    keep_branch_config: bool,
 }
 
 fn read_config(request: &Request, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -1301,6 +1346,7 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         return Err(Narrow::Hook);
     }
     classify(&entries, &request.env)?;
+    let keep_branch_config = keeps_all_branch_config(&fetch, &entries, &request.env);
     let key = RepoKey {
         git: request.git.clone(),
         args: request.args.clone(),
@@ -1308,12 +1354,12 @@ pub fn eligible(request: &Request) -> Result<Eligible, Narrow> {
         umask: request.umask,
         wait_secs: request.wait_secs,
         repo: common.id,
-        config: config_digest(&entries, head.as_deref()),
-        upstream: uses_upstream(&fetch).then_some(tracked_upstream),
+        config: config_digest(&entries, head.as_deref(), keep_branch_config),
+        upstream: uses_upstream(&fetch, &entries).then_some(tracked_upstream),
     };
     let includes =
         entries.iter().any(|e| matches!(e.parts(), (b"include", None, b"path") | (b"includeif", Some(_), b"path")));
-    Ok(Eligible { key, fetch_head, recurse, includes })
+    Ok(Eligible { key, fetch_head, recurse, includes, keep_branch_config })
 }
 
 impl Eligible {
@@ -1367,7 +1413,9 @@ impl Eligible {
         }
         let entries = entries(&config, true);
         let head = super::read_head(request).ok()?;
-        if config_digest(&entries, head.as_deref()) != self.key.config
+        let keep_branch_config = request_keeps_all_branch_config(request, &entries);
+        if keep_branch_config != self.keep_branch_config
+            || config_digest(&entries, head.as_deref(), keep_branch_config) != self.key.config
             || self.key.upstream.as_ref().is_some_and(|expected| upstream(&entries, head.as_deref()) != *expected)
         {
             return None;

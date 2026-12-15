@@ -258,10 +258,15 @@ including valueless boolean entries such as `deleteMerged`, while keeping
 unknown settings on the current branch without the branch name in a separate
 ordered tail, top-level `branch.*` settings, and malformed `branch.<name>.*`
 entries, namely an empty branch name or valueless `remote`, `merge` or
-`pushRemote`, that make git fail. Two
+`pushRemote`, that make git fail. When negotiation-tip options or config are
+active, or when Git Trace2 logs selected config parameters via
+`GIT_TRACE2_CONFIG_PARAMS` or `trace2.configParams`, the digest keeps every
+`branch.<name>.*` entry verbatim, and negotiation-tip fetches also keep
+`upstream` in the key. Two
 worktrees on branches with the same upstream therefore share a key when another
 branch's config changes, and two worktrees on branches with different upstreams
-share a key when their command line names both a remote and refspecs, as in
+share a key when their command line names both a remote and refspecs without
+negotiation-tip inputs, as in
 `git fetch origin main`, since git writes the same `FETCH_HEAD` regardless of
 the current branch. When the command line omits refspecs, as in `git fetch` or
 `git fetch origin`, a worktree on a branch that tracks another upstream, or

@@ -1439,8 +1439,9 @@ fn snapshot(request: &Request) -> Result<(View, Snapshot), String> {
     }
     let head = read_head(request)?;
     let entries = share::entries(&config.stdout, true);
+    let keep_branch_config = share::request_keeps_all_branch_config(request, &entries);
     let keyed = Snapshot {
-        config: share::config_digest(&entries, head.as_deref()),
+        config: share::config_digest(&entries, head.as_deref(), keep_branch_config),
         upstream: share::upstream(&entries, head.as_deref()),
     };
     Ok((View { fetch_head, config: digest.finalize().into(), head }, keyed))
