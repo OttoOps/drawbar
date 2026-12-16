@@ -496,3 +496,206 @@ would have found 24 repeats within 30 s, against 9 as it ran, and no fetch in
 flight. [#183](https://github.com/OttoOps/drawbar/issues/183) tracks
 recording ids for the config and the upstream, and leaving other branches'
 settings out of the config digest.
+[Under the narrowed key](#under-the-narrowed-key), below, measures it.
+
+## Under the narrowed key
+
+Since
+[ADR 0039](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0039-narrow-repository-key-config-and-record-part-ids.md),
+the repository key's config digest leaves out other branches' `branch.*`
+settings and the current branch's documented ones, and a `scope: "repository"`
+record carries a `config` and an `upstream` id in its `parts`. This section
+measures a busy day under that key with the method of
+[The day measured](#the-day-measured), and uses the two new ids to tell a
+config split from an upstream split.
+
+### The window measured
+
+The window runs from 2026-12-15T14:51:49Z, when drawbard 0.26.2 started, to
+2026-12-16T15:00:00Z, about 24 hours, a Tuesday of agent work and the night
+after it. drawbard ran as one process throughout, with
+`coalesce_ttl_secs = 15`, `share_worktrees = true` and the same
+`key_ignore_env` as in [Under the wider key](#under-the-wider-key).
+
+The window holds 795 drawbard records: 793 `fetch` and 2 `joined`, with no
+`reused`, `refused`, `lease` or `fallback` record. They came from 6
+repositories and 24 working directories. 790 fetches exited `0` and 3 exited
+`128` with the error class `auth`, all 3 from the agent harness that sets
+`CODEX_*` variables, below, with no `SSH_AUTH_SOCK` in its environment. 2 fetches had 2 waiters and the rest 1.
+git ran for a median of 847 ms and a p95 of 1040 ms, 672 s in all. The shim
+also wrote 5 `lease` records for fetches it ran itself without asking
+drawbard. It writes one only after a slow lease wait, so the log cannot count
+those fetches.
+
+| Repository | Requests | Distinct keys | Working directories |
+| --- | --- | --- | --- |
+| A | 657 | 600 | 13 |
+| B | 102 | 88 | 7 |
+| C | 31 | 31 | 1 |
+| D | 2 | 2 | 1 |
+| E | 2 | 2 | 1 |
+| F | 1 | 1 | 1 |
+
+Letters name repositories within this section only.
+
+### What the narrowed key shared
+
+| | Repository key | Per-worktree key | All |
+| --- | --- | --- | --- |
+| Fetches | 75 | 718 | 793 |
+| Joined | 0 | 2 | 2 |
+| Reused | 0 | 0 | 0 |
+
+2 requests joined a running fetch, each from the worktree of the fetch it
+joined and on the per-worktree key. They saved about 1 s of git. No request
+reused a finished one, and no request was answered by another worktree's
+fetch.
+
+Only 75 of the 793 fetches, 9%, were seated under the repository key, against
+42% in [Under the wider key](#under-the-wider-key). The difference comes from
+the mix of callers, since one caller, below, made 612 of the window's fetches
+and can never use the repository key. Without it, 75 of 181 fetches were seated
+under the repository key, 41%.
+
+### Why fetches stayed on the per-worktree key
+
+| `narrow` | Requests | Repositories | Working directories |
+| --- | --- | --- | --- |
+| `global-option` | 665 | 6 | 6 |
+| `refspec-destination` | 55 | 2 | 2 |
+
+- **`global-option`.** 612 of the 665 came from the caller that sets
+  `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`, with the same
+  `GIT_CONFIG_*` pairs, `GIT_ASKPASS` and `GIT_SSH_COMMAND` as before, from one
+  working directory in each of the 6 repositories. `GIT_OBJECT_DIRECTORY` had a
+  new value on each of the 612 fetches, so no key can share them. They ran
+  525 s of git, 78% of the window's. The other 53 came from other callers in
+  2 of the same working directories.
+- **`refspec-destination`.** All 55, the 2 joined requests among them, came
+  from a caller that passes `GIT_CONFIG_*` pairs and `GIT_ASKPASS` without
+  `GIT_OBJECT_DIRECTORY`, as in the wider-key window, from 2 working
+  directories.
+
+### Repeat fetches under the narrowed key
+
+The gaps are measured as in [Method](#method), and a `joined` request counts as
+in flight. 186 fetches came in 18 polling runs, which the wider-key window did
+not have, 184 of them from the caller that sets `GIT_OBJECT_DIRECTORY`, and none
+of the runs repeated a key.
+
+| Grouping | Requests | In flight | Within 5 s | Within 15 s | Within 30 s | git time within 30 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| (a) all | 795 | 2 (0.3%) | 9 (1.1%) | 13 (1.6%) | 17 (2.1%) | 13 s |
+| (a) polling runs | 186 | 0 | 0 | 0 | 0 | 0 s |
+| (a) the rest | 609 | 2 (0.3%) | 9 (1.5%) | 13 (2.1%) | 17 (2.8%) | 13 s |
+| (b) all | 795 | 4 (0.5%) | 21 (2.6%) | 49 (6.2%) | 195 (24.5%) | 164 s |
+| (b) polling runs | 186 | 0 | 1 (0.5%) | 2 (1.1%) | 28 (15.1%) | 26 s |
+| (b) the rest | 609 | 4 (0.7%) | 20 (3.3%) | 47 (7.7%) | 167 (27.4%) | 138 s |
+
+Under the key drawbard recorded, 17 requests came within 30 s of an equivalent
+fetch, every one of them from the same worktree as that fetch. 16 came from the
+`refspec-destination` caller on the per-worktree key, and 1 was seated under
+the repository key.
+
+13 came within 15 s, inside the TTL, and none was reused. 3 of them had another
+fetch from the same worktree in between, which wrote its `FETCH_HEAD` and ended
+the reuse; one of those 3 was the fetch under the repository key, which also
+came at the edge of the TTL. The other 10 came within 12 s of an equivalent
+fetch with no other drawbard fetch of their repository in between, and ran git
+anyway. drawbard reuses a result only when the fetch left the repository as it
+found it and the config, the current branch and the `FETCH_HEAD` are still as
+the fetch left them, and the log does not record which of those checks failed.
+
+Grouped by repository, 24.5% of requests came within 30 s of a fetch of the
+same repository, against 32% on the day measured and 23% under the wider key.
+131 of those 195 came from the caller that sets a new `GIT_OBJECT_DIRECTORY` on
+each fetch, which no key can share.
+
+### What still splits fetches under the narrowed key
+
+This re-runs
+[Which key parts split equivalent fetches](#which-key-parts-split-equivalent-fetches)
+on the 75 fetches seated under the repository key, now with the `config` and
+`upstream` ids. They came from 2 repositories and 20 working
+directories, in 2 groups of one drawbard process and one repository, and
+carried 44 keys. 2 of those keys spanned more than one worktree. Their fetches
+from different worktrees came 447 s and 4050 s apart, so none answered
+another. The environment is compared as the repository key holds it, without
+the variables drawbard leaves out, and recomputed from `env_vars`. With it,
+the recorded `parts` give every fetch's `key` exactly.
+
+| Part | Groups where it varies | Distinct ids, summed over the groups |
+| --- | --- | --- |
+| `git` | 0 | 2 |
+| `args` | 2 | 13 |
+| `env`, as the repository key holds it | 2 | 32 |
+| `umask` | 0 | 2 |
+| `wait` | 0 | 2 |
+| `config` | 2 | 6 |
+| `upstream` | 2 | 10 |
+| worktree, which the key leaves out | 2 | 20 |
+| whole `key` | 2 | 44 |
+
+The parts that differ between each fetch and the one before it in its group,
+73 pairs:
+
+| Parts that differ | Pairs | From one worktree | From two |
+| --- | --- | --- | --- |
+| none | 22 | 20 | 2 |
+| `env` | 9 | 6 | 3 |
+| `args`, `upstream` | 9 | 5 | 4 |
+| `args`, `env`, `config`, `upstream` | 9 | 1 | 8 |
+| `args`, `env`, `upstream` | 8 | 6 | 2 |
+| `args` | 6 | 6 | 0 |
+| `upstream` | 3 | 0 | 3 |
+| `args`, `config`, `upstream` | 2 | 0 | 2 |
+| `args`, `env`, `config` | 2 | 1 | 1 |
+| `env`, `config`, `upstream` | 1 | 0 | 1 |
+| `args`, `config` | 1 | 0 | 1 |
+| `env`, `upstream` | 1 | 0 | 1 |
+
+Dropping parts from the key, the 75 fetches would have carried this many keys:
+
+| Key without | Keys |
+| --- | --- |
+| nothing | 44 |
+| `config` | 44 |
+| `upstream` | 42 |
+| `config` and `upstream` | 42 |
+| `config`, `upstream` and `args` | 32 |
+| `config`, `upstream` and `env` | 13 |
+| everything but the repository | 2 |
+
+The config no longer splits keys on its own. It differs in 15 of the 73 pairs,
+13 of them from two worktrees, and each time the arguments or the environment
+differ too, which can carry config of their own, such as `-c` on the command
+line. Dropping it from the key would merge no key. In the wider-key window, 107
+of 192 pairs differed only in config or upstream, 19 of them from one
+worktree. Here 3 of 73 do, all in the upstream and all from two worktrees whose current
+branches have different upstreams. The upstream differs in 33 pairs in all, and
+dropping it would merge 2 of the 44 keys.
+
+The environment and the arguments split the rest. In 7 of the 9 pairs that
+differ only in the environment, the only variables that differ are `PATH` and
+`FNM_MULTISHELL_PATH`, a per-shell directory that a Node version manager puts
+on `PATH`. Of the other 2, one differs in an agent harness's tool-call id,
+`CODEX_TOOL_CALL_ID`, and in `SSH_AUTH_SOCK`, and one is between two kinds of
+caller. That harness sets `CODEX_SESSION_ID`, `CODEX_THREAD_ID`,
+`CODEX_TOOL_CALL_ID` and other `CODEX_*` variables, which this desktop's
+`key_ignore_env` did not list. Listing `CODEX_*` and `FNM_MULTISHELL_PATH`
+there would merge no key, since `PATH` still differs, and `PATH` is one of the
+variables no ignore list may remove. Leaving `PATH` out as well would take the
+44 keys to 29.
+
+None of that would have shared more fetches in this window. Grouped by
+repository alone, which no key can beat, 4 of the 75 came within 30 s of an
+earlier fetch, none in flight, each from the same worktree with other
+arguments, which the key has to keep. Applied to all 795 requests:
+
+| Key | Keys | In flight | Within 5 s | Within 15 s | Within 30 s | git time within 30 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| Per-worktree, from the part ids | 755 | 2 | 9 | 12 | 16 | 12 s |
+| As it ran | 724 | 2 | 9 | 13 | 17 | 13 s |
+| As it ran, without config and upstream | 722 | 2 | 9 | 13 | 17 | 13 s |
+| As it ran, without config, upstream and `env` | 693 | 2 | 9 | 13 | 17 | 13 s |
+| Repository only | 6 | 4 | 21 | 49 | 195 | 164 s |
