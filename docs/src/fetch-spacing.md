@@ -598,9 +598,9 @@ fetch, every one of them from the same worktree as that fetch. 16 came from the
 the repository key.
 
 13 came within 15 s, inside the TTL, and none was reused. 3 of them had another
-fetch from the same worktree in between, which wrote its `FETCH_HEAD` and ended
-the reuse; one of those 3 was the fetch under the repository key, which also
-came at the edge of the TTL. The other 10 came within 12 s of an equivalent
+fetch from the same worktree in between, which could have ended the reuse by
+writing its `FETCH_HEAD`; one of those 3 was the fetch under the repository
+key, which also came at the edge of the TTL. The other 10 came within 12 s of an equivalent
 fetch with no other drawbard fetch of their repository in between, and ran git
 anyway. drawbard reuses a result only when the fetch left the repository as it
 found it and the config, the current branch and the `FETCH_HEAD` are still as
