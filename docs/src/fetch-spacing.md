@@ -503,8 +503,10 @@ settings out of the config digest.
 Since
 [ADR 0039](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0039-narrow-repository-key-config-and-record-part-ids.md),
 the repository key's config digest leaves out other branches' `branch.*`
-settings and the current branch's documented ones, and a `scope: "repository"`
-record carries a `config` and an `upstream` id in its `parts`. This section
+settings and the current branch's documented ones, unless negotiation options
+or Trace2 config logging are active, as
+[Sharing fetches across worktrees](drawbard.md#sharing-fetches-across-worktrees)
+describes, and a `scope: "repository"` record carries a `config` and an `upstream` id in its `parts`. This section
 measures a busy day under that key with the method of
 [The day measured](#the-day-measured), and uses the two new ids to tell a
 config split from an upstream split.
