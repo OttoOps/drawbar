@@ -159,12 +159,19 @@ of git, and no request joined a running fetch. Every request that came within
 30 s of an equivalent fetch came within 6 s of it, except one reuse at the
 edge of the TTL, so a TTL of 5 s would have reused at least 5 of those 6, and
 one between 15 s and 30 s nothing more; the measurement does not cover a TTL
-above 30 s. What keeps fetches from different worktrees
-apart under the repository key is the config and the upstream it holds, not
-the TTL ([Under the wider key](fetch-spacing.md#under-the-wider-key)). If you
-want reuse on top of sharing, set the TTL to a few seconds, such as `5`.
-A 15 s TTL caught one more reuse in the window, and a longer one serves older
-answers.
+above 30 s ([Under the wider key](fetch-spacing.md#under-the-wider-key)). If you want reuse on top of sharing, set the TTL to a few
+seconds, such as `5`. A 15 s TTL caught one more reuse in the window, and a
+longer one serves older answers.
+
+On a weekday under the narrowed config digest, about 24 hours and 795
+requests, 2 requests joined a running fetch and none reused a finished one,
+although 13 came within the 15 s TTL of an equivalent fetch from their own
+worktree; the log does not say which reuse check they failed. The config no
+longer kept equivalent fetches from different worktrees apart, and no request
+came within 30 s of an equivalent fetch from another worktree. Most fetches
+never reached the repository key, because one caller that sets a new
+`GIT_OBJECT_DIRECTORY` on each fetch made 77% of them, and no key can share
+those ([Under the narrowed key](fetch-spacing.md#under-the-narrowed-key)).
 
 A TTL pays off when one caller in one worktree runs the same fetch several
 times within seconds, such as a script that fetches before each of its steps.
