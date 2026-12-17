@@ -532,9 +532,11 @@ When the run ends the slot stays running for the next one.
 
 A reused slot must never build stale code, whichever worktree or branch the
 run comes from, so the upload is synced, not touched. On the sandbox,
-cargo-lane first stops whatever is left of an earlier run on the slot: its
-process group, and any process that still carries an earlier run's token after
-leaving that group. Then it unpacks the worktree into a staging
+cargo-lane first stops whatever is left of an earlier run on the slot: any
+process that still carries an earlier run's token, and each process that
+carries the token in the process group of a run that never finished. A run
+records its process group on the slot while cargo runs and removes the record
+when cargo exits, so only a run stopped before then leaves one. Then it unpacks the worktree into a staging
 directory and hashes every file, and compares the hashes with the manifest of
 the tree already in `~/<repo>`. A slot with no manifest, such as one fresh
 from the snapshot, hashes its tree first, and a file whose size, mtime, ctime
@@ -571,10 +573,14 @@ When boat fails:
 - a cargo failure is the run's result, and the slot stays;
 - an interrupted run marks itself cancelled on the slot, so a cargo it
   already dispatched never starts, and stops its process group; the next sync
-  stops anything still left in an earlier run's group, such as a process a
-  test started in the background, before it changes a file, and deletes the
-  slot when any live member of a recorded group cannot be confirmed as part
-  of that run, such as one that cleared its environment.
+  stops each process still left in that run's group that carries its token,
+  such as one a test started in the background, before it changes a file. It
+  leaves any other process in the group running, such as one that cleared its
+  environment or an unrelated process that took the group's ID after the run
+  ended, and once no process in the group carries the token it drops the
+  run's record and goes on. It deletes the slot instead when a process in the
+  group runs as the same user but hides its environment, so its token cannot
+  be read.
 
 Each pool offload in `decisions.jsonl` has `"decision":"offload"` with its
 `run`, `cmd`, `reason` and `repo`, and names its `sandbox`, how it got it (`via`:
