@@ -532,11 +532,14 @@ When the run ends the slot stays running for the next one.
 
 A reused slot must never build stale code, whichever worktree or branch the
 run comes from, so the upload is synced, not touched. On the sandbox,
-cargo-lane first stops whatever is left of an earlier run on the slot: any
-process that still carries an earlier run's token, and each process that
-carries the token in the process group of a run that never finished. A run
-records its process group on the slot while cargo runs and removes the record
-when cargo exits, so only a run stopped before then leaves one. Then it unpacks the worktree into a staging
+cargo-lane first stops whatever is left of an earlier run on the slot. It
+stops every process that carries an earlier run's token in an environment it
+can read, with the slot's `HOME`. For a run that never finished, it also stops
+each process in that run's process group that carries the token, whatever its
+`HOME`. A run records its process group on the slot while cargo runs and
+removes the record when cargo exits, so only a run stopped before then leaves
+one. A process that a finished run left behind with another `HOME`, or with its
+environment hidden, keeps running. Then it unpacks the worktree into a staging
 directory and hashes every file, and compares the hashes with the manifest of
 the tree already in `~/<repo>`. A slot with no manifest, such as one fresh
 from the snapshot, hashes its tree first, and a file whose size, mtime, ctime
