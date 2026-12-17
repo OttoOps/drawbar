@@ -43,12 +43,23 @@ jobs:
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           set -euo pipefail
-          runs=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
-            -f event=pull_request -f branch="$HEAD_BRANCH" -f per_page=100)
-          sha=$(jq -r --arg repo "$HEAD_REPO" --arg head "$HEAD_SHA" --argjson id "$RUN_ID" '
-            [.workflow_runs[] | select(.head_repository.full_name == $repo and .id < $id)]
-            | max_by(.id) // empty | .head_sha | select(. != $head)' <<<"$runs")
-          if [[ -z $sha ]]; then
+          found=end
+          for page in {1..10}; do
+            runs=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+              -f event=pull_request -f branch="$HEAD_BRANCH" -f per_page=100 -f page="$page")
+            found=$(jq -r --arg repo "$HEAD_REPO" --argjson id "$RUN_ID" '
+              if (.workflow_runs | length) == 0 then "end"
+              else [.workflow_runs[] | select(.head_repository.full_name == $repo and .id < $id)]
+                | if length == 0 then "next" else max_by(.id).head_sha end
+              end' <<<"$runs")
+            if [[ $found != next ]]; then break; fi
+          done
+          if [[ $found == next ]]; then
+            echo "No earlier run on $HEAD_REPO:$HEAD_BRANCH in the newest 1000 runs on that branch name" >&2
+            exit 1
+          fi
+          sha=$found
+          if [[ $sha == end || $sha == "$HEAD_SHA" ]]; then
             echo "No earlier run on $HEAD_REPO:$HEAD_BRANCH names another commit"
           elif [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
             echo "The earlier run names '$sha', not a commit SHA" >&2
