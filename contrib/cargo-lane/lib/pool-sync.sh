@@ -73,16 +73,31 @@ has_token() {
   grep -qzx "CARGO_LANE_RUN=$2" "/proc/$1/environ" 2>/dev/null
 }
 
+runs_as_me() {
+  local key uid _
+  while read -r key uid _; do
+    [ "$key" != Uid: ] || { [ "$uid" = "$UID" ]; return; }
+  done 2>/dev/null < "/proc/$1/status"
+  return 1
+}
+
 stop_run() {
-  local pg=$1 tok=$2 pid id members n=0 sig=TERM
+  local pg=$1 tok=$2 pid id members rc n=0 sig=TERM
   local -A live=()
   while members=$(group_members "$pg"); do
     live=()
     for pid in $members; do
       id=$(process_id "$pid" "$pg") || continue
-      has_token "$pid" "$tok" || { echo "process $pid in group $pg cannot be confirmed as part of run $tok" >&2; exit 1; }
-      live[$id]=1
+      rc=0
+      has_token "$pid" "$tok" || rc=$?
+      if [ "$rc" = 0 ]; then
+        live[$id]=1
+      elif [ "$rc" != 1 ] && [ "$(process_id "$pid" "$pg")" = "$id" ] && runs_as_me "$pid"; then
+        echo "process $pid in group $pg cannot be confirmed as part of run $tok" >&2
+        exit 1
+      fi
     done
+    [ ${#live[@]} -gt 0 ] || return 0
     [ "$n" -lt 20 ] || sig=KILL
     for id in "${!live[@]}"; do
       [ "$(process_id "${id%%:*}" "$pg")" != "$id" ] || kill "-$sig" "${id%%:*}" 2>/dev/null || true

@@ -9,6 +9,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -3159,23 +3160,66 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
         left = subprocess.Popen(["setsid", "sleep", "60"], env={**os.environ, "CARGO_LANE_RUN": "1-2"})
-        stranger = subprocess.Popen(["setsid", "sleep", "60"])
         try:
             (home / ".cargo-lane" / "runs" / "1-2").write_text(f"{left.pid}\n")
             r = self.cargo("test", CLAUDECODE="1")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIsNotNone(left.wait(timeout=5))
             self.assertEqual(self.offloads()[-1]["via"], "running", r.stderr + str(self.offloads()))
-            (home / ".cargo-lane" / "runs" / "3-4").write_text(f"{stranger.pid}\n")
+            self.assertFalse((home / ".cargo-lane" / "runs" / "1-2").exists())
+        finally:
+            left.kill()
+            left.wait()
+
+    def test_a_record_whose_group_id_was_reused_is_dropped(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        stranger = subprocess.Popen(["setsid", "sleep", "60"])
+        try:
+            record = home / ".cargo-lane" / "runs" / "3-4"
+            record.write_text(f"{stranger.pid}\n")
             r = self.cargo("test", CLAUDECODE="1")
             self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.calls("cargo"), [])
+            self.assertEqual(self.offloads()[-1]["via"], "running", r.stderr + str(self.offloads()))
+            self.assertNotIn("cannot be confirmed", r.stderr)
+            self.assertFalse(record.exists())
             self.assertIsNone(stranger.poll())
-            self.assertEqual(self.calls("cargo"), ["test"])
-            self.assertIn("cannot be confirmed", r.stderr)
         finally:
-            for p in (left, stranger):
-                p.kill()
-                p.wait()
+            stranger.kill()
+            stranger.wait()
+
+    def test_a_record_whose_group_id_another_user_took_is_dropped(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        record = home / ".cargo-lane" / "runs" / "5-7"
+        record.write_text("1\n")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("cannot be confirmed", r.stderr)
+        self.assertEqual(self.offloads()[-1]["via"], "running", r.stderr + str(self.offloads()))
+        self.assertFalse(record.exists())
+
+    def test_a_finished_run_leaves_no_run_record(self) -> None:
+        for code in (0, 101):
+            run = subprocess.Popen(["cargo", "test"], cwd=self.repo,
+                                   env=self.env(CLAUDECODE="1", FAKE_HOLD="2", FAKE_REMOTE_EXIT=str(code)),
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline and not list(self.log.glob("home-*/.cargo-lane/runs/*")):
+                    time.sleep(0.05)
+                self.assertTrue(list(self.log.glob("home-*/.cargo-lane/runs/*")))
+                _, err = run.communicate(timeout=60)
+                self.assertEqual(run.returncode, code, err)
+            finally:
+                if run.poll() is None:
+                    run.kill()
+                    run.communicate()
+            self.assertEqual(list(self.log.glob("home-*/.cargo-lane/runs/*")), [])
+        self.assertEqual(self.calls("cargo"), [])
 
     def test_a_rewrite_that_keeps_size_and_mtime_is_restored(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
@@ -3237,8 +3281,10 @@ class CargoLanePoolTest(LaneHarness):
         spawned = int((self.log / "spawned.pid").read_text())
         try:
             self.assertTrue(Path(f"/proc/{spawned}").exists())
+            self.assertEqual(list(self.log.glob("home-*/.cargo-lane/runs/*")), [])
             r = self.cargo("test", CLAUDECODE="1")
             self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(list(self.log.glob("home-*/.cargo-lane/runs/*")), [])
             deadline = time.monotonic() + 5
             while Path(f"/proc/{spawned}").exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
@@ -3256,6 +3302,7 @@ class CargoLanePoolTest(LaneHarness):
         spawned = int((self.log / "spawned.pid").read_text())
         try:
             self.assertTrue(Path(f"/proc/{spawned}").exists())
+            self.assertEqual(list(self.log.glob("home-*/.cargo-lane/runs/*")), [])
             r = self.cargo("test", CLAUDECODE="1")
             self.assertEqual(r.returncode, 0, r.stderr)
             deadline = time.monotonic() + 5
@@ -3345,7 +3392,34 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("warning: slow network\n", r.stdout)
         self.assertNotIn("cargo-lane-", r.stdout)
 
-    def test_an_unknown_process_joining_the_group_stops_the_cleanup(self) -> None:
+    def test_a_member_whose_environment_cannot_be_read_stops_the_cleanup(self) -> None:
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        hidden = subprocess.Popen(
+            ["setsid", sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(60)"],
+            env={**os.environ, "CARGO_LANE_RUN": "9-10"},
+        )
+        try:
+            deadline = time.monotonic() + 5
+            hid = False
+            while not hid and time.monotonic() < deadline:
+                try:
+                    Path(f"/proc/{hidden.pid}/environ").read_bytes()
+                    time.sleep(0.05)
+                except PermissionError:
+                    hid = True
+            self.assertTrue(hid)
+            (home / ".cargo-lane" / "runs" / "9-10").write_text(f"{hidden.pid}\n")
+            r = self.cargo("test", CLAUDECODE="1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("cannot be confirmed as part of run 9-10", r.stderr)
+            self.assertIsNone(hidden.poll())
+        finally:
+            hidden.kill()
+            hidden.wait()
+
+    def test_a_process_joining_the_group_without_the_token_is_left_running(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
@@ -3357,10 +3431,16 @@ class CargoLanePoolTest(LaneHarness):
             (home / ".cargo-lane" / "runs" / "5-6").write_text(f"{ours.pid}\n")
             r = self.cargo("test", CLAUDECODE="1")
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("cannot be confirmed as part of run 5-6", r.stderr)
-            self.assertEqual(self.calls("cargo"), ["test"])
+            self.assertNotIn("cannot be confirmed", r.stderr)
+            self.assertEqual(self.calls("cargo"), [])
+            self.assertIsNotNone(ours.wait(timeout=5))
+            self.assertTrue(group_alive(ours.pid))
+            self.assertFalse((home / ".cargo-lane" / "runs" / "5-6").exists())
         finally:
-            os.killpg(ours.pid, 9)
+            try:
+                os.killpg(ours.pid, 9)
+            except ProcessLookupError:
+                pass
             ours.wait()
 
     def test_the_one_shot_fallback_keeps_the_start_reserve(self) -> None:
@@ -3521,7 +3601,7 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(len(self.boat_calls("extend")), 1)
         self.assertEqual(self.calls("cargo"), ["test"])
 
-    def test_a_member_that_cleared_its_token_stops_the_cleanup(self) -> None:
+    def test_a_member_that_cleared_its_token_is_left_running(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
@@ -3543,9 +3623,11 @@ class CargoLanePoolTest(LaneHarness):
             (home / ".cargo-lane" / "runs" / "7-8").write_text(f"{ours.pid}\n")
             r = self.cargo("test", CLAUDECODE="1")
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("cannot be confirmed as part of run 7-8", r.stderr)
-            self.assertEqual(self.calls("cargo"), ["test"])
-            self.assertIsNone(ours.poll())
+            self.assertNotIn("cannot be confirmed", r.stderr)
+            self.assertEqual(self.calls("cargo"), [])
+            self.assertIsNotNone(ours.wait(timeout=5))
+            self.assertTrue(group_alive(ours.pid))
+            self.assertFalse((home / ".cargo-lane" / "runs" / "7-8").exists())
         finally:
             try:
                 os.killpg(ours.pid, 9)
