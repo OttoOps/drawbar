@@ -54,15 +54,19 @@ for, gives a one-sandbox failure a second chance, and costs one more attempt
 at most.
 
 - `boat-cargo` adds `retry` to its infra marker when boat failed on a sandbox
-  it was listing, starting, resuming or using, and `sandbox <id>` when it held
-  one. A failure before boat had a sandbox to give (every slot busy for
-  `pool_wait`, no start above the reserve, `rate_limited`, `limit_reached` or
-  `no_ready_machine`, `boat limits` failing or refusing a start, the start
-  lock held, missing tools, a tree that cannot be packed) carries no `retry`.
+  it was listing, starting, resuming or using, `sandbox <id>` when boat
+  reported the sandbox's id, and `slot <name>` for a pool slot. A failure
+  before boat had a sandbox to give (every slot busy for `pool_wait`, no start
+  above the reserve, `rate_limited`, `limit_reached` or `no_ready_machine`
+  from a pool resume or create, `boat limits` failing or refusing a start, the
+  start lock held, missing tools, a tree that cannot be packed) carries no
+  `retry`. A one-shot sandbox that does not start is retried whatever the
+  error.
 - `route_offload` retries such a failure once. A pool retry passes the failed
-  sandbox's id as `CARGO_LANE_AVOID_SANDBOX`, and the pool leaves that
-  sandbox out of the slots it chooses from, so the retry cannot take it even
-  when its delete failed. A one-shot retry starts a new sandbox, as every
+  sandbox's id as `CARGO_LANE_AVOID_SANDBOX` and its slot's name as
+  `CARGO_LANE_AVOID_SLOT`, and the pool leaves any sandbox with that id or
+  listed under that name out of the slots it chooses from, so the retry
+  cannot take it even when its delete failed or boat never reported its id. A one-shot retry starts a new sandbox, as every
   one-shot run does.
 - When boat still cannot serve the run, `route_offload` runs `contention`
   again with the repository's thresholds. If the machine is no longer busy,
@@ -72,7 +76,7 @@ at most.
   retried and goes straight to that check.
 - `offload=always` keeps the fallback to the local queue.
 - `decisions.jsonl` records `"decision":"retry"` (the failure as `reason`,
-  the failed sandbox as `sandbox_id`) and the final route: `offload`, `local`,
+  the failed slot as `sandbox`, the failed sandbox's id as `sandbox_id`) and the final route: `offload`, `local`,
   or `"decision":"busy"` (the contention as `reason`, the last failure as
   `boat_failure`). The completion record keeps `boat_failure`, `stderr_tail`,
   `slot_start` and `slot_end`, and has the outcome `busy` when the run exits

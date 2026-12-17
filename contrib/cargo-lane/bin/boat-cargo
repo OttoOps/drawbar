@@ -4,8 +4,8 @@
 # Runs one cargo command for the current worktree on boat and exits with its code: on a warm pool
 # sandbox (pool=auto, ADR 0019), or on a fresh sandbox deleted afterwards (pool=off, ADR 0012).
 # Exits 75 and leaves $CL_STATE/boat-cargo.infra.$PPID when boat failed before cargo started: the
-# reason on its first line, then "retry" when another sandbox may serve the run, and "sandbox ID"
-# naming the sandbox that failed.
+# reason on its first line, then "retry" when another sandbox may serve the run, "sandbox ID" naming
+# the sandbox that failed, and "slot NAME" naming its pool slot.
 set -uo pipefail
 self=$(readlink -f "${BASH_SOURCE[0]}")
 here=$(dirname "$self")
@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-infra_retry="" infra_box=""
+infra_retry="" infra_box="" infra_slot=""
 infra() {
   local why="$*"
   why=${why//$'\n'/ }
@@ -47,6 +47,7 @@ infra() {
     printf '%s\n' "$why"
     [ -z "$infra_retry" ] || echo retry
     [ -z "$infra_box" ] || printf 'sandbox %s\n' "$infra_box"
+    [ -z "$infra_slot" ] || printf 'slot %s\n' "$infra_slot"
   } > "$CL_STATE/boat-cargo.infra.$PPID"
   exit 75
 }
@@ -74,6 +75,7 @@ pool_run() {
   }
   pool_fail() {
     started=0 infra_retry=1 infra_box=$PL_ID
+    [ -z "$PL_NN" ] || infra_slot=$(pool_name "$PL_NN")
     [ -z "$PL_NN" ] || pool_retire "$PL_NN" "$PL_ID" || true
     pool_unlock
     PL_NN=""
@@ -90,7 +92,7 @@ pool_run() {
   rc=$?
   if [ "$rc" != 0 ]; then
     pool_release
-    [ "$rc" = 1 ] || infra_retry=1
+    [ "$rc" = 1 ] || infra_retry=1 infra_box=$PL_FAILED_ID infra_slot=$PL_FAILED_SLOT
     infra "no pool sandbox for $slug: $PL_WHY"
   fi
   path=$PL_VIA
