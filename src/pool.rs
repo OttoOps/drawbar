@@ -12,6 +12,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
@@ -141,14 +142,22 @@ enum Command {
     Release { reference: String, retire: bool },
 }
 
-/// The real boat CLI the pool calls, as `[pool]` and `PATH` name it, with the pool's boat config.
+/// Where the real boat CLI is, as `[pool]`, install's record and `PATH` name it.
+///
+/// # Errors
+///
+/// When no real boat is found.
+pub fn boat_path(cfg: &config::pool::Pool, location: &Location) -> Result<PathBuf, String> {
+    boat::locate(cfg.boat.as_deref(), std::env::var_os("PATH"), location.home.as_deref())
+}
+
+/// The real boat CLI the pool calls, with the pool's boat config.
 ///
 /// # Errors
 ///
 /// When no real boat is found, or `pool.boat_config_home` is not private to this user.
 pub fn real_boat(cfg: &config::pool::Pool, location: &Location) -> Result<boat::Cli, String> {
-    let path = boat::locate(cfg.boat.as_deref(), std::env::var_os("PATH"), location.home.as_deref())?;
-    boat::Cli::new(path, cfg.boat_config_home.clone())
+    boat::Cli::new(boat_path(cfg, location)?, cfg.boat_config_home.clone())
 }
 
 /// The pool's state directory, opened.

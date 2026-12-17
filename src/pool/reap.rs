@@ -127,7 +127,7 @@ impl Pool<'_> {
                     continue;
                 }
                 let kind = sb.kind();
-                if m.status == Status::Leased && !m.users.is_empty() {
+                if m.status == Status::Leased && (!m.users.is_empty() || m.run().is_some()) {
                     continue;
                 }
                 if m.status == Status::Leased {

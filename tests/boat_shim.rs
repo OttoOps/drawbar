@@ -66,6 +66,7 @@ case $1 in
     [ -d "$D/boxes/$2" ] || exit 1
     rm -r "$D/boxes/$2" ;;
   exec|push)
+    case $*:$1 in *"rm -rf"*:exec) [ ! -e "$D/clear_fails" ] || { echo '{"error":"read_only"}'; exit 4; } ;; esac
     i=0
     while [ -e "$D/hold" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
     exit "$(cat "$D/exec_code" 2>/dev/null || echo 0)" ;;
@@ -131,13 +132,13 @@ impl Env {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// Starts `boat exec` in `id` and returns once it reached boat, where it runs until
-    /// `boat/hold` is removed.
-    fn held_exec(&self, agent: &str, id: &str) -> Child {
+    /// Starts `boat` with `args` and returns once its command reached the real boat's `exec`,
+    /// where it runs until `boat/hold` is removed.
+    fn held(&self, agent: &str, args: &[&str]) -> Child {
         fs::write(self.at("boat/hold"), "").unwrap();
         let child = self
             .command(self.at("home/.local/bin/boat"), agent)
-            .args(["exec", id, "--", "make"])
+            .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -274,6 +275,8 @@ fn billing_key_and_admin_commands_exit_77_without_reaching_boat() {
         &["delete", "--org", "acme", "bx_7"],
         &["--api-url", "https://boat.acme.test", "stop", "bx_7"],
         &["delete", "--label", "team=acme"],
+        &["delete", "--status", "running"],
+        &["stop", "--status", "st_1", "--org", "acme"],
     ] {
         let out = env.boat("agent-a", args);
         assert_eq!(out.status.code(), Some(77), "{args:?}: {out:?}");
@@ -287,6 +290,8 @@ fn billing_key_and_admin_commands_exit_77_without_reaching_boat() {
         assert_eq!(env.boat("agent-a", args).status.code(), Some(2), "{args:?}");
     }
     assert!(env.calls().contains(&"api-key list".to_owned()));
+    env.boat("agent-a", &["stop", "--status", "st_1"]);
+    assert!(env.calls().contains(&"stop --status st_1".to_owned()));
     assert_eq!(env.boat("agent-a", &["delete", "bx_7", "bx_8"]).status.code(), Some(2));
     assert_eq!((env.state_of("bx_7"), env.state_of("bx_8")), ("running".to_owned(), "running".to_owned()));
 }
@@ -394,16 +399,109 @@ fn a_no_env_sandbox_is_never_handed_out_twice() {
 }
 
 #[test]
+fn a_free_no_env_sandbox_an_older_drawbar_left_is_not_handed_out() {
+    let env = Env::new("");
+    assert_eq!(env.ok("agent-a", &["new", "--no-env"]), "bx_1\n");
+    env.ok("agent-a", &["delete", "bx_1"]);
+    let file = env.at("state/drawbar/pool/pool.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    state["members"]["bx_1"]["retire"] = false.into();
+    fs::write(&file, state.to_string()).unwrap();
+    assert_eq!(env.ok("agent-b", &["new", "--no-env"]), "bx_2\n");
+    assert_eq!(env.member("bx_1")["retire"], true);
+}
+
+#[test]
+fn a_boat_run_keeps_its_sandbox_until_its_command_ends() {
+    let env = Env::new("");
+    let mut run = env.held("agent-a", &["run", "--", "make"]);
+    let out = env.boat("agent-a", &["delete", "bx_1"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "bx_1 is still in a boat run\n", "{out:?}");
+    assert!(out.status.success(), "{out:?}");
+    sleep(Duration::from_millis(1100));
+    fs::write(env.at("boat/boxes/bx_1/state"), "stopped\n").unwrap();
+    assert!(env.pool(&["reap"]).status.success());
+    assert_eq!(env.member("bx_1")["status"], "leased");
+    assert_eq!(env.ok("agent-b", &["new"]), "bx_2\n");
+
+    fs::remove_file(env.at("boat/hold")).unwrap();
+    assert!(run.wait().unwrap().success());
+    let member = env.member("bx_1");
+    assert_eq!((&member["status"], &member["retire"]), (&"free".into(), &false.into()));
+}
+
+#[test]
+fn a_sandbox_whose_boat_run_was_killed_is_never_handed_out_again() {
+    let env = Env::new("");
+    let mut run = env.held("agent-a", &["run", "--", "make"]);
+    run.kill().unwrap();
+    run.wait().unwrap();
+    assert_eq!(env.ok("agent-b", &["new"]), "bx_2\n");
+    let member = env.member("bx_1");
+    assert_eq!((&member["status"], &member["retire"]), (&"free".into(), &true.into()));
+    fs::remove_file(env.at("boat/hold")).unwrap();
+}
+
+#[test]
+fn run_stops_when_the_push_destination_cannot_be_cleared() {
+    let env = Env::new("");
+    fs::create_dir_all(env.at("work/src")).unwrap();
+    let run = ["run", "--push", "src", "--", "make"];
+    assert!(env.boat("agent-a", &run).status.success());
+    assert_eq!(env.calls().iter().filter(|c| c.starts_with("push ")).count(), 1);
+
+    fs::write(env.at("boat/clear_fails"), "").unwrap();
+    let out = env.boat("agent-a", &run);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr(&out).contains("could not remove src from the sandbox"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("read_only"), "{}", stderr(&out));
+    let calls = env.calls();
+    assert_eq!(calls.iter().filter(|c| c.starts_with("push ")).count(), 1, "{calls:?}");
+    assert_eq!(calls.iter().filter(|c| c.ends_with("-- make")).count(), 1, "{calls:?}");
+    assert_eq!(env.member("bx_1")["status"], "free");
+}
+
+#[test]
+fn a_pool_sandbox_this_state_does_not_know_is_left_alone() {
+    let env = Env::new("");
+    env.add_box("bx_9", "pool-any-abcd1234-01");
+    for command in ["stop", "delete"] {
+        let out = env.boat("agent-a", &[command, "bx_9"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stderr(&out).contains("hold no lease on now"), "{}", stderr(&out));
+    }
+    assert_eq!(env.state_of("bx_9"), "running");
+}
+
+#[test]
+fn a_config_that_names_the_shim_as_the_real_boat_fails_instead_of_running_itself() {
+    let env = Env::new("");
+    let shim = env.at("home/.local/bin/boat");
+    fs::write(env.at("config/drawbar/config.toml"), format!("[pool]\nboat = \"{}\"\n", shim.display())).unwrap();
+    let out = env.boat("agent-a", &["list"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert!(stderr(&out).contains("which is drawbar's boat shim"), "{}", stderr(&out));
+}
+
+#[test]
 fn an_unreadable_pool_state_refuses_what_could_take_a_pool_sandbox() {
     let env = Env::new("");
     assert_eq!(env.ok("agent-a", &["new"]), "bx_1\n");
     fs::write(env.at("state/drawbar/pool/pool.json"), "{").unwrap();
-    for args in [&["resume", "bx_1"][..], &["recover", "bx_1"]] {
+    for args in [
+        &["resume", "bx_1"][..],
+        &["recover", "bx_1"],
+        &["exec", "bx_1", "--", "make"],
+        &["scp", "bx_1:out.txt", "."],
+        &["files", "get", "bx_1", "out.txt"],
+    ] {
         let out = env.boat("agent-a", args);
         assert_eq!(out.status.code(), Some(75), "{args:?}: {out:?}");
         assert!(stderr(&out).contains("cannot tell whether"), "{}", stderr(&out));
     }
-    assert!(!env.calls().iter().any(|c| c.starts_with("resume") || c.starts_with("recover")));
+    let calls = env.calls();
+    assert!(!calls.iter().any(|c| ["resume", "recover", "exec", "scp", "files"].iter().any(|v| c.starts_with(v))));
+    assert_eq!(env.boat("agent-a", &["list"]).status.code(), Some(0));
 }
 
 #[test]
@@ -424,7 +522,7 @@ fn the_reaper_keeps_the_lease_of_a_stopped_sandbox_while_a_command_runs_in_it() 
     let env = Env::new("");
     assert_eq!(env.ok("agent-a", &["new"]), "bx_1\n");
     sleep(Duration::from_millis(1100));
-    let mut exec = env.held_exec("agent-a", "bx_1");
+    let mut exec = env.held("agent-a", &["exec", "bx_1", "--", "make"]);
     fs::write(env.at("boat/boxes/bx_1/state"), "stopped\n").unwrap();
     let out = env.pool(&["reap"]);
     assert!(out.status.success(), "{out:?}");
@@ -440,7 +538,7 @@ fn the_reaper_keeps_the_lease_of_a_stopped_sandbox_while_a_command_runs_in_it() 
 fn a_sandbox_handed_back_under_a_running_command_is_never_handed_out_again() {
     let env = Env::new("");
     assert_eq!(env.ok("agent-a", &["new"]), "bx_1\n");
-    let mut exec = env.held_exec("agent-a", "bx_1");
+    let mut exec = env.held("agent-a", &["exec", "bx_1", "--", "make"]);
     let out = env.boat("agent-a", &["delete", "bx_1"]);
     assert!(out.status.success(), "{out:?}");
     assert!(stderr(&out).contains("still runs a command"), "{}", stderr(&out));
@@ -451,11 +549,20 @@ fn a_sandbox_handed_back_under_a_running_command_is_never_handed_out_again() {
 }
 
 #[test]
-fn a_credential_directory_others_can_write_stops_every_call() {
+fn a_credential_directory_others_can_write_stops_only_the_calls_that_need_it() {
     let env = Env::new("");
     fs::set_permissions(env.at("credential"), fs::Permissions::from_mode(0o777)).unwrap();
-    let out = env.boat("agent-a", &["list"]);
-    assert_eq!(out.status.code(), Some(75), "{out:?}");
-    assert!(stderr(&out).contains("others can write it"), "{}", stderr(&out));
+    let lane = env.at("opt/cargo-lane/bin/cargo-lane");
+    fs::create_dir_all(lane.parent().unwrap()).unwrap();
+    fs::write(&lane, "#!/bin/sh\nboat list\nexit $?\n").unwrap();
+    let direct = env.command("/bin/sh", "agent-a").arg(&lane).output().unwrap();
+    let run = env.boat("agent-a", &["run", "--", "ls"]);
+    for out in [direct, run, env.boat("agent-a", &["new"]), env.boat("agent-a", &["delete", "bx_1"])] {
+        assert_eq!(out.status.code(), Some(75), "{out:?}");
+        assert!(stderr(&out).contains("others can write it"), "{}", stderr(&out));
+    }
     assert!(env.calls().is_empty());
+    assert_eq!(env.boat("agent-a", &["login"]).status.code(), Some(77));
+    assert_eq!(env.boat("agent-a", &["list"]).status.code(), Some(0));
+    assert_eq!(env.homes("list"), [env.at("config").display().to_string()]);
 }

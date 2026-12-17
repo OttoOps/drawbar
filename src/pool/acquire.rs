@@ -263,6 +263,11 @@ pub enum HandBack {
         /// Its name in boat.
         name: String,
     },
+    /// A `boat run` of the caller's holds it, and hands it back when its command ends.
+    Running {
+        /// Its key.
+        id: String,
+    },
     /// A cargo-lane slot, which only cargo-lane hands back.
     Cargo {
         /// Its name in boat.
@@ -1039,6 +1044,7 @@ impl Pool<'_> {
             if matches!(m.status, Status::Starting | Status::Stopping) {
                 return Some(Err(format!("{} is being started or stopped by another process", m.name)));
             }
+            m.retire |= m.run().is_some_and(|run| run != self.me);
             m.release();
             if retire {
                 m.retire = true;
@@ -1059,8 +1065,9 @@ impl Pool<'_> {
     }
 
     /// Hands back the sandbox `reference` names, by its id, its name or `owner`'s alias for it,
-    /// when `owner` holds its lease now. A lease that ended, or that another caller holds, stays as
-    /// it is, so a late `boat delete` never takes a sandbox from the agent that has it now.
+    /// when `owner` holds its lease now. A lease that ended, or that another caller or a `boat run`
+    /// holds, stays as it is, so a late `boat delete` never takes a sandbox from the agent or the
+    /// command that has it now.
     ///
     /// # Errors
     ///
@@ -1073,12 +1080,14 @@ impl Pool<'_> {
                 return HandBack::Cargo { name: m.name.clone() };
             }
             let name = m.name.clone();
-            if m.status == Status::Leased && m.owner.as_deref() == Some(owner) {
-                m.release();
-                HandBack::Released { id: key, name, retire: m.retire }
-            } else {
-                HandBack::NotHeld { id: key, name }
+            if m.status != Status::Leased || m.owner.as_deref() != Some(owner) {
+                return HandBack::NotHeld { id: key, name };
             }
+            if m.run().is_some() {
+                return HandBack::Running { id: key };
+            }
+            m.release();
+            HandBack::Released { id: key, name, retire: m.retire }
         })
     }
 
