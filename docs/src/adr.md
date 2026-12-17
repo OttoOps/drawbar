@@ -44,3 +44,4 @@ them all and has the template.
 - [ADR 0037: Share fetches across the worktrees of a clone under a repository key](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0037-share-fetches-across-worktrees-under-a-repository-key.md)
 - [ADR 0038: Keep the fetch lease for joining worktrees](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0038-keep-the-fetch-lease-for-joining-worktrees.md)
 - [ADR 0039: Narrow the repository key's config digest and record config and upstream part ids](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0039-narrow-repository-key-config-and-record-part-ids.md)
+- [ADR 0040: Keep `CARGO_LANE=off` runs in the slice, and name the uncapped bypass](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0040-keep-cargo-lane-off-runs-in-the-slice.md)

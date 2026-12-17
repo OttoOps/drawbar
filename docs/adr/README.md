@@ -105,3 +105,4 @@ the code.
 | [0037](0037-share-fetches-across-worktrees-under-a-repository-key.md) | Share fetches across the worktrees of a clone under a repository key | Accepted; supersedes 0014's key and `FETCH_HEAD` rules for the requests it covers | 2026-12-12 |
 | [0038](0038-keep-the-fetch-lease-for-joining-worktrees.md) | Keep the fetch lease for joining worktrees | Accepted. Supersedes the second lease acquisition for joiners in 0037 | 2026-12-13 |
 | [0039](0039-narrow-repository-key-config-and-record-part-ids.md) | Narrow the repository key's config digest and record config and upstream part ids | Accepted; supersedes the config-digest, upstream-key and repository-key `parts` rules of 0037 | 2026-12-14 |
+| [0040](0040-keep-cargo-lane-off-runs-in-the-slice.md) | Keep `CARGO_LANE=off` runs in the slice, and name the uncapped bypass | Accepted; supersedes 0034's fast, fail-open `CARGO_LANE=off` | 2026-12-16 |

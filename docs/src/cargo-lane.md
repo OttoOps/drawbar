@@ -19,6 +19,8 @@ bash, not part of the `drawbar` binary, and is installed on its own.
 | `cargo mutants` with more, under `mutants_remote_max_dollars` ($0.50) | boat, sharded, while more than `mutants_remote_start_reserve` (250) starts remain today; otherwise the local lane | A whole-crate drawbar run takes 17 minutes for about $0.11. |
 | `cargo mutants` over the cap and over `mutants_local_hard_max` (200) | refused, exit 75 | Grade it on GitHub Actions, which is free for public repositories. |
 | Nightly whole-crate grading | GitHub Actions | `mutants-nightly.yml`, skipped when the commit is already graded. |
+| Any of the above with `CARGO_LANE=local` (or `off`) | local: tests in the slice after a local slot, mutants on the local lane, builds in the slice | A test that needs this machine. See [Keeping a run here](#keeping-a-run-here-and-the-bypass). |
+| Any call with `CARGO_LANE=bypass` | the real `cargo`, outside the slice | Debugging the shim. |
 
 "Busy" means any of:
 
@@ -62,6 +64,32 @@ start, for example once the plan's daily sandbox starts are used up. A run that
 finds every slot taken waits up to `local_slot_wait` seconds (default 1800), then
 exits 75. The slot lock is not passed to cargo, so a process a test leaks cannot
 hold a slot.
+
+### Keeping a run here, and the bypass
+
+A test that needs a local service, or a file outside the worktree, fails on
+boat. `CARGO_LANE=local` keeps it on this machine. The run never goes to boat,
+and otherwise routes as any local run:
+
+- `test`, `nextest` and `clippy` wait for a local slot and run in the slice;
+- `mutants` runs on the local lane, as it does when boat cannot grade it,
+  reuses a cached result only when the local lane graded it, and a run over
+  the cost cap and over `mutants_local_hard_max` is still refused;
+- builds run in the slice, as they always do;
+- light subcommands pass straight through.
+
+`decisions.jsonl` records the run as `local` with the reason
+`CARGO_LANE=local`, and records a mutants run as `local-lane` with the same
+reason. A run that would stay local without a slot anyway keeps that path and
+its own reason, which covers `offload=off`, a call from outside an agent
+session while `offload` is not `always`, and an IDE-style flag. `CARGO_LANE=off` is the same mode, so an agent
+that types it out of habit still builds in the slice
+([ADR 0040](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0040-keep-cargo-lane-off-runs-in-the-slice.md)).
+
+`CARGO_LANE=bypass` is for debugging the shim. It runs the real `cargo`
+directly, outside the slice, with no CPU quota or memory cap, and records a
+`bypass` decision, as [Installing](#installing) describes. Any other value of
+`CARGO_LANE` routes as if it were unset.
 
 ## The slice
 
@@ -272,7 +300,7 @@ Runs that are not seeded:
 - `cargo install`, which builds in a directory of its own;
 - runs outside a git worktree, runs offloaded to boat, and the mutants lane,
   whose builds happen elsewhere;
-- every run with `seed_target=off` or `CARGO_LANE=off`.
+- every run with `seed_target=off` or `CARGO_LANE=bypass`.
 
 The newest sibling is not always the one with the most to give. A sibling
 that only ran `cargo build` has no `clippy` or `check` artifacts, so a first
@@ -664,12 +692,14 @@ fails it warns, and the server exits at its idle timeout), removes the links,
 the copy and the units, and leaves the config and state.
 
 The shim finds the real `cargo` further down `PATH`, skipping any copy of
-itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=off` and `CARGO_LANE_ACTIVE`
-pass the call straight through to the real `cargo`, and still append one
-`"decision":"bypass"` line to `~/.local/state/cargo-lane/decisions.jsonl` with
-`cmd`, `cwd`, `pid`, `reason` (`CARGO_LANE=off`, `CARGO_LANE_ACTIVE`, or both)
+itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=bypass`, and the
+`CARGO_LANE_ACTIVE` that nested cargo calls see, pass the call straight through
+to the real `cargo`, and still append one `"decision":"bypass"` line to
+`~/.local/state/cargo-lane/decisions.jsonl` with `cmd`, `cwd`, `pid`, `reason`
 and `in_slice` (whether `/proc/$$/cgroup` is inside `cargo-lane.slice`), without
-attaching a `run` id. Each routing decision is appended to
+attaching a `run` id. The `reason` is `CARGO_LANE=bypass` or
+`CARGO_LANE_ACTIVE`. A nested call that also sees `CARGO_LANE` set to `off`,
+`local` or `bypass` names both, as in `CARGO_LANE=local,CARGO_LANE_ACTIVE`. Each routing decision is appended to
 `~/.local/state/cargo-lane/decisions.jsonl`, and `cargo-lane status` shows the
 last ten non-bypass decisions with the current lane holder, the load, any
 bypasses in the last day, and the sccache hit rate.
@@ -705,8 +735,8 @@ Each routed run (`test`, `nextest`, `clippy` and `mutants`, and a direct
 `boat-cargo` call) gets a run id. Every record it adds to `decisions.jsonl`
 carries the id as `run`, and when the run ends, one completion record with the
 same `run` is appended to `~/.local/state/cargo-lane/runs.jsonl`. A build that
-logs a decision, such as `unscoped`, gets a completion record too; a build
-that logs nothing gets neither. The reaper's and bypass records carry no `run`.
+logs a decision, such as `unscoped`, or `local` under `CARGO_LANE=local`, gets
+a completion record too; a build that logs nothing gets neither. The reaper's and bypass records carry no `run`.
 
 | Field | Meaning |
 |---|---|
@@ -790,5 +820,6 @@ other file replaces the machine config, as before.
 See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md),
 [ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md),
 [ADR 0028](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0028-prefer-a-golden-create-over-a-slower-resume.md),
-[ADR 0033](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0033-retire-pool-slots-when-the-free-resume-window-closes.md)
-and [ADR 0034](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0034-record-cargo-lane-run-outcomes-and-drift.md).
+[ADR 0033](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0033-retire-pool-slots-when-the-free-resume-window-closes.md),
+[ADR 0034](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0034-record-cargo-lane-run-outcomes-and-drift.md)
+and [ADR 0040](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0040-keep-cargo-lane-off-runs-in-the-slice.md).

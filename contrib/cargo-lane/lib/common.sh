@@ -583,6 +583,11 @@ cl_in_slice() {
   return 1
 }
 
+cl_lane_local() {
+  case ${CARGO_LANE:-} in off|local) return 0 ;; esac
+  return 1
+}
+
 cl_log_bypass() {
   local cmd=$1 reason=$2 in_slice=false now
   mkdir -p "$CL_STATE" 2>/dev/null || return 0

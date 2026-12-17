@@ -97,9 +97,10 @@ cache_key() {
 }
 
 cache_restore() {
-  local key=$1 root=$2
+  local key=$1 root=$2 only=${3:-}
   local dir=$CL_STATE/mutants-cache/$key
   [ -f "$dir/exit" ] && [ -d "$dir/mutants.out" ] || return 1
+  [ -z "$only" ] || [ "$(cat "$dir/source" 2>/dev/null)" = "$only" ] || return 1
   local age=$(( $(date +%s) - $(stat -c %Y "$dir/exit") ))
   [ "$age" -le $(( mutants_cache_hours * 3600 )) ] || return 1
   [ -n "${CARGO_LANE_FORCE:-}" ] && return 1
@@ -179,7 +180,7 @@ route_mutants() {
   top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
   root=$(mutants_output_root "${m[@]}")
   if [ -n "$top" ] && key=$(cache_key "$top" "$@"); then
-    if cache_restore "$key" "$root"; then
+    if cache_restore "$key" "$root" "$(cl_lane_local && echo "local lane")"; then
       cl_log "\"cmd\":\"mutants\",\"decision\":\"cache\",\"key\":\"$key\""
       cl_run_note outcome '"cached"'
       cl_run_note where '"cache"'
@@ -219,8 +220,11 @@ route_mutants() {
     mutants_remote=over-budget
   fi
 
-  local remote=""
-  if [ -n "$top" ] && [ ${#pre[@]} = 0 ] && [ "$count" -gt "$mutants_local_max" ] && [ "$mutants_remote" = auto ]; then
+  local remote="" why="" field=""
+  if cl_lane_local; then
+    why="CARGO_LANE=$CARGO_LANE"
+    field=",\"reason\":$(cl_json "$why")"
+  elif [ -n "$top" ] && [ ${#pre[@]} = 0 ] && [ "$count" -gt "$mutants_local_max" ] && [ "$mutants_remote" = auto ]; then
     if cl_boat_ready; then remote=1; else cl_run_note boat_failure "$(cl_json "$CL_WHY")"; fi
   fi
   if [ -n "$remote" ]; then
@@ -242,8 +246,8 @@ route_mutants() {
     fi
   fi
 
-  cl_log "\"cmd\":\"mutants\",\"decision\":\"local-lane\",\"mutants\":$count"
-  [ "$count" -gt "$mutants_local_max" ] && cl_say "$count mutants on the local lane (boat unavailable or mutants_remote=$mutants_remote); this will take a while"
+  cl_log "\"cmd\":\"mutants\",\"decision\":\"local-lane\",\"mutants\":$count$field"
+  [ "$count" -gt "$mutants_local_max" ] && cl_say "$count mutants on the local lane (${why:-boat unavailable or mutants_remote=$mutants_remote}); this will take a while"
   run_mutants_lane "$real" "$@"
   code=$?
   [ "$code" != 75 ] && [ -n "$top" ] && cache_store "$key" "$root" "$code" "local lane" "$top" "$@"
@@ -304,6 +308,7 @@ route_offload() {
       --message-format*|--no-run|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) local_run "$a stays local" "$@" ;;
     esac
   done
+  cl_lane_local && queued_run "CARGO_LANE=$CARGO_LANE" "$@"
   for a in "$@"; do
     if [ -n "$rest" ]; then args+=("$a"); continue; fi
     if [ -n "$drop" ]; then drop=""; continue; fi
@@ -327,12 +332,12 @@ route_offload() {
       cl_run_note boat_failure "$(cl_json "$CL_WHY")"
       queued_run "boat cannot start a sandbox" "$@"
     fi
-    cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead"
+    cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead (CARGO_LANE=local for a test that needs this machine)"
     cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
     cl_run_child env CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
     code=$?
   else
-    cl_say "this machine is busy ($reason): running 'cargo $sub' on boat instead"
+    cl_say "this machine is busy ($reason): running 'cargo $sub' on boat instead (CARGO_LANE=local for a test that needs this machine)"
     cl_run_note where '"boat"'
     cl_run_child env CARGO_LANE_SUB="$sub" CARGO_LANE_REASON="$reason" "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
     code=$?
