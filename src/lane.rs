@@ -1,0 +1,381 @@
+//! The cargo lane: `contrib/cargo-lane`'s scripts, carried in the binary (ADR 0041).
+//!
+//! The binary writes the scripts into a directory below `~/.local/opt/drawbar/lane` named for its
+//! version and a digest of the files it carries ([`dir_name`]), through a temporary directory and a
+//! rename, and nothing changes that directory afterwards. The scripts sit in its `cargo-lane/bin`
+//! and `cargo-lane/lib`, where they find each other as they do in `contrib/cargo-lane`.
+//!
+//! Linked as one of [`SCRIPTS`], the binary runs the lane script of that name from the directory by
+//! absolute path, writing the directory first when it is missing. The run holds a shared `flock` on
+//! the directory for as long as it lasts, through a descriptor the script and every process it
+//! starts inherit, and [`remove_unused`] removes a directory only when it can take that lock
+//! exclusively without waiting. The binary also adds its own path to [`SHIM_ENV`], which the
+//! scripts skip when they look for the real cargo on `PATH`.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use rustix::fs::{FlockOperation, Mode, OFlags, flock};
+use rustix::io::{Errno, FdFlags};
+use sha2::{Digest, Sha256};
+
+/// The names the binary runs a lane script for, which install links in `~/.local/bin`.
+pub const SCRIPTS: [&str; 4] = ["cargo", "cargo-lane", "boat-cargo", "mutants-remote"];
+/// The directory below `~/.local/opt/drawbar` that holds the lane directories.
+pub const DIR: &str = "lane";
+/// The environment variable holding the drawbar binaries that ran a lane script, separated by `:`,
+/// which the script skips when it looks for the real cargo.
+pub const SHIM_ENV: &str = "CARGO_LANE_SHIM";
+/// The environment variable counting how many lane runs started this one, as `DRAWBAR_DEPTH` counts
+/// git shims.
+pub const DEPTH_ENV: &str = "CARGO_LANE_DEPTH";
+/// The depth at which a lane run refuses to start, which only a `cargo` on `PATH` that runs the lane
+/// again reaches.
+pub const MAX_DEPTH: u32 = 16;
+/// Exit status when the lane script cannot run.
+pub const RUN_FAILED: u8 = 127;
+/// The file [`ensure`] writes first in each lane directory, so [`remove_unused`] removes only
+/// directories drawbar wrote.
+pub const MARKER: &str = ".drawbar-lane";
+/// What [`MARKER`] holds.
+pub const MARKER_TEXT: &str = "drawbar wrote this cargo lane directory, and removes it once no cargo run uses it.\n";
+/// The lowest descriptor the run's lock moves to, above the ones the lane's scripts redirect.
+const LOCK_FD_MIN: i32 = 64;
+/// How often a run writes the lane directory again when it disappears before the run locks it.
+const ATTEMPTS: u32 = 5;
+
+/// One file the binary carries for the lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneFile {
+    /// The path below the lane directory.
+    pub path: &'static str,
+    /// The file's contents.
+    pub contents: &'static str,
+    /// Whether the file is a script the lane runs, rather than one it sources.
+    pub executable: bool,
+}
+
+const fn script(path: &'static str, contents: &'static str) -> LaneFile {
+    LaneFile { path, contents, executable: true }
+}
+
+const fn library(path: &'static str, contents: &'static str) -> LaneFile {
+    LaneFile { path, contents, executable: false }
+}
+
+/// Every file the binary writes into a lane directory, from `contrib/cargo-lane`.
+pub const FILES: [LaneFile; 8] = [
+    script("cargo-lane/bin/cargo", include_str!("../contrib/cargo-lane/bin/cargo")),
+    script("cargo-lane/bin/cargo-lane", include_str!("../contrib/cargo-lane/bin/cargo-lane")),
+    script("cargo-lane/bin/boat-cargo", include_str!("../contrib/cargo-lane/bin/boat-cargo")),
+    script("cargo-lane/bin/mutants-remote", include_str!("../contrib/cargo-lane/bin/mutants-remote")),
+    library("cargo-lane/lib/common.sh", include_str!("../contrib/cargo-lane/lib/common.sh")),
+    library("cargo-lane/lib/pool.sh", include_str!("../contrib/cargo-lane/lib/pool.sh")),
+    library("cargo-lane/lib/pool-sync.sh", include_str!("../contrib/cargo-lane/lib/pool-sync.sh")),
+    library("cargo-lane/lib/pool-reap.sh", include_str!("../contrib/cargo-lane/lib/pool-reap.sh")),
+];
+
+/// The first 16 hex digits of a SHA-256 over every file in [`FILES`]: its path, whether it is
+/// executable, and its contents.
+#[must_use]
+pub fn digest() -> &'static str {
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        for file in FILES {
+            hasher.update(file.path.as_bytes());
+            hasher.update([0, u8::from(file.executable)]);
+            hasher.update((file.contents.len() as u64).to_le_bytes());
+            hasher.update(file.contents.as_bytes());
+        }
+        hasher.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+/// The lane directory's name: the crate version and [`digest`].
+#[must_use]
+pub fn dir_name() -> String {
+    format!("{}-{}", crate::version(), digest())
+}
+
+/// The lane script argv\[0\] names, when it names one of [`SCRIPTS`].
+#[must_use]
+pub fn script_for(argv0: Option<&OsStr>) -> Option<&'static str> {
+    let raw = argv0?;
+    let name = Path::new(raw).file_name().unwrap_or(raw);
+    SCRIPTS.into_iter().find(|script| name == *script)
+}
+
+/// `~/.local/opt/drawbar/lane`, when `HOME` is an absolute path in the environment lookup.
+#[must_use]
+pub fn root_from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = env("HOME").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute())?;
+    Some(home.join(crate::install::INSTALL_DIR).join(DIR))
+}
+
+/// Runs the lane script `name` with the arguments after argv\[0\]. Returns only when it cannot run.
+pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let fail = |message: String| {
+        eprintln!("drawbar: {message}");
+        ExitCode::from(RUN_FAILED)
+    };
+    let depth = std::env::var(DEPTH_ENV).ok().and_then(|depth| depth.parse::<u32>().ok()).unwrap_or(0);
+    if depth >= MAX_DEPTH {
+        return fail(format!(
+            "the cargo lane's {name} ran itself {depth} times; a cargo on PATH after ~/.local/bin runs the lane \
+             again, so set CARGO_LANE_REAL to the real cargo"
+        ));
+    }
+    let Some(root) = root_from_lookup(|name| std::env::var_os(name)) else {
+        return fail(format!("cannot run the cargo lane's {name}: HOME is not an absolute path"));
+    };
+    let (dir, lock) = match open(&root) {
+        Ok(found) => found,
+        Err(err) => {
+            return fail(format!(
+                "cannot set up the cargo lane in {}: {err}; run `drawbar install` again",
+                root.display()
+            ));
+        }
+    };
+    if let Err(err) = rustix::io::fcntl_setfd(&lock, FdFlags::empty()) {
+        return fail(format!("cannot keep the cargo lane in {} locked for its run: {err}", dir.display()));
+    }
+    let path = dir.join("cargo-lane/bin").join(name);
+    let mut command = Command::new(&path);
+    command.args(args).env(DEPTH_ENV, (depth + 1).to_string());
+    if let Ok(exe) = std::env::current_exe() {
+        command.env(SHIM_ENV, shim_list(&exe, std::env::var_os(SHIM_ENV)));
+    }
+    let err = command.exec();
+    drop(lock);
+    fail(format!("cannot run {}: {err}", path.display()))
+}
+
+/// `exe`, then each other path in `inherited`, separated by `:`. `/proc/self/exe` names a binary that
+/// an update renamed away with a ` (deleted)` suffix, which is dropped so the path names the binary
+/// now installed there.
+#[must_use]
+pub fn shim_list(exe: &Path, inherited: Option<OsString>) -> OsString {
+    let raw = exe.as_os_str().as_bytes();
+    let exe = raw.strip_suffix(b" (deleted)").unwrap_or(raw);
+    let mut out = exe.to_vec();
+    for part in inherited.as_deref().map(OsStr::as_bytes).unwrap_or_default().split(|&b| b == b':') {
+        if !part.is_empty() && part != exe {
+            out.push(b':');
+            out.extend_from_slice(part);
+        }
+    }
+    OsString::from_vec(out)
+}
+
+/// The lane directory below `root`, written first when it is missing, and a descriptor that holds
+/// a shared lock on it and sits at [`LOCK_FD_MIN`] or above when the descriptor limit allows. It
+/// closes on exec until [`run`] clears that flag just before it execs the lane, so a process that
+/// another thread starts meanwhile does not inherit the lock.
+///
+/// # Errors
+///
+/// The error from writing, opening or locking the directory.
+pub fn open(root: &Path) -> io::Result<(PathBuf, OwnedFd)> {
+    let dir = root.join(dir_name());
+    let mut gone = None;
+    for _ in 0..ATTEMPTS {
+        match ensure(root, &dir).and_then(|_| hold(&dir)) {
+            Ok(Some(fd)) => return Ok((dir, fd)),
+            Ok(None) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => gone = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(gone.unwrap_or_else(|| io::Error::other("it was removed each time it was written")))
+}
+
+/// Writes the lane directory `dir` below `root` unless something is already there: `true` when this
+/// call wrote it.
+///
+/// # Errors
+///
+/// The error from writing the temporary directory or renaming it into place.
+pub fn ensure(root: &Path, dir: &Path) -> io::Result<bool> {
+    match dir.symlink_metadata() {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    fs::create_dir_all(root)?;
+    let tmp = root.join(format!(".tmp-{}-{}", std::process::id(), sequence()));
+    fs::create_dir(&tmp)?;
+    let result = lock_dir(&tmp, FlockOperation::NonBlockingLockExclusive).and_then(|_guard| {
+        write_files(&tmp)?;
+        fs::rename(&tmp, dir)
+    });
+    match result {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp);
+            if dir.symlink_metadata().is_ok() { Ok(false) } else { Err(err) }
+        }
+    }
+}
+
+fn write_files(dir: &Path) -> io::Result<()> {
+    let mut marker = OpenOptions::new().write(true).create_new(true).mode(0o644).open(dir.join(MARKER))?;
+    marker.write_all(MARKER_TEXT.as_bytes())?;
+    marker.sync_all()?;
+    for file in FILES {
+        let path = dir.join(file.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mode = if file.executable { 0o755 } else { 0o644 };
+        let mut out = OpenOptions::new().write(true).create_new(true).mode(mode).open(&path)?;
+        out.write_all(file.contents.as_bytes())?;
+        out.sync_all()?;
+    }
+    Ok(())
+}
+
+fn sequence() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lock_dir(dir: &Path, operation: FlockOperation) -> io::Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(dir, flags, Mode::empty())?;
+    flock(&fd, operation)?;
+    Ok(fd)
+}
+
+/// A shared lock on `dir` for a run, or `None` when `dir` was removed or replaced before the lock
+/// was granted.
+fn hold(dir: &Path) -> io::Result<Option<OwnedFd>> {
+    let held = match lock_dir(dir, FlockOperation::LockShared) {
+        Ok(fd) => fs::File::from(fd),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let locked = held.metadata()?;
+    let here = match dir.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if locked.nlink() == 0 || here.dev() != locked.dev() || here.ino() != locked.ino() {
+        return Ok(None);
+    }
+    let fd = OwnedFd::from(held);
+    Ok(Some(rustix::io::fcntl_dupfd_cloexec(&fd, LOCK_FD_MIN).unwrap_or(fd)))
+}
+
+/// What [`remove_unused`] did with one entry of the lane root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// It removed the directory.
+    Removed(PathBuf),
+    /// It left the directory, which a run still holds.
+    InUse(PathBuf),
+}
+
+/// Removes every directory below `root` that drawbar names ([`is_ours`]) and wrote
+/// ([`is_lane_dir`]), except `keep`, each only when it can take the directory's lock exclusively without
+/// waiting. A directory is renamed aside
+/// before it is removed, so a run that starts meanwhile writes a fresh one rather than reading a
+/// half-removed one.
+///
+/// # Errors
+///
+/// The error from reading `root` or removing a directory, or a `root` that is not a directory, such
+/// as a symbolic link.
+pub fn remove_unused(root: &Path, keep: Option<&str>) -> Result<Vec<Removal>, String> {
+    let failed = |path: &Path, err: io::Error| format!("cannot remove {}: {err}", path.display());
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a directory drawbar made; move it away", root.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("cannot read {}: {err}", root.display())),
+    }
+    let entries = fs::read_dir(root).map_err(|err| format!("cannot read {}: {err}", root.display()))?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot read {}: {err}", root.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if keep.is_some_and(|keep| name == keep) || !is_ours(&name) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let _lock = match lock_dir(&path, FlockOperation::NonBlockingLockExclusive) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if err.raw_os_error() == Some(Errno::WOULDBLOCK.raw_os_error()) => {
+                out.push(Removal::InUse(path));
+                continue;
+            }
+            Err(err) => return Err(failed(&path, err)),
+        };
+        if !is_lane_dir(&path) {
+            continue;
+        }
+        let aside = root.join(format!(".old-{}-{}", std::process::id(), sequence()));
+        let doomed = if fs::rename(&path, &aside).is_ok() { aside } else { path.clone() };
+        fs::remove_dir_all(&doomed).map_err(|err| failed(&doomed, err))?;
+        out.push(Removal::Removed(path));
+    }
+    Ok(out)
+}
+
+/// Whether `dir` is a lane directory drawbar wrote: it holds [`MARKER`] with [`MARKER_TEXT`], and
+/// besides it only a `cargo-lane` directory whose `bin` and `lib` directories hold only regular
+/// files. Anything else in it is not drawbar's, so the directory stays.
+fn is_lane_dir(dir: &Path) -> bool {
+    let only = |dir: &Path, allowed: &dyn Fn(&OsStr, fs::FileType) -> bool| {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.into_iter().all(|entry| {
+                entry.is_ok_and(|entry| entry.file_type().is_ok_and(|kind| allowed(&entry.file_name(), kind)))
+            })
+        })
+    };
+    let files = |_: &OsStr, kind: fs::FileType| kind.is_file();
+    let parts = |name: &OsStr, kind: fs::FileType| {
+        kind.is_dir() && (name == "bin" || name == "lib") && only(&dir.join("cargo-lane").join(name), &files)
+    };
+    let marked = fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|meta| meta.is_file())
+        && fs::read(dir.join(MARKER)).is_ok_and(|text| text == MARKER_TEXT.as_bytes());
+    marked
+        && only(dir, &|name, kind| {
+            (name == MARKER && kind.is_file())
+                || (kind.is_dir() && name == "cargo-lane" && only(&dir.join("cargo-lane"), &parts))
+        })
+}
+
+/// Whether `name` is one drawbar gives an entry of the lane root: a lane directory
+/// ([`dir_name`]), or one [`ensure`] or [`remove_unused`] is writing or removing.
+fn is_ours(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    let numbered = |rest: &str| {
+        rest.split_once('-').is_some_and(|(pid, seq)| {
+            [pid, seq].iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    if let Some(rest) = name.strip_prefix(".tmp-").or_else(|| name.strip_prefix(".old-")) {
+        return numbered(rest);
+    }
+    name.rsplit_once('-').is_some_and(|(version, digest)| {
+        version.starts_with(|c: char| c.is_ascii_digit())
+            && digest.len() == 16
+            && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+#[cfg(test)]
+mod tests;

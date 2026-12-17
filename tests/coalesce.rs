@@ -40,7 +40,8 @@ impl Sandbox {
         let name = format!("drawbar-coalesce-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
         let dir = base.join(name);
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("home")).unwrap();
+        fs::create_dir_all(dir.join("home/.config/drawbar")).unwrap();
+        fs::write(dir.join("home/.config/drawbar/config.toml"), "[lane]\nenabled = false\n").unwrap();
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::DirBuilder::new().mode(0o700).create(dir.join("run")).unwrap();
         symlink(DRAWBAR, dir.join("bin/git")).unwrap();

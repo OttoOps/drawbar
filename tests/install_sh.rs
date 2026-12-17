@@ -104,13 +104,16 @@ exit 0
         for name in ["git", "drawbar"] {
             assert_eq!(fs::read_link(self.home(&format!(".local/bin/{name}"))).unwrap(), binary, "{name}");
         }
+        let cargo = fs::read_link(self.home(".local/bin/cargo")).ok();
+        assert_eq!(cargo, cfg!(target_os = "linux").then_some(binary), "the cargo lane installs on Linux only");
     }
 
     fn assert_untouched(&self) {
-        for rel in [".local/bin/git", ".local/bin/drawbar", ".local/opt/drawbar", ".gitconfig", ".config/systemd/user"]
-        {
+        for rel in [".local/bin/git", ".local/bin/drawbar", ".local/bin/cargo", ".local/opt/drawbar", ".gitconfig"] {
             assert!(!self.home(rel).exists(), "{rel} exists");
         }
+        let units = fs::read_dir(self.home(".config/systemd/user")).map_or(0, Iterator::count);
+        assert_eq!(units, 0, "a unit file is left");
     }
 
     fn systemctl_calls(&self) -> Vec<String> {
@@ -188,7 +191,9 @@ fn a_local_archive_installs_and_uninstall_reverses_it() {
     assert!(out.contains(&format!("drawbar {VERSION} installed.")), "{out}");
     assert!(!out.contains("git on this PATH is not"), "{out}");
     sandbox.assert_installed();
-    assert!(sandbox.systemctl_calls().is_empty());
+    let calls = sandbox.systemctl_calls();
+    assert!(!calls.iter().any(|call| call.starts_with("--user enable")), "{calls:?}");
+    assert_eq!(calls.contains(&"--user daemon-reload".to_owned()), cfg!(target_os = "linux"), "{calls:?}");
 
     let out = sandbox.ok(&["--uninstall"], &[]);
     assert!(out.contains("drawbar removed."), "{out}");

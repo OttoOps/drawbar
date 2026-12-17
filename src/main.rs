@@ -9,6 +9,9 @@ fn main() -> ExitCode {
     if drawbar::is_git_shim_invocation(argv0.as_deref()) {
         return drawbar::shim::run(args);
     }
+    if let Some(script) = drawbar::lane::script_for(argv0.as_deref()) {
+        return drawbar::lane::run(script, args);
+    }
 
     let command = args.next();
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
@@ -38,7 +41,7 @@ fn main() -> ExitCode {
                    daemon      Run drawbard, which shares one git fetch among equivalent concurrent fetches\n  \
                    doctor      Check the install, PATH, git config and repositories, with a fix for each problem\n  \
                    gc-daemons  Stop orphaned, unneeded or idle git fsmonitor--daemon processes\n  \
-                   install     Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar\n  \
+                   install     Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar, and the cargo lane on Linux\n  \
                    maintenance Run git maintenance in each registered repository under its lease\n  \
                    pool        Hand out, take back and reap the machine-wide pool of boat sandboxes\n  \
                    status      Report the install, the real git, the config and the current repo's fsmonitor\n  \
