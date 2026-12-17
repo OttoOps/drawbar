@@ -262,7 +262,7 @@ use.
 
 `boat stop` and `boat delete` hand a pool sandbox back only for the agent that
 leased it, which the lease records as a digest of the agent's session id, or of
-its working directory, never the id itself. The state also keeps the name an
+its working directory, so the state holds no session id. The state also keeps the name an
 agent gave `boat new --name`. A `boat` call from a script in a `cargo-lane/bin/`
 directory, directly or through a wrapper such as `timeout`, reaches the real
 boat unchanged, with the pool's boat config, as cargo-lane needs until it

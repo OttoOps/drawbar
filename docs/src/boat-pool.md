@@ -126,7 +126,7 @@ pooled sandbox:
 | --- | --- |
 | `boat new [OPTIONS]` | an agent acquire of the shape its options give, waiting up to `pool.agent.wait_secs`. It prints the sandbox's id, or with `--json` boat's `created` and `ready` events plus a `pool` object with the lease, and on stderr how it got the sandbox, that it may hold files from earlier runs, and when its lease ends |
 | `boat run [OPTIONS] -- CMD` | an agent acquire held by the shim's own process, `boat push` of `--push`, `boat exec` of the command, and a release, exiting with the command's code |
-| `boat delete ID`, `boat stop ID` | hands a pool sandbox back to the pool, without stopping or deleting it, when the caller holds its lease; stops, never deletes, a sandbox the pool does not hold. One id only, without `--org`, `--api-url` or `--label` |
+| `boat delete ID`, `boat stop ID` | hands a pool sandbox back to the pool, without stopping or deleting it, when the caller holds its lease; stops a sandbox the pool does not hold and leaves its disk to boat. One id only, without `--org`, `--api-url` or `--label` |
 | billing, key and account commands | refused, exit `77` |
 | every other command | the real boat, by its absolute path, in the caller's environment |
 
