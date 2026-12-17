@@ -1096,3 +1096,114 @@ fn the_boat_shim_fails_while_another_boat_comes_first_on_path_or_its_reaper_is_m
     let (code, _, text) = sb.report(&[("PATH", &path)]);
     assert_eq!(code, Some(0), "{text}");
 }
+
+#[test]
+fn off_path_boat_and_foreign_shim_conflicts_report_accurately() {
+    // 1. Clean absent state: no Boat at all passes ok.
+    let sb = Sandbox::healthy();
+    // Isolated PATH with no host /usr/local/bin or /usr/bin, so any host `boat` cannot interfere.
+    let sys_bin = sb.at("sys-bin");
+    fs::create_dir_all(&sys_bin).unwrap();
+    let cat = ["/usr/bin/cat", "/bin/cat"].into_iter().find(|p| std::path::Path::new(p).exists()).unwrap();
+    symlink(cat, sys_bin.join("cat")).unwrap();
+    let isolated_path = format!("{}:{}", sb.home(".local/bin").display(), sys_bin.display());
+    let env = [("PATH", isolated_path.as_str())];
+
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(0), "{text}");
+    let clean = check(&report, "pool.shim");
+    assert_eq!(clean["level"], "ok", "{clean}");
+    assert!(clean["message"].as_str().unwrap().contains("no real boat CLI is installed"), "{clean}");
+
+    // 2. Off-PATH ~/.ascii/bin/boat with missing shim fails pool.shim.
+    let ascii_boat = sb.home(".ascii/bin/boat");
+    fs::create_dir_all(ascii_boat.parent().unwrap()).unwrap();
+    fs::write(&ascii_boat, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&ascii_boat, fs::Permissions::from_mode(0o755)).unwrap();
+    let missing = assert_problem(&sb, &env, "pool.shim", "fail", "drawbar install");
+    assert!(missing["message"].as_str().unwrap().contains("boat is missing"), "{missing}");
+
+    // 3. Reproduce false green: ~/.ascii/bin/boat + foreign symlink ~/.local/bin/boat, off PATH.
+    let legacy = sb.at("legacy-pool/boat");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&legacy, sb.home(".local/bin/boat")).unwrap();
+    let conflict = assert_problem(&sb, &env, "pool.shim", "fail", "drawbar install --force");
+    let msg = conflict["message"].as_str().unwrap();
+    let fix = conflict["fix"].as_str().unwrap();
+    assert!(msg.contains("not drawbar's boat shim") && msg.contains(".ascii/bin/boat"), "{conflict}");
+    assert!(
+        fix.contains("disable the other pool's reaper timer and stop its service first")
+            && fix.contains("pool.enabled = false"),
+        "{conflict}"
+    );
+
+    // 4. Disabled pool with foreign shim and off-PATH CLI passes ok; with drawbar's shim it warns.
+    fs::create_dir_all(sb.home(".config/drawbar")).unwrap();
+    fs::write(sb.home(".config/drawbar/config.toml"), "[pool]\nenabled = false\n").unwrap();
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "pool.shim")["level"], "ok", "{text}");
+    assert!(check(&report, "pool.shim")["message"].as_str().unwrap().contains("pool.enabled is false"), "{text}");
+
+    fs::remove_file(sb.home(".local/bin/boat")).unwrap();
+    symlink(sb.home(".local/opt/drawbar/drawbar"), sb.home(".local/bin/boat")).unwrap();
+    let stale = assert_problem(&sb, &env, "pool.shim", "warn", "drawbar install");
+    assert!(stale["message"].as_str().unwrap().contains("still the boat shim"), "{stale}");
+    fs::remove_file(sb.home(".local/bin/boat")).unwrap();
+    symlink(&legacy, sb.home(".local/bin/boat")).unwrap();
+
+    // 5. Invalid explicit pool.boat fails even when ~/.ascii/bin/boat exists (with foreign and missing shim).
+    fs::write(
+        sb.home(".config/drawbar/config.toml"),
+        format!("[pool]\nboat = \"{}\"\n", sb.at("no-such-boat").display()),
+    )
+    .unwrap();
+    let bad_with_foreign = assert_problem(&sb, &env, "pool.shim", "fail", "pool.boat");
+    assert!(bad_with_foreign["message"].as_str().unwrap().contains("not an executable file"), "{bad_with_foreign}");
+    fs::remove_file(sb.home(".local/bin/boat")).unwrap();
+    let bad_missing_shim = assert_problem(&sb, &env, "pool.shim", "fail", "pool.boat");
+    assert!(bad_missing_shim["message"].as_str().unwrap().contains("not an executable file"), "{bad_missing_shim}");
+
+    // Invalid explicit pool.boat pointing to drawbar or an alias to ~/.local/bin/boat also fails.
+    symlink(&legacy, sb.home(".local/bin/boat")).unwrap();
+    let alias = sb.at("alias-boat");
+    symlink(sb.home(".local/bin/boat"), &alias).unwrap();
+    fs::write(sb.home(".config/drawbar/config.toml"), format!("[pool]\nboat = \"{}\"\n", alias.display())).unwrap();
+    let bad_alias = assert_problem(&sb, &env, "pool.shim", "fail", "pool.boat");
+    assert!(bad_alias["message"].as_str().unwrap().contains("boat shim's own place"), "{bad_alias}");
+    fs::write(sb.home(".config/drawbar/config.toml"), format!("[pool]\nboat = \"{DRAWBAR}\"\n")).unwrap();
+    let bad_drawbar = assert_problem(&sb, &env, "pool.shim", "fail", "pool.boat");
+    assert!(bad_drawbar["message"].as_str().unwrap().contains("drawbar's boat shim"), "{bad_drawbar}");
+
+    // 6. Unresolved foreign shim (no real CLI anywhere, pool.boat unset) fails and does not claim CLI is absent.
+    fs::write(sb.home(".config/drawbar/config.toml"), "").unwrap();
+    fs::remove_file(&ascii_boat).unwrap();
+    let unresolved = assert_problem(&sb, &env, "pool.shim", "fail", "pool.boat");
+    let umsg = unresolved["message"].as_str().unwrap();
+    let ufix = unresolved["fix"].as_str().unwrap();
+    assert!(umsg.contains("not drawbar's boat shim"), "{unresolved}");
+    assert!(!umsg.contains("no real boat CLI is installed"), "{unresolved}");
+    assert!(ufix.contains("absolute path") && ufix.contains("pool.enabled = false"), "{unresolved}");
+
+    // 7. Unusable fallback (non-exec, alias to shim, copy of drawbar) never resolves.
+    fs::write(&ascii_boat, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&ascii_boat, fs::Permissions::from_mode(0o644)).unwrap();
+    let nonexec = assert_problem(&sb, &env, "pool.shim", "fail", "pool.boat");
+    assert!(nonexec["message"].as_str().unwrap().contains("could not locate the real boat CLI"), "{nonexec}");
+
+    fs::remove_file(&ascii_boat).unwrap();
+    symlink(sb.home(".local/bin/boat"), &ascii_boat).unwrap();
+    let looped = assert_problem(&sb, &env, "pool.shim", "fail", "pool.boat");
+    assert!(looped["message"].as_str().unwrap().contains("could not locate the real boat CLI"), "{looped}");
+
+    // With missing shim and unusable fallback (non-exec or drawbar copy), doctor stays clean ok.
+    fs::remove_file(sb.home(".local/bin/boat")).unwrap();
+    fs::remove_file(&ascii_boat).unwrap();
+    fs::copy(DRAWBAR, &ascii_boat).unwrap();
+    fs::set_permissions(&ascii_boat, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "pool.shim")["level"], "ok", "{text}");
+}

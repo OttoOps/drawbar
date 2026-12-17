@@ -1657,6 +1657,161 @@ mod boat_shim {
         assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_err());
         sandbox.assert_installed();
     }
+
+    #[test]
+    fn off_path_ascii_boat_migration_records_same_cli_for_shim_and_reaper_and_uninstall_restores_shim() {
+        let sandbox = Sandbox::with_local_dirs();
+        fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+        fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+        fs::write(sandbox.home(CONFIG), LANE_OFF).unwrap();
+
+        let call_log = sandbox.root.join("boat.calls");
+        let ascii_boat = sandbox.home(".ascii/bin/boat");
+        fs::create_dir_all(ascii_boat.parent().unwrap()).unwrap();
+        fs::write(
+            &ascii_boat,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = list ]; then printf '{{\"sandboxes\":[]}}\\n'; else printf 'stub %s\\n' \"$*\"; fi\n",
+                call_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ascii_boat, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Foreign legacy shim symlink and foreign reaper unit.
+        let legacy_shim = sandbox.root.join("legacy-pool/boat");
+        fs::create_dir_all(legacy_shim.parent().unwrap()).unwrap();
+        fs::write(&legacy_shim, "#!/bin/sh\necho legacy-pool\n").unwrap();
+        fs::set_permissions(&legacy_shim, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&legacy_shim, sandbox.home(".local/bin/boat")).unwrap();
+        let foreign_unit = sandbox.home(UNIT_DIR).join("legacy-boat-pool.timer");
+        let foreign_unit_body = "[Unit]\nDescription=legacy pool reaper\n";
+        fs::write(&foreign_unit, foreign_unit_body).unwrap();
+
+        // Isolated PATH with no host /usr/local/bin or /usr/bin, so any host `boat` cannot interfere.
+        let sys_bin = sandbox.root.join("sys-bin");
+        fs::create_dir_all(&sys_bin).unwrap();
+        let cat = ["/usr/bin/cat", "/bin/cat"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+        std::os::unix::fs::symlink(cat, sys_bin.join("cat")).unwrap();
+        let service_path = sys_bin.display().to_string();
+        let minimal_path = format!("{}:{service_path}", sandbox.home(".local/bin").display());
+
+        // Plain install and --refresh-units preserve the foreign shim and foreign unit.
+        let out = sandbox.command(DRAWBAR).env("PATH", &minimal_path).arg("install").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("left the boat shim off") && stdout.contains("--force"), "{stdout}");
+        assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), legacy_shim);
+        assert_eq!(fs::read_to_string(&foreign_unit).unwrap(), foreign_unit_body);
+        assert!(sandbox.home(".local/opt/drawbar/real-boat").symlink_metadata().is_err());
+        assert!(sandbox.home(UNIT_DIR).join("drawbar-pool-reap.timer").symlink_metadata().is_err());
+
+        let out =
+            sandbox.command(DRAWBAR).env("PATH", &minimal_path).args(["install", "--refresh-units"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), legacy_shim);
+        assert_eq!(fs::read_to_string(&foreign_unit).unwrap(), foreign_unit_body);
+        assert!(sandbox.home(".local/opt/drawbar/real-boat").symlink_metadata().is_err());
+        assert!(sandbox.home(UNIT_DIR).join("drawbar-pool-reap.timer").symlink_metadata().is_err());
+
+        // Forced install records ~/.ascii/bin/boat, installs drawbar's reaper, preserves foreign unit.
+        let out = sandbox.command(DRAWBAR).env("PATH", &minimal_path).args(["install", "--force"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(&format!("calls the real boat at {}", ascii_boat.display())), "{stdout}");
+        assert!(stdout.contains("next step: stop and disable the reaper"), "{stdout}");
+        assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), sandbox.home(".local/opt/drawbar/drawbar"));
+        assert_eq!(fs::read_link(sandbox.home(".local/opt/drawbar/real-boat")).unwrap(), ascii_boat);
+        assert_eq!(fs::read_link(sandbox.home(".local/opt/drawbar/displaced/boat")).unwrap(), legacy_shim);
+        assert_eq!(fs::read_to_string(&foreign_unit).unwrap(), foreign_unit_body);
+        assert!(!sandbox.systemctl_calls().iter().any(|c| c.contains("legacy-boat-pool")));
+
+        // Under minimal service PATH, both the shim and the reaper invoke the exact same recorded CLI.
+        let shim_out = sandbox
+            .command(sandbox.home(".local/bin/boat"))
+            .env("PATH", &service_path)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(shim_out.status.success(), "{shim_out:?}");
+        assert_eq!(String::from_utf8_lossy(&shim_out.stdout), "stub --version\n");
+
+        let reap_out = sandbox
+            .command(sandbox.home(".local/opt/drawbar/drawbar"))
+            .env("PATH", &service_path)
+            .env("XDG_STATE_HOME", sandbox.home(".local/state"))
+            .args(["pool", "reap"])
+            .output()
+            .unwrap();
+        assert!(reap_out.status.success(), "{reap_out:?}");
+        let calls = fs::read_to_string(&call_log).unwrap();
+        assert_eq!(calls, "--version\nlist --all --json\n");
+
+        // Uninstall restores the displaced foreign symlink and leaves the foreign unit intact.
+        sandbox.ok(&["uninstall"]);
+        assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), legacy_shim);
+        assert_eq!(fs::read_to_string(&foreign_unit).unwrap(), foreign_unit_body);
+        assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+        assert!(sandbox.home(UNIT_DIR).join("drawbar-pool-reap.timer").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn off_path_ascii_boat_with_missing_shim_installs_plain_and_rejects_unusable_fallback() {
+        let sandbox = Sandbox::with_local_dirs();
+        fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+        fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+        fs::write(sandbox.home(CONFIG), LANE_OFF).unwrap();
+
+        // Isolated PATH with no host /usr/local/bin or /usr/bin, so any host `boat` cannot interfere.
+        let sys_bin = sandbox.root.join("sys-bin");
+        fs::create_dir_all(&sys_bin).unwrap();
+        let cat = ["/usr/bin/cat", "/bin/cat"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+        std::os::unix::fs::symlink(cat, sys_bin.join("cat")).unwrap();
+        let isolated_path = format!("{}:{}", sandbox.home(".local/bin").display(), sys_bin.display());
+        let run_install = |args: &[&str]| {
+            let out = sandbox.command(DRAWBAR).env("PATH", &isolated_path).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // Unusable fallback (non-executable) leaves the shim off.
+        let ascii_boat = sandbox.home(".ascii/bin/boat");
+        fs::create_dir_all(ascii_boat.parent().unwrap()).unwrap();
+        fs::write(&ascii_boat, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&ascii_boat, fs::Permissions::from_mode(0o644)).unwrap();
+        let out = run_install(&["install"]);
+        assert!(out.contains("left the boat shim off"), "{out}");
+        assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_err());
+
+        // Alias ~/.ascii/bin/boat -> ~/.local/bin/boat is rejected even with --force.
+        sandbox.write_script(".local/bin/boat", "#!/bin/sh\necho legacy\n");
+        fs::remove_file(&ascii_boat).unwrap();
+        std::os::unix::fs::symlink(sandbox.home(".local/bin/boat"), &ascii_boat).unwrap();
+        let out = run_install(&["install", "--force"]);
+        assert!(out.contains("left the boat shim off"), "{out}");
+        assert_eq!(fs::read(sandbox.home(".local/bin/boat")).unwrap(), b"#!/bin/sh\necho legacy\n");
+        fs::remove_file(sandbox.home(".local/bin/boat")).unwrap();
+        fs::remove_file(&ascii_boat).unwrap();
+
+        // Explicit invalid pool.boat leaves the shim off even when ~/.ascii/bin/boat is executable.
+        fs::write(&ascii_boat, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&ascii_boat, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            sandbox.home(CONFIG),
+            format!("{LANE_OFF}[pool]\nboat = \"{}\"\n", sandbox.root.join("missing-boat").display()),
+        )
+        .unwrap();
+        let out = run_install(&["install"]);
+        assert!(out.contains("left the boat shim off") && out.contains("pool.boat"), "{out}");
+        assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_err());
+
+        // Unsetting invalid pool.boat lets plain install discover and record ~/.ascii/bin/boat.
+        fs::write(sandbox.home(CONFIG), LANE_OFF).unwrap();
+        let out = run_install(&["install"]);
+        assert!(out.contains(&format!("calls the real boat at {}", ascii_boat.display())), "{out}");
+        assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), sandbox.home(".local/opt/drawbar/drawbar"));
+        assert_eq!(fs::read_link(sandbox.home(".local/opt/drawbar/real-boat")).unwrap(), ascii_boat);
+    }
 }
 
 #[cfg(target_os = "linux")]

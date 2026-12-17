@@ -17,7 +17,7 @@ use super::{
 };
 use crate::config;
 use crate::pool::boat::{RECORDED, discover, runs_through};
-use crate::resolve::is_drawbar_binary;
+use crate::resolve::has_drawbar_marker;
 
 /// What install does about the `boat` shim, decided before anything changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
         Err(why) => return Ok(Plan::Leave(format!("left the boat shim off: {why}"))),
     };
     let leave = |why: String| Ok(Plan::Leave(format!("left the boat shim off: {why}")));
-    if runs_through(&real, &link) || is_drawbar_binary(&real) {
+    if runs_through(&real, &link) || has_drawbar_marker(&real).unwrap_or(true) {
         return leave(format!(
             "{} is the boat shim's own place or drawbar itself, not the real boat CLI; keep the real one elsewhere and \
              set pool.boat to it",
@@ -73,7 +73,8 @@ pub fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
         Slot::Directory => return leave(format!("{} is a directory", link.display())),
         Slot::Foreign | Slot::Legacy if !options.force => {
             return leave(format!(
-                "{} is not drawbar's; pass --force to replace it (uninstall puts it back)",
+                "{} is not drawbar's; disable any other pool's reaper timer and stop its service first, then pass \
+                 --force to replace it (uninstall puts it back)",
                 link.display()
             ));
         }
@@ -164,8 +165,9 @@ fn add(layout: &Layout, slot: Slot, real: &Path) -> Result<(), String> {
     }
     if !matches!(slot, Slot::Ours | Slot::Missing) {
         println!(
-            "drawbar: next step: stop and disable the reaper of the boat pool you replaced, if it has one; drawbar \
-             does not, and that reaper may stop or delete sandboxes drawbar's pool hands out"
+            "drawbar: next step: stop and disable the reaper timer and stop the reaper service of the boat pool you \
+             replaced, if it has them; drawbar does not, and that reaper may stop or delete sandboxes drawbar's pool \
+             hands out"
         );
     }
     Ok(())
