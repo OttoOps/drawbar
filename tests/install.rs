@@ -1501,3 +1501,110 @@ fn a_failed_reload_after_uninstall_stops_the_lane_says_what_to_run() {
     assert_eq!(sandbox.systemctl_calls()[2..4], LANE_STOP[..2]);
     sandbox.assert_lane(false);
 }
+
+#[cfg(target_os = "linux")]
+mod boat_shim {
+    use super::*;
+
+    const POOL_FILES: [&str; 2] = ["drawbar-pool-reap.service", "drawbar-pool-reap.timer"];
+
+    /// A real boat CLI outside `~/.local/bin`, named in the drawbar config.
+    fn with_real_boat(extra: &str) -> Sandbox {
+        let sandbox = Sandbox::with_local_dirs();
+        let real = sandbox.root.join("opt/boat/bin/boat");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+        fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+        let config = format!("{LANE_OFF}[pool]\nboat = \"{}\"\n{extra}", real.display());
+        fs::write(sandbox.home(".config/drawbar/config.toml"), config).unwrap();
+        sandbox
+    }
+
+    #[test]
+    fn install_links_the_boat_shim_and_enables_the_reaper_and_uninstall_takes_both_off() {
+        let sandbox = with_real_boat("");
+        fs::write(sandbox.home(".gitconfig"), "[user]\n\tname = Acme\n").unwrap();
+        let before = sandbox.snapshot();
+
+        let out = sandbox.ok(&["install"]);
+        assert!(out.contains("linked") && out.contains("the boat shim"), "{out}");
+        let binary = sandbox.home(".local/opt/drawbar/drawbar");
+        assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), binary);
+        assert_eq!(sandbox.unit_files(), POOL_FILES);
+        assert!(sandbox.systemctl_calls().contains(&"--user enable --now drawbar-pool-reap.timer".to_owned()));
+
+        let out = sandbox.ok(&["install"]);
+        assert!(out.contains(".local/bin/boat already links to"), "{out}");
+
+        sandbox.ok(&["uninstall"]);
+        let calls = sandbox.systemctl_calls();
+        assert!(calls.contains(&"--user disable --now drawbar-pool-reap.timer".to_owned()), "{calls:?}");
+        assert!(calls.contains(&"--user stop drawbar-pool-reap.service".to_owned()), "{calls:?}");
+        assert_eq!(sandbox.snapshot(), before);
+    }
+
+    #[test]
+    fn a_boat_drawbar_did_not_make_stays_without_force_and_comes_back_after_uninstall() {
+        let sandbox = with_real_boat("");
+        sandbox.write_script(".local/bin/boat", "#!/bin/sh\necho other pool\n");
+        let before = sandbox.snapshot();
+
+        let out = sandbox.ok(&["install"]);
+        assert!(out.contains("left the boat shim off") && out.contains("--force"), "{out}");
+        sandbox.assert_installed();
+        assert_eq!(fs::read(sandbox.home(".local/bin/boat")).unwrap(), b"#!/bin/sh\necho other pool\n");
+        assert!(sandbox.unit_files().is_empty());
+
+        let out = sandbox.ok(&["install", "--force"]);
+        assert!(out.contains("moved the old one to"), "{out}");
+        assert!(out.contains("next step: stop and disable the reaper"), "{out}");
+        assert!(sandbox.home(".local/opt/drawbar/displaced/boat").is_file());
+
+        sandbox.ok(&["uninstall"]);
+        let mut after = sandbox.snapshot();
+        let mut before = before;
+        for snapshot in [&mut after, &mut before] {
+            snapshot.remove(Path::new(".gitconfig"));
+        }
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn refresh_units_adds_no_boat_shim_and_disabling_the_pool_takes_it_off() {
+        let sandbox = with_real_boat("");
+        sandbox.ok(&["install", "--refresh-units"]);
+        assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_err());
+
+        sandbox.ok(&["install"]);
+        assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_ok());
+        let out = sandbox.ok(&["install", "--refresh-units"]);
+        assert!(!out.contains("boat shim"), "{out}");
+        assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_ok());
+
+        let config = sandbox.home(".config/drawbar/config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, text.replace("[pool]\n", "[pool]\nenabled = false\n")).unwrap();
+        let out = sandbox.ok(&["install"]);
+        assert!(out.contains("took the boat shim and the pool's reaper off"), "{out}");
+        assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_err());
+        assert!(sandbox.unit_files().is_empty());
+        sandbox.assert_installed();
+    }
+
+    #[test]
+    fn no_real_boat_or_no_systemd_leaves_the_shim_off_and_installs_the_rest() {
+        let sandbox = Sandbox::with_local_dirs();
+        let out = sandbox.ok(&["install"]);
+        assert!(out.contains("left the boat shim off: no boat CLI on PATH"), "{out}");
+        assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_err());
+
+        let sandbox = with_real_boat("");
+        sandbox.fail_systemctl("show-environment", true);
+        let out = sandbox.ok(&["install"]);
+        assert!(out.contains("left the boat shim off: the systemd user manager is not reachable"), "{out}");
+        assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_err());
+        sandbox.assert_installed();
+    }
+}

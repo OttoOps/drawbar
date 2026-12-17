@@ -1,0 +1,12 @@
+# drawbar unit: drawbar install writes this file with the boat shim, and drawbar uninstall removes it.
+[Unit]
+Description=drawbar: reap the boat pool every minute
+Documentation=https://ottoops.com/drawbar/boat-pool.html
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

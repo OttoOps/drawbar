@@ -57,10 +57,14 @@ exit 0
     }
 
     fn archive(&self, target: &str) -> String {
+        self.archive_of(target, Path::new(DRAWBAR))
+    }
+
+    fn archive_of(&self, target: &str, binary: &Path) -> String {
         let stem = format!("drawbar-{VERSION}-{target}");
         let dir = self.root.join("stage").join(&stem);
         fs::create_dir_all(&dir).unwrap();
-        fs::copy(DRAWBAR, dir.join("drawbar")).unwrap();
+        fs::copy(binary, dir.join("drawbar")).unwrap();
         for file in ["README.md", "LICENSE"] {
             fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(file), dir.join(file)).unwrap();
         }
@@ -302,4 +306,35 @@ fn bad_arguments_and_insecure_hosts_are_refused() {
     }
     assert_eq!(sandbox.script(&["--bogus"], &[]).status.code(), Some(2));
     sandbox.assert_untouched();
+}
+
+#[test]
+fn a_release_that_cannot_be_the_boat_shim_is_refused_while_the_shim_is_installed() {
+    let sandbox = Sandbox::new();
+    let name = sandbox.archive(&host_target());
+    let sums = sandbox.dist("SHA256SUMS");
+    let sums = sums.to_str().unwrap();
+    let archive = sandbox.dist(&name);
+    sandbox.ok(&["--archive", archive.to_str().unwrap(), "--sums", sums], &[]);
+    let installed = sandbox.home(".local/opt/drawbar/drawbar");
+    std::os::unix::fs::symlink(&installed, sandbox.home(".local/bin/boat")).unwrap();
+    let before = fs::read(&installed).unwrap();
+
+    let old = sandbox.root.join("drawbar-old");
+    fs::write(
+        &old,
+        "#!/bin/sh\ncase \"$1\" in --version) echo 'drawbar 0.0.1' ;; install) echo 'drawbar install [--refresh-units]' ;; esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(sandbox.root.join("stage")).unwrap();
+    let archive = sandbox.dist(&sandbox.archive_of(&host_target(), &old));
+    let args = ["--archive", archive.to_str().unwrap(), "--sums", sums];
+    let err = sandbox.refused(&args, &[]);
+    assert!(err.contains("cannot run as the boat shim"), "{err}");
+    assert!(err.contains("set pool.enabled = false"), "{err}");
+    assert_eq!(fs::read(&installed).unwrap(), before);
+
+    fs::remove_file(sandbox.home(".local/bin/boat")).unwrap();
+    sandbox.ok(&args, &[]);
 }

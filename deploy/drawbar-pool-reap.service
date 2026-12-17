@@ -1,0 +1,11 @@
+# drawbar unit: drawbar install writes this file with the boat shim, and drawbar uninstall removes it.
+[Unit]
+Description=drawbar: stop idle pooled boat sandboxes and retire old ones
+Documentation=https://ottoops.com/drawbar/boat-pool.html
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+LimitNOFILE=1048576
+TimeoutStartSec=15min
+ExecStart=%h/.local/bin/drawbar pool reap
