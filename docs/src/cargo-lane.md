@@ -18,6 +18,7 @@ install it as [Installing](#installing) says.
 | `cargo metadata`, `fmt`, `run` and every other subcommand | local, untouched | Light, or the program itself. |
 | `cargo test`, `nextest`, `clippy`, the machine is quiet | local, in the slice | Fastest when nothing else is building. |
 | The same, from an agent session, while the machine is busy | a warm boat sandbox from the repository's pool | Moves the load off the desktop for about a cent a run. |
+| The same, when boat fails before cargo starts | one more sandbox; then local once the machine is no longer busy, or exit 75 | The run left because the machine was busy (see [When boat cannot serve a run](#when-boat-cannot-serve-a-run)). |
 | `cargo mutants` with up to `mutants_local_max` (40) mutants | the local lane | One run at a time, in a cgroup with no swap. |
 | `cargo mutants` with more, under `mutants_remote_max_dollars` ($0.50) | boat, sharded, while more than `mutants_remote_start_reserve` (250) starts remain today; otherwise the local lane | A whole-crate drawbar run takes 17 minutes for about $0.11. |
 | `cargo mutants` over the cap and over `mutants_local_hard_max` (200) | refused, exit 75 | Grade it on GitHub Actions, which is free for public repositories. |
@@ -59,11 +60,13 @@ tree that is packed) and packed by its `.gitignore`, plus any ignored
 `Cargo.lock`. A copy with neither `.git` nor `.gitignore` runs locally. IDE-style calls
 pass straight through: `--message-format`, `--no-run`, `--manifest-path`,
 `--list` and `--fix`. An offloaded run drops `--target-dir`, since its build
-stays on the sandbox. A run that boat cannot serve runs locally instead.
+stays on the sandbox. A run that boat cannot serve goes as
+[When boat cannot serve a run](#when-boat-cannot-serve-a-run) says.
 
 Agent runs that stay local share `local_slots` slots (default 2). That covers runs
 below the thresholds, repositories not in `offload_repos`, and runs boat cannot
-start, for example once the plan's daily sandbox starts are used up. A run that
+serve that may still run here, as
+[When boat cannot serve a run](#when-boat-cannot-serve-a-run) says. A run that
 finds every slot taken waits up to `local_slot_wait` seconds (default 1800), then
 exits 75. The slot lock is not passed to cargo, so a process a test leaks cannot
 hold a slot.
@@ -93,6 +96,49 @@ that types it out of habit still builds in the slice
 directly, outside the slice, with no CPU quota or memory cap, and records a
 `bypass` decision, as [Installing](#installing) describes. Any other value of
 `CARGO_LANE` routes as if it were unset.
+
+### When boat cannot serve a run
+
+Boat can fail before cargo starts: no slot or start is free, a sandbox does
+not start, hydrate or take the worktree, or `boat exec` never starts cargo.
+What happens next depends on why the run left the desktop.
+
+With `offload=always` the run did not leave because the machine was busy, so
+it runs locally through the local slots.
+
+A run that offloaded because the machine was busy never falls back to it
+while it stays busy ([ADR 0042](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0042-retry-a-busy-offload-once-and-never-fall-back-to-a-busy-desktop.md)):
+
+1. When boat failed on a sandbox it was listing, starting, resuming or using,
+   cargo-lane tries once more on another sandbox. That covers a pool slot that
+   does not hydrate, extend, sync or start cargo, a resume or create that fails
+   with an error other than `rate_limited`, `limit_reached` or
+   `no_ready_machine`, an unreadable `boat list`, and a one-shot
+   sandbox that does not start, hydrate or take the copy. The retry passes
+   the failed sandbox's id to the pool, which never hands that sandbox out
+   again to it, even when its delete failed; a one-shot retry always starts a
+   new sandbox. A failure before boat had a sandbox to give is not retried:
+   every slot busy for `pool_wait`, no start left above the reserve, one of
+   those three errors, `boat limits` failing or refusing a start, the start
+   lock held, a missing `boat` or `jq`, or a tree that cannot be packed.
+2. When boat still cannot serve the run, cargo-lane checks the machine again
+   with the repository's thresholds. If it is no longer busy, the run takes a
+   local slot. Otherwise it exits 75 without starting cargo, naming both
+   reasons: 75 means "not here, not now", so run it again later.
+
+A repository whose thresholds are `:0:0`, such as Inspan's, is busy on every
+check, so its runs exit 75 whenever boat cannot serve them.
+
+`decisions.jsonl` records each step under the run's `run` id. A retry is
+`"decision":"retry"`, with the first failure as `reason` and the failed
+sandbox's id as `sandbox_id` when there was one. The run's last entry is its
+final route: `offload` when the run stayed on boat; `local`, whose `reason`
+ends in `this machine is no longer busy`; or `"decision":"busy"`, with what
+still makes the machine busy as `reason` and the last failure as
+`boat_failure`.
+The run's completion record keeps the last failed attempt's `boat_failure`,
+`stderr_tail`, `slot_start` and `slot_end`, and a run that exits 75 here has
+the outcome `busy`.
 
 ## The slice
 
@@ -445,7 +491,8 @@ within each step:
 4. if every usable slot is busy, including one another run is still starting,
    it waits up to `pool_wait` (600) seconds for one to free up, checking every
    5 seconds, or every second while another run holds the start lock;
-5. otherwise it runs locally, through the local slots.
+5. otherwise boat cannot serve the run (see
+   [When boat cannot serve a run](#when-boat-cannot-serve-a-run)).
 
 Steps 2 and 3 swap when recent resumes were slower than golden creates. When
 no running slot is free and a stopped one is, the run reads the repository's
@@ -514,8 +561,9 @@ When boat fails:
   sandbox;
 - any other failure before cargo starts, such as a failed hydrate, extend or
   sync, a slot with no runnable cargo, or a `boat exec` that never started
-  cargo, deletes the slot and runs locally, as does an exec that fails without
-  a cargo exit code cargo-lane can read back from the slot;
+  cargo, deletes the slot, as does an exec that fails without a cargo exit
+  code cargo-lane can read back from the slot, and the run goes as
+  [When boat cannot serve a run](#when-boat-cannot-serve-a-run) says;
 - a cargo failure is the run's result, and the slot stays;
 - an interrupted run marks itself cancelled on the slot, so a cargo it
   already dispatched never starts, and stops its process group; the next sync
@@ -535,7 +583,8 @@ entry carries `resume_check`: the window in `hours`, `resumed_runs`,
 `fewer than N runs of each` or `no golden snapshot`); the run's completion
 record carries the same object. cargo-lane logs a one-shot run with the pool on as
 `"via":"one-shot"`, with no `sandbox`, `start` or `waited`, before it asks
-boat, so a `local` entry follows when boat cannot start the sandbox. The
+boat, so a `local`, `retry` or `busy` entry follows when boat cannot start
+the sandbox. The
 entry for a run with `pool=off` has no `via`. `pool=off` turns the pool off.
 
 #### The reaper and pool status
@@ -744,7 +793,7 @@ a completion record too; a build that logs nothing gets neither. The reaper's an
 | Field | Meaning |
 |---|---|
 | `cmd` | The cargo subcommand. |
-| `outcome` | `ok` (cargo ran and exited 0), `test-failure` (cargo ran and exited non-zero without an infrastructure signature), `infra` (unexpected signal 129-192 including OOM kill 137, missing cargo 126/127, failure before cargo started, partial sharded mutants failure, and on boat runs also ENOSPC, child rustc/linker SIGKILL or SIGBUS, boat or ssh lost, and sync failure; local runs stay attached to the caller's terminal without piping stderr, so a local ENOSPC or child rustc OOM that cargo reports as exit 101 is recorded as `test-failure`), `cancelled` (the run got `TERM`, `HUP` or `INT`), `busy` (no local slot or mutants lane), `refused` (over the mutants cost cap and hard max), `cached` (a reused mutants result), or `lost` (see below; an abandoned record whose exit status could not be recovered is also `lost`). |
+| `outcome` | `ok` (cargo ran and exited 0), `test-failure` (cargo ran and exited non-zero without an infrastructure signature), `infra` (unexpected signal 129-192 including OOM kill 137, missing cargo 126/127, failure before cargo started, partial sharded mutants failure, and on boat runs also ENOSPC, child rustc/linker SIGKILL or SIGBUS, boat or ssh lost, and sync failure; local runs stay attached to the caller's terminal without piping stderr, so a local ENOSPC or child rustc OOM that cargo reports as exit 101 is recorded as `test-failure`), `cancelled` (the run got `TERM`, `HUP` or `INT`), `busy` (no local slot or mutants lane, or boat could not serve a run that offloaded because the machine was busy, and it still was), `refused` (over the mutants cost cap and hard max), `cached` (a reused mutants result), or `lost` (see below; an abandoned record whose exit status could not be recovered is also `lost`). |
 | `exit` | The run's exit status. |
 | `where` | `local`, `boat` or `cache`. |
 | `path` | `local`; on boat a pool slot that was `running`, `resumed`, or newly created from the repository's golden snapshot (`golden`) or from `snapshot_base` (`created`); a fresh sandbox deleted afterwards (`one-shot`); or `shards` for sharded mutants grading. |
@@ -752,10 +801,10 @@ a completion record too; a build that logs nothing gets neither. The reaper's an
 | `cargo_ms` | Milliseconds cargo ran. On boat it is the whole `boat exec` that runs cargo, so connecting to the sandbox counts here and not in `ready_ms`; for `shards` it runs from the first shard's `cargo mutants` start to the end of grading, so packing and starting sandboxes count in `ready_ms`. |
 | `sandbox`, `snapshot` | The pool slot, and the snapshot a new sandbox started from. |
 | `resume_check` | The comparison of resumes with golden creates that picked the slot, as in its `offload` entry (see [The sandbox pool](#the-sandbox-pool)). |
-| `boat_failure` | Why boat could not serve the run, such as `could not pack ...`, `boat exec ... cargo's result could not be read`, or `boat has no sandbox starts left until ...`; `where` then says where it ran instead. |
+| `boat_failure` | Why boat could not serve the run, such as `could not pack ...`, `boat exec ... cargo's result could not be read`, or `boat has no sandbox starts left until ...`; after a retry, the last failure. `where` then says where it ran instead: `boat` when a retry served it, none when it exited 75. |
 | `infra_reason` | Present on `infra` outcomes: `enospc`, `oom`, `oom-or-sigkill`, `signal`, `boat-lost`, `sync-failure`, `cargo-not-found`, or `shard-failed`. |
-| `stderr_tail` | Present on boat and sync `infra` failures (and preserved across a local fallback after a failed boat sync or exec): the last 40 lines (capped at 4096 bytes) of stderr with internal markers, ANSI escapes and control characters stripped and tokens, credentials, Authorization/Bearer headers, URL passwords and PEM private keys replaced with `[REDACTED]`. |
-| `slot_start`, `slot_end` | Present on boat `infra` failures (and failed sync/exec fallbacks): the sandbox's disk and memory snapshot at the start and end of the run (`disk_pct`, `disk_used_mib`, `disk_total_mib`, `mem_pct`, `mem_used_mib`, `mem_total_mib`, omitting any field the host's `df` or `/proc/meminfo` did not report). |
+| `stderr_tail` | Present on boat and sync `infra` failures (and kept across a retry, a local fallback or an exit 75 after a failed boat sync or exec): the last 40 lines (capped at 4096 bytes) of stderr with internal markers, ANSI escapes and control characters stripped and tokens, credentials, Authorization/Bearer headers, URL passwords and PEM private keys replaced with `[REDACTED]`. |
+| `slot_start`, `slot_end` | Present on boat `infra` failures (and kept across a retry, a local fallback or an exit 75 after a failed sync or exec): the sandbox's disk and memory snapshot at the start and end of the run (`disk_pct`, `disk_used_mib`, `disk_total_mib`, `mem_pct`, `mem_used_mib`, `mem_total_mib`, omitting any field the host's `df` or `/proc/meminfo` did not report). |
 | `signal` | The signal that cancelled the run. |
 
 The process that started the run waits for cargo, or for `boat-cargo`, and

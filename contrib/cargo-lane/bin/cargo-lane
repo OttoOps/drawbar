@@ -321,37 +321,73 @@ route_offload() {
   done
   if cl_in_git .; then slug=$(cl_repo_slug .); else slug=$(cl_manifest_repo .); fi \
     || queued_run "no GitHub repository for this directory" "$@"
-  local th
+  local th min_load min_runs
   th=$(repo_thresholds "$slug") || queued_run "$slug is not in offload_repos" "$@"
-  # shellcheck disable=SC2086
-  if [ "$offload" != always ] && ! contention $th; then queued_run "below the offload thresholds" "$@"; fi
+  read -r min_load min_runs <<<"$th"
+  if [ "$offload" != always ] && ! contention "$min_load" "$min_runs"; then queued_run "below the offload thresholds" "$@"; fi
   [ "$offload" = always ] && reason="offload=always"
-  local code why infra=${CL_STATE}/boat-cargo.infra.$$
-  if [ "$pool" = off ]; then
-    if ! cl_boat_ready; then
-      cl_run_note boat_failure "$(cl_json "$CL_WHY")"
-      queued_run "boat cannot start a sandbox" "$@"
+  local code why box retry extra infra=${CL_STATE}/boat-cargo.infra.$$
+  boat_run() {
+    if [ "$pool" = off ]; then
+      cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead (CARGO_LANE=local for a test that needs this machine)"
+      cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
+      cl_run_child env CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
+    else
+      cl_say "this machine is busy ($reason): running 'cargo $sub' on boat instead (CARGO_LANE=local for a test that needs this machine)"
+      cl_run_note where '"boat"'
+      cl_run_child env CARGO_LANE_SUB="$sub" CARGO_LANE_REASON="$reason" CARGO_LANE_AVOID_SANDBOX="${1:-}" \
+        "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
     fi
-    cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead (CARGO_LANE=local for a test that needs this machine)"
-    cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
-    cl_run_child env CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
-    code=$?
-  else
-    cl_say "this machine is busy ($reason): running 'cargo $sub' on boat instead (CARGO_LANE=local for a test that needs this machine)"
-    cl_run_note where '"boat"'
-    cl_run_child env CARGO_LANE_SUB="$sub" CARGO_LANE_REASON="$reason" "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
-    code=$?
-  fi
-  if [ "$code" = 75 ] && [ -f "$infra" ] && [ -z "$CL_RUN_SIGNAL" ]; then
-    why="boat run failed before cargo started"
-    [ "$pool" = off ] || why=$(cat "$infra" 2>/dev/null)
+  }
+  boat_failed() {
+    if [ "$1" != 75 ] || [ ! -f "$infra" ] || [ -n "$CL_RUN_SIGNAL" ]; then
+      rm -f "$infra"
+      return 1
+    fi
+    why=$(sed -n 1p "$infra" 2>/dev/null)
+    box=$(sed -n 's/^sandbox //p' "$infra" 2>/dev/null)
+    retry=$(sed -n '/^retry$/p' "$infra" 2>/dev/null)
     rm -f "$infra"
+  }
+  unserved() {
+    local failed=${1:-boat run failed before cargo started}; shift
+    if contention "$min_load" "$min_runs"; then
+      cl_log "\"cmd\":\"$sub\",\"decision\":\"busy\",\"reason\":$(cl_json "$reason"),\"boat_failure\":$(cl_json "$failed"),\"repo\":\"$slug\""
+      cl_run_reset
+      cl_run_note outcome '"busy"'
+      cl_say "boat could not run 'cargo $sub' ($failed), and this machine is still busy ($reason): not running it here; retry later"
+      exit 75
+    fi
+    cl_say "boat could not run 'cargo $sub' ($failed); this machine is no longer busy, so running locally"
+    cl_run_reset
+    queued_run "$failed; this machine is no longer busy" "$@"
+  }
+
+  if [ "$pool" = off ] && ! cl_boat_ready; then
+    cl_run_note boat_failure "$(cl_json "$CL_WHY")"
+    [ "$offload" != always ] || queued_run "boat cannot start a sandbox" "$@"
+    unserved "boat cannot start a sandbox: $CL_WHY" "$@"
+  fi
+  boat_run
+  code=$?
+  boat_failed "$code" || exit "$code"
+  if [ "$offload" = always ]; then
+    [ "$pool" != off ] || why="boat run failed before cargo started"
     cl_say "boat run failed before cargo started; running locally"
     cl_run_reset
     queued_run "${why:-boat run failed before cargo started}" "$@"
   fi
-  rm -f "$infra"
-  exit "$code"
+  if [ -n "$retry" ]; then
+    extra=""
+    [ -z "$box" ] || extra=",\"sandbox_id\":$(cl_json "$box")"
+    cl_log "\"cmd\":\"$sub\",\"decision\":\"retry\",\"reason\":$(cl_json "$why"),\"repo\":\"$slug\"$extra"
+    cl_say "boat failed before cargo started ($why); trying once more on another sandbox"
+    cl_run_reset
+    boat_run "$box"
+    code=$?
+    boat_failed "$code" || exit "$code"
+  fi
+  unserved "$why" "$@"
 }
 
 golden() {

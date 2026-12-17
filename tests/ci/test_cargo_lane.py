@@ -152,6 +152,9 @@ case $1 in
     fi
     [ -z "${FAKE_LOCK_PROBE:-}" ] || { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.new"
     [ -n "${FAKE_BOAT_NEW_FAILS:-}" ] && { echo '{"error":"limit_reached"}'; exit 1; }
+    if [ -n "${FAKE_BOAT_NEW_FAILS_ONCE:-}" ] && [ ! -e "$FAKE_LOG/new.failed" ]; then
+      : > "$FAKE_LOG/new.failed"; echo '{"error":"no_ready_machine"}'; exit 1
+    fi
     echo '{"event":"ready","id":"bx_fake"}' ;;
   info) echo '{"sandbox":{"hydrated":true,"state":"running"}}' ;;
   ssh)
@@ -256,6 +259,7 @@ case $1 in
     box "$2" '.state = "running" | .archiveAfter = (now + 7200 | todate) | .ttlSeconds = 7200' ;;
   extend)
     [ -z "${FAKE_EXTEND_FAILS:-}" ] || exit 1
+    [[ " ${FAKE_EXTEND_FAILS_ON:-} " != *" $2 "* ]] || exit 1
     [ ! -f "$boxes/$2" ] || box "$2" ".archiveAfter = (now + $4 | todate) | .ttlSeconds = $4" ;;
   stop)
     [ -z "${FAKE_STOP_FAILS:-}" ] || exit 1
@@ -323,6 +327,16 @@ esac
 """
 
 
+FAKE_PGREP = r"""#!/usr/bin/env bash
+[ "$*" = "-c -x rustc" ] || exec /usr/bin/pgrep "$@"
+n=$(cat "$FAKE_LOG/pgrep.n" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$FAKE_LOG/pgrep.n"
+read -ra counts <<< "${FAKE_RUSTC:-0}"
+[ "$n" -lt "${#counts[@]}" ] || n=$((${#counts[@]} - 1))
+echo "${counts[$n]}"
+"""
+
+
 FAKE_SYSTEMCTL = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG/systemctl.calls"
 case "$*" in
@@ -374,6 +388,13 @@ class LaneHarness(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def contended(self, **config: str) -> None:
+        write_exe(self.fake / "pgrep", FAKE_PGREP)
+        self.set_config(
+            offload="auto", offload_repos="OttoOps/drawbar:100000:100000", offload_min_rustc="5",
+            offload_min_mem_avail_gib="0", **config,
+        )
 
     def git(self, *args: str) -> str:
         return subprocess.run(
@@ -895,6 +916,61 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["clippy"])
         self.assertIn("running locally", r.stderr)
+        self.assertEqual(len([c for c in self.calls("boat") if c.startswith("new ")]), 1)
+        self.assertEqual([d["decision"] for d in self.decisions()], ["offload", "local"])
+
+    def test_a_busy_run_retries_a_failed_start_on_a_new_sandbox(self) -> None:
+        self.contended()
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_BOAT_NEW_FAILS_ONCE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+        names = [c.split("--name ")[1].split()[0] for c in self.calls("boat") if c.startswith("new ")]
+        self.assertEqual(len(names), 2)
+        self.assertNotEqual(names[0], names[1])
+        decisions = self.decisions()
+        self.assertEqual([d["decision"] for d in decisions], ["offload", "retry", "offload"])
+        self.assertEqual(decisions[1]["reason"], "could not start a sandbox")
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["path"], run["outcome"], run["exit"]), ("boat", "one-shot", "ok", 0))
+        self.assertEqual(run["boat_failure"], "could not start a sandbox")
+
+    def test_a_busy_run_boat_cannot_serve_exits_75(self) -> None:
+        self.contended()
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_BOAT_NEW_FAILS="1")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("still busy (10 rustc processes running)", r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(len([c for c in self.calls("boat") if c.startswith("new ")]), 2)
+        decisions = self.decisions()
+        self.assertEqual([d["decision"] for d in decisions], ["offload", "retry", "offload", "busy"])
+        self.assertEqual((decisions[-1]["reason"], decisions[-1]["boat_failure"]),
+                         ("10 rustc processes running", "could not start a sandbox"))
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["outcome"], run["exit"], run["boat_failure"]), ("busy", 75, "could not start a sandbox"))
+        self.assertNotIn("where", run)
+
+    def test_a_failed_offload_runs_locally_once_the_machine_is_quiet(self) -> None:
+        self.contended()
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10 0", FAKE_BOAT_NEW_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no longer busy, so running locally", r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        decisions = self.decisions()
+        self.assertEqual([d["decision"] for d in decisions], ["offload", "retry", "offload", "local"])
+        self.assertEqual(decisions[-1]["reason"], "could not start a sandbox; this machine is no longer busy")
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["outcome"], run["boat_failure"]), ("local", "ok", "could not start a sandbox"))
+
+    def test_a_busy_run_boat_cannot_start_is_not_retried(self) -> None:
+        self.contended()
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_BOAT_NO_STARTS="1")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertFalse([c for c in self.calls("boat") if c.startswith("new ")])
+        (busy,) = self.decisions()
+        self.assertEqual((busy["decision"], busy["boat_failure"]), (
+            "busy", "boat cannot start a sandbox: boat has no sandbox starts left until 2026-12-04T22:56:19Z"))
 
     def test_offload_skips_repos_not_listed(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/inspan")
@@ -2825,6 +2901,75 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
         self.assertFalse((self.state / "pool" / "drawbar" / "01.json").exists())
         self.assertIn("could not extend", self.decisions()[-1]["reason"])
+
+    def test_a_busy_run_retries_on_another_slot(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        now = time.time()
+        failed = self.seed("01", "running", last_use=now)
+        other = self.seed("02", "running", last_use=now - 100)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_EXTEND_FAILS_ON=failed)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertIn(f"delete {failed} --yes --json", self.calls("boat"))
+        self.assertEqual([line.split()[0] for line in (self.log / "boat.exec").read_text().splitlines()], [other])
+        retry, offload = self.decisions()
+        self.assertEqual((retry["decision"], retry["sandbox_id"]), ("retry", failed))
+        self.assertIn("could not extend", retry["reason"])
+        self.assertEqual((offload["decision"], offload["sandbox"]), ("offload", "pool-cargo-drawbar-02"))
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["where"], run["sandbox"], run["outcome"]), ("boat", "pool-cargo-drawbar-02", "ok"))
+        self.assertIn("could not extend", run["boat_failure"])
+
+    def test_a_retry_never_takes_the_sandbox_that_failed(self) -> None:
+        avoided = self.seed("01", "running")
+        r = subprocess.run(["boat-cargo", "--", "test"], cwd=self.repo,
+                           env=self.env(CARGO_LANE_AVOID_SANDBOX=avoided), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
+        self.assertFalse([c for c in self.calls("boat") if avoided in c and c.split()[0] in ("extend", "exec", "ssh")])
+        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
+
+    def test_a_busy_run_whose_retry_fails_exits_75_with_its_slot_facts(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
+        write_exe(self.fake / "sha256sum", '#!/usr/bin/env bash\necho "sha256sum: write error: No space left on device" >&2\nexit 1\n')
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_DF="95")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("still busy", r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        deleted = [c.split()[1] for c in self.boat_calls("delete")]
+        self.assertEqual(len(deleted), 2)
+        self.assertNotEqual(deleted[0], deleted[1])
+        retry, busy = self.decisions()
+        self.assertEqual((retry["decision"], retry["sandbox_id"]), ("retry", deleted[0]))
+        self.assertEqual((busy["decision"], busy["reason"]), ("busy", "10 rustc processes running"))
+        self.assertIn("could not sync", busy["boat_failure"])
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["outcome"], run["exit"]), ("busy", 75))
+        self.assertIn("No space left on device", run["stderr_tail"])
+        self.assertEqual(run["slot_start"]["disk_pct"], 95)
+        self.assertNotIn("where", run)
+        self.assertNotIn("infra_reason", run)
+
+    def test_a_slot_failure_runs_locally_once_the_machine_is_quiet(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10 0", FAKE_EXTEND_FAILS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test"])
+        self.assertEqual(len(self.boat_calls("new")), 2)
+        self.assertEqual([d["decision"] for d in self.decisions()], ["retry", "local"])
+        self.assertIn("no longer busy", self.decisions()[-1]["reason"])
+
+    def test_a_busy_run_with_no_slot_to_take_is_not_retried(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_STARTS_LEFT="10")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.boat_calls("new"), [])
+        (busy,) = self.decisions()
+        self.assertEqual(busy["decision"], "busy")
+        self.assertIn("no pool sandbox", busy["boat_failure"])
 
     def test_concurrent_starts_keep_the_reserve(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0", pool_max="OttoOps/drawbar:2")
