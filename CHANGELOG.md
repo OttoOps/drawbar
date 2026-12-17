@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0](https://github.com/OttoOps/drawbar/compare/v0.26.3...v0.27.0) - 2026-12-17
+
+### Added
+
+- *(cargo-lane)* keep CARGO_LANE=off in slice
+
+### Fixed
+
+- *(cargo-lane)* keep one attempt's slot facts
+- *(cargo-lane)* avoid a failed slot by name too
+- *(cargo-lane)* don't fall back to a busy desktop
+
+### Other
+
+- *(cargo-lane)* note busy-run exit in config
+- describe drawbar as the contention layer
+- *(adr)* add ADR-0041 for the contention layer
+
 ## [0.26.3](https://github.com/OttoOps/drawbar/compare/v0.26.2...v0.26.3) - 2026-12-17
 
 ### Fixed
