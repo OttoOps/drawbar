@@ -353,6 +353,19 @@ impl Member {
         self.status == Status::Free && !self.retire
     }
 
+    /// The `boat run` whose command it was leased for: the one kind of lease a process holds for an
+    /// agent the shim knows.
+    #[must_use]
+    pub fn run(&self) -> Option<Holder> {
+        self.holder.filter(|_| self.status == Status::Leased && self.owner.is_some())
+    }
+
+    /// Whether it serves one lease only: an agent sandbox made with `--no-env`, since boat clears
+    /// credential files only when it creates a sandbox.
+    fn single_use(&self) -> bool {
+        matches!(&self.class, Class::Agent { options, .. } if options.iter().any(|(name, _)| name == "--no-env"))
+    }
+
     /// Marks it as being started or checked, or stopped, by `holder`.
     pub fn take(&mut self, status: Status, holder: Holder) {
         self.status = status;
@@ -373,16 +386,12 @@ impl Member {
         self.since = now();
     }
 
-    /// Hands it back: free, and last used now. An agent sandbox made with `--no-env` is marked for
-    /// deletion, since boat clears credential files only when it creates one, and so is one a
-    /// command still runs in, so that command never reaches the next agent's work.
+    /// Hands it back: free, and last used now. A single-use sandbox is marked for deletion, and so
+    /// is one a command still runs in, so that command never reaches the next agent's work.
     pub fn release(&mut self) {
-        self.retire |= self.users.iter().any(Holder::alive);
+        self.retire |= self.single_use() || self.users.iter().any(Holder::alive);
         self.free();
         self.released = self.since;
-        if let Class::Agent { options, .. } = &self.class {
-            self.retire |= options.iter().any(|(name, _)| name == "--no-env");
-        }
     }
 
     fn to_json(&self) -> Value {
@@ -584,7 +593,8 @@ pub struct Data {
 impl Data {
     /// Drops what a dead process left: its starts and waits, its pending creates, and its claims,
     /// which go back to free. Drops a start after [`STALE_SECS`] too. Ends a lease no process
-    /// holds once it is over.
+    /// holds once it is over. Marks for deletion a sandbox whose `boat run` died before it handed
+    /// the sandbox back, since its command may still run there, and a free single-use one.
     pub fn settle(&mut self, t: u64) {
         let held = |holder: Option<&Holder>, at: u64| match holder {
             Some(holder) => holder.alive(),
@@ -609,10 +619,12 @@ impl Data {
                 },
             };
             if abandoned && m.status == Status::Leased {
+                m.retire |= m.run().is_some();
                 m.release();
             } else if abandoned {
                 m.free();
             }
+            m.retire |= m.status == Status::Free && m.single_use();
         }
     }
 
