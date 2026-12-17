@@ -3,7 +3,7 @@
 //! Under its own lock it lists boat's sandboxes once, then, for each member nobody holds:
 //!
 //! - ends a lease whose sandbox stopped, or an agent lease no process holds that went unused for
-//!   `pool.agent.lease_idle_secs`;
+//!   `pool.agent.lease_idle_secs`, unless a command the boat shim started still runs in it;
 //! - stops a running sandbox idle more than `pool.hot_idle_secs`;
 //! - deletes a stopped sandbox created more than `pool.retire_age_secs` ago, or stopped more than
 //!   `pool.stopped_retire_secs` ago (ADR 0033), and one marked for deletion.
@@ -127,6 +127,9 @@ impl Pool<'_> {
                     continue;
                 }
                 let kind = sb.kind();
+                if m.status == Status::Leased && !m.users.is_empty() {
+                    continue;
+                }
                 if m.status == Status::Leased {
                     let idle = t.saturating_sub(m.last_active.unwrap_or(m.since));
                     let why = if kind == Kind::Stopped {

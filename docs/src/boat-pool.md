@@ -148,7 +148,8 @@ subcommands that only read, such as `boat billing`, `boat env list` and
 `run`; a `stop` or `delete` with no sandbox, or with `--org`, `--api-url` or
 `--label`; a `stop` or `delete` of a cargo-lane slot or run or a `golden-*`
 sandbox; and `recover` of a pool sandbox another agent leases. When the pool's
-state cannot be read, `resume`, `fork`, `rename` and `recover` exit `75`. `-h` and `--help` reach boat
+state cannot be read, `resume`, `fork`, `rename` and `recover` exit `75`, and so
+does a command in a pool sandbox when the pool cannot record its use. `-h` and `--help` reach boat
 whatever the command.
 
 **Handing back.** A `boat new` records which agent leased the sandbox: its
@@ -160,8 +161,9 @@ the lease ended, they change nothing, say so, and exit `0`, so a late
 ([ADR 0044](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0044-hand-a-pooled-sandbox-back-only-for-the-agent-that-leased-it.md)).
 The reaper stops and retires the sandbox later. A command that works in a
 sandbox you lease, such as `boat exec`, `ssh`, `scp`, `push`, `forward` or
-`files`, counts as use, and the lease does not end, idle or by time, while that
-command runs. A sandbox made with `--no-env` is deleted once handed back,
+`files`, counts as use, and the lease does not end, idle, by time or when the
+sandbox stops, while that command runs. Such a command exits `75` when the
+sandbox changed hands between the shim reading it and recording its use. A sandbox made with `--no-env` is deleted once handed back,
 never handed out again, since boat clears credential files only when it
 creates a sandbox.
 
@@ -197,7 +199,8 @@ see [Status and doctor](status-and-doctor.md#health-checks).
 nobody holds:
 
 - ends a lease whose sandbox stopped, and an agent lease no process holds that
-  went unused for `pool.agent.lease_idle_secs`;
+  went unused for `pool.agent.lease_idle_secs`, unless a command the boat shim
+  started still runs in the sandbox;
 - stops a running sandbox idle for more than `pool.hot_idle_secs`;
 - deletes a stopped sandbox created more than `pool.retire_age_secs` ago or
   stopped more than `pool.stopped_retire_secs` ago, and one the pool
