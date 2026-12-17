@@ -19,7 +19,7 @@ with the git shim, as [Installing](#installing) says
 | The same, from an agent session, while the machine is busy | a warm boat sandbox from the repository's pool | Moves the load off the desktop for about a cent a run. |
 | The same, when boat fails before cargo starts | one more sandbox; then local once the machine is no longer busy, or exit 75 | The run left because the machine was busy (see [When boat cannot serve a run](#when-boat-cannot-serve-a-run)). |
 | `cargo mutants` with up to `mutants_local_max` (40) mutants | the local lane | One run at a time, in a cgroup with no swap. |
-| `cargo mutants` with more, under `mutants_remote_max_dollars` ($0.50) | boat, sharded, while more than `mutants_remote_start_reserve` (250) starts remain today; otherwise the local lane | A whole-crate drawbar run takes 17 minutes for about $0.11. |
+| `cargo mutants` with more, under `mutants_remote_max_dollars` ($0.50) | boat, sharded, when `mutants_remote` is `auto` and more than `mutants_remote_start_reserve` (250) starts remain today; otherwise the local lane | A whole-crate drawbar run takes 17 minutes for about $0.11. |
 | `cargo mutants` over the cap and over `mutants_local_hard_max` (200) | refused, exit 75 | Grade it on GitHub Actions, which is free for public repositories. |
 | Nightly whole-crate grading | GitHub Actions | `mutants-nightly.yml`, skipped when the commit is already graded. |
 | Any of the above with `CARGO_LANE=local` (or `off`) | local: tests in the slice after a local slot, mutants on the local lane, builds in the slice | A test that needs this machine. See [Keeping a run here](#keeping-a-run-here-and-the-bypass). |
@@ -164,7 +164,7 @@ The slice caps all of them together:
 
 Four agents each starting a cold build of a large crate can no longer take
 WSL2 down: the worst case is a failed build. Change the limits with
-`systemctl --user edit cargo-lane.slice`. `scope=off` in the config, or
+`systemctl --user edit cargo-lane.slice`. `scope = "off"` under `[lane.cargo]`, or
 `CARGO_LANE_SYSTEMD=0`, runs builds without a scope. When `XDG_RUNTIME_DIR` is unset, as in
 Codex shells, cargo-lane uses `/run/user/$UID`. Without a reachable user
 systemd there, builds run directly and `decisions.jsonl` records them as
@@ -382,7 +382,7 @@ The crate left is the repository's own, which is most of the time in both:
 Inspan's build script compiles helper binaries of its own. The copy itself
 took a second or less.
 
-`seed_target=off` in the config turns seeding off, and `seed_timeout` sets
+`seed_target = "off"` under `[lane.cargo]` turns seeding off, and `seed_timeout` sets
 the limit in seconds. See
 [ADR 0027](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0027-seed-a-new-worktrees-target-by-reflink-from-a-sibling.md).
 
@@ -460,10 +460,10 @@ interrupt. A pool slot stays for the next run.
 
 ### The sandbox pool
 
-Each repository in `offload_repos` has up to `pool_max` slots (12 for Inspan,
-8 for drawbar, 4 for any other; a bare number in `pool_max` sets the size for
-repositories it does not list), and a run deletes any slot numbered above a
-lowered `pool_max`. Two entries with the same repository name
+Each repository in `offload_repos` has up to `pool_max` slots: the count
+`pool.cargo.repo_slots` gives it in `~/.config/drawbar/config.toml`, else
+`pool.cargo.slots` (4). A run deletes any slot numbered above a lowered
+count. Two entries with the same repository name
 under different owners would share sandbox names, so those repositories, and
 any `boat-cargo` call for a repository not in `offload_repos` or from a tree
 without git, whose repository comes from an unverified `Cargo.toml`, or for a
@@ -763,10 +763,16 @@ the lane:
 enabled = false
 ```
 
-The lane still reads its own settings from `~/.config/cargo-lane/config`, as
-[Configuration](#configuration) describes. `drawbar install` does not write
-that file, so the lane runs on its defaults until you copy
-`contrib/cargo-lane/config.example` there.
+The lane reads its settings from `[lane.cargo]` and `[pool]` in the same
+file, as [Configuration](#configuration) describes, and runs on their defaults
+until you set them: every build, test and lint in `cargo-lane.slice`, nothing
+sent to boat. When `~/.config/cargo-lane/config` exists, `drawbar install`
+moves its keys into `config.toml` once the lane is in place, prints each key it
+moved or left out, and renames the old file to `config.moved-to-drawbar`.
+Until then the lane keeps reading the old file. When it cannot move them,
+install fails and leaves the old file for the next install; when `config.toml`
+is broken, a file cannot be read, or the moved keys would take `config.toml`
+past 64 KiB, it fails before it changes anything.
 
 The reaper, golden and sccache services run `~/.local/bin/cargo-lane` with
 `PATH` set to `~/.local/bin`, the directory `boat` was found in when you
@@ -800,7 +806,10 @@ source directory, git commit, dirty state and timestamp in
 `cargo-lane`, `mutants-remote` and `boat-cargo` into `~/.local/bin`, installs
 `cargo-lane.slice`, the golden and pool reaper services and timers, and the
 sccache server's service in `~/.config/systemd/user`, and writes
-`~/.config/cargo-lane/config` from `config.example` if there is none.
+`~/.config/cargo-lane/config` from `config.example` if there is none. A lane
+installed this way runs its scripts without the drawbar binary, so it reads
+that file, in the `key=value` format of earlier releases, and not
+`config.toml`.
 It refuses to
 replace a file it did not install, and it refuses a prefix with a quote,
 backslash or control character in it, such as a newline, tab or carriage
@@ -923,37 +932,59 @@ answer has no daily start count, the line says `unknown` and why.
 
 ## Configuration
 
-`~/.config/cargo-lane/config` holds `key=value` lines. Unknown keys are
-ignored with a warning. See `contrib/cargo-lane/config.example` for every key
-and its default. Its `offload_repos` and `golden_repos` are the suggested
-values; without them in the config both are empty, so nothing offloads and no
-golden snapshot is rebuilt. When `pool_hot_idle`, `pool_ttl`,
-`pool_retire_age`, `pool_stopped_retire`, `pool_disk_wipe_pct`, `pool_start_reserve`,
-`pool_wait`, `pool_resume_window_hours` or `pool_resume_min_runs` is empty or
-not a whole number, or `pool_ttl`, `pool_retire_age`,
-`pool_stopped_retire` or `pool_resume_min_runs` is 0, cargo-lane warns and uses that key's
-default, so a blank `pool_stopped_retire=` keeps the 600 seconds
-instead of retiring every stopped slot. The `pool_retire_days` and
-`pool_stopped_retire_days` keys of earlier releases are unknown keys now. A `pool_max` entry whose size is not a
-whole number is ignored with a warning, and its repository keeps its default
-size (12 for Inspan, 8 for drawbar), so a typo never deletes slots. `mutants_seconds_per_mutant` holds measured
-shard-seconds per mutant on boat `large`, per repository, and drives the cost
-estimate.
+The lane's settings live in `~/.config/drawbar/config.toml`: its own under
+`[lane.cargo]`, and its boat pool's under `[pool]`, which it shares with
+boat's other pool clients. [Configuration](configuration.md) lists every key
+with its default and maps cargo-lane's old pool keys to `[pool]`. This page
+names each setting as cargo-lane's messages and `cargo-lane pool status` do: by
+its key under `[lane.cargo]`, or by its old key for a pool setting, with
+`key=value` for a value.
 
-`CARGO_LANE_CONFIG` points cargo-lane at another config file. In an agent
-session (`CLAUDECODE`, `T3CODE_THREAD_ID` or `CODEX_THREAD_ID` set) on a
-machine that has `~/.config/cargo-lane/config`, that file is read first and the
-other file can only tighten it: `offload` can only move up from `off` to
-`auto` to `always`, `scope` from `off` to `auto` to `on`, and `mutants_remote`
-only to `auto` (any other value keeps mutants local);
-`local_slots`, `offload_min_rustc`, `offload_min_scopes`, `offload_min_load`,
-the mutants job counts and `mutants_local_max`/`mutants_local_hard_max` can only
-go down; `offload_min_mem_avail_gib` can only go up; `seed_target` can only
-be turned `off`; `seed_timeout` can only go down, and not below 1; and `offload_repos`,
+The binary reads the file each time it runs a lane script and hands the
+script every setting; the scripts read no config file, unless
+`~/.config/cargo-lane/config` still waits for `drawbar install` to move it, as
+the last paragraph of this section describes. A file that cannot be read, or
+that holds one unknown key or bad value, is ignored whole: the lane runs on its
+defaults, each call prints one `drawbar:` line, and `cargo-lane doctor` warns.
+So do settings that come to more than 64 KiB once the binary writes them out
+for the scripts. The defaults
+route every build, test and lint into `cargo-lane.slice` and send nothing to
+boat: `offload_repos` and `golden_repos` are empty, so nothing offloads and no
+golden snapshot is rebuilt, and `mutants_remote` is `off`. The slice's limits
+are in its unit file, so no setting, and no broken file, lifts them.
+`mutants_seconds_per_mutant` holds measured shard-seconds per mutant on boat
+`large`, per repository name, and drives the cost estimate.
+
+`CARGO_LANE_CONFIG` names another file in the same format, read for the lane
+only; only its lane settings apply. Outside an agent session it replaces
+`config.toml`. In an agent session (`CLAUDECODE`, `T3CODE_THREAD_ID` or
+`CODEX_THREAD_ID` set) it can only tighten `config.toml`, or the defaults when
+that file is missing or ignored: `offload` can only
+move up from `off` to `auto` to `always`, `scope` from `off` to `auto` to
+`on`, and `mutants_remote` only to `auto` (any other value keeps mutants
+local); `local_slots`, `offload_min_rustc`, `offload_min_scopes`,
+`offload_min_load`, the mutants job counts and
+`mutants_local_max`/`mutants_local_hard_max` can only go down;
+`offload_min_mem_avail_gib` can only go up; `seed_target` can only be turned
+`off`; `seed_timeout` can only go down, and not below 1; and `offload_repos`,
 `scope_slice` and `mutants_lane_memory_max` cannot change. Each refused key is
 reported once per run on stderr and in `decisions.jsonl` as
-`override-refused`. Other keys apply as written. Outside an agent session the
-other file replaces the machine config, as before.
+`override-refused`. Other keys apply as written. An override that does not
+exist, cannot be read, or holds an unknown key or a bad value is ignored whole
+and `config.toml` stays in force, with one `drawbar: ignoring ...` line on each
+call.
+
+A lane that `contrib/cargo-lane/install.sh` installed runs without the binary,
+so it still reads `~/.config/cargo-lane/config`, which holds `key=value` lines
+in the old names, and `CARGO_LANE_CONFIG` names a file in that format. A lane
+that drawbar runs does the same while that file exists and drawbar has not
+renamed one to `config.moved-to-drawbar`. Unknown
+keys there are ignored with a warning, a blank or malformed pool number keeps
+that key's default, and a `pool_max` entry whose size is not a whole number
+keeps its repository's default size, so a typo never deletes slots.
+`contrib/cargo-lane/config.example` lists every key. `drawbar install`, when
+it installs the lane, moves that file's keys into `config.toml` once, as
+[Configuration](configuration.md) describes.
 
 See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md),
 [ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md),
