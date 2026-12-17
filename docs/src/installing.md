@@ -108,22 +108,26 @@ Both commands exit `0` on success, `1` when they refuse or a step fails, and
 [ADR 0008](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0008-install-by-copy-with-reversible-edits.md).
 
 On Linux, when install finds the real boat CLI (`[pool] boat` in the config,
-else the first `boat` on `PATH` outside `~/.local/bin`) and a systemd user
+else the first `boat` on `PATH` outside `~/.local/bin`, else
+`~/.local/opt/drawbar/real-boat`, else `~/.ascii/bin/boat`) and a systemd user
 manager, it also links `~/.local/bin/boat` to the copy, which makes drawbar the
 `boat` shim, records where the real boat is so every caller runs that one,
 and installs and enables `drawbar-pool-reap.timer`, which runs
 `drawbar pool reap` every minute; see [The boat shim](boat-pool.md#the-boat-shim).
 A `~/.local/bin/boat` drawbar did not make, such as another pool's shim, stays,
-and install says so and leaves the shim off, unless you pass `--force`. With
-it, install keeps the old `boat` in the displaced directory, as above, and
-prints a next step: stop and disable that pool's reaper, since drawbar does
-not, and it may stop or delete the sandboxes drawbar's pool hands out. Set
+and install says so and leaves the shim off, unless you pass `--force`. Disable
+that pool's reaper timer and stop its service first so no in-flight run overlaps
+with `drawbar-pool-reap.timer`; with `--force`, install keeps the old `boat` in
+the displaced directory, as above, and prints a reminder to stop and disable
+that pool's reaper timer and service if they are still active, since drawbar
+never disables or stops foreign units and another reaper may stop or delete the
+sandboxes drawbar's pool hands out. Set
 `pool.enabled = false` in the config to keep the shim off, or to take it and
 the timer off at the next install. Install leaves the shim off, and says why,
-when it finds no real boat, when the one it finds is `~/.local/bin/boat` itself,
-or when it cannot reach systemd; keep the real boat in another directory and set
-`[pool] boat` to it. `drawbar uninstall` removes the link and the timer and puts
-back the `boat` install replaced.
+when it finds no real boat, when the one it finds is drawbar or runs through
+`~/.local/bin/boat`, or when it cannot reach systemd; keep the real boat in
+another directory and set `[pool] boat` to it. `drawbar uninstall` removes the
+link and the timer and puts back the `boat` install replaced.
 
 `drawbar install --refresh-units` rewrites each systemd user unit that is
 installed and that drawbar wrote, from the binary's own copy, then runs

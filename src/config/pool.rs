@@ -27,8 +27,8 @@ pub struct Pool {
     /// reaper. `false` takes them off again.
     pub enabled: bool,
     /// `pool.boat`: the real boat CLI, called by this absolute path, `~/` already expanded. `None`
-    /// takes the one install recorded, else the first `boat` on `PATH` outside `~/.local/bin` that
-    /// is not drawbar.
+    /// takes the one install recorded, else the first `boat` on `PATH` outside `~/.local/bin`, else
+    /// `~/.ascii/bin/boat`, skipping drawbar and any path that runs through `~/.local/bin/boat`.
     pub boat: Option<PathBuf>,
     /// `pool.boat_config_home`: the directory the pool's own boat calls take as `XDG_CONFIG_HOME`,
     /// which holds the boat credential only the pool uses. `None` leaves boat's default.

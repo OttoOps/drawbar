@@ -224,14 +224,16 @@ entry fails. See
 `drawbar pool` runs the boat CLI that `boat` in the `[pool]` table names, by its
 absolute path. With no `boat` key it takes the one `drawbar install` recorded as
 the link `~/.local/opt/drawbar/real-boat`, beside the drawbar binary, so a
-caller's `PATH` does not choose the CLI. Install records, and the pool takes when
-there is no record or its CLI is gone, the first executable `boat` on
-`PATH` that is outside `~/.local/bin`, compared by the directory itself so a
-symlink or `..` that leads there is skipped too, and is not the drawbar binary,
-so it never runs a `boat` shim in the real CLI's place. A `boat` key that names
-the drawbar binary is an error, and install leaves the shim off when the real boat
-is at `~/.local/bin/boat` or runs through it. It passes boat an argument list,
-never a shell line, and kills a call that outlives its deadline.
+caller's `PATH` does not choose the CLI. Install checks `PATH` before an earlier
+record, and both paths check `~/.ascii/bin/boat` last. Searching `PATH` skips
+`~/.local/bin` (compared by the directory itself so a symlink or `..` that leads
+there is skipped too), and every source skips or rejects any drawbar binary and
+any path that runs through `~/.local/bin/boat`, so it never runs a `boat` shim
+in the real CLI's place. A `boat` key that names an unusable path, a drawbar
+binary, or a path running through `~/.local/bin/boat` is an error without
+falling back, and install leaves the shim off when no real boat resolves. It
+passes boat an argument list, never a shell line, and kills a call that outlives
+its deadline.
 
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`. drawbar creates the
 directory `0700` and uses it only when it is a directory this user owns that

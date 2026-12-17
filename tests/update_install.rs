@@ -713,3 +713,67 @@ fn a_release_that_cannot_be_the_boat_shim_is_refused_while_the_shim_is_installed
     assert!(stderr.contains("set pool.enabled = false"), "{stderr}");
     assert_eq!(sandbox.snapshot(), before);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn update_preserves_foreign_boat_shim_and_units_while_doctor_reports_the_conflict() {
+    let sandbox = Sandbox::new();
+    // Isolated PATH with only the tools update needs (no host /usr/local/bin or /usr/bin), so a
+    // host `boat` cannot interfere with off-PATH fallback discovery.
+    let sys_bin = sandbox.root.join("sys-bin");
+    fs::create_dir_all(&sys_bin).unwrap();
+    for tool in ["curl", "tar", "gzip", "cat"] {
+        if let Some(real) =
+            [format!("/usr/bin/{tool}"), format!("/bin/{tool}")].into_iter().find(|p| Path::new(p).exists())
+        {
+            std::os::unix::fs::symlink(real, sys_bin.join(tool)).unwrap();
+        }
+    }
+    let isolated_path = format!("{}:{}", sandbox.home(".local/bin").display(), sys_bin.display());
+
+    let out = sandbox.command(DRAWBAR).env("PATH", &isolated_path).arg("install").output().unwrap();
+    assert!(out.status.success(), "install: {}", text(&out.stderr));
+    let _ = fs::remove_file(sandbox.root.join("systemctl.log"));
+
+    fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+    fs::write(sandbox.home(".config/drawbar/config.toml"), "[lane]\nenabled = false\n").unwrap();
+
+    // Off-PATH real boat CLI, foreign shim in ~/.local/bin/boat, and a foreign reaper unit.
+    let ascii_boat = sandbox.home(".ascii/bin/boat");
+    fs::create_dir_all(ascii_boat.parent().unwrap()).unwrap();
+    script(&ascii_boat, "exit 0\n");
+    let legacy = sandbox.root.join("legacy-pool/boat");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    script(&legacy, "echo legacy\n");
+    std::os::unix::fs::symlink(&legacy, sandbox.home(".local/bin/boat")).unwrap();
+    fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+    let foreign_unit = sandbox.home(UNIT_DIR).join("legacy-boat-pool.timer");
+    let foreign_body = "[Unit]\nDescription=legacy pool reaper\n";
+    fs::write(&foreign_unit, foreign_body).unwrap();
+
+    let old_copy = fs::metadata(sandbox.installed()).unwrap().ino();
+    sandbox.publish(NEWER);
+
+    let out = sandbox.command(sandbox.installed()).env("PATH", &isolated_path).arg("update").output().unwrap();
+    let (stdout, stderr) = expect(&out, 1);
+    assert_ne!(fs::metadata(sandbox.installed()).unwrap().ino(), old_copy, "the binary was not updated");
+    assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), legacy);
+    assert_eq!(fs::read_to_string(&foreign_unit).unwrap(), foreign_body);
+    assert!(sandbox.home(".local/opt/drawbar/real-boat").symlink_metadata().is_err());
+    assert!(sandbox.home(UNIT_DIR).join("drawbar-pool-reap.timer").symlink_metadata().is_err());
+    assert!(!sandbox.systemctl_calls().iter().any(|c| c.contains("legacy-boat-pool")));
+    assert!(stdout.contains("fail  pool.shim:") && stdout.contains(".ascii/bin/boat"), "{stdout}");
+    assert!(stdout.contains("drawbar install --force") && stdout.contains("pool.enabled = false"), "{stdout}");
+    assert!(stderr.contains("doctor reports"), "{stderr}");
+
+    // Disabling the pool retains the foreign shim and unit and lets update finish cleanly.
+    fs::write(sandbox.home(".config/drawbar/config.toml"), "[lane]\nenabled = false\n[pool]\nenabled = false\n")
+        .unwrap();
+    sandbox.publish("99.1.0");
+    let out = sandbox.command(sandbox.installed()).env("PATH", &isolated_path).arg("update").output().unwrap();
+    let (stdout, stderr) = expect(&out, 0);
+    assert!(stdout.contains("ok    pool.shim: pool.enabled is false"), "{stdout}");
+    assert!(!stderr.contains("doctor reports"), "{stderr}");
+    assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), legacy);
+    assert_eq!(fs::read_to_string(&foreign_unit).unwrap(), foreign_body);
+}

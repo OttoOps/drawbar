@@ -5,7 +5,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::{Check, Context, is_executable_file};
-use crate::config::Location;
 use crate::install::{BOAT, POOL_TIMER, Slot, classify, unit_is_ours};
 use crate::pool::boat::{SERVICE_PATH, locate, private_dir};
 use crate::pool::state::{Store, dir_from_lookup};
@@ -25,10 +24,7 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
         Err(err) => return vec![Check::fail("pool.shim", format!("cannot read {shown}: {err}"), "make it readable")],
     };
     let ours = slot == Slot::Ours;
-    let home = Location::from_lookup(ctx.var).home;
-    let real = locate(cfg.boat.as_deref(), (ctx.var)("PATH"), home.as_deref()).and_then(|boat| {
-        if resolve::is_drawbar_binary(&boat) { Err(format!("{} is drawbar itself", boat.display())) } else { Ok(boat) }
-    });
+    let real = locate(cfg.boat.as_deref(), (ctx.var)("PATH"), Some(&layout.home));
     let shim = match (&real, slot) {
         _ if !cfg.enabled && ours => Check::warn(
             "pool.shim",
@@ -36,12 +32,29 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
             "run `drawbar install`, which takes it off",
         ),
         _ if !cfg.enabled => Check::ok("pool.shim", "pool.enabled is false, so the boat shim is off"),
-        (Err(why), _) if ours => Check::fail(
+        (Err(why), Slot::Ours) => Check::fail(
             "pool.shim",
             format!("{shown} is the boat shim, but it finds no real boat: {why}"),
             "install the boat CLI, or set pool.boat to its absolute path",
         ),
-        (Err(_), _) => Check::ok("pool.shim", "no real boat CLI is installed, so the boat pool is off"),
+        (Err(why), Slot::Foreign | Slot::Legacy) => Check::fail(
+            "pool.shim",
+            format!("{shown} is not drawbar's boat shim, and drawbar could not locate the real boat CLI: {why}"),
+            "disable the other pool's reaper timer and stop its service first, set pool.boat to the real boat CLI's \
+             absolute path outside ~/.local/bin and run `drawbar install --force`, or set pool.enabled = false to \
+             keep it",
+        ),
+        (Err(why), Slot::Directory) => Check::fail(
+            "pool.shim",
+            format!("{shown} is a directory, not the boat shim: {why}"),
+            format!("move {shown} out of the way, or set pool.enabled = false to leave the boat shim off"),
+        ),
+        (Err(why), Slot::Missing) if cfg.boat.is_some() => Check::fail(
+            "pool.shim",
+            why.clone(),
+            "set pool.boat to the real boat CLI's absolute path outside ~/.local/bin, or unset it",
+        ),
+        (Err(_), Slot::Missing) => Check::ok("pool.shim", "no real boat CLI is installed, so the boat pool is off"),
         (Ok(real), Slot::Ours) => {
             Check::ok("pool.shim", format!("{shown} is the boat shim, which calls the real boat at {}", real.display()))
         }
@@ -55,11 +68,14 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
             format!("{shown} is a directory, not the boat shim"),
             format!("move {shown} out of the way, then run `drawbar install`"),
         ),
-        (Ok(_), Slot::Foreign | Slot::Legacy) => Check::fail(
+        (Ok(real), Slot::Foreign | Slot::Legacy) => Check::fail(
             "pool.shim",
-            format!("{shown} is not drawbar's boat shim, so agents' boat sandboxes skip the pool"),
-            "run `drawbar install --force` (uninstall puts the old one back) and stop the other pool's reaper, \
-             or set pool.enabled = false to keep it",
+            format!(
+                "{shown} is not drawbar's boat shim, so agents' boat sandboxes skip the pool (real boat at {})",
+                real.display()
+            ),
+            "disable the other pool's reaper timer and stop its service first, then run `drawbar install --force` \
+             (uninstall puts the old one back), or set pool.enabled = false to keep it",
         ),
     };
     let mut out = vec![shim];

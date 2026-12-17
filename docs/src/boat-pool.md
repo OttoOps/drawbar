@@ -10,14 +10,22 @@ to every sandbox it holds. The pool needs Linux. On other platforms
 `drawbar pool` says so and exits 1.
 
 The pool calls the real boat CLI by absolute path, from `boat` in the `[pool]`
-table (see [Configuration](configuration.md)). When that key is unset, it uses
-the one `drawbar install` recorded as the link
-`~/.local/opt/drawbar/real-boat`, so agents and systemd services run the same CLI
-whatever their `PATH`. Install takes the first executable `boat` on its `PATH`
-that is outside `~/.local/bin`, under any path that leads there, and is not the
-drawbar binary itself, so the pool never calls a shim in place of the real CLI.
-With no record, or one whose CLI is gone, the pool searches `PATH` by the same
-rule. Run install again after you move the CLI or want another one.
+table (see [Configuration](configuration.md)). When `pool.boat` is set, drawbar
+uses only that path and fails if it is not executable, is drawbar itself, or
+runs through `~/.local/bin/boat`, without falling back. When `pool.boat` is
+unset, runtime calls (`drawbar pool` and the `boat` shim) try:
+
+1. the link `drawbar install` recorded at `~/.local/opt/drawbar/real-boat`, so
+   agents and systemd services run the same CLI whatever their `PATH`;
+2. the first executable `boat` on `PATH` outside `~/.local/bin`;
+3. `~/.ascii/bin/boat`, where Boat's own installer places the CLI by default.
+
+`drawbar install` searches in the install order instead: `pool.boat`, then
+`PATH` outside `~/.local/bin`, then `~/.local/opt/drawbar/real-boat`, then
+`~/.ascii/bin/boat`. Every candidate skips drawbar itself and any path that runs
+through `~/.local/bin/boat` (including symlinked directories and symlink
+chains), so the pool never calls a shim in place of the real CLI. Run install
+again after you move the CLI or want another one.
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`
 (`~/.local/state/drawbar/pool` when `XDG_STATE_HOME` is unset or not an
 absolute path), a private directory that holds `pool.json` and its locks.
@@ -199,11 +207,41 @@ still manages its own slots. What a lane script runs, such as cargo or a test,
 goes through the pool.
 
 `drawbar install` also installs `drawbar-pool-reap.timer`, which runs
-`drawbar pool reap` every minute. When install replaces another pool's `boat`
-shim, that pool's reaper may still stop or delete sandboxes, so stop and disable
-it, as install's output says. `drawbar doctor` checks the shim, that it comes
-first on `PATH`, the pool's boat config, the reaper timer and the pool's state;
-see [Status and doctor](status-and-doctor.md#health-checks).
+`drawbar pool reap` every minute. `drawbar doctor` checks the shim, that it
+comes first on `PATH`, the pool's boat config, the reaper timer and the pool's
+state; see [Status and doctor](status-and-doctor.md#health-checks).
+
+### Migrating from another boat pool
+
+`drawbar update`, `drawbar install --refresh-units` and a plain
+`drawbar install` never replace a `~/.local/bin/boat` drawbar did not make and
+never touch another pool's systemd units
+([ADR 0018](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0018-update-in-place-from-a-verified-release.md)).
+When another pool owns `~/.local/bin/boat`, `drawbar doctor` fails `pool.shim`
+so agents do not silently bypass drawbar's pool. Choose one of two paths:
+
+- **Switch to drawbar's pool (without running two reapers).** First disable the
+  old pool's reaper timer and stop any in-flight run of its service yourself:
+
+  ```sh
+  systemctl --user disable --now <old-reaper>.timer
+  systemctl --user stop <old-reaper>.service
+  ```
+
+  Drawbar never disables or stops foreign units automatically; stopping the
+  service after disabling its timer ensures no running reaper overlaps with
+  `drawbar-pool-reap.timer` and stops or deletes sandboxes drawbar hands out.
+  If the real boat CLI is at a non-standard location outside `PATH` and
+  `~/.ascii/bin/boat`, set `boat = "/absolute/path/to/boat"` under `[pool]` in
+  `~/.config/drawbar/config.toml` (outside `~/.local/bin`). Then run
+  `drawbar install --force`, which records the real CLI at
+  `~/.local/opt/drawbar/real-boat`, moves the old `~/.local/bin/boat` into
+  `~/.local/opt/drawbar/displaced/boat` (`drawbar uninstall` puts it back), and
+  enables `drawbar-pool-reap.timer`.
+- **Keep the old pool.** Set `enabled = false` under `[pool]` in
+  `~/.config/drawbar/config.toml`. Drawbar leaves the existing
+  `~/.local/bin/boat` and its reaper untouched, and `drawbar doctor` passes
+  `pool.shim`.
 
 ## Reaping
 

@@ -468,6 +468,15 @@ pub fn is_drawbar_binary(path: &Path) -> bool {
         && carries_marker(path).unwrap_or(false)
 }
 
+/// Whether the file at `path`, after symlinks, carries [`SELF_MARKER`].
+///
+/// # Errors
+///
+/// When `path` cannot be opened or read to scan for the marker.
+pub fn has_drawbar_marker(path: &Path) -> io::Result<bool> {
+    carries_marker(path)
+}
+
 fn carries_marker(path: &Path) -> io::Result<bool> {
     let needle = &SELF_MARKER[..];
     let mut file = File::open(path)?;

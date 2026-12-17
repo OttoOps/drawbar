@@ -28,7 +28,7 @@ key_ignore_env = []        # variables, or prefixes ending in *, a shared fetch 
 [pool]
 enabled = true             # false: `drawbar install` takes the boat shim and the pool's reaper off
 # boat = ""                # the real boat CLI; unset, the one `drawbar install` recorded, else the
-                           # first `boat` on PATH outside ~/.local/bin
+                           # first `boat` on PATH outside ~/.local/bin, else ~/.ascii/bin/boat
 # boat_config_home = ""    # XDG_CONFIG_HOME of the pool's own boat calls; unset, boat's default config
 hot_idle_secs = 180        # seconds a free sandbox runs before the reaper stops it
 retire_age_secs = 86400    # a stopped sandbox created longer ago than this is deleted

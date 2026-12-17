@@ -145,46 +145,72 @@ impl Boat for Cli {
 /// The symbolic link, relative to the home directory, to the real boat CLI install last found, so
 /// every caller runs that one whatever its `PATH`, systemd user services included.
 pub const RECORDED: &str = ".local/opt/drawbar/real-boat";
+/// The `boat` shim's place, relative to the home directory.
+const SHIM: &str = ".local/bin/boat";
+/// Where the boat CLI's own installer places it by default, checked last when config, the recorded
+/// link and `PATH` find none.
+pub const FALLBACK: &str = ".ascii/bin/boat";
 /// How many links the kernel follows before it gives up on a path.
 const MAX_LINKS: usize = 40;
 /// The `PATH` the reaper's service runs with, `~/.local/bin` left out.
 pub const SERVICE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The real boat CLI: `configured` when the config names one, else the one install recorded in
-/// [`RECORDED`], else the first `boat` on `path` outside `~/.local/bin` that is not this binary.
+/// [`RECORDED`], else the first `boat` on `path` outside `~/.local/bin`, else [`FALLBACK`] under
+/// `home`, skipping drawbar itself and any path that runs through the boat shim's slot.
 ///
 /// # Errors
 ///
 /// Why none was found.
 pub fn locate(configured: Option<&Path>, path: Option<OsString>, home: Option<&Path>) -> Result<PathBuf, String> {
-    choose(configured, || recorded(home).or_else(|| on_path(path, home)))
+    choose(configured, home, || recorded(home).or_else(|| on_path(path, home)).or_else(|| fallback(home)))
 }
 
 /// The real boat CLI install records: as [`locate`], but a `boat` on `path` comes before the one an
-/// earlier install recorded.
+/// earlier install recorded, and [`FALLBACK`] comes last.
 ///
 /// # Errors
 ///
 /// Why none was found.
 pub fn discover(configured: Option<&Path>, path: Option<OsString>, home: Option<&Path>) -> Result<PathBuf, String> {
-    choose(configured, || on_path(path, home).or_else(|| recorded(home)))
+    choose(configured, home, || on_path(path, home).or_else(|| recorded(home)).or_else(|| fallback(home)))
 }
 
-fn choose(configured: Option<&Path>, found: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
+fn choose(
+    configured: Option<&Path>,
+    home: Option<&Path>,
+    found: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
     match configured {
-        Some(boat) if usable(boat) => Ok(boat.to_owned()),
-        Some(boat) if executable(boat) => {
-            Err(format!("pool.boat is {}, which is drawbar's boat shim, not the real boat CLI", boat.display()))
+        Some(boat) if !executable(boat) => {
+            Err(format!("pool.boat is {}, which is not an executable file", boat.display()))
         }
-        Some(boat) => Err(format!("pool.boat is {}, which is not an executable file", boat.display())),
-        None => {
-            found().ok_or_else(|| "no boat CLI on PATH outside ~/.local/bin; set pool.boat in the config".to_owned())
-        }
+        Some(boat) => match check_drawbar(boat) {
+            Marker::Drawbar => {
+                Err(format!("pool.boat is {}, which is drawbar's boat shim, not the real boat CLI", boat.display()))
+            }
+            Marker::Unreadable(err) => {
+                Err(format!("pool.boat is {}, which cannot be read to verify it is not drawbar: {err}", boat.display()))
+            }
+            Marker::Other if aliases_shim(boat, home) => Err(format!(
+                "pool.boat is {}, which is the boat shim's own place, not the real boat CLI; keep the real one \
+                 elsewhere and set pool.boat to it",
+                boat.display()
+            )),
+            Marker::Other => Ok(boat.to_owned()),
+        },
+        None => found().ok_or_else(|| {
+            "no boat CLI on PATH outside ~/.local/bin or at ~/.ascii/bin/boat; set pool.boat in the config".to_owned()
+        }),
     }
 }
 
 fn recorded(home: Option<&Path>) -> Option<PathBuf> {
-    fs::read_link(home?.join(RECORDED)).ok().filter(|boat| usable(boat))
+    let home = home.filter(|h| h.is_absolute())?;
+    let link = home.join(RECORDED);
+    let target = fs::read_link(&link).ok()?;
+    let boat = link.parent().map_or_else(|| target.clone(), |dir| dir.join(&target));
+    usable(&boat, Some(home)).then_some(boat)
 }
 
 fn on_path(path: Option<OsString>, home: Option<&Path>) -> Option<PathBuf> {
@@ -192,11 +218,38 @@ fn on_path(path: Option<OsString>, home: Option<&Path>) -> Option<PathBuf> {
     env::split_paths(&path?)
         .filter(|dir| dir.is_absolute() && (skip.is_none() || identity(dir) != skip))
         .map(|dir| dir.join("boat"))
-        .find(|boat| usable(boat))
+        .find(|boat| usable(boat, home))
 }
 
-fn usable(boat: &Path) -> bool {
-    executable(boat) && identity(boat) != env::current_exe().ok().and_then(|me| identity(&me))
+fn fallback(home: Option<&Path>) -> Option<PathBuf> {
+    let home = home.filter(|h| h.is_absolute())?;
+    let boat = home.join(FALLBACK);
+    usable(&boat, Some(home)).then_some(boat)
+}
+
+enum Marker {
+    Other,
+    Drawbar,
+    Unreadable(std::io::Error),
+}
+
+fn check_drawbar(boat: &Path) -> Marker {
+    if identity(boat) == env::current_exe().ok().and_then(|me| identity(&me)) {
+        return Marker::Drawbar;
+    }
+    match crate::resolve::has_drawbar_marker(boat) {
+        Ok(true) => Marker::Drawbar,
+        Ok(false) => Marker::Other,
+        Err(err) => Marker::Unreadable(err),
+    }
+}
+
+fn usable(boat: &Path, home: Option<&Path>) -> bool {
+    executable(boat) && matches!(check_drawbar(boat), Marker::Other) && !aliases_shim(boat, home)
+}
+
+fn aliases_shim(boat: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|h| runs_through(boat, &h.join(SHIM)))
 }
 
 fn identity(path: &Path) -> Option<(u64, u64)> {
@@ -222,6 +275,7 @@ pub fn runs_through(boat: &Path, slot: &Path) -> bool {
 
 fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 /// Every JSON object in `text`, in order, wherever it starts: boat prints JSON lines, and may mix
@@ -576,6 +630,223 @@ mod tests {
                 first.display()
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_precedence_and_rejection_guards() {
+        let root = std::env::temp_dir().join(format!("drawbar-boat-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let local = home.join(".local/bin");
+        let ascii = home.join(".ascii/bin");
+        let on_path_dir = root.join("opt/path");
+        let recorded_dir = root.join("opt/recorded");
+        let configured_dir = root.join("opt/configured");
+        let legacy_dir = root.join("opt/legacy");
+        for dir in [&local, &ascii, &on_path_dir, &recorded_dir, &configured_dir, &legacy_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let write_exe = |path: &Path| {
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        };
+
+        // Foreign shim in ~/.local/bin/boat, real boat only in ~/.ascii/bin/boat, off PATH.
+        let legacy_shim = legacy_dir.join("boat-shim");
+        write_exe(&legacy_shim);
+        let slot = local.join("boat");
+        std::os::unix::fs::symlink(&legacy_shim, &slot).unwrap();
+        let ascii_boat = ascii.join("boat");
+        write_exe(&ascii_boat);
+
+        let empty_sys = root.join("empty-sys");
+        fs::create_dir_all(&empty_sys).unwrap();
+        let local_only = env::join_paths([&local]).unwrap();
+        let no_boat_path = env::join_paths([&empty_sys]).unwrap();
+        assert_eq!(locate(None, Some(local_only.clone()), Some(&home)), Ok(ascii_boat.clone()));
+        assert_eq!(discover(None, Some(local_only.clone()), Some(&home)), Ok(ascii_boat.clone()));
+        assert_eq!(locate(None, Some(no_boat_path.clone()), Some(&home)), Ok(ascii_boat.clone()));
+        assert_eq!(discover(None, Some(no_boat_path), Some(&home)), Ok(ascii_boat.clone()));
+
+        // Competing recorded, PATH and fallback candidates preserve locate vs discover order.
+        let path_boat = on_path_dir.join("boat");
+        let rec_boat = recorded_dir.join("boat");
+        let cfg_boat = configured_dir.join("boat");
+        write_exe(&path_boat);
+        write_exe(&rec_boat);
+        write_exe(&cfg_boat);
+        let rec_link = home.join(RECORDED);
+        fs::create_dir_all(rec_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&rec_boat, &rec_link).unwrap();
+        let with_path = env::join_paths([&local, &on_path_dir]).unwrap();
+
+        assert_eq!(locate(Some(&cfg_boat), Some(with_path.clone()), Some(&home)), Ok(cfg_boat.clone()));
+        assert_eq!(discover(Some(&cfg_boat), Some(with_path.clone()), Some(&home)), Ok(cfg_boat.clone()));
+        assert_eq!(locate(None, Some(with_path.clone()), Some(&home)), Ok(rec_boat.clone()));
+        assert_eq!(discover(None, Some(with_path.clone()), Some(&home)), Ok(path_boat.clone()));
+
+        // Without PATH, recorded beats fallback for both locate and discover.
+        assert_eq!(locate(None, Some(local_only.clone()), Some(&home)), Ok(rec_boat.clone()));
+        assert_eq!(discover(None, Some(local_only.clone()), Some(&home)), Ok(rec_boat.clone()));
+
+        // Without recorded, PATH beats fallback for both locate and discover.
+        fs::remove_file(&rec_link).unwrap();
+        assert_eq!(locate(None, Some(with_path.clone()), Some(&home)), Ok(path_boat.clone()));
+        assert_eq!(discover(None, Some(with_path.clone()), Some(&home)), Ok(path_boat.clone()));
+
+        // Invalid explicit config NEVER falls back to recorded, PATH or ~/.ascii/bin/boat.
+        let copy_drawbar = root.join("copy-of-drawbar");
+        fs::copy(env::current_exe().unwrap(), &copy_drawbar).unwrap();
+        fs::set_permissions(&copy_drawbar, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let non_exec = root.join("non-exec");
+        fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        let shim_alias = root.join("shim-alias");
+        std::os::unix::fs::symlink(&slot, &shim_alias).unwrap();
+        for bad in [&root.join("missing"), &non_exec, &root, &copy_drawbar, &slot, &shim_alias] {
+            assert!(
+                locate(Some(bad), Some(with_path.clone()), Some(&home)).is_err(),
+                "locate accepted {}",
+                bad.display()
+            );
+            assert!(
+                discover(Some(bad), Some(with_path.clone()), Some(&home)).is_err(),
+                "discover accepted {}",
+                bad.display()
+            );
+        }
+        assert!(
+            locate(Some(&copy_drawbar), Some(with_path.clone()), Some(&home))
+                .unwrap_err()
+                .contains("drawbar's boat shim")
+        );
+        assert!(
+            locate(Some(&shim_alias), Some(with_path.clone()), Some(&home))
+                .unwrap_err()
+                .contains("boat shim's own place")
+        );
+
+        // Aliases to the shim and copies of drawbar on PATH or in recorded are skipped in favor of fallback.
+        let bad_path_dir = root.join("bad-path");
+        let drawbar_path_dir = root.join("drawbar-path");
+        fs::create_dir_all(&bad_path_dir).unwrap();
+        fs::create_dir_all(&drawbar_path_dir).unwrap();
+        std::os::unix::fs::symlink(&slot, bad_path_dir.join("boat")).unwrap();
+        fs::copy(&copy_drawbar, drawbar_path_dir.join("boat")).unwrap();
+        fs::set_permissions(drawbar_path_dir.join("boat"), std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink(&shim_alias, &rec_link).unwrap();
+        let poisoned_path = env::join_paths([&local, &bad_path_dir, &drawbar_path_dir]).unwrap();
+        assert_eq!(locate(None, Some(poisoned_path.clone()), Some(&home)), Ok(ascii_boat.clone()));
+        assert_eq!(discover(None, Some(poisoned_path.clone()), Some(&home)), Ok(ascii_boat.clone()));
+
+        // Unusable fallback entries (non-exec, dir, broken link, drawbar copy, alias to shim) are rejected.
+        fs::remove_file(&ascii_boat).unwrap();
+        fs::write(&ascii_boat, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&ascii_boat, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        assert!(locate(None, Some(poisoned_path.clone()), Some(&home)).is_err());
+        assert!(discover(None, Some(poisoned_path.clone()), Some(&home)).is_err());
+
+        fs::remove_file(&ascii_boat).unwrap();
+        fs::create_dir(&ascii_boat).unwrap();
+        assert!(locate(None, Some(local_only.clone()), Some(&home)).is_err());
+        fs::remove_dir(&ascii_boat).unwrap();
+
+        std::os::unix::fs::symlink(root.join("dangling"), &ascii_boat).unwrap();
+        assert!(locate(None, Some(local_only.clone()), Some(&home)).is_err());
+        fs::remove_file(&ascii_boat).unwrap();
+
+        fs::copy(&copy_drawbar, &ascii_boat).unwrap();
+        fs::set_permissions(&ascii_boat, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(locate(None, Some(local_only.clone()), Some(&home)).is_err());
+        fs::remove_file(&ascii_boat).unwrap();
+
+        std::os::unix::fs::symlink(&slot, &ascii_boat).unwrap();
+        assert!(locate(None, Some(local_only.clone()), Some(&home)).is_err());
+        assert!(discover(None, Some(local_only.clone()), Some(&home)).is_err());
+        fs::remove_file(&ascii_boat).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_only_drawbar_copy_is_rejected_in_config_and_fallback() {
+        let root = std::env::temp_dir().join(format!("drawbar-boat-exec-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let local = home.join(".local/bin");
+        let ascii = home.join(".ascii/bin");
+        let path_dir = root.join("opt/path");
+        let rec_dir = root.join("opt/rec");
+        let empty_sys = root.join("empty-sys");
+        for dir in [&local, &ascii, &path_dir, &rec_dir, &empty_sys] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let me = env::current_exe().unwrap();
+        let make_exec_only_drawbar = |dest: &Path| {
+            fs::copy(&me, dest).unwrap();
+            fs::set_permissions(dest, std::os::unix::fs::PermissionsExt::from_mode(0o111)).unwrap();
+        };
+
+        // Distinct execute-only (0111) copy of drawbar in ~/.ascii/bin/boat.
+        let ascii_boat = ascii.join("boat");
+        make_exec_only_drawbar(&ascii_boat);
+        assert!(executable(&ascii_boat), "mode 0111 copy must still count as executable");
+
+        let no_boat_path = env::join_paths([&local, &empty_sys]).unwrap();
+        // Neither locate nor discover may select the execute-only drawbar copy from fallback.
+        assert!(locate(None, Some(no_boat_path.clone()), Some(&home)).is_err());
+        assert!(discover(None, Some(no_boat_path.clone()), Some(&home)).is_err());
+
+        // Also reject execute-only drawbar copies on PATH and via recorded link, even when both exist.
+        let path_copy = path_dir.join("boat");
+        let rec_copy = rec_dir.join("boat");
+        make_exec_only_drawbar(&path_copy);
+        make_exec_only_drawbar(&rec_copy);
+        let rec_link = home.join(RECORDED);
+        fs::create_dir_all(rec_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&rec_copy, &rec_link).unwrap();
+        let poisoned_path = env::join_paths([&local, &path_dir]).unwrap();
+        assert!(locate(None, Some(poisoned_path.clone()), Some(&home)).is_err());
+        assert!(discover(None, Some(poisoned_path.clone()), Some(&home)).is_err());
+
+        // Replace fallback with a real readable executable: locate and discover skip the 0111 copies and find fallback.
+        fs::remove_file(&ascii_boat).unwrap();
+        fs::write(&ascii_boat, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&ascii_boat, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(locate(None, Some(poisoned_path.clone()), Some(&home)), Ok(ascii_boat.clone()));
+        assert_eq!(discover(None, Some(poisoned_path.clone()), Some(&home)), Ok(ascii_boat.clone()));
+
+        // Explicit pool.boat naming a 0111 drawbar copy fails without falling back to the valid fallback.
+        let cfg_copy = root.join("cfg-exec-only-drawbar");
+        make_exec_only_drawbar(&cfg_copy);
+        let loc_err = locate(Some(&cfg_copy), Some(poisoned_path.clone()), Some(&home)).unwrap_err();
+        let disc_err = discover(Some(&cfg_copy), Some(poisoned_path.clone()), Some(&home)).unwrap_err();
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert!(loc_err.contains("cannot be read to verify it is not drawbar"), "{loc_err}");
+            assert!(disc_err.contains("cannot be read to verify it is not drawbar"), "{disc_err}");
+
+            // Non-root: an execute-only non-drawbar executable whose marker cannot be read is also rejected.
+            let unreadable_stub = root.join("exec-only-stub");
+            fs::write(&unreadable_stub, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&unreadable_stub, std::os::unix::fs::PermissionsExt::from_mode(0o111)).unwrap();
+            assert!(
+                locate(Some(&unreadable_stub), Some(no_boat_path.clone()), Some(&home))
+                    .unwrap_err()
+                    .contains("cannot be read to verify it is not drawbar")
+            );
+            assert!(
+                discover(Some(&unreadable_stub), Some(no_boat_path), Some(&home))
+                    .unwrap_err()
+                    .contains("cannot be read to verify it is not drawbar")
+            );
+        } else {
+            assert!(loc_err.contains("drawbar's boat shim"), "{loc_err}");
+            assert!(disc_err.contains("drawbar's boat shim"), "{disc_err}");
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }
