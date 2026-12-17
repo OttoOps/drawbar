@@ -28,7 +28,9 @@ mutants_seconds_per_mutant=default=10 drawbar=6.5 inspan=45 t3-codemode=45
 # offload=off never offloads; offload=always offloads every agent run in these repos (for testing).
 # Each entry is OWNER/REPO[:LOAD[:RUNS]]: offload when the load average per CPU reaches LOAD, or when
 # RUNS other cargo runs are active in the slice. Heavy suites want low values, quick ones high values;
-# :0:0 offloads every agent run in that repository.
+# :0:0 offloads every agent run in that repository. When boat cannot serve a run offloaded for being
+# busy, it tries one more sandbox, then runs here only if the machine is no longer busy by those
+# thresholds and otherwise exits 75 (ADR 0042); a :0:0 repository is always busy, so it exits 75.
 offload=auto
 offload_repos=OttoOps/inspan:0:0 OttoOps/drawbar:1.0:2
 offload_min_load=1.25
@@ -68,8 +70,9 @@ pool_disk_wipe_pct=70
 pool_resume_window_hours=168
 pool_resume_min_runs=5
 
-# Agent runs that stay local (below the thresholds, or boat cannot start a sandbox) run at most
-# local_slots at a time; the rest wait up to local_slot_wait seconds, then exit 75.
+# Agent runs that stay local (below the thresholds, offload=always runs boat cannot serve, or runs boat
+# cannot serve once the machine is no longer busy) run at most local_slots at a time; the rest wait up
+# to local_slot_wait seconds, then exit 75.
 local_slots=2
 local_slot_wait=1800
 
