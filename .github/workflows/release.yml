@@ -449,6 +449,24 @@ jobs:
           units="$HOME/.config/systemd/user"
           systemd-analyze --user verify "$units"/drawbar-*.service "$units"/drawbar-*.timer "$units"/drawbard.service
           systemctl --user is-enabled drawbar-maintenance.timer drawbar-gc-daemons.timer drawbard.service
+          systemd-analyze --user verify "$units"/cargo-lane.slice "$units"/cargo-lane-*.service "$units"/cargo-lane-*.timer
+      - name: cargo builds in the cargo lane's slice
+        if: runner.os == 'Linux'
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          hash -r
+          test "$(command -v cargo)" = "$HOME/.local/bin/cargo"
+          test "$HOME/.local/bin/cargo" -ef "$HOME/.local/opt/drawbar/drawbar"
+          cargo --version | grep -Eq '^cargo [0-9]'
+          project="$RUNNER_TEMP/lane-check"
+          cargo new --quiet --vcs none "$project"
+          cat > "$project/build.rs" <<'EOF'
+          fn main() {
+              let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+              assert!(cgroup.contains("/cargo-lane.slice/"), "built outside cargo-lane.slice: {cgroup}");
+          }
+          EOF
+          (cd "$project" && cargo build)
       - name: drawbard answers
         if: runner.os == 'Linux'
         run: |
@@ -469,7 +487,9 @@ jobs:
           test ! -e "$HOME/.local/bin/drawbar"
           test ! -e "$HOME/.local/bin/git"
           test ! -e "$HOME/.local/opt/drawbar/drawbar"
-          if compgen -G "$HOME/.config/systemd/user/drawbar*" > /dev/null; then
+          test ! -e "$HOME/.local/bin/cargo"
+          test ! -e "$HOME/.local/opt/drawbar/lane"
+          if compgen -G "$HOME/.config/systemd/user/drawbar*" > /dev/null || compgen -G "$HOME/.config/systemd/user/cargo-lane*" > /dev/null; then
             echo "::error::drawbar units are still installed"
             ls -l "$HOME/.config/systemd/user"
             exit 1
@@ -482,6 +502,15 @@ jobs:
           echo "git is $real"
           test "$real" != "$HOME/.local/bin/git"
           git --version | grep -Eq '^git version [0-9]'
+      - name: The real cargo is back
+        if: runner.os == 'Linux'
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          hash -r
+          real=$(command -v cargo)
+          echo "cargo is $real"
+          test "$real" != "$HOME/.local/bin/cargo"
+          cargo --version | grep -Eq '^cargo [0-9]'
 
   attest:
     name: attest
