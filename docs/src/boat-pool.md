@@ -167,9 +167,10 @@ The reaper stops and retires the sandbox later. A command that works in a
 sandbox you lease, such as `boat exec`, `ssh`, `scp`, `push`, `forward` or
 `files`, counts as use, and the lease does not end, idle, by time or when the
 sandbox stops, while that command runs. Such a command exits `75` when the
-sandbox changed hands between the shim reading it and recording its use. A sandbox made with `--no-env` is deleted once handed back,
-never handed out again, since boat clears credential files only when it
-creates a sandbox.
+sandbox changed hands between the shim reading it and recording its use. The
+pool deletes a sandbox you hand back while such a command still runs in it, and
+one made with `--no-env`, since boat clears credential files only when it creates
+a sandbox. Neither reaches another agent.
 
 **Names.** The pool names its sandboxes itself. A name you give `boat new` with
 `--name` still works in your later commands: the shim turns it into the

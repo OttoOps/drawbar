@@ -546,7 +546,10 @@ fn stop(pool: &Pool<'_>, command: &str, target: &str, json: bool) -> ExitCode {
                 println!("{id} handed back to the pool");
             }
             if retire {
-                say(&format!("{id} was made with --no-env, so the pool deletes it rather than hand it out again"));
+                say(&format!(
+                    "{id} was made with --no-env or still runs a command, so the pool deletes it rather than hand it \
+                     out again"
+                ));
             } else {
                 say(&format!(
                     "{id} goes back to the pool for the next agent; it stops after {} min idle. Nothing is deleted.",

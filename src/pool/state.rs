@@ -374,8 +374,10 @@ impl Member {
     }
 
     /// Hands it back: free, and last used now. An agent sandbox made with `--no-env` is marked for
-    /// deletion, since boat clears credential files only when it creates one.
+    /// deletion, since boat clears credential files only when it creates one, and so is one a
+    /// command still runs in, so that command never reaches the next agent's work.
     pub fn release(&mut self) {
+        self.retire |= self.users.iter().any(Holder::alive);
         self.free();
         self.released = self.since;
         if let Class::Agent { options, .. } = &self.class {
