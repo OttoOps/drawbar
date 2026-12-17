@@ -139,9 +139,10 @@ final route: `offload` when the run stayed on boat; `local`, whose `reason`
 ends in `this machine is no longer busy`; or `"decision":"busy"`, with what
 still makes the machine busy as `reason` and the last failure as
 `boat_failure`.
-The run's completion record keeps the last failed attempt's `boat_failure`,
-`stderr_tail`, `slot_start` and `slot_end`, and a run that exits 75 here has
-the outcome `busy`.
+The run's completion record keeps `boat_failure`, `stderr_tail`, `slot_start`
+and `slot_end` from one attempt: the last one when boat could not serve the
+run, or the failed first one when the retry ran cargo without writing its
+own. A run that exits 75 here has the outcome `busy`.
 
 ## The slice
 

@@ -79,8 +79,8 @@ at most.
   the failed slot as `sandbox`, the failed sandbox's id as `sandbox_id`) and the final route: `offload`, `local`,
   or `"decision":"busy"` (the contention as `reason`, the last failure as
   `boat_failure`). The completion record keeps `boat_failure`, `stderr_tail`,
-  `slot_start` and `slot_end`, and has the outcome `busy` when the run exits
-  75.
+  `slot_start` and `slot_end` from a single attempt, and has the outcome
+  `busy` when the run exits 75.
 
 ### Consequences
 

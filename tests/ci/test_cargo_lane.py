@@ -2992,6 +2992,44 @@ class CargoLanePoolTest(LaneHarness):
         self.assertNotIn("where", run)
         self.assertNotIn("infra_reason", run)
 
+    def sync_fails_once(self) -> None:
+        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
+        write_exe(self.fake / "sha256sum", '#!/usr/bin/env bash\n'
+                  'case $HOME in "$FAKE_LOG"/home-*) [ -e "$FAKE_LOG/sha.failed" ] || { : > "$FAKE_LOG/sha.failed"; '
+                  'echo "sha256sum: write error: No space left on device" >&2; exit 1; } ;; esac\n'
+                  'exec /usr/bin/sha256sum "$@"\n')
+
+    def test_a_failed_retry_keeps_only_its_own_slot_facts(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        self.sync_fails_once()
+        now = time.time()
+        self.seed("01", "running", last_use=now)
+        second = self.seed("02", "running", last_use=now - 100)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_DF="95", FAKE_EXTEND_FAILS_ON=second)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        retry, busy = self.decisions()
+        self.assertIn("could not sync", retry["reason"])
+        self.assertIn("could not extend", busy["boat_failure"])
+        (run,) = self.assert_runs_complete()
+        self.assertIn("could not extend", run["boat_failure"])
+        for field in ("stderr_tail", "slot_start", "slot_end"):
+            self.assertNotIn(field, run)
+
+    def test_a_successful_retry_keeps_the_failed_attempts_slot_facts(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        self.sync_fails_once()
+        now = time.time()
+        self.seed("01", "running", last_use=now)
+        self.seed("02", "running", last_use=now - 100)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_DF="95")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["outcome"], run["sandbox"]), ("ok", "pool-cargo-drawbar-02"))
+        self.assertIn("could not sync", run["boat_failure"])
+        self.assertIn("No space left on device", run["stderr_tail"])
+        self.assertEqual(run["slot_start"]["disk_pct"], 95)
+
     def test_a_slot_failure_runs_locally_once_the_machine_is_quiet(self) -> None:
         self.contended(pool="auto", pool_wait="0")
         r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10 0", FAKE_EXTEND_FAILS="1")

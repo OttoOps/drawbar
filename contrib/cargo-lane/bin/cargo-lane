@@ -326,7 +326,8 @@ route_offload() {
   read -r min_load min_runs <<<"$th"
   if [ "$offload" != always ] && ! contention "$min_load" "$min_runs"; then queued_run "below the offload thresholds" "$@"; fi
   [ "$offload" = always ] && reason="offload=always"
-  local code why box slot retry extra infra=${CL_STATE}/boat-cargo.infra.$$
+  local code why box slot retry extra k infra=${CL_STATE}/boat-cargo.infra.$$
+  local -A first=()
   boat_run() {
     if [ "$pool" = off ]; then
       cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead (CARGO_LANE=local for a test that needs this machine)"
@@ -385,9 +386,15 @@ route_offload() {
     cl_log "\"cmd\":\"$sub\",\"decision\":\"retry\",\"reason\":$(cl_json "$why"),\"repo\":\"$slug\"$extra"
     cl_say "boat failed before cargo started ($why); trying once more on another sandbox"
     cl_run_reset
+    for k in stderr_tail slot_start slot_end; do first[$k]=$(cl_run_get "$k"); cl_run_note "$k" ""; done
     boat_run "$box" "$slot"
     code=$?
-    boat_failed "$code" || exit "$code"
+    if ! boat_failed "$code"; then
+      if [ -z "$(cl_run_get stderr_tail)$(cl_run_get slot_start)$(cl_run_get slot_end)" ]; then
+        for k in "${!first[@]}"; do [ -z "${first[$k]}" ] || cl_run_note "$k" "${first[$k]}"; done
+      fi
+      exit "$code"
+    fi
   fi
   unserved "$why" "$@"
 }
