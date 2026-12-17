@@ -48,6 +48,8 @@ Reports about these components belong here:
   and the `drawbard.service` unit that `drawbar install --drawbard` writes.
 - `drawbar worktree audit` and `drawbar worktree prune`, and the systemd user
   units that `drawbar install --prune-worktrees` writes.
+- `drawbar pool`: how it finds the real boat CLI, its state directory and
+  locks, and which boat sandboxes it stops or deletes.
 - `deploy/install.sh` and `drawbar update`: their checksum and attestation
   checks and what they unpack and install.
 
@@ -67,6 +69,10 @@ In scope, for example:
 - `drawbar worktree prune`, by hand or on its timer, removing a worktree or
   deleting a branch its skip rules should have kept, or acting in a repository
   another user could change.
+- `drawbar pool` running a `boat` other than the real CLI, stopping or deleting
+  a sandbox it neither holds nor names as a pool sandbox, using a state
+  directory another user can change, or writing an agent's environment values
+  anywhere but to `boat new`.
 
 Out of scope here:
 

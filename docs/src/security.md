@@ -219,6 +219,30 @@ entry fails. See
 [Pruning worktrees](worktree-prune.md#repositories-other-users-can-write) and
 [ADR 0031](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0031-prune-only-repositories-no-other-user-can-change.md).
 
+## The boat pool
+
+`drawbar pool` runs the boat CLI that `boat` in the `[pool]` table names, by its
+absolute path. With no `boat` key it takes the first executable `boat` on
+`PATH` that is outside `~/.local/bin` and is not the drawbar binary, so it never
+runs a `boat` shim in the real CLI's place. It passes boat an argument list,
+never a shell line, and kills a call that outlives its deadline.
+
+The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`. drawbar creates the
+directory `0700` and uses it only when it is a directory this user owns that
+group and others cannot open, and no other user can change a directory above
+it; otherwise every pool command refuses. It writes the state file `0600`
+through a rename. The state and every answer keep only the names of the
+variables an agent passes with `--env`, `-e` or `--environment`, never their
+values, which go to `boat new` alone, and only the name of a `boat new` option
+the pool does not know.
+
+The pool stops and deletes only sandboxes it holds in its state, and stopped
+sandboxes named as the pool names them: `pool-any-*`, `pool-cargo-*` and
+cargo-lane's one-shot `cargo-lane-run-*`. It never stops a running sandbox it
+does not hold. Just before each stop or delete it asks boat about that sandbox
+again, and leaves it when its name or state changed since the list. See
+[The boat pool](boat-pool.md#reaping).
+
 ## Building Git
 
 `drawbar build-git` downloads source and compiles it, so it checks the source

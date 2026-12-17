@@ -24,6 +24,33 @@ key_ignore_env = []        # variables, or prefixes ending in *, a shared fetch 
 
 [worktree]
 # roots = []               # repositories whose linked worktrees `drawbar worktree` audits and prunes
+
+[pool]
+# boat = ""                # the real boat CLI; unset, the first `boat` on PATH outside ~/.local/bin
+hot_idle_secs = 180        # seconds a free sandbox runs before the reaper stops it
+retire_age_secs = 86400    # a stopped sandbox created longer ago than this is deleted
+stopped_retire_secs = 600  # a sandbox stopped longer than this is deleted
+min_plan_hours = 40        # no class starts a sandbox with fewer included boat hours left
+
+[pool.agent]
+start_reserve = 150        # boat starts left today below which agent sandboxes stop starting
+max_running = 12           # agent sandboxes running at once
+max_members = 24           # agent sandboxes kept, running or stopped
+lease_secs = 3600          # lease of a sandbox no process holds, unless the acquire sets --ttl
+lease_max_secs = 14400     # the longest lease an acquire gets
+lease_idle_secs = 1800     # a lease no process holds ends after this long unused
+wait_secs = 900            # how long an acquire waits for a sandbox to come free
+
+[pool.cargo]
+start_reserve = 60         # boat starts left today below which cargo-lane slots stop starting
+slots = 4                  # slots per repository, 0 to 99; 0 refuses its acquires
+repo_slots = {}            # per-repository slot counts, as "OWNER/REPO" = N, in any case
+ttl_secs = 7200            # boat TTL of a slot, and the lease of one no process holds
+wait_secs = 600            # how long an acquire waits for a slot
+type = "large"             # boat machine type of a new slot
+
+[pool.mutants]
+start_reserve = 250        # boat starts a mutants batch leaves after all of its starts
 ```
 
 Paths in `include`, `exclude` and `roots` are absolute or start with `~/`.
@@ -40,6 +67,12 @@ absolute path). Setting `roots`, even to `[]`, turns that discovery off for
 `drawbar status` shows the roots in force and where they came from. The
 worktree prune timer that `drawbar install --prune-worktrees` installs prunes
 the same repositories; see [Pruning worktrees](worktree-prune.md#on-a-timer).
+
+The `[pool]` table configures the machine-wide boat pool; see
+[The boat pool](boat-pool.md). `boat` is absolute or starts with `~/`. A
+sandbox is deleted once either retirement period passes, as
+[ADR 0033](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0033-retire-pool-slots-when-the-free-resume-window-closes.md)
+decided. A broken file leaves every class on its default reserve.
 
 `idle_hours` decides which daemons `drawbar gc-daemons` stops as idle, and
 `drawbar doctor` counts the same idle daemons in `daemons.fsmonitor`; see
