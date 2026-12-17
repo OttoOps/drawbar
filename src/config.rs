@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
+pub mod pool;
+
 /// Config file path below the config directory.
 pub const CONFIG_FILE: &str = "drawbar/config.toml";
 /// Largest config file read; a larger one is rejected so a stray file cannot slow every git call.
@@ -39,6 +41,8 @@ pub struct Config {
     pub drawbard: Drawbard,
     /// The `[worktree]` table.
     pub worktree: Worktree,
+    /// The `[pool]` table.
+    pub pool: pool::Pool,
 }
 
 /// When the shim injects `core.fsmonitor` and `core.untrackedCache`.
@@ -261,6 +265,7 @@ pub fn parse(text: &str, home: Option<&Path>) -> Result<Config, ConfigError> {
             "lease" => parse_lease(section(name, value)?, &mut config.lease)?,
             "drawbard" => parse_drawbard(section(name, value)?, &mut config.drawbard)?,
             "worktree" => parse_worktree(section(name, value)?, home, &mut config.worktree)?,
+            "pool" => pool::parse_pool(section(name, value)?, home, &mut config.pool)?,
             _ => return Err(ConfigError::UnknownKey(name.clone())),
         }
     }

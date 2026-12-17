@@ -1,0 +1,1096 @@
+//! Handing sandboxes out and taking them back.
+//!
+//! Each attempt lists boat's sandboxes, plans under the state lock, and calls boat only outside
+//! it, under a [`Claim`] that frees the member again on any early return. A start, a resume or a
+//! create, first passes the start budget under the start lock and leaves a [`Ticket`] counting it
+//! until boat does.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::boat::{self, Kind, Sandbox, limit};
+use super::budget;
+use super::holder::Holder;
+use super::names;
+use super::shape;
+use super::state::{Claim, Class, Data, Member, Policy, Start, Status, Ticket, Waiting, token};
+use super::time::now;
+use super::{Pool, REFUSED, TEMPFAIL, print_line};
+use crate::config::pool::valid_slug;
+
+/// How long a start waits for the start lock.
+const START_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// The shortest lease an agent may ask for.
+const MIN_LEASE_SECS: u64 = 300;
+
+/// An acquire, as `drawbar pool acquire` takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// An agent sandbox of a shape.
+    Agent {
+        /// The `boat new` arguments.
+        args: Vec<String>,
+        /// `--ttl`: the lease in seconds.
+        ttl: Option<u64>,
+        /// `--wait`: seconds to wait for one.
+        wait: Option<u64>,
+        /// `--holder-pid`.
+        holder: Option<u32>,
+    },
+    /// A cargo-lane slot.
+    Cargo(Cargo),
+    /// Starts for a mutants batch.
+    Mutants {
+        /// `--count`.
+        count: u64,
+        /// `--holder-pid`.
+        holder: Option<u32>,
+    },
+}
+
+/// A cargo-lane slot acquire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cargo {
+    /// `--repo`: `OWNER/REPO`.
+    pub slug: String,
+    /// `--from`: the snapshot a new slot is created from.
+    pub from: String,
+    /// `--prefer-create`: create in a free number, or in place of the least recently used stopped
+    /// slot, before resuming one (ADR 0028).
+    pub prefer_create: bool,
+    /// `--avoid-id`: a sandbox not to hand out (ADR 0042).
+    pub avoid_id: Option<String>,
+    /// `--avoid-slot`: a slot name not to hand out (ADR 0042).
+    pub avoid_slot: Option<String>,
+    /// `--wait`: seconds to wait while every usable slot is held.
+    pub wait: Option<u64>,
+    /// `--holder-pid`.
+    pub holder: Option<u32>,
+}
+
+impl Request {
+    /// Parses the arguments after `drawbar pool acquire`.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the first problem.
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let (class, rest) = args.split_first().ok_or("acquire needs a class: agent, cargo or mutants")?;
+        let mut flags: BTreeMap<&str, String> = BTreeMap::new();
+        let mut switches: BTreeSet<&str> = BTreeSet::new();
+        let mut boat_args = Vec::new();
+        let valued: &[&str] = match class.as_str() {
+            "agent" => &["--ttl", "--wait", "--holder-pid"],
+            "cargo" => &["--repo", "--from", "--avoid-id", "--avoid-slot", "--wait", "--holder-pid"],
+            "mutants" => &["--count", "--holder-pid"],
+            other => return Err(format!("unknown pool class '{other}'")),
+        };
+        let mut i = 0;
+        while i < rest.len() {
+            let arg = rest[i].as_str();
+            if arg == "--" && class == "agent" {
+                boat_args = rest[i + 1..].to_vec();
+                break;
+            }
+            let (name, joined) = arg.split_once('=').map_or((arg, None), |(n, v)| (n, Some(v.to_owned())));
+            if let Some(&flag) = valued.iter().find(|&&f| f == name) {
+                let value = match joined {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        rest.get(i).cloned().ok_or(format!("{flag} needs a value"))?
+                    }
+                };
+                flags.insert(flag, value);
+            } else if class == "cargo" && arg == "--prefer-create" {
+                switches.insert("--prefer-create");
+            } else {
+                return Err(format!("unknown argument '{arg}' for acquire {class}"));
+            }
+            i += 1;
+        }
+        let number = |flag: &str| -> Result<Option<u64>, String> {
+            flags
+                .get(flag)
+                .map(|v| v.parse::<u64>().map_err(|_| format!("{flag} needs a whole number, not '{v}'")))
+                .transpose()
+        };
+        let holder = number("--holder-pid")?
+            .map(|pid| {
+                u32::try_from(pid).ok().filter(|p| *p > 0).ok_or(format!("--holder-pid {pid} is not a process id"))
+            })
+            .transpose()?;
+        match class.as_str() {
+            "agent" => Ok(Self::Agent { args: boat_args, ttl: number("--ttl")?, wait: number("--wait")?, holder }),
+            "cargo" => {
+                let slug = flags
+                    .get("--repo")
+                    .map(|s| s.to_ascii_lowercase())
+                    .ok_or("acquire cargo needs --repo OWNER/REPO")?;
+                if !valid_slug(&slug) {
+                    return Err(format!("--repo '{slug}' is not OWNER/REPO"));
+                }
+                let from = flags
+                    .get("--from")
+                    .cloned()
+                    .filter(|f| !f.is_empty())
+                    .ok_or("acquire cargo needs --from SNAPSHOT")?;
+                Ok(Self::Cargo(Cargo {
+                    slug,
+                    from,
+                    prefer_create: switches.contains("--prefer-create"),
+                    avoid_id: flags.get("--avoid-id").cloned().filter(|v| !v.is_empty()),
+                    avoid_slot: flags.get("--avoid-slot").cloned().filter(|v| !v.is_empty()),
+                    wait: number("--wait")?,
+                    holder,
+                }))
+            }
+            _ => {
+                let count =
+                    number("--count")?.filter(|n| *n > 0).ok_or("acquire mutants needs --count N, 1 or more")?;
+                Ok(Self::Mutants { count, holder })
+            }
+        }
+    }
+}
+
+/// A sandbox handed out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// Its boat id.
+    pub id: String,
+    /// Its name in boat.
+    pub name: String,
+    /// `agent` or `cargo`.
+    pub class: &'static str,
+    /// `running`, `resumed` or `created`.
+    pub via: &'static str,
+    /// Whether it spent a boat start.
+    pub started: bool,
+    /// Seconds spent waiting for it.
+    pub waited: u64,
+    /// Whether its disk has finished hydrating, when known.
+    pub hydrated: Option<bool>,
+    /// When the lease ends, if its holder has not exited first.
+    pub lease_until: Option<u64>,
+    /// The process whose exit ends the lease.
+    pub holder: Option<u32>,
+    /// The snapshot it was created from, for a slot the pool created.
+    pub from: Option<String>,
+    /// Class details: `repo` and `slot`, or `shape`.
+    pub detail: Value,
+}
+
+impl Grant {
+    /// As the JSON `drawbar pool acquire` prints.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut out = json!({
+            "id": self.id, "name": self.name, "class": self.class, "via": self.via, "start": self.started,
+            "waited": self.waited, "hydrated": self.hydrated, "leaseUntil": self.lease_until,
+            "holderPid": self.holder, "from": self.from,
+        });
+        if let (Some(out), Some(detail)) = (out.as_object_mut(), self.detail.as_object()) {
+            out.extend(detail.clone());
+        }
+        out
+    }
+}
+
+/// Why nothing was handed out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// Why, in one line.
+    pub why: String,
+    /// Whether boat failed on a sandbox, so another sandbox may serve a retry (ADR 0042).
+    pub retry: bool,
+    /// The sandbox boat failed on.
+    pub sandbox: Option<String>,
+    /// The slot boat failed on.
+    pub slot: Option<String>,
+    /// Whether the pool never serves this request.
+    pub refused: bool,
+}
+
+impl Refusal {
+    /// Nothing now, with no sandbox at fault.
+    #[must_use]
+    pub fn now(why: impl Into<String>) -> Self {
+        Self { why: why.into(), retry: false, sandbox: None, slot: None, refused: false }
+    }
+
+    /// As the JSON `drawbar pool acquire` prints.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({ "error": self.why, "retry": self.retry, "sandbox": self.sandbox, "slot": self.slot })
+    }
+}
+
+/// A mutants batch's starts, counted until its holder exits or releases them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    /// The token `drawbar pool release` takes.
+    pub token: String,
+    /// The starts counted.
+    pub count: u64,
+}
+
+enum Agent {
+    Got(Grant),
+    Again(Duration),
+    Wait(String, Duration),
+}
+
+enum Plan {
+    Reuse(String),
+    Evict(String),
+    Retire(String),
+    Resume(String),
+    Create(String),
+    Wait(String),
+}
+
+enum Slot {
+    Got(Grant),
+    Nothing(String),
+    Failed(Refusal),
+    NoNumber,
+}
+
+fn hold_for(pid: Option<u32>) -> Result<Option<Holder>, Refusal> {
+    pid.map(|pid| Holder::of(pid).ok_or_else(|| Refusal::now(format!("process {pid} is not running")))).transpose()
+}
+
+fn lease(m: &mut Member, holder: Option<Holder>, ttl: u64) {
+    let t = now();
+    m.status = Status::Leased;
+    m.holder = holder;
+    m.lease_until = Some(t + ttl);
+    m.last_active = Some(t);
+    m.since = t;
+    m.running = true;
+}
+
+fn kind_of(list: &BTreeMap<String, Sandbox>, m: &Member) -> Option<Kind> {
+    m.id.as_ref().and_then(|id| list.get(id)).map(Sandbox::kind)
+}
+
+/// Brings the state in line with a `boat list` taken at `listed_at`: records which members run,
+/// and forgets free or leased members boat no longer lists. Returns what it forgot.
+pub fn observe(d: &mut Data, list: &BTreeMap<String, Sandbox>, listed_at: u64) -> Vec<Member> {
+    let mut gone = Vec::new();
+    d.members.retain(|_, m| {
+        let Some(id) = &m.id else { return true };
+        if let Some(sb) = list.get(id) {
+            m.running = sb.kind() == Kind::Running;
+            return true;
+        }
+        let settled = matches!(m.status, Status::Free | Status::Leased);
+        if settled && m.created < listed_at && m.since < listed_at {
+            gone.push(m.clone());
+            return false;
+        }
+        true
+    });
+    gone
+}
+
+impl Pool<'_> {
+    /// Counts `count` starts of `policy` against the day's budget, under the start lock, and
+    /// returns the ticket that keeps them counted until boat does.
+    ///
+    /// # Errors
+    ///
+    /// Why the budget refuses them, or why it could not be read.
+    pub fn begin_start(&self, policy: Policy, count: u64, holder: Option<Holder>) -> Result<Ticket<'_>, String> {
+        let _lock = self.store.start_lock(START_LOCK_WAIT)?;
+        let lim = boat::limits(self.boat)?;
+        let token = token();
+        self.store.with(|d| {
+            budget::verdict(&lim, self.cfg, policy, count, d.in_flight(), d.interactive_waiting())?;
+            d.starts.push(Start { token: token.clone(), policy, count, holder, at: now() });
+            Ok::<_, String>(())
+        })??;
+        Ok(Ticket::new(self.store, token))
+    }
+
+    /// Counts a mutants batch's starts, all of them before the first, and keeps them counted until
+    /// `holder` exits or releases them.
+    ///
+    /// # Errors
+    ///
+    /// Why the batch may not start.
+    pub fn mutants(&self, count: u64, holder: Option<Holder>) -> Result<Batch, Refusal> {
+        let ticket = self.begin_start(Policy::Mutants, count, holder).map_err(Refusal::now)?;
+        Ok(Batch { token: ticket.keep(), count })
+    }
+
+    /// Hands out an agent sandbox of the shape `args` give `boat new`, waiting up to `wait` seconds.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`] when none comes free in time, or the shape is one the pool does not serve.
+    pub fn agent(
+        &self,
+        args: &[String],
+        ttl: Option<u64>,
+        wait: u64,
+        holder: Option<Holder>,
+    ) -> Result<Grant, Refusal> {
+        let request = shape::parse(args).map_err(|refused| Refusal {
+            refused: true,
+            ..Refusal::now(format!("`boat {}` is not served by the pool", refused.0))
+        })?;
+        let cfg = &self.cfg.agent;
+        let ttl = ttl.or(request.ttl).unwrap_or(cfg.lease_secs).max(MIN_LEASE_SECS).min(cfg.lease_max_secs);
+        let backstop = ttl + self.cfg.hot_idle_secs + 600;
+        let began = Instant::now();
+        let deadline = began + Duration::from_secs(wait);
+        let mut waiting = None;
+        let mut noted: Option<Instant> = None;
+        loop {
+            let (why, pause) = match self.agent_attempt(&request, ttl, backstop, holder)? {
+                Agent::Got(grant) => return Ok(Grant { waited: began.elapsed().as_secs(), ..grant }),
+                Agent::Again(pause) if pause.is_zero() => continue,
+                Agent::Again(pause) => ("a pool sandbox could not be changed".to_owned(), pause),
+                Agent::Wait(why, pause) => (why, pause),
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Refusal::now(format!("no sandbox came free in {wait} s ({why}); try again later")));
+            }
+            if waiting.is_none() {
+                waiting = Waiting::begin(self.store, Policy::Agent, self.me).ok();
+            }
+            if noted.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+                (self.say)(&format!("waiting for a sandbox: {why}; up to {} s more", left.as_secs()));
+                noted = Some(Instant::now());
+            }
+            thread::sleep(pause.min(left));
+        }
+    }
+
+    fn agent_attempt(
+        &self,
+        req: &shape::Request,
+        ttl: u64,
+        backstop: u64,
+        holder: Option<Holder>,
+    ) -> Result<Agent, Refusal> {
+        let listed_at = now();
+        let list = match boat::list(self.boat) {
+            Ok(list) => list,
+            Err(why) => return Ok(Agent::Wait(why, Duration::from_secs(15))),
+        };
+        let plan = self
+            .store
+            .with(|d| {
+                observe(d, &list, listed_at);
+                self.plan_agent(d, req, &list)
+            })
+            .map_err(Refusal::now)?;
+        let backstop = backstop.to_string();
+        match plan {
+            Plan::Wait(why) => Ok(Agent::Wait(why, Duration::from_secs(5))),
+            Plan::Evict(key) => {
+                let claim = Claim::new(self.store, key.clone());
+                if self.boat.call(&["stop", &key, "--json"], limit::STOP).ok {
+                    let _ = claim.finish(|m| {
+                        m.free();
+                        m.running = false;
+                    });
+                    return Ok(Agent::Again(Duration::ZERO));
+                }
+                Ok(Agent::Again(Duration::from_secs(5)))
+            }
+            Plan::Retire(key) => {
+                let claim = Claim::new(self.store, key.clone());
+                let deleted = self.delete(claim, &key, "to stay under pool.agent.max_members");
+                Ok(Agent::Again(if deleted { Duration::ZERO } else { Duration::from_secs(5) }))
+            }
+            Plan::Reuse(key) => {
+                let claim = Claim::new(self.store, key.clone());
+                let extended = self.boat.call(&["extend", &key, "--ttl", &backstop, "--json"], limit::CHANGE).ok;
+                if extended {
+                    let grant = claim.finish(|m| {
+                        lease(m, holder, ttl);
+                        self.agent_grant(m, "running", false)
+                    });
+                    return grant.map(Agent::Got).map_err(Refusal::now);
+                }
+                match boat::info(self.boat, &key) {
+                    None => {
+                        let _ = claim.forget();
+                        Ok(Agent::Again(Duration::ZERO))
+                    }
+                    Some(sb) if sb.kind() == Kind::Stopped => {
+                        drop(claim);
+                        Ok(Agent::Again(Duration::ZERO))
+                    }
+                    Some(_) => {
+                        let _ = claim.finish(|m| {
+                            m.retire = true;
+                            m.free();
+                        });
+                        Ok(Agent::Again(Duration::from_secs(1)))
+                    }
+                }
+            }
+            Plan::Resume(key) => {
+                let claim = Claim::new(self.store, key.clone());
+                let ticket = match self.begin_start(Policy::Agent, 1, Some(self.me)) {
+                    Ok(ticket) => ticket,
+                    Err(why) => {
+                        return Ok(Agent::Wait(format!("cannot start a sandbox: {why}"), Duration::from_secs(15)));
+                    }
+                };
+                let answer = self.boat.call(&["resume", &key, "--ttl", &backstop, "--json"], limit::START);
+                drop(ticket);
+                if answer.ok {
+                    let grant = claim.finish(|m| {
+                        lease(m, holder, ttl);
+                        self.agent_grant(m, "resumed", true)
+                    });
+                    return grant.map(Agent::Got).map_err(Refusal::now);
+                }
+                let err = boat::last_error(&answer.text);
+                if ["expired", "not_found", "not found"].iter().any(|e| err.contains(e)) {
+                    let _ = claim.forget();
+                } else {
+                    drop(claim);
+                }
+                self.start_failed(&err)
+            }
+            Plan::Create(key) => {
+                let mut claim = Claim::new(self.store, key);
+                let ticket = match self.begin_start(Policy::Agent, 1, Some(self.me)) {
+                    Ok(ticket) => ticket,
+                    Err(why) => {
+                        return Ok(Agent::Wait(format!("cannot start a sandbox: {why}"), Duration::from_secs(15)));
+                    }
+                };
+                let name = claim.key().trim_start_matches("pending-").to_owned();
+                let mut args: Vec<String> = vec!["new".to_owned()];
+                args.extend(shape::to_args(&req.options));
+                args.extend(["--ttl".to_owned(), backstop, "--json".to_owned(), "--name".to_owned(), name]);
+                let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                let answer = self.boat.call(&argv, limit::START);
+                drop(ticket);
+                match boat::ready_id(&answer.text).filter(|_| answer.ok) {
+                    Some(id) => {
+                        claim.set_id(&id).map_err(Refusal::now)?;
+                        let grant = claim.finish(|m| {
+                            lease(m, holder, ttl);
+                            self.agent_grant(m, "created", true)
+                        });
+                        grant.map(Agent::Got).map_err(Refusal::now)
+                    }
+                    None => {
+                        if let Some(id) = boat::any_id(&answer.text) {
+                            let _ = self.boat.call(&["delete", &id, "--yes", "--json"], limit::CHANGE);
+                        }
+                        drop(claim);
+                        self.start_failed(&boat::last_error(&answer.text))
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_failed(&self, err: &str) -> Result<Agent, Refusal> {
+        if !boat::soft_error(err) {
+            (self.say)(&format!("boat refused the start: {err}"));
+        }
+        Ok(Agent::Wait(format!("the last start failed: {err}"), Duration::from_secs(15)))
+    }
+
+    fn agent_grant(&self, m: &Member, via: &'static str, started: bool) -> Grant {
+        let (shape, options) = match &m.class {
+            Class::Agent { shape, options } => (shape.clone(), shape::describe(options)),
+            Class::Cargo { .. } => (String::new(), String::new()),
+        };
+        Grant {
+            id: m.key(),
+            name: m.name.clone(),
+            class: "agent",
+            via,
+            started,
+            waited: 0,
+            hydrated: None,
+            lease_until: if m.holder.is_some() { None } else { m.lease_until },
+            holder: m.holder.map(|h| h.pid),
+            from: None,
+            detail: json!({ "shape": shape, "options": options }),
+        }
+    }
+
+    fn plan_agent(&self, d: &mut Data, req: &shape::Request, list: &BTreeMap<String, Sandbox>) -> Plan {
+        let cfg = &self.cfg.agent;
+        let agents: Vec<(&String, &Member)> =
+            d.members.iter().filter(|(_, m)| matches!(m.class, Class::Agent { .. })).collect();
+        let shape_of = |m: &Member| match &m.class {
+            Class::Agent { shape, .. } => shape.clone(),
+            Class::Cargo { .. } => String::new(),
+        };
+        let pick = |want: Kind, same_shape: bool, newest: bool| {
+            let found = agents
+                .iter()
+                .filter(|(_, m)| m.available() && kind_of(list, m) == Some(want))
+                .filter(|(_, m)| !same_shape || shape_of(m) == req.id);
+            let found =
+                if newest { found.max_by_key(|(_, m)| m.released) } else { found.min_by_key(|(_, m)| m.released) };
+            found.map(|(k, _)| (*k).clone())
+        };
+        let running =
+            agents.iter().filter(|(_, m)| m.status != Status::Free || kind_of(list, m) == Some(Kind::Running)).count()
+                as u64;
+        let members = agents.len() as u64;
+        let (plan, status) = if let Some(key) = pick(Kind::Running, true, true) {
+            (Plan::Reuse(key), Status::Starting)
+        } else if running >= cfg.max_running {
+            match pick(Kind::Running, false, false) {
+                Some(key) => (Plan::Evict(key), Status::Stopping),
+                None => return Plan::Wait(format!("all {} pool sandboxes are in use", cfg.max_running)),
+            }
+        } else if let Some(key) = pick(Kind::Stopped, true, true) {
+            (Plan::Resume(key), Status::Starting)
+        } else if members >= cfg.max_members {
+            match pick(Kind::Stopped, false, false) {
+                Some(key) => (Plan::Retire(key), Status::Stopping),
+                None => return Plan::Wait(format!("the pool holds its limit of {} sandboxes", cfg.max_members)),
+            }
+        } else {
+            let taken: BTreeSet<&str> =
+                d.members.values().map(|m| m.name.as_str()).chain(list.values().map(|s| s.name.as_str())).collect();
+            let name =
+                (1..).map(|n| names::agent(&req.id, n)).find(|n| !taken.contains(n.as_str())).unwrap_or_default();
+            let class = Class::Agent { shape: req.id.clone(), options: shape::redacted(&req.options) };
+            let member = Member::pending(name, class, self.me, None);
+            let key = member.key();
+            d.members.insert(key.clone(), member);
+            return Plan::Create(key);
+        };
+        let key = match &plan {
+            Plan::Reuse(k) | Plan::Evict(k) | Plan::Retire(k) | Plan::Resume(k) | Plan::Create(k) => k.clone(),
+            Plan::Wait(_) => return plan,
+        };
+        if let Some(m) = d.members.get_mut(&key) {
+            m.take(status, self.me);
+        }
+        plan
+    }
+
+    /// Deletes the claimed member `key`, recording `why`. A failed delete leaves it free and marked
+    /// for deletion, for the reaper. Returns whether boat deleted it.
+    pub fn delete(&self, claim: Claim<'_>, id: &str, why: &str) -> bool {
+        let name = self.store.read().ok().and_then(|d| d.members.get(claim.key()).map(|m| m.name.clone()));
+        let name = name.unwrap_or_else(|| id.to_owned());
+        if self.boat.call(&["delete", id, "--yes", "--json"], limit::CHANGE).ok {
+            let _ = claim.forget();
+            (self.say)(&format!("deleted pool sandbox {name} ({id}): {why}"));
+            true
+        } else {
+            let _ = claim.finish(|m| {
+                m.retire = true;
+                m.free();
+            });
+            (self.say)(&format!("could not delete pool sandbox {name} ({id}); the reaper will retry"));
+            false
+        }
+    }
+
+    /// Hands out one of `req.slug`'s cargo-lane slots (ADR 0019, ADR 0028, ADR 0042).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`] with `retry` when boat failed on a sandbox, and without it when no slot is
+    /// usable now.
+    pub fn cargo(&self, req: &Cargo, wait: u64, holder: Option<Holder>) -> Result<Grant, Refusal> {
+        if self.cfg.cargo.slots_for(&req.slug) == 0 {
+            let why = format!("the config gives {} no pool slots", req.slug);
+            return Err(Refusal { refused: true, ..Refusal::now(why) });
+        }
+        let began = Instant::now();
+        let deadline = began + Duration::from_secs(wait);
+        let mut waiting = None;
+        let mut said = false;
+        loop {
+            let (why, held) = match self.cargo_attempt(req, holder) {
+                Ok(Ok(grant)) => return Ok(Grant { waited: began.elapsed().as_secs(), ..grant }),
+                Ok(Err(nothing)) => nothing,
+                Err(refusal) => return Err(refusal),
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !held {
+                return Err(Refusal::now(why));
+            }
+            if left.is_zero() {
+                let why = if said { format!("every pool sandbox stayed busy for {wait} s") } else { why };
+                return Err(Refusal::now(why));
+            }
+            if !said {
+                (self.say)(&format!(
+                    "every usable pool sandbox for {} is busy; waiting up to {wait} s for one",
+                    req.slug
+                ));
+                said = true;
+            }
+            if waiting.is_none() {
+                waiting = Waiting::begin(self.store, Policy::Cargo, self.me).ok();
+            }
+            thread::sleep(Duration::from_secs(5).min(left));
+        }
+    }
+
+    fn cargo_attempt(&self, req: &Cargo, holder: Option<Holder>) -> Result<Result<Grant, (String, bool)>, Refusal> {
+        let listed_at = now();
+        let list = boat::list(self.boat).map_err(|why| Refusal { retry: true, ..Refusal::now(why) })?;
+        let repo = names::cargo_repo(&req.slug);
+        let max = u32::try_from(self.cfg.cargo.slots_for(&req.slug)).unwrap_or(u32::MAX);
+        let avoided = |m: &Member| {
+            req.avoid_id.as_deref().is_some_and(|a| m.id.as_deref() == Some(a))
+                || req.avoid_slot.as_deref() == Some(m.name.as_str())
+        };
+        let (deletes, take, stopped, held) = self
+            .store
+            .with(|d| {
+                observe(d, &list, listed_at);
+                let mut deletes = Vec::new();
+                for (key, m) in &mut d.members {
+                    let Class::Cargo { slug, slot } = &m.class else { continue };
+                    if *slug != req.slug || m.status != Status::Free {
+                        continue;
+                    }
+                    let why = if *slot > max {
+                        format!("it is above pool.cargo.slots={max}")
+                    } else if m.retire && kind_of(&list, m) != Some(Kind::Busy) {
+                        "it was marked for deletion".to_owned()
+                    } else {
+                        continue;
+                    };
+                    m.take(Status::Stopping, self.me);
+                    deletes.push((key.clone(), why));
+                }
+                let mine =
+                    |m: &Member| matches!(&m.class, Class::Cargo { slug, slot } if *slug == req.slug && *slot <= max);
+                let mut held = d.members.values().any(|m| {
+                    mine(m) && !avoided(m) && (m.status != Status::Free || kind_of(&list, m) == Some(Kind::Busy))
+                });
+                let usable: Vec<&Member> =
+                    d.members.values().filter(|m| mine(m) && m.available() && !avoided(m)).collect();
+                let by_use = |want: Kind| {
+                    let mut found: Vec<&Member> =
+                        usable.iter().copied().filter(|m| kind_of(&list, m) == Some(want)).collect();
+                    found.sort_by(|a, b| b.released.cmp(&a.released).then(a.name.cmp(&b.name)));
+                    found.into_iter().map(Member::key).collect::<Vec<_>>()
+                };
+                let running = by_use(Kind::Running);
+                let stopped = by_use(Kind::Stopped);
+                held |= usable.iter().any(|m| kind_of(&list, m) == Some(Kind::Busy));
+                let take = running.into_iter().next().inspect(|key| {
+                    if let Some(m) = d.members.get_mut(key) {
+                        m.take(Status::Starting, self.me);
+                    }
+                });
+                (deletes, take, stopped, held)
+            })
+            .map_err(Refusal::now)?;
+        for (key, why) in deletes {
+            let claim = Claim::new(self.store, key.clone());
+            self.delete(claim, &key, &why);
+        }
+        let ttl = self.cfg.cargo.ttl_secs;
+        if let Some(key) = take {
+            let hydrated = list.get(&key).and_then(|s| s.hydrated);
+            let claim = Claim::new(self.store, key);
+            let grant = claim.finish(|m| {
+                lease(m, holder, ttl);
+                self.cargo_grant(m, "running", false, hydrated, &req.slug)
+            });
+            return grant.map(Ok).map_err(Refusal::now);
+        }
+        let taken = |d: &Data| -> BTreeSet<u32> {
+            let in_state = d.members.values().filter_map(|m| match &m.class {
+                Class::Cargo { slug, slot } if *slug == req.slug => Some(*slot),
+                _ => None,
+            });
+            let in_boat = list.values().filter_map(|s| match names::parse(&s.name) {
+                Some(names::Named::Cargo { repo: r, slot }) if r == repo => Some(slot),
+                _ => None,
+            });
+            in_state.chain(in_boat).collect()
+        };
+        if req.prefer_create && !stopped.is_empty() {
+            match self.cargo_create(req, holder, max, &taken, None) {
+                Slot::NoNumber => {}
+                other => return self.slot_result(other, held),
+            }
+            match self.cargo_replace(req, holder, &stopped, &taken) {
+                Slot::NoNumber => {}
+                other => return self.slot_result(other, held),
+            }
+        }
+        for key in &stopped {
+            let Some(claim) = self.claim_if_free(key) else { continue };
+            let ticket = match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
+                Ok(ticket) => ticket,
+                Err(why) => return Ok(Err((why, held))),
+            };
+            let answer = self.boat.call(&["resume", key, "--ttl", &ttl.to_string(), "--json"], limit::START);
+            drop(ticket);
+            let name =
+                self.store.read().ok().and_then(|d| d.members.get(key).map(|m| m.name.clone())).unwrap_or_default();
+            if answer.ok {
+                let grant = claim.finish(|m| {
+                    lease(m, holder, ttl);
+                    self.cargo_grant(m, "resumed", true, None, &req.slug)
+                });
+                return grant.map(Ok).map_err(Refusal::now);
+            }
+            if answer.text.contains("snapshot_data_expired") {
+                self.delete(claim, key, "it lost its snapshot");
+                continue;
+            }
+            let err = boat::last_error(&answer.text);
+            if boat::soft_error(&answer.text) {
+                drop(claim);
+                return Ok(Err((format!("boat resume: {err}"), held)));
+            }
+            self.delete(claim, key, "its resume failed");
+            return Err(Refusal {
+                why: format!("boat resume of {key} failed: {err}"),
+                retry: true,
+                sandbox: Some(key.clone()),
+                slot: Some(name),
+                refused: false,
+            });
+        }
+        match self.cargo_create(req, holder, max, &taken, None) {
+            Slot::NoNumber => Ok(Err((format!("no pool sandbox for {} is usable now", req.slug), held))),
+            other => self.slot_result(other, held),
+        }
+    }
+
+    fn slot_result(&self, slot: Slot, held: bool) -> Result<Result<Grant, (String, bool)>, Refusal> {
+        match slot {
+            Slot::Got(grant) => Ok(Ok(grant)),
+            Slot::Nothing(why) => Ok(Err((why, held))),
+            Slot::Failed(refusal) => Err(refusal),
+            Slot::NoNumber => Ok(Err(("no free slot number".to_owned(), held))),
+        }
+    }
+
+    fn claim_if_free(&self, key: &str) -> Option<Claim<'_>> {
+        let taken = self
+            .store
+            .with(|d| match d.members.get_mut(key) {
+                Some(m) if m.available() => {
+                    m.take(Status::Starting, self.me);
+                    true
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        taken.then(|| Claim::new(self.store, key.to_owned()))
+    }
+
+    fn cargo_replace(
+        &self,
+        req: &Cargo,
+        holder: Option<Holder>,
+        stopped: &[String],
+        taken: &dyn Fn(&Data) -> BTreeSet<u32>,
+    ) -> Slot {
+        let max = u32::try_from(self.cfg.cargo.slots_for(&req.slug)).unwrap_or(u32::MAX);
+        for key in stopped.iter().rev() {
+            let Some(claim) = self.claim_if_free(key) else { continue };
+            let ticket = match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
+                Ok(ticket) => ticket,
+                Err(why) => return Slot::Nothing(why),
+            };
+            let (name, slot) = match self.store.read().ok().and_then(|d| d.members.get(key).cloned()) {
+                Some(Member { name, class: Class::Cargo { slot, .. }, .. }) => (name, slot),
+                _ => continue,
+            };
+            (self.say)(&format!("replacing stopped pool sandbox {name} ({key}) with a create from {}", req.from));
+            if !self.boat.call(&["delete", key, "--yes", "--json"], limit::CHANGE).ok {
+                (self.say)(&format!("could not delete {name} ({key}); resuming it instead"));
+                return Slot::NoNumber;
+            }
+            let _ = claim.forget();
+            return self.cargo_create(req, holder, max, taken, Some((slot, ticket)));
+        }
+        Slot::NoNumber
+    }
+
+    fn cargo_create(
+        &self,
+        req: &Cargo,
+        holder: Option<Holder>,
+        max: u32,
+        taken: &dyn Fn(&Data) -> BTreeSet<u32>,
+        replacing: Option<(u32, Ticket<'_>)>,
+    ) -> Slot {
+        let (want, ticket) = replacing.map_or((None, None), |(slot, ticket)| (Some(slot), Some(ticket)));
+        let reserved = self.store.with(|d| {
+            let slot = match want {
+                Some(w) => {
+                    let in_state = d
+                        .members
+                        .values()
+                        .any(|m| matches!(&m.class, Class::Cargo { slug, slot } if *slug == req.slug && *slot == w));
+                    (!in_state).then_some(w)?
+                }
+                None => {
+                    let used = taken(d);
+                    (1..=max).find(|n| !used.contains(n))?
+                }
+            };
+            let class = Class::Cargo { slug: req.slug.clone(), slot };
+            let member = Member::pending(names::cargo(&req.slug, slot), class, self.me, Some(req.from.clone()));
+            let key = member.key();
+            d.members.insert(key.clone(), member);
+            Some(key)
+        });
+        let key = match reserved {
+            Ok(Some(key)) => key,
+            Ok(None) => return Slot::NoNumber,
+            Err(why) => return Slot::Failed(Refusal::now(why)),
+        };
+        let mut claim = Claim::new(self.store, key);
+        let ticket = match ticket {
+            Some(ticket) => ticket,
+            None => match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
+                Ok(ticket) => ticket,
+                Err(why) => return Slot::Nothing(why),
+            },
+        };
+        let name = claim.key().trim_start_matches("pending-").to_owned();
+        let ttl = self.cfg.cargo.ttl_secs.to_string();
+        let args = [
+            "new",
+            "--from",
+            &req.from,
+            "--type",
+            &self.cfg.cargo.machine_type,
+            "--ttl",
+            &ttl,
+            "--no-env",
+            "--name",
+            &name,
+            "--json",
+        ];
+        let answer = self.boat.call(&args, limit::START);
+        drop(ticket);
+        if let Some(id) = boat::ready_id(&answer.text).filter(|_| answer.ok) {
+            if let Err(why) = claim.set_id(&id) {
+                return Slot::Failed(Refusal::now(why));
+            }
+            let grant = claim.finish(|m| {
+                lease(m, holder, self.cfg.cargo.ttl_secs);
+                self.cargo_grant(m, "created", true, Some(false), &req.slug)
+            });
+            return grant.map_or_else(|why| Slot::Failed(Refusal::now(why)), Slot::Got);
+        }
+        let id = boat::any_id(&answer.text);
+        if let Some(id) = &id {
+            let _ = self.boat.call(&["delete", id, "--yes", "--json"], limit::CHANGE);
+        }
+        drop(claim);
+        let err = boat::last_error(&answer.text);
+        if boat::soft_error(&answer.text) {
+            return Slot::Nothing(format!("boat new: {err}"));
+        }
+        Slot::Failed(Refusal {
+            why: format!("boat new failed: {err}"),
+            retry: true,
+            sandbox: id,
+            slot: Some(name),
+            refused: false,
+        })
+    }
+
+    fn cargo_grant(&self, m: &Member, via: &'static str, started: bool, hydrated: Option<bool>, slug: &str) -> Grant {
+        let slot = match &m.class {
+            Class::Cargo { slot, .. } => *slot,
+            Class::Agent { .. } => 0,
+        };
+        Grant {
+            id: m.key(),
+            name: m.name.clone(),
+            class: "cargo",
+            via,
+            started,
+            waited: 0,
+            hydrated,
+            lease_until: if m.holder.is_some() { None } else { m.lease_until },
+            holder: m.holder.map(|h| h.pid),
+            from: m.from.clone(),
+            detail: json!({ "repo": slug, "slot": format!("{slot:02}") }),
+        }
+    }
+
+    /// Hands back the sandbox whose id or pool name is `reference`, or the mutants batch whose
+    /// token it is. With `retire`, deletes the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// When nothing has that name, or another process is starting or stopping it.
+    pub fn release(&self, reference: &str, retire: bool) -> Result<Value, String> {
+        let batch = self.store.with(|d| {
+            let before = d.starts.len();
+            d.starts.retain(|s| s.token != reference);
+            before != d.starts.len()
+        })?;
+        if batch {
+            return Ok(json!({ "released": reference, "class": "mutants" }));
+        }
+        let found = self.store.with(|d| {
+            let key = d.find(reference).map(Member::key)?;
+            let m = d.members.get_mut(&key)?;
+            if matches!(m.status, Status::Starting | Status::Stopping) {
+                return Some(Err(format!("{} is being started or stopped by another process", m.name)));
+            }
+            m.release();
+            if retire {
+                m.retire = true;
+                m.take(Status::Stopping, self.me);
+            }
+            Some(Ok((key, m.name.clone(), m.class.name())))
+        })?;
+        let (key, name, class) = found.ok_or_else(|| format!("no pool sandbox or batch is named {reference}"))??;
+        let mut out = json!({ "released": key, "name": name, "class": class, "retired": false });
+        if retire {
+            let deleted = self.delete(Claim::new(self.store, key.clone()), &key, "released for retirement");
+            out["retired"] = json!(deleted);
+        }
+        Ok(out)
+    }
+
+    /// Records that the leased sandbox `reference` was used now, which keeps a lease no process
+    /// holds from ending for idleness.
+    ///
+    /// # Errors
+    ///
+    /// When the state cannot be read or written.
+    pub fn touch(&self, reference: &str) -> Result<bool, String> {
+        self.store.with(|d| {
+            let key = d.find(reference).map(Member::key);
+            key.and_then(|k| d.members.get_mut(&k))
+                .filter(|m| m.status == Status::Leased)
+                .map(|m| m.last_active = Some(now()))
+                .is_some()
+        })
+    }
+}
+
+/// Runs `drawbar pool acquire`.
+pub fn run(pool: &Pool<'_>, request: &Request) -> ExitCode {
+    let answer = match request {
+        Request::Agent { args, ttl, wait, holder } => hold_for(*holder)
+            .and_then(|h| pool.agent(args, *ttl, wait.unwrap_or(pool.cfg.agent.wait_secs), h))
+            .map(|g| g.to_json()),
+        Request::Cargo(req) => hold_for(req.holder)
+            .and_then(|h| pool.cargo(req, req.wait.unwrap_or(pool.cfg.cargo.wait_secs), h))
+            .map(|g| g.to_json()),
+        Request::Mutants { count, holder } => hold_for(*holder)
+            .and_then(|h| pool.mutants(*count, h))
+            .map(|b| json!({ "class": "mutants", "token": b.token, "count": b.count })),
+    };
+    match answer {
+        Ok(value) => {
+            print_line(&value);
+            ExitCode::SUCCESS
+        }
+        Err(refusal) => {
+            (pool.say)(&refusal.why);
+            print_line(&refusal.to_json());
+            ExitCode::from(if refusal.refused { REFUSED } else { TEMPFAIL })
+        }
+    }
+}
+
+/// Runs `drawbar pool release`.
+pub fn run_release(pool: &Pool<'_>, reference: &str, retire: bool) -> ExitCode {
+    match pool.release(reference, retire) {
+        Ok(value) => {
+            print_line(&value);
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            (pool.say)(&why);
+            print_line(&json!({ "error": why }));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Request, String> {
+        Request::parse(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn parses_each_class() {
+        assert_eq!(
+            parse(&["agent", "--ttl=600", "--holder-pid", "42", "--", "--type", "large", "--wait"]),
+            Ok(Request::Agent {
+                args: vec!["--type".into(), "large".into(), "--wait".into()],
+                ttl: Some(600),
+                wait: None,
+                holder: Some(42)
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "cargo",
+                "--repo",
+                "Acme/Widgets",
+                "--from",
+                "golden-widgets",
+                "--prefer-create",
+                "--avoid-slot",
+                "pool-cargo-widgets-02",
+                "--wait",
+                "0"
+            ]),
+            Ok(Request::Cargo(Cargo {
+                slug: "acme/widgets".into(),
+                from: "golden-widgets".into(),
+                prefer_create: true,
+                avoid_id: None,
+                avoid_slot: Some("pool-cargo-widgets-02".into()),
+                wait: Some(0),
+                holder: None,
+            }))
+        );
+        assert_eq!(parse(&["mutants", "--count", "8"]), Ok(Request::Mutants { count: 8, holder: None }));
+    }
+
+    #[test]
+    fn rejects_bad_requests() {
+        for (args, problem) in [
+            (&["pets"][..], "unknown pool class"),
+            (&[], "needs a class"),
+            (&["cargo", "--from", "x"], "needs --repo"),
+            (&["cargo", "--repo", "widgets", "--from", "x"], "not OWNER/REPO"),
+            (&["cargo", "--repo", "acme/widgets"], "needs --from"),
+            (&["mutants"], "needs --count"),
+            (&["mutants", "--count", "0"], "needs --count"),
+            (&["agent", "--ttl", "soon"], "whole number"),
+            (&["agent", "--holder-pid", "0"], "not a process id"),
+            (&["agent", "--prefer-create"], "unknown argument"),
+            (&["cargo", "--repo"], "needs a value"),
+        ] {
+            let err = parse(args).unwrap_err();
+            assert!(err.contains(problem), "{args:?}: {err}");
+        }
+    }
+}

@@ -154,7 +154,103 @@ fn parses_every_key() {
             worktree: Worktree {
                 roots: Some(vec![PathBuf::from("/srv/acme/widgets"), PathBuf::from("/home/acme/src/acme/gadgets")]),
             },
+            pool: pool::Pool::default(),
         }
+    );
+}
+
+#[test]
+fn parses_every_pool_key() {
+    let config = parse(
+        r#"
+        [pool]
+        boat = "~/opt/boat/bin/boat"
+        hot_idle_secs = 60
+        retire_age_secs = 3600
+        stopped_retire_secs = 300
+        min_plan_hours = 0
+
+        [pool.agent]
+        start_reserve = 120
+        max_running = 6
+        max_members = 10
+        lease_secs = 1200
+        lease_max_secs = 7200
+        lease_idle_secs = 900
+        wait_secs = 30
+
+        [pool.cargo]
+        start_reserve = 40
+        slots = 2
+        repo_slots = { "acme/widgets" = 12, "acme/gadgets" = 0 }
+        ttl_secs = 3600
+        wait_secs = 0
+        type = "xlarge"
+
+        [pool.mutants]
+        start_reserve = 300
+        "#,
+        Some(Path::new(HOME)),
+    )
+    .unwrap();
+    let pool = config.pool;
+    assert_eq!(pool.boat, Some(PathBuf::from("/home/acme/opt/boat/bin/boat")));
+    assert_eq!(
+        (pool.hot_idle_secs, pool.retire_age_secs, pool.stopped_retire_secs, pool.min_plan_hours),
+        (60, 3600, 300, 0)
+    );
+    assert_eq!(
+        pool.agent,
+        pool::AgentClass {
+            start_reserve: 120,
+            max_running: 6,
+            max_members: 10,
+            lease_secs: 1200,
+            lease_max_secs: 7200,
+            lease_idle_secs: 900,
+            wait_secs: 30,
+        }
+    );
+    assert_eq!(
+        (pool.cargo.start_reserve, pool.cargo.slots, pool.cargo.ttl_secs, pool.cargo.wait_secs),
+        (40, 2, 3600, 0)
+    );
+    assert_eq!(pool.cargo.machine_type, "xlarge");
+    assert_eq!(pool.cargo.slots_for("acme/widgets"), 12);
+    assert_eq!(pool.cargo.slots_for("Acme/Widgets"), 12);
+    assert_eq!(pool.cargo.slots_for("acme/gadgets"), 0);
+    assert_eq!(pool.cargo.slots_for("acme/other"), 2);
+    assert_eq!(pool.mutants.start_reserve, 300);
+}
+
+#[test]
+fn pool_defaults_keep_todays_reserves_and_retirement() {
+    let pool = Config::default().pool;
+    assert_eq!(pool.boat, None);
+    assert_eq!((pool.cargo.start_reserve, pool.agent.start_reserve, pool.mutants.start_reserve), (60, 150, 250));
+    assert_eq!((pool.hot_idle_secs, pool.retire_age_secs, pool.stopped_retire_secs), (180, 86_400, 600));
+    assert_eq!((pool.cargo.slots, pool.cargo.ttl_secs, pool.cargo.wait_secs), (4, 7200, 600));
+    assert_eq!((pool.agent.max_running, pool.agent.max_members, pool.agent.wait_secs), (12, 24, 900));
+}
+
+#[test]
+fn bad_pool_values_warn_once_and_yield_defaults() {
+    assert_invalid("pool.boat = \"boat\"", "pool.boat", "absolute path");
+    assert_invalid("pool.agent.max_running = 0", "pool.agent.max_running", "1 or more");
+    assert_invalid("pool.cargo.slots = 100", "pool.cargo.slots", "from 0 to 99");
+    assert_invalid("pool.cargo.type = \"x l\"", "pool.cargo.type", "machine type");
+    assert_invalid(
+        "pool.cargo.repo_slots = { \"acme/widgets\" = -1 }",
+        "pool.cargo.repo_slots.acme/widgets",
+        "from 0 to 99",
+    );
+    assert_invalid("pool.mutants.start_reserve = \"many\"", "pool.mutants.start_reserve", "whole number");
+    assert!(matches!(
+        parse_err("pool.cargo.repo_slots = { widgets = 2 }"),
+        ConfigError::Invalid { key, .. } if key == "pool.cargo.repo_slots.widgets"
+    ));
+    assert!(
+        matches!(parse_err("pool.cargo.repo_slots = 2"), ConfigError::Invalid { key, .. } if key == "pool.cargo.repo_slots")
     );
 }
 
@@ -289,6 +385,9 @@ fn rejects_unknown_keys() {
         ("lease.timeout = 10", "lease.timeout"),
         ("drawbard.ttl = 2", "drawbard.ttl"),
         ("worktree.root = []", "worktree.root"),
+        ("pool.reserve = 10", "pool.reserve"),
+        ("pool.cargo.max = 10", "pool.cargo.max"),
+        ("[pool.lane]\nx = 1", "pool.lane"),
         ("[maintenance]\nenabled = true", "maintenance"),
         ("mode = \"auto\"", "mode"),
     ] {
