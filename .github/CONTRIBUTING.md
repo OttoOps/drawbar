@@ -260,10 +260,13 @@ pull requests share a head commit, the status fails on both until all but one
 are closed, so one pull request's review or skip never passes another. A
 commit that no open pull request has gets a failing status, so a pull request
 opened on it later starts from a failure, not from another pull request's pass.
-That failure also shows on the last commit of a closed or merged pull request.
-The gate checks the one left again when another closes, or when another's branch
-in this repository moves to a new commit. After a push from a fork, the next
-event on the one left, such as a review or a label change, checks it again.
+That failure also shows on the last commit of a closed or merged pull request,
+and on the commit a push left. The gate checks a commit again when a pull
+request on it closes or moves to a new commit, so a pass on a commit that a
+pull request left turns to failure, and a pull request left alone on a shared
+head is checked on its own. The event of a push from a fork does not name the
+commit the push left, so the `ai-review relay` workflow reads it from the
+gate's last earlier run on that fork branch.
 Runs that check the same commit go one at a time, and a newer one cancels an
 older one, so the last check of a commit sees every pull request that moved to
 or from it. Runs started by a comment do not wait for the others, so every run
@@ -289,7 +292,10 @@ of its merge commit in the queue, so the check is exact. With the rebase and
 squash methods, the queue's commits do not name the revision they were built
 from, and GitHub does not document that a push takes a pull request out of the
 queue, so the workflow checks each pull request's head as the queue reports it
-and reads the queue again afterwards. Use the merge method for an exact check.
+and reads the queue again afterwards. This repository allows only rebase
+merges and a linear history, so its queue, if it had one, would use the rebase
+method. The merge method's exact check needs a repository that allows merge
+commits, such as one that copies this workflow.
 
 The repository variable `AI_REVIEWER` picks one reviewer or a comma-separated
 fallback chain (for example `heydeer,coderabbit` or
