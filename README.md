@@ -23,11 +23,13 @@ maintenance, and checks its own health.
 The build lane, [cargo-lane](https://ottoops.com/drawbar/cargo-lane.html), runs
 local cargo builds, tests and lints in one capped systemd slice and routes heavy
 cargo runs to boat sandboxes or GitHub Actions by cost. It is bash in
-`contrib/cargo-lane` with an installer of its own today.
+`contrib/cargo-lane`, carried inside the binary. On Linux, `drawbar install`
+links `~/.local/bin/cargo` to drawbar and installs the lane's slice and units,
+unless `[lane] enabled = false` in the config switches it off.
 [ADR 0041](docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)
-brings it under `drawbar install` and `drawbar update`, together with one
-machine-wide boat sandbox pool for every agent, so one install and one update
-from the verified release cover git, builds and sandboxes.
+also brings it under `drawbar update`, together with one machine-wide boat
+sandbox pool for every agent, so one install and one update from the verified
+release cover git, builds and sandboxes.
 
 ## Why
 
@@ -65,7 +67,8 @@ drawbar doctor           # checks the install and what could bypass it
 
 The installer checks the archive against the release's `SHA256SUMS` and its
 build attestation, then runs `drawbar install`, which links the shim at
-`~/.local/bin/git`. Put `~/.local/bin` ahead of `/usr/bin` on `PATH`. Upgrade
+`~/.local/bin/git` and, on Linux, the cargo lane's shim at `~/.local/bin/cargo`.
+Put `~/.local/bin` ahead of `/usr/bin` and `~/.cargo/bin` on `PATH`. Upgrade
 later with `drawbar update`, and undo it with `bash install.sh --uninstall`. See
 [Installing](https://ottoops.com/drawbar/installing.html) for the flags, what
 install touches and how uninstall puts it back.

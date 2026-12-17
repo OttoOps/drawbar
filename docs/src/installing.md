@@ -30,6 +30,10 @@ drawbar: installed /home/acme/.local/opt/drawbar/drawbar
 drawbar: linked /home/acme/.local/bin/git
 drawbar: linked /home/acme/.local/bin/drawbar
 drawbar: set init.defaultRefFormat=files in /home/acme/.gitconfig
+drawbar: wrote the cargo lane to /home/acme/.local/opt/drawbar/lane/0.28.0-5f0c3a9e1b2d4c6a
+drawbar: linked /home/acme/.local/bin/cargo
+...
+drawbar: installed the cargo lane: cargo builds, tests and lints now run in cargo-lane.slice, capped at half the CPUs and half the memory; to switch it off, set enabled = false under [lane] in /home/acme/.config/drawbar/config.toml and run drawbar install again
 ```
 
 The copy goes through a temporary file and a rename, and each link is a new
@@ -75,6 +79,21 @@ the value only while it is still `files` and keeps your other settings. It leave
 drawbar. Run `hash -r` in open shells afterwards, or bash keeps trying the
 cached `~/.local/bin/git` path.
 
+On Linux, `drawbar install` also installs the cargo lane, which runs agents'
+cargo builds, tests and lints in one capped systemd slice. It writes the lane's
+scripts under `~/.local/opt/drawbar/lane`, links `~/.local/bin/cargo`,
+`cargo-lane`, `mutants-remote` and `boat-cargo` to the copy, and writes
+`cargo-lane.slice` and the lane's services and timers in
+`~/.config/systemd/user` without enabling a timer. It needs the systemd user
+manager. When the manager does not answer, or an entry in the lane's way is not
+drawbar's, install leaves the lane off, says why, and installs the rest; a
+`cargo` it replaces with `--force` comes back at uninstall. On macOS, install
+leaves the lane out. To keep the lane off, set `enabled = false` under `[lane]`
+in `~/.config/drawbar/config.toml` (see [Configuration](configuration.md));
+`drawbar install` then removes a lane it installed. `drawbar uninstall` stops
+and removes the lane with everything else and leaves the real `cargo` first on
+`PATH`. See [cargo-lane](cargo-lane.md#installing).
+
 `drawbar install --timers` also installs the systemd user units described in
 [Scheduled maintenance](scheduled-maintenance.md), and `--drawbard` the
 `drawbard.service` unit described in [Running drawbard](drawbard.md), and
@@ -96,7 +115,8 @@ that way, and it leaves a unit drawbar did not write alone. It restarts a
 running `drawbard.service` only when systemd loads drawbar's own unit file with
 no drop-ins; otherwise it prints what to check and leaves the daemon running.
 Unlike `--timers`, `--drawbard` and `--prune-worktrees`, it rewrites drawbar's file even when systemd
-loads that unit from another file. `drawbar update` runs it for you.
+loads that unit from another file. It leaves the cargo lane as it is.
+`drawbar update` runs it for you.
 
 ## Updating
 

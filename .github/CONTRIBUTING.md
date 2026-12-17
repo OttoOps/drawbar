@@ -86,10 +86,10 @@ builds, signs, attests and publishes it
 
 ## What this project will and will not take
 
-`drawbar` stays a local, client-side Git performance and coordination layer
-that keeps upstream Git, GitHub/GitLab, and git-lfs unchanged. It runs as the
-user who installed it and does not need privileges. Changes that replace or
-patch Git, require a custom Git server, run as root or install anything
+`drawbar` stays a local, client-side contention layer for coding agents' Git
+and cargo builds that keeps upstream Git, cargo, GitHub/GitLab, and git-lfs
+unchanged. It runs as the user who installed it and does not need privileges.
+Changes that replace or patch Git or cargo, require a custom Git server, run as root or install anything
 system-wide, write `core.fsmonitor` into shared Git config files, or weaken the
 install, uninstall and tarball checks will be closed. Semantic merge and rebase
 conflicts between agents are out of scope; they belong to the orchestrator.

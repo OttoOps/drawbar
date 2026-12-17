@@ -5,10 +5,9 @@
 It keeps `cargo mutants` and the bigger `cargo test` and `clippy` runs from
 piling onto one desktop, and sends each run to wherever it costs least: the
 local machine, a [boat](https://boat.dev) sandbox, or GitHub Actions. It is
-bash, not part of the `drawbar` binary, and is installed on its own.
-[ADR 0041](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)
-moves it under `drawbar install` and `drawbar update`; until that ships,
-install it as [Installing](#installing) says.
+bash, carried inside the `drawbar` binary, and `drawbar install` installs it
+with the git shim, as [Installing](#installing) says
+([ADR 0041](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)).
 
 ## Where each run goes
 
@@ -94,7 +93,7 @@ that types it out of habit still builds in the slice
 
 `CARGO_LANE=bypass` is for debugging the shim. It runs the real `cargo`
 directly, outside the slice, with no CPU quota or memory cap, and records a
-`bypass` decision, as [Installing](#installing) describes. Any other value of
+`bypass` decision, as [Finding the real cargo](#finding-the-real-cargo) describes. Any other value of
 `CARGO_LANE` routes as if it were unset.
 
 ### When boat cannot serve a run
@@ -158,7 +157,7 @@ The slice caps all of them together:
 - `MemorySwapMax=0`: builds never push the desktop into swap.
 - `CPUWeight=50`: when the CPUs are contended, the desktop and other services
   get twice the share of an agent build.
-- `CPUQuota` at half of the CPUs, in the drop-in `install.sh` writes
+- `CPUQuota` at half of the CPUs, in the drop-in the installer writes
   (`cargo-lane.slice.d/50-cargo-lane-cpu.conf`): agent builds and tests
   together never take every core, so the desktop keeps half of the
   machine however many agents build at once.
@@ -716,6 +715,80 @@ gh workflow run mutants-nightly.yml -R OttoOps/drawbar --ref my-branch -f force=
 
 ## Installing
 
+On Linux, `drawbar install` installs the lane with the git shim when the
+systemd user manager answers:
+
+```sh
+drawbar install
+cargo-lane status
+```
+
+It writes the scripts the binary carries to
+`~/.local/opt/drawbar/lane/<version>-<digest>/cargo-lane`, a directory named
+for the release and a digest of those files, which nothing changes once it is
+written. It links `cargo`, `cargo-lane`, `mutants-remote` and `boat-cargo` in
+`~/.local/bin` to the drawbar binary, as it links `git`, and installs
+`cargo-lane.slice` with its CPU drop-in, the golden and pool reaper services
+and timers, and the sccache server's service in `~/.config/systemd/user`, each
+with drawbar's `# drawbar unit:` header first. It enables no timer.
+`~/.local/bin` has to come before `~/.cargo/bin` on `PATH`.
+
+Called as `cargo`, the binary runs the lane's `cargo` script by its absolute
+path, with `CARGO_LANE_SHIM` naming the drawbar binary, so the script skips it
+when it looks for the real `cargo` further down `PATH`. Each run holds a shared
+lock on its lane directory while it runs. `drawbar install` and
+`drawbar uninstall` remove an older lane directory only when no run holds it,
+and name each one they keep. They remove only a directory drawbar wrote, which
+holds its `.drawbar-lane` marker and the lane's files and nothing else. A process a run starts that outlives the run, such
+as an sccache server the run started itself, holds that lock until it exits.
+When the lane directory is missing, the next call writes it again.
+
+When an entry in the lane's way is not drawbar's, such as a `cargo` in
+`~/.local/bin` that does not link to drawbar or a lane unit without drawbar's
+header, or when the user manager does not answer, `drawbar install` leaves the
+lane off, says why, and installs the rest. `--force` replaces a `cargo` link
+that is not drawbar's, and `drawbar uninstall` puts it back. A lane installed by
+`install.sh`, as [Installing from a checkout](#installing-from-a-checkout)
+describes, is in the way, so remove it with `install.sh --uninstall` before
+`drawbar install`. On macOS, `drawbar install` installs the git shim
+only. `drawbar install --refresh-units`, which `drawbar update` runs, leaves the
+lane as it is.
+
+To switch the lane off, set `enabled = false` under `[lane]` in
+`~/.config/drawbar/config.toml` and run `drawbar install` again, which removes
+the lane:
+
+```toml
+[lane]
+enabled = false
+```
+
+The lane still reads its own settings from `~/.config/cargo-lane/config`, as
+[Configuration](#configuration) describes. `drawbar install` does not write
+that file, so the lane runs on its defaults until you copy
+`contrib/cargo-lane/config.example` there.
+
+The reaper, golden and sccache services run `~/.local/bin/cargo-lane` with
+`PATH` set to `~/.local/bin`, the directory `boat` was found in when you
+installed, `~/.cargo/bin`, `/usr/local/bin`, `/usr/bin`, `/bin` and the
+directory `sccache` was found in; run `drawbar install` again if you move
+`boat` or `sccache`. When `boat` on `PATH` is a wrapper that lets only trusted
+callers stop or delete `pool-cargo-` sandboxes, it has to trust the lane's
+`bin/cargo-lane`, which runs the reaper, and `bin/boat-cargo`, which deletes a
+slot that failed; both paths contain `/cargo-lane/bin/`. Enable the reaper with
+`systemctl --user enable --now cargo-lane-pool.timer`; without it an idle slot
+keeps running until its auto-stop.
+
+`drawbar uninstall` disables both timers, stops the golden refresh, the reaper
+and the sccache server's service, removes the units, the links and every lane directory no run
+holds, and leaves the real `cargo` first on `PATH`. When disabling or stopping
+a unit fails, it keeps the units, the links and the binary, so a later uninstall
+can stop them.
+
+### Installing from a checkout
+
+`contrib/cargo-lane/install.sh` installs the lane on its own, from a checkout:
+
 ```sh
 contrib/cargo-lane/install.sh
 cargo-lane status
@@ -728,15 +801,13 @@ source directory, git commit, dirty state and timestamp in
 `cargo-lane.slice`, the golden and pool reaper services and timers, and the
 sccache server's service in `~/.config/systemd/user`, and writes
 `~/.config/cargo-lane/config` from `config.example` if there is none.
-`~/.local/bin` has to come before `~/.cargo/bin` on `PATH`. It refuses to
+It refuses to
 replace a file it did not install, and it refuses a prefix with a quote,
 backslash or control character in it, such as a newline, tab or carriage
 return, which a systemd unit cannot run. A `$` in the prefix is kept as it is,
-because systemd does not expand variables in the program a unit runs. When `boat` on
-`PATH` is a wrapper that lets only trusted callers stop or delete
-`pool-cargo-` sandboxes, it has to trust the installed `bin/cargo-lane`,
-which runs the reaper, and `bin/boat-cargo`, which deletes a slot that
-failed; with the default prefix both paths contain `/cargo-lane/bin/`. The
+because systemd does not expand variables in the program a unit runs. With
+the default prefix, the paths a `boat` wrapper has to trust contain
+`/cargo-lane/bin/`. The
 reaper, golden and sccache services run with `PATH` set to the `--bin` directory, the
 directory `boat` was found in when you installed, then `~/.local/bin`,
 `~/.cargo/bin`, `/usr/local/bin`, `/usr/bin`, `/bin` and the directory
@@ -744,8 +815,6 @@ directory `boat` was found in when you installed, then `~/.local/bin`,
 `sccache`. It refuses a `--bin` with a quote, backslash, colon
 or control character in it, which that `PATH` cannot hold, and warns when
 `boat` is not on `PATH` or sits in such a directory.
-Enable the reaper with `systemctl --user enable --now cargo-lane-pool.timer`;
-without it an idle slot keeps running until its auto-stop.
 `install.sh --uninstall` first stops the reaper's timer and any reap in
 progress. If a stop fails, it starts the timer again when it was running and
 exits without changing anything else. When the pool service is installed but
@@ -756,8 +825,11 @@ Then it disables both timers, stops the sccache server's service (when that
 fails it warns, and the server exits at its idle timeout), removes the links,
 the copy and the units, and leaves the config and state.
 
+### Finding the real cargo
+
 The shim finds the real `cargo` further down `PATH`, skipping any copy of
-itself, or uses `CARGO_LANE_REAL`. `CARGO_LANE=bypass`, and the
+itself and any binary `CARGO_LANE_SHIM` names, or uses `CARGO_LANE_REAL` when
+that is neither. `CARGO_LANE=bypass`, and the
 `CARGO_LANE_ACTIVE` that nested cargo calls see, pass the call straight through
 to the real `cargo`, and still append one `"decision":"bypass"` line to
 `~/.local/state/cargo-lane/decisions.jsonl` with `cmd`, `cwd`, `pid`, `reason`
@@ -788,7 +860,8 @@ too.
   config readability, state writability, required tools (`jq`, `flock`),
   `cargo-lane.slice`, `cargo-lane-pool.timer` (when pool offloading is enabled)
   and `boat limits`, printing `ok`, `warn` or `fail` with a `fix:` line under
-  each problem and exiting 1 when any check warns or fails.
+  each problem and exiting 1 when any check warns or fails. A lane that
+  `drawbar install` installed has no install marker and passes the drift check.
 - `cargo-lane pool reap` checks drift on its timer and logs the warning to
   stderr and to `decisions.jsonl` (`"cmd":"pool-reap","decision":"drift"`) at
   most once every 24 hours, tracked in `~/.local/state/cargo-lane/drift-warned`

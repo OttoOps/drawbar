@@ -51,6 +51,9 @@ type = "large"             # boat machine type of a new slot
 
 [pool.mutants]
 start_reserve = 250        # boat starts a mutants batch leaves after all of its starts
+
+[lane]
+enabled = true             # false: drawbar install leaves the cargo lane off, and removes it when installed
 ```
 
 Paths in `include`, `exclude` and `roots` are absolute or start with `~/`.
@@ -96,6 +99,11 @@ an agent harness's session variables, that such a fetch leaves out of its key
 and out of the environment git runs with. Each entry is a name, or a prefix
 followed by `*`. See
 [Sharing fetches across worktrees](drawbard.md#sharing-fetches-across-worktrees).
+
+`enabled` under `[lane]` is read by `drawbar install`. Set it to `false` and run
+`drawbar install` again to remove the cargo lane; the git shim stays. The lane
+still reads its other settings from `~/.config/cargo-lane/config`; see
+[cargo-lane](cargo-lane.md#installing).
 
 A missing file means the defaults. When the file is unreadable, is not a
 regular file such as a FIFO or a directory, is not valid TOML, or holds an unknown key or a
