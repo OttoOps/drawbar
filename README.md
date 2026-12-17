@@ -2,13 +2,15 @@
 
 # drawbar
 
-drawbar is a system-wide Git shim and maintenance toolkit for machines running
-many concurrent coding agents across linked worktrees. In a multi-horse
-harness, the drawbar is the rigid bar every team member pulls through to move
-the load together. `drawbar` plays the same role in front of `git`: concurrent
-worktrees keep using plain upstream `git`, GitHub/GitLab, and `git-lfs`, while
-shared-state operations serialize cleanly instead of failing with
-`cannot lock ref` or auto-GC lock races.
+drawbar is the contention layer for a machine running many concurrent coding
+agents. Its scope is everything those agents contend for on one machine: the
+shared refs and packs of the clones they work in, the CPU and memory their
+builds take, and the day's boat sandbox starts, all under one install. In a
+multi-horse harness, the drawbar is the rigid bar every team member pulls
+through to move the load together. `drawbar` plays that role in front of `git`
+today: concurrent worktrees keep using plain upstream `git`, GitHub/GitLab, and
+`git-lfs`, while shared-state operations serialize cleanly instead of failing
+with `cannot lock ref` or auto-GC lock races.
 
 One compiled binary runs two ways. Linked as `~/.local/bin/git`, it is a
 sub-millisecond shim that finds the real git, holds a per-repo `flock` lease
@@ -17,6 +19,15 @@ turns on scoped `fsmonitor` only for large repositories, and keeps `gc --auto`
 from running mid-swarm. Run as `drawbar`, it installs and removes itself,
 builds a newer git, stops stray `fsmonitor` daemons, runs scheduled
 maintenance, and checks its own health.
+
+The build lane, [cargo-lane](https://ottoops.com/drawbar/cargo-lane.html), runs
+local cargo builds, tests and lints in one capped systemd slice and routes heavy
+cargo runs to boat sandboxes or GitHub Actions by cost. It is bash in
+`contrib/cargo-lane` with an installer of its own today.
+[ADR 0041](docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)
+brings it under `drawbar install` and `drawbar update`, together with one
+machine-wide boat sandbox pool for every agent, so one install and one update
+from the verified release cover git, builds and sandboxes.
 
 ## Why
 
@@ -31,6 +42,9 @@ When 10+ coding agents work in linked worktrees of one clone:
   repository and churns over build directories like `target/`.
 - Services that inherit a `PATH` with `/usr/bin` ahead of `~/.local/bin` bypass
   user-local shims.
+- One Rust test or clippy run takes most of a 16-CPU desktop, and a swarm of
+  agents builds at the same moment.
+- Every agent's boat sandbox start counts against the same daily limit.
 
 Status: pre-1.0, so CLI flags, config keys and daemon protocols may still
 change. Linux has full support. macOS runs the shim, `drawbar install`,

@@ -1,13 +1,16 @@
 # drawbar
 
-System-wide Git shim and maintenance toolkit for machines running many
-concurrent coding agents across linked worktrees.
+The contention layer for machines running many concurrent coding agents. Its
+scope is everything those agents contend for on one machine: the shared refs
+and packs of the clones they work in, the CPU and memory their builds take,
+and the day's boat sandbox starts, all under one install
+([ADR 0041](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)).
 
 In a multi-horse harness, the **drawbar** is the rigid bar every team member
-pulls through to move the load together. `drawbar` plays the same role in front
-of `git`: concurrent worktrees keep using plain upstream `git`, GitHub/GitLab,
-and `git-lfs`, while shared-state operations serialize cleanly instead of
-failing with `cannot lock ref` or auto-GC lock races.
+pulls through to move the load together. `drawbar` plays that role in front of
+`git` today: concurrent worktrees keep using plain upstream `git`,
+GitHub/GitLab, and `git-lfs`, while shared-state operations serialize cleanly
+instead of failing with `cannot lock ref` or auto-GC lock races.
 
 ## Why
 
@@ -23,6 +26,9 @@ clone:
   repo and churns over build directories like `target/`.
 - Service daemons (orchestrators, MCP servers, IDE backends) often inherit a
   `PATH` with `/usr/bin` ahead of `~/.local/bin`, bypassing user-local shims.
+- One Rust test or clippy run takes most of a 16-CPU desktop, and a swarm of
+  agents builds at the same moment.
+- Every agent's boat sandbox start counts against the same daily limit.
 
 ## Architecture
 
@@ -45,6 +51,15 @@ clone:
   lease.
 - **Files ref backend guard:** sets `init.defaultRefFormat=files` so linked
   worktrees avoid cross-worktree `reftable` stack-lock errors.
+- **Build lane:** [cargo-lane](cargo-lane.md) runs local cargo builds, tests
+  and lints in one capped systemd slice and routes heavy runs to boat sandboxes
+  or GitHub Actions by cost. It is bash in `contrib/cargo-lane` with an
+  installer of its own until ADR 0041's move lands, which puts it under
+  `drawbar install` and `drawbar update` and opens it to toolchains beyond
+  cargo.
+- **Sandbox pool:** one machine-wide pool of boat sandboxes for every agent,
+  with one reaper and one count of the day's starts, is planned under ADR 0041.
+  Until then cargo-lane keeps a pool of its own.
 
 ## Where to go next
 
@@ -60,6 +75,7 @@ clone:
 - [Status and doctor](status-and-doctor.md): check an install and its health.
 - [Measuring shim overhead](bench.md): time what the shim adds to each git call.
 - [Exit codes and auto-GC guard](exit-codes-and-auto-gc.md): when the shim exits with a status of its own.
+- [cargo-lane](cargo-lane.md): the build lane for cargo, its slice, routing and sandbox pool.
 - [Troubleshooting](troubleshooting.md): the usual refusals and failed checks, and their fixes.
 - [Security model](security.md): the trust boundary, how the shim finds the real git, and what install, build and the units check.
 - [Architecture decisions](adr.md): the ADRs behind the design.
