@@ -8,7 +8,6 @@
 //! table appended at the end. Nothing is written unless the result parses with every moved key
 //! holding the value it was moved with.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
@@ -42,13 +41,6 @@ pub fn moved_path(old: &Path) -> PathBuf {
     let mut moved = old.as_os_str().to_owned();
     moved.push(MOVED_SUFFIX);
     PathBuf::from(moved)
-}
-
-/// Whether the old file at `old` still holds cargo-lane's settings: it is there, and drawbar has not
-/// moved one before. Until `drawbar install` moves it, the lane reads it the way cargo-lane did.
-#[must_use]
-pub fn waiting(old: &Path) -> bool {
-    fs::metadata(old).is_ok() && moved_path(old).symlink_metadata().is_err()
 }
 
 /// What happened to one key of the old file.

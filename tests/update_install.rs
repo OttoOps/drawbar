@@ -701,7 +701,8 @@ fn a_release_that_cannot_be_the_boat_shim_is_refused_while_the_shim_is_installed
     script(
         &old,
         &format!(
-            "case \"$1\" in --version) echo 'drawbar {NEWER}' ;; install) echo 'drawbar install [--refresh-units]' ;; esac\n"
+            "case \"$1\" in --version) echo 'drawbar {NEWER}' ;; install) echo 'drawbar install [--refresh-units] ~/.local/bin/cargo' ;; \
+             esac\n"
         ),
     );
     sandbox.releases.release(NEWER, &[&host_target()], &old);
@@ -776,4 +777,231 @@ fn update_preserves_foreign_boat_shim_and_units_while_doctor_reports_the_conflic
     assert!(!stderr.contains("doctor reports"), "{stderr}");
     assert_eq!(fs::read_link(sandbox.home(".local/bin/boat")).unwrap(), legacy);
     assert_eq!(fs::read_to_string(&foreign_unit).unwrap(), foreign_body);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_release_that_cannot_be_the_cargo_lane_is_refused_while_the_lane_is_installed() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    assert_eq!(fs::read_link(sandbox.home(".local/bin/cargo")).unwrap(), sandbox.installed());
+    let old = sandbox.root.join("drawbar-old");
+    script(
+        &old,
+        &format!(
+            "case \"$1\" in --version) echo 'drawbar {NEWER}' ;; install) echo 'drawbar install [--refresh-units] ~/.local/bin/boat' ;; \
+             esac\n"
+        ),
+    );
+    sandbox.releases.release(NEWER, &[&host_target()], &old);
+    sandbox.releases.set_latest(&format!("v{NEWER}"));
+    let before = sandbox.snapshot();
+
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    let cargo = sandbox.home(".local/bin/cargo");
+    assert!(
+        stderr.contains(&format!("drawbar {NEWER} cannot run as the cargo lane that {}", cargo.display())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("set enabled = false under [lane]"), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_release_that_cannot_put_back_links_taken_from_install_sh_is_refused() {
+    let sandbox = Sandbox::new();
+    let legacy = sandbox.home(drawbar::install::LEGACY_DIR);
+    fs::create_dir_all(legacy.join("bin")).unwrap();
+    fs::write(legacy.join(drawbar::install::LEGACY_MARKER), "dirty=0\n").unwrap();
+    fs::create_dir_all(sandbox.home(".local/bin")).unwrap();
+    for name in ["cargo", "cargo-lane", "boat-cargo", "mutants-remote"] {
+        script(&legacy.join("bin").join(name), "echo install.sh\n");
+        std::os::unix::fs::symlink(legacy.join("bin").join(name), sandbox.home(&format!(".local/bin/{name}"))).unwrap();
+    }
+    sandbox.install(&[]);
+    assert_eq!(fs::read_link(sandbox.home(".local/bin/cargo")).unwrap(), sandbox.installed());
+    assert!(sandbox.home(".local/opt/drawbar/displaced/units").symlink_metadata().is_err());
+
+    let older = sandbox.root.join("drawbar-older");
+    script(
+        &older,
+        "case \"$1\" in --version) echo 'drawbar 99.2.0' ;; install) echo 'drawbar install [--refresh-units] \
+         ~/.local/bin/cargo ~/.local/bin/boat' ;; esac\n",
+    );
+    sandbox.releases.release("99.2.0", &[&host_target()], &older);
+    sandbox.releases.set_latest("v99.2.0");
+    let before = sandbox.snapshot();
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains("drawbar 99.2.0 cannot put back the cargo lane drawbar took over"), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_unit_an_install_that_stopped_set_aside_does_not_hold_back_a_release() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    let aside = sandbox.home(".local/opt/drawbar/displaced/units/cargo-lane.slice");
+    fs::create_dir_all(aside.parent().unwrap()).unwrap();
+    fs::hard_link(sandbox.home(UNIT_DIR).join("cargo-lane.slice"), &aside).unwrap();
+
+    let older = sandbox.root.join("drawbar-older");
+    script(
+        &older,
+        "case \"$1\" in --version) echo 'drawbar 99.2.0' ;; install) echo 'drawbar install [--refresh-units] \
+         ~/.local/bin/cargo ~/.local/bin/boat' ;; esac\n",
+    );
+    sandbox.releases.release("99.2.0", &[&host_target()], &older);
+    sandbox.releases.set_latest("v99.2.0");
+    let (_, stderr) = expect(&sandbox.update(&[]), 0);
+    assert!(!stderr.contains("cannot put back"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_to_the_running_release_refreshes_a_stale_lane_unit() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    let slice = sandbox.home(UNIT_DIR).join("cargo-lane.slice");
+    let fresh = fs::read_to_string(&slice).unwrap();
+    fs::write(&slice, format!("{fresh}CPUWeight=1\n")).unwrap();
+    sandbox.publish(VERSION);
+
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains("cargo-lane.slice differ from this drawbar's"), "{stdout}");
+    assert_eq!(fs::read_to_string(&slice).unwrap(), fresh);
+    assert!(sandbox.downloads().is_empty(), "{:?}", sandbox.downloads());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_version_older_than_the_lane_is_refused_while_the_lane_is_installed() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    let config = sandbox.home(".config/drawbar/config.toml");
+    let (_, stderr) = expect(&sandbox.update(&["--version", "v0.28.0"]), 1);
+    assert_eq!(
+        stderr,
+        format!(
+            "drawbar: drawbar 0.28.0 cannot run as the cargo lane that {} is; set enabled = false under [lane] in {} \
+             and run `drawbar install` first, nothing was changed\n",
+            sandbox.home(".local/bin/cargo").display(),
+            config.display()
+        )
+    );
+    assert!(sandbox.releases.requests().is_empty(), "{:?}", sandbox.releases.requests());
+
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[lane]\nenabled = false\n").unwrap();
+    sandbox.install(&[]);
+    assert!(sandbox.home(".local/bin/cargo").symlink_metadata().is_err());
+    sandbox.publish("0.28.0");
+    let (stdout, _) = expect(&sandbox.update(&["--version", "v0.28.0"]), 0);
+    assert!(stdout.contains(&format!("drawbar: updated {VERSION} -> 0.28.0")), "{stdout}");
+}
+
+/// The first line `cargo-lane status` prints through the installed lane.
+#[cfg(target_os = "linux")]
+fn lane_release(sandbox: &Sandbox) -> String {
+    let out = sandbox.command(sandbox.home(".local/bin/cargo-lane")).arg("status").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout).lines().next().unwrap_or_default().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_carries_the_lane_to_the_new_release() {
+    let sandbox = Sandbox::new();
+    let (high, _) = versions();
+    sandbox.install(&[]);
+    let lane = sandbox.home(".local/opt/drawbar/lane");
+    assert!(lane_release(&sandbox).starts_with(&format!("release: drawbar {VERSION} ({}/{VERSION}-", lane.display())));
+    sandbox.releases.release(&high, &[&host_target()], &rebuilt(&sandbox.root, Path::new(DRAWBAR), &high));
+    sandbox.releases.set_latest(&format!("v{high}"));
+
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(stdout.contains(&format!("drawbar: wrote the cargo lane to {}/{high}-", lane.display())), "{stdout}");
+    assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
+    for name in ["cargo", "cargo-lane", "boat-cargo", "mutants-remote"] {
+        assert_eq!(fs::read_link(sandbox.home(&format!(".local/bin/{name}"))).unwrap(), sandbox.installed(), "{name}");
+    }
+    assert!(lane_release(&sandbox).starts_with(&format!("release: drawbar {high} ({}/{high}-", lane.display())));
+    let dirs: Vec<String> =
+        fs::read_dir(&lane).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(dirs.iter().all(|dir| dir.starts_with(&format!("{high}-"))), "{dirs:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_takes_over_a_lane_install_sh_installed() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.home(".config/drawbar/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[lane]\nenabled = false\n").unwrap();
+    sandbox.install(&[]);
+    fs::remove_file(&config).unwrap();
+    let legacy = sandbox.home(drawbar::install::LEGACY_DIR);
+    fs::create_dir_all(legacy.join("bin")).unwrap();
+    fs::write(legacy.join(drawbar::install::LEGACY_MARKER), "dirty=0\n").unwrap();
+    for name in ["cargo", "cargo-lane", "boat-cargo", "mutants-remote"] {
+        script(&legacy.join("bin").join(name), "echo install.sh\n");
+        std::os::unix::fs::symlink(legacy.join("bin").join(name), sandbox.home(&format!(".local/bin/{name}"))).unwrap();
+    }
+    let units = sandbox.home(UNIT_DIR);
+    fs::create_dir_all(units.join("cargo-lane.slice.d")).unwrap();
+    fs::create_dir_all(legacy.join("systemd")).unwrap();
+    for (name, template) in drawbar::install::LANE_UNITS {
+        fs::write(legacy.join("systemd").join(name), template).unwrap();
+        let unit = template.trim_end_matches('\n').replace("@PREFIX@", &legacy.display().to_string());
+        fs::write(
+            units.join(name),
+            format!(
+                "{}\n",
+                unit.replace("@PATH@", "/opt/acme/bin:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin")
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(units.join(drawbar::install::LANE_DROP_IN), "[Slice]\nCPUQuota=800%\n").unwrap();
+    let old = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "local_slots=1\n").unwrap();
+    sandbox.publish(NEWER);
+
+    let (stdout, _) = expect(&sandbox.update(&[]), 0);
+    assert!(
+        stdout.contains(&format!(
+            "drawbar: took over the cargo lane that contrib/cargo-lane/install.sh installed in {}",
+            legacy.display()
+        )),
+        "{stdout}"
+    );
+    for name in ["cargo", "cargo-lane", "boat-cargo", "mutants-remote"] {
+        assert_eq!(fs::read_link(sandbox.home(&format!(".local/bin/{name}"))).unwrap(), sandbox.installed(), "{name}");
+    }
+    assert_eq!(fs::read_to_string(&config).unwrap(), "[lane.cargo]\nlocal_slots = 1\n");
+    assert!(old.with_file_name("config.moved-to-drawbar").is_file());
+    assert!(legacy.join("bin/cargo").is_file());
+    assert!(lane_release(&sandbox).starts_with(&format!("release: drawbar {VERSION} (")));
+
+    let older = sandbox.root.join("drawbar-older");
+    script(
+        &older,
+        "case \"$1\" in --version) echo 'drawbar 99.2.0' ;; install) echo 'drawbar install [--refresh-units] \
+         ~/.local/bin/cargo ~/.local/bin/boat' ;; esac\n",
+    );
+    sandbox.releases.release("99.2.0", &[&host_target()], &older);
+    sandbox.releases.set_latest("v99.2.0");
+    let before = sandbox.snapshot();
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains("drawbar 99.2.0 cannot put back the cargo lane drawbar took over"), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+
+    let out = sandbox.command(sandbox.installed()).arg("uninstall").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(fs::read_link(sandbox.home(".local/bin/cargo")).unwrap(), legacy.join("bin/cargo"));
+    let (_, slice) = drawbar::install::LANE_UNITS[0];
+    assert_eq!(fs::read_to_string(units.join("cargo-lane.slice")).unwrap(), slice);
+    assert_eq!(fs::read_to_string(&old).unwrap(), "local_slots=1\n");
 }

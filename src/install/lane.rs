@@ -6,19 +6,31 @@
 //! drawbar's unit header. It enables no timer and starts no unit. When an entry in its way is not
 //! drawbar's, or the user manager does not answer, install leaves the lane off and says why, and
 //! installs the rest. With `lane.enabled = false`, install removes a lane it installed, as
-//! uninstall does. `install --refresh-units`, which `drawbar update` runs, leaves the lane alone.
+//! uninstall does.
 //!
-//! When install has put the lane in place and finds cargo-lane's old config, it moves the keys into
-//! drawbar's config file ([`config::convert`]), reports each one, and renames the old file with
-//! [`config::convert::MOVED_SUFFIX`], so nothing reads it again and no later install moves it
-//! twice. Until then the lane reads the old file itself ([`crate::lane::run`]). When the old file
-//! or drawbar's config file cannot be read, drawbar ignores its config file, or the moved keys would
+//! `install --refresh-units`, which `drawbar update` runs, carries a lane that is installed: it
+//! writes this binary's lane directory and rewrites each lane unit drawbar wrote that differs from
+//! this binary's. It adds no lane where there is none, and says how to add one.
+//!
+//! Both take over a lane that `contrib/cargo-lane/install.sh` installed, which they recognize by its
+//! [`LEGACY_MARKER`]: a link only when the filesystem resolves it to `bin/<name>` in the marked
+//! directory, and a unit only when it is one of [`UNITS`] or [`DROP_IN`] as `install.sh` wrote it
+//! from the marked directory. Each one replaced waits in the displaced directory, where uninstall, or switching the
+//! lane off, takes it back from. The marked directory and cargo-lane's state stay where they are.
+//!
+//! When the lane's links are drawbar's after install, and cargo-lane's old config is there, install
+//! moves its keys into drawbar's config file ([`config::convert`]) before it swaps the binary, and
+//! renames the old file with [`config::convert::MOVED_SUFFIX`] once the lane is in place, so the old
+//! lane reads the old file and the new one reads drawbar's at every moment. When the old file or
+//! drawbar's config file cannot be read, drawbar ignores its config file, or the moved keys would
 //! take that file past [`config::MAX_CONFIG_BYTES`], install stops before it changes anything; when
 //! writing or renaming fails, install fails. Either way the old file stays for the next install.
+//! Uninstall, and switching the lane off, rename it back once the lane's links are gone.
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::iter;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
@@ -46,19 +58,51 @@ pub const TIMERS: [&str; 2] = ["cargo-lane-golden.timer", "cargo-lane-pool.timer
 /// The services uninstall stops: a golden refresh, the reaper, which may be stopping sandboxes, and
 /// the sccache server.
 pub const SERVICES: [&str; 3] = ["cargo-lane-golden.service", "cargo-lane-pool.service", "cargo-lane-sccache.service"];
+/// The file `contrib/cargo-lane/install.sh` wrote in the directory it installed the lane to.
+pub const LEGACY_MARKER: &str = ".cargo-lane-install";
+/// Where `contrib/cargo-lane/install.sh` installed the lane unless told otherwise, relative to the
+/// home directory.
+pub const LEGACY_DIR: &str = ".local/opt/cargo-lane";
+/// The directory in the displaced directory that keeps the unit files install replaced.
+pub const DISPLACED_UNITS: &str = "units";
 const HEADER_REST: &str = " drawbar install writes this file for the cargo lane, and drawbar uninstall removes it.\n";
 const TEMPLATE_EXEC: &str = "\"@PREFIX@/bin/cargo-lane\"";
 const LINKED_EXEC: &str = "%h/.local/bin/cargo-lane";
 const SERVICE_PATH: [&str; 5] = ["%h/.local/bin", "%h/.cargo/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 
 /// What install does with the lane, decided before it changes anything.
-pub(super) enum Plan {
+pub(super) struct Plan {
+    step: Step,
+    /// cargo-lane's old config, which moves into drawbar's config file.
+    moving: Option<Move>,
+    /// Whether the lane's links are drawbar's after install, so the new binary runs as `cargo`.
+    linked: bool,
+}
+
+enum Step {
     /// Nothing, with the line to print, if any.
     Leave(Option<String>),
     /// Remove the lane, which the config switched off.
     Remove,
-    /// Install the lane: these links, found as these slots, and these unit files.
-    Install { links: Vec<(&'static str, Slot)>, files: Vec<(PathBuf, String)> },
+    /// Put the lane in place, or carry the one in place.
+    Install(Lane),
+}
+
+/// The lane install puts in place: these links, found as these slots, and these unit files.
+struct Lane {
+    links: Vec<(&'static str, Slot)>,
+    files: Vec<UnitFile>,
+    /// The directory of the lane `contrib/cargo-lane/install.sh` installed, which install takes over.
+    legacy: Option<PathBuf>,
+    /// Whether install only carries the lane in place, as `--refresh-units` does.
+    carry: bool,
+}
+
+/// One unit file install writes, and where the file it replaces waits, if it replaces one.
+struct UnitFile {
+    path: PathBuf,
+    contents: String,
+    aside: Option<PathBuf>,
 }
 
 /// Decides what install does with the lane. It reads, and asks systemd what it loads, but changes
@@ -66,42 +110,165 @@ pub(super) enum Plan {
 ///
 /// # Errors
 ///
-/// The error from reading an entry install would replace.
+/// The error from reading an entry install would replace, or why cargo-lane's old config cannot
+/// move.
 pub(super) fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
-    if options.refresh_units || !cfg!(target_os = "linux") {
-        return Ok(Plan::Leave(None));
+    let nothing = Plan { step: Step::Leave(None), moving: None, linked: false };
+    if !cfg!(target_os = "linux") {
+        return Ok(nothing);
     }
     let settings = config::load_at(&layout.config, |line| eprintln!("{line}"));
-    if !settings.lane.enabled {
-        return Ok(if installed(layout)? {
-            Plan::Remove
+    let linked = linked(layout)?;
+    let step =
+        if !settings.lane.enabled {
+            if options.refresh_units {
+                Step::Leave(linked.then(|| {
+                    format!("kept the cargo lane until drawbar install removes it, as {}", switched_off(layout))
+                }))
+            } else if installed(layout)? {
+                Step::Remove
+            } else {
+                Step::Leave(Some(format!("left the cargo lane off: {}", switched_off(layout))))
+            }
         } else {
-            Plan::Leave(Some(format!("left the cargo lane off: {}", switched_off(layout))))
-        });
+            match legacy_install(layout) {
+                None if options.refresh_units => carry(layout, linked)?,
+                legacy => put(layout, options, legacy.as_deref())?,
+            }
+        };
+    let linked = match &step {
+        Step::Install(_) => true,
+        Step::Remove => false,
+        Step::Leave(_) => linked,
+    };
+    let retry = if options.refresh_units { "drawbar update" } else { "drawbar install" };
+    let moving = if linked { pending_move(layout, retry)? } else { None };
+    Ok(Plan { step, moving, linked })
+}
+
+/// [`Step`] for `--refresh-units` where `contrib/cargo-lane/install.sh` installed no lane: rewrite
+/// each lane unit drawbar wrote that differs from this binary's, and add nothing. systemd reloads
+/// when a unit was rewritten, or when it reports that a unit changed since it last loaded it, as
+/// after a reload that failed.
+fn carry(layout: &Layout, linked: bool) -> Result<Step, String> {
+    let mut ours = Vec::new();
+    let mut stale = Vec::new();
+    for (path, contents) in files(layout, &search_path()) {
+        let read = |err: io::Error| format!("cannot read {}: {err}", path.display());
+        if unit_is_ours(&path).map_err(read)? != Some(true) {
+            continue;
+        }
+        ours.push(path.strip_prefix(&layout.units).unwrap_or(&path).to_string_lossy().into_owned());
+        if fs::read(&path).map_err(read)? != contents.as_bytes() {
+            stale.push(UnitFile { path, contents, aside: None });
+        }
     }
+    if ours.is_empty() {
+        return Ok(Step::Leave((!linked).then(|| {
+            "the cargo lane is not installed, and an update adds none; run drawbar install to add it".to_owned()
+        })));
+    }
+    let names: Vec<&str> = UNITS.iter().map(|(name, _)| *name).filter(|name| ours.iter().any(|o| o == name)).collect();
+    if stale.is_empty() && !reload_wanted(layout, &names) {
+        return Ok(Step::Leave(None));
+    }
+    if let Err(err) = systemctl(layout, &["show-environment"], Stdio::null()) {
+        return Ok(Step::Leave(Some(format!(
+            "left the cargo lane's units as they are: the systemd user manager is not reachable ({err}); run drawbar \
+             update again where it is"
+        ))));
+    }
+    Ok(Step::Install(Lane { links: Vec::new(), files: stale, legacy: None, carry: true }))
+}
+
+/// Whether systemd reports that a unit file of `names` changed since it last loaded it.
+fn reload_wanted(layout: &Layout, names: &[&str]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let out = std::process::Command::new(&layout.systemctl)
+        .args(["--user", "show", "-p", "NeedDaemonReload", "--"])
+        .args(names)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    out.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).lines().any(|line| line.trim() == "NeedDaemonReload=yes"))
+}
+
+/// [`Step`] that puts the whole lane in place, taking over the one in `legacy`.
+fn put(layout: &Layout, options: &Options, legacy: Option<&Path>) -> Result<Step, String> {
     let leave =
-        |why: String| -> Result<Plan, String> { Ok(Plan::Leave(Some(format!("left the cargo lane off: {why}")))) };
-    let files = files(layout, &search_path());
-    for (path, _) in &files {
-        if unit_is_ours(path).map_err(|err| format!("cannot read {}: {err}", path.display()))? == Some(false) {
-            return leave(format!("{} is not drawbar's; move it away and run drawbar install again", path.display()));
+        |why: String| -> Result<Step, String> { Ok(Step::Leave(Some(format!("left the cargo lane off: {why}")))) };
+    let mut units = Vec::new();
+    for (path, contents) in files(layout, &search_path()) {
+        let aside = match unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? {
+            None | Some(true) => None,
+            Some(false) if legacy.is_some_and(|dir| written_by(dir, layout, &path)) => {
+                let aside = displaced_unit(layout, &path);
+                if aside.symlink_metadata().is_ok() && !super::same_file(&path, &aside) {
+                    return leave(format!("{} already holds a replaced unit; move it away first", aside.display()));
+                }
+                Some(aside)
+            }
+            Some(false) => {
+                return leave(format!(
+                    "{} is not drawbar's; move it away and run drawbar install again",
+                    path.display()
+                ));
+            }
+        };
+        units.push(UnitFile { path, contents, aside });
+    }
+    let mut took = units.iter().any(|unit| unit.aside.is_some());
+    if took {
+        let displaced = layout.displaced.ancestors().find(|dir| dir.exists()).unwrap_or(&layout.displaced);
+        let device = |dir: &Path| fs::metadata(dir).map(|meta| meta.dev()).ok();
+        if device(&layout.units) != device(displaced) {
+            return leave(format!(
+                "{} and {} are on different filesystems, so drawbar cannot keep the units it replaces for uninstall \
+                 to put back",
+                layout.units.display(),
+                layout.displaced.display()
+            ));
+        }
+    }
+    if let Some(dir) = legacy {
+        let ours = fs::canonicalize(&layout.bin).unwrap_or_else(|_| layout.bin.clone());
+        for bin in units.iter().filter(|unit| unit.aside.is_some()).filter_map(|unit| legacy_bin(&unit.path)) {
+            if fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone()) == ours {
+                continue;
+            }
+            let running = embedded::SCRIPTS.into_iter().map(|name| bin.join(name));
+            if let Some(link) =
+                running.zip(embedded::SCRIPTS).find(|(link, name)| legacy_dir_of(link, name).as_deref() == Some(dir))
+            {
+                return leave(format!(
+                    "{} still runs the lane install.sh installed in {}; remove its links from {} and run drawbar \
+                     install again",
+                    link.0.display(),
+                    dir.display(),
+                    bin.display()
+                ));
+            }
         }
     }
     let mut links = Vec::new();
     for name in embedded::SCRIPTS {
         let link = layout.bin.join(name);
         let slot = classify(layout, name).map_err(|err| format!("cannot read {}: {err}", link.display()))?;
+        let theirs = legacy.is_some_and(|dir| legacy_dir_of(&link, name).as_deref() == Some(dir));
+        took |= theirs;
         let aside = layout.displaced.join(name);
         match slot {
             Slot::Missing | Slot::Ours => {}
             Slot::Directory => return leave(format!("{} is a directory", link.display())),
-            Slot::Legacy | Slot::Foreign if !options.force => {
+            Slot::Legacy | Slot::Foreign if !theirs && !options.force => {
                 return leave(format!(
                     "{} is not drawbar's; pass --force to replace it (uninstall puts it back)",
                     link.display()
                 ));
             }
-            Slot::Legacy | Slot::Foreign if aside.symlink_metadata().is_ok() => {
+            Slot::Legacy | Slot::Foreign if aside.symlink_metadata().is_ok() && !super::same_file(&link, &aside) => {
                 return leave(format!("{} already holds a replaced {name}; move it away first", aside.display()));
             }
             Slot::Legacy | Slot::Foreign => {}
@@ -125,67 +292,295 @@ pub(super) fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
             ));
         }
     }
-    pending_move(layout)?;
-    Ok(Plan::Install { links, files })
+    let legacy = legacy.filter(|_| took).map(Path::to_owned);
+    Ok(Step::Install(Lane { links, files: units, legacy, carry: false }))
 }
 
-/// Carries out `plan`.
+/// Puts in place what has to be there before install swaps the binary: this binary's lane
+/// directory, and cargo-lane's old config's keys in drawbar's config file. The old file keeps its
+/// name until [`apply`].
+///
+/// # Errors
+///
+/// A message naming the step that failed.
+pub(super) fn prepare(layout: &Layout, plan: &Plan) -> Result<(), String> {
+    if plan.linked {
+        let dir = layout.lane.join(embedded::dir_name());
+        let wrote = embedded::ensure(&layout.lane, &dir)
+            .map_err(|err| format!("cannot write the cargo lane to {}: {err}", dir.display()))?;
+        if wrote {
+            println!("drawbar: wrote the cargo lane to {}", dir.display());
+        } else if matches!(plan.step, Step::Install(_)) {
+            println!("drawbar: the cargo lane is already in {}", dir.display());
+        }
+    }
+    let Some(Move { old, new, readers, conversion, .. }) = &plan.moving else { return Ok(()) };
+    let (old_shown, new_shown) = (old.display(), new.display());
+    if let Some(text) = &conversion.text {
+        write_config(new, text, *readers).map_err(|err| {
+            format!("left {old_shown} where it is: cannot write {new_shown}: {err}; run drawbar install again")
+        })?;
+    }
+    println!("drawbar: moved cargo-lane's config from {old_shown} into {new_shown}:");
+    for report in &conversion.reports {
+        for line in describe(report, &new_shown.to_string()) {
+            println!("drawbar:   {line}");
+        }
+    }
+    Ok(())
+}
+
+/// Carries out `plan`, after [`prepare`] and the binary's swap.
 ///
 /// # Errors
 ///
 /// A message naming the step that failed.
 pub(super) fn apply(layout: &Layout, plan: Plan) -> Result<(), String> {
-    match plan {
-        Plan::Leave(None) => Ok(()),
-        Plan::Leave(Some(line)) => {
-            println!("drawbar: {line}");
-            Ok(())
-        }
-        Plan::Remove => {
+    let Plan { step, moving, linked } = plan;
+    match step {
+        Step::Leave(None) => {}
+        Step::Leave(Some(line)) => println!("drawbar: {line}"),
+        Step::Remove => {
             println!("drawbar: removing the cargo lane: {}", switched_off(layout));
             let mut failures: Vec<String> = remove_units(layout).err().into_iter().collect();
             if units_left(layout) {
                 println!("drawbar: kept the cargo lane's links while its units are installed");
             } else {
-                let links = embedded::SCRIPTS.iter().map(|name| super::remove_link(layout, name));
-                failures.extend(links.chain([remove_dirs(layout)]).filter_map(Result::err));
+                failures.extend(embedded::SCRIPTS.iter().filter_map(|name| super::remove_link(layout, name).err()));
+                failures.extend(remove_dirs(layout).err());
+                failures.extend(restore_config(layout).err());
             }
-            if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+            return if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) };
         }
-        Plan::Install { links, files } => install(layout, &links, &files),
+        Step::Install(lane) => install(layout, lane)?,
     }
+    if !linked {
+        return Ok(());
+    }
+    report(embedded::remove_unused(&layout.lane, Some(&embedded::dir_name()))?);
+    rename_config(layout, moving)
 }
 
-fn install(layout: &Layout, links: &[(&'static str, Slot)], files: &[(PathBuf, String)]) -> Result<(), String> {
-    let name = embedded::dir_name();
-    let dir = layout.lane.join(&name);
-    let wrote = embedded::ensure(&layout.lane, &dir)
-        .map_err(|err| format!("cannot write the cargo lane to {}: {err}", dir.display()))?;
-    if wrote {
-        println!("drawbar: wrote the cargo lane to {}", dir.display());
-    } else {
-        println!("drawbar: the cargo lane is already in {}", dir.display());
-    }
-    for (name, slot) in links {
+fn install(layout: &Layout, lane: Lane) -> Result<(), String> {
+    keep_aside(layout, &lane.files)?;
+    for (name, slot) in &lane.links {
         super::link(layout, name, *slot)?;
     }
-    for (path, contents) in files {
+    for UnitFile { path, contents, aside } in &lane.files {
         let fail = |err: io::Error| format!("cannot write {}: {err}", path.display());
         fs::create_dir_all(path.parent().unwrap_or(&layout.units)).map_err(fail)?;
         super::write_atomic(path, contents.as_bytes()).map_err(fail)?;
-        println!("drawbar: wrote {}", path.display());
+        match aside {
+            Some(aside) => println!("drawbar: wrote {} and moved the old one to {}", path.display(), aside.display()),
+            None => println!("drawbar: wrote {}", path.display()),
+        }
     }
     systemctl(layout, &["daemon-reload"], Stdio::inherit()).map_err(|err| {
         format!("{err}; the cargo lane's units are in {}, and drawbar uninstall removes them", layout.units.display())
     })?;
-    report(embedded::remove_unused(&layout.lane, Some(&name))?);
+    if lane.carry {
+        println!("drawbar: refreshed the cargo lane's units");
+        return Ok(());
+    }
+    if let Some(dir) = &lane.legacy {
+        println!(
+            "drawbar: took over the cargo lane that contrib/cargo-lane/install.sh installed in {0}: its links and \
+             units are drawbar's now; {0} stays where it is, and drawbar uninstall puts the old lane back from it, so \
+             keep it while you may uninstall",
+            dir.display()
+        );
+        for left in other_drop_ins(layout) {
+            println!("drawbar: left {} where it is: drawbar did not write it", left.display());
+        }
+    }
     println!(
         "drawbar: installed the cargo lane: cargo builds, tests and lints now run in cargo-lane.slice, capped at \
          half the CPUs and half the memory; to switch it off, set enabled = false under [lane] in {} and run \
          drawbar install again",
         config_file(layout)
     );
-    convert_config(layout)
+    Ok(())
+}
+
+/// Links each unit file of `files` that install replaces to its place in the displaced directory,
+/// before anything else changes, so that one it cannot keep changes nothing. A place that already
+/// is the unit file, left by an install that stopped before it wrote the unit, stays as it is.
+fn keep_aside(layout: &Layout, files: &[UnitFile]) -> Result<(), String> {
+    let mut made = Vec::new();
+    for UnitFile { path, aside, .. } in files {
+        let Some(aside) = aside else { continue };
+        if super::same_file(path, aside) {
+            continue;
+        }
+        let linked =
+            fs::create_dir_all(aside.parent().unwrap_or(&layout.displaced)).and_then(|()| fs::hard_link(path, aside));
+        if let Err(err) = linked {
+            for made in made {
+                let _ = fs::remove_file(made);
+            }
+            return Err(format!("cannot move {} aside to {}: {err}", path.display(), aside.display()));
+        }
+        made.push(aside);
+    }
+    Ok(())
+}
+
+/// Whether any of the lane's links in `~/.local/bin` is drawbar's.
+fn linked(layout: &Layout) -> Result<bool, String> {
+    for name in embedded::SCRIPTS {
+        let link = layout.bin.join(name);
+        if classify(layout, name).map_err(|err| format!("cannot read {}: {err}", link.display()))? == Slot::Ours {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether install keeps a unit file it replaced, or a link into a lane
+/// `contrib/cargo-lane/install.sh` installed, for uninstall to put back. A kept entry that still is
+/// the file in its place was set aside by an install that stopped before replacing it, and does not
+/// count.
+#[must_use]
+pub fn took_over(layout: &Layout) -> bool {
+    let kept = |live: &Path, aside: &Path| aside.symlink_metadata().is_ok() && !super::same_file(live, aside);
+    unit_paths(layout).any(|path| kept(&path, &displaced_unit(layout, &path)))
+        || embedded::SCRIPTS.into_iter().any(|name| {
+            let aside = layout.displaced.join(name);
+            legacy_dir_of(&aside, name).is_some() && kept(&layout.bin.join(name), &aside)
+        })
+}
+
+/// Whether the lane is installed: one of its links, or one of its units, is drawbar's.
+#[must_use]
+pub fn lane_installed(layout: &Layout) -> bool {
+    linked(layout).unwrap_or(false) || units_left(layout)
+}
+
+/// The directory of a lane `contrib/cargo-lane/install.sh` installed that is still in place: the
+/// marked directory one of the lane's links resolves into, else the marked [`LEGACY_DIR`] while a
+/// lane unit drawbar did not write is there.
+fn legacy_install(layout: &Layout) -> Option<PathBuf> {
+    let linked = embedded::SCRIPTS.into_iter().find_map(|name| legacy_dir_of(&layout.bin.join(name), name));
+    linked.or_else(|| {
+        let theirs = unit_paths(layout).any(|path| unit_is_ours(&path).ok().flatten() == Some(false));
+        theirs.then(|| fs::canonicalize(layout.home.join(LEGACY_DIR)).ok().filter(|dir| marked(dir))).flatten()
+    })
+}
+
+/// The marked directory the symlink `link` resolves into, when the filesystem resolves it to the
+/// regular file `bin/<name>` there.
+fn legacy_dir_of(link: &Path, name: &str) -> Option<PathBuf> {
+    if !link.symlink_metadata().ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let target = fs::canonicalize(link).ok()?;
+    let bin = target.parent()?;
+    let dir = bin.parent()?;
+    let shaped = target.file_name()? == name && bin.file_name()? == "bin" && target.is_file();
+    (shaped && marked(dir)).then(|| dir.to_owned())
+}
+
+/// Whether `contrib/cargo-lane/install.sh`, installing the lane to `dir`, wrote the regular file at
+/// `path` in the unit directory: the CPU drop-in as it wrote it for some CPU count, half a CPU each,
+/// a timer or the slice as its copy in `dir/systemd`, and a service as that copy with `@PREFIX@`
+/// filled in and `@PATH@` as [`built_path`] says it built it.
+fn written_by(dir: &Path, layout: &Layout, path: &Path) -> bool {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let (Some(rel), Ok(contents)) = (path.strip_prefix(&layout.units).ok(), fs::read_to_string(path)) else {
+        return false;
+    };
+    if rel == Path::new(DROP_IN) {
+        let quota = contents.strip_prefix("[Slice]\nCPUQuota=").and_then(|rest| rest.strip_suffix("%\n"));
+        let digits = quota.filter(|n| !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()));
+        return digits.and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n > 0 && n % 50 == 0);
+    }
+    let Ok(template) = fs::read_to_string(dir.join("systemd").join(rel)) else { return false };
+    if rel.extension() != Some(OsStr::new("service")) {
+        return contents == template;
+    }
+    let service = template.trim_end_matches('\n').replace("@PREFIX@", &dir.to_string_lossy().replace('%', "%%"));
+    match service.split_once("@PATH@") {
+        Some((head, tail)) => {
+            contents.strip_prefix(head).and_then(|rest| rest.strip_suffix(&format!("{tail}\n"))).is_some_and(built_path)
+        }
+        None => contents == format!("{service}\n"),
+    }
+}
+
+/// Whether `contrib/cargo-lane/install.sh` could have built `path` for its services: its `--bin`,
+/// then maybe the directory `boat` was in, then [`SERVICE_PATH`], then maybe the directory
+/// `sccache` was in, each once and in that order, every directory of its own absolute and in the
+/// normal form `realpath -m` gives for `--bin` and `pwd` for the others, which may keep a leading
+/// `//`, with `%` doubled and none of `"`, `\`, `:` or a control character in it.
+fn built_path(path: &str) -> bool {
+    let own = |dir: &str, from_pwd: bool| {
+        let rest =
+            dir.strip_prefix("//").filter(|rest| from_pwd && !rest.starts_with('/')).or_else(|| dir.strip_prefix('/'));
+        rest.is_some_and(|rest| rest.is_empty() || rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+            && !dir.split("%%").any(|part| part.contains('%'))
+            && !dir.contains(|c: char| c == '"' || c == '\\' || c.is_control())
+    };
+    let dirs: Vec<&str> = path.split(':').collect();
+    let Some(bin) = dirs.first().copied().filter(|dir| own(dir, false)) else { return false };
+    let boat = [None, dirs.get(1).copied().filter(|dir| own(dir, true))];
+    let sccache = [None, dirs.last().copied().filter(|dir| own(dir, true))];
+    boat.iter().any(|boat| {
+        sccache.iter().any(|sccache| {
+            let mut built: Vec<&str> = Vec::new();
+            for dir in iter::once(bin).chain(*boat).chain(SERVICE_PATH).chain(*sccache) {
+                if !built.contains(&dir) {
+                    built.push(dir);
+                }
+            }
+            built == dirs
+        })
+    })
+}
+
+/// The `--bin` `contrib/cargo-lane/install.sh` put first in the `PATH` of the service at `path`.
+fn legacy_bin(path: &Path) -> Option<PathBuf> {
+    let contents = fs::read_to_string(path).ok()?;
+    let dirs = contents.lines().find_map(|line| line.strip_prefix("Environment=\"PATH="))?;
+    Some(PathBuf::from(dirs.split(':').next()?.replace("%%", "%")))
+}
+
+/// The lane's unit files drawbar wrote that differ from this binary's, which [`carry`] rewrites.
+///
+/// # Errors
+///
+/// A line naming a unit file that cannot be read.
+pub fn stale(layout: &Layout) -> Result<Vec<&'static str>, String> {
+    let names = UNITS.iter().map(|(name, _)| *name).chain([DROP_IN]);
+    let mut stale = Vec::new();
+    for (name, (path, contents)) in names.zip(files(layout, &search_path())) {
+        let read = |err: io::Error| format!("cannot read {}: {err}", path.display());
+        if unit_is_ours(&path).map_err(read)? == Some(true) && fs::read(&path).map_err(read)? != contents.as_bytes() {
+            stale.push(name);
+        }
+    }
+    Ok(stale)
+}
+
+fn marked(dir: &Path) -> bool {
+    dir.join(LEGACY_MARKER).symlink_metadata().is_ok_and(|meta| meta.is_file())
+}
+
+/// Where the unit file at `path`, in the unit directory, waits once install replaced it.
+fn displaced_unit(layout: &Layout, path: &Path) -> PathBuf {
+    let rel = path.strip_prefix(&layout.units).unwrap_or(path);
+    layout.displaced.join(DISPLACED_UNITS).join(rel)
+}
+
+/// The slice's drop-ins other than [`DROP_IN`], which install leaves where they are.
+fn other_drop_ins(layout: &Layout) -> Vec<PathBuf> {
+    let ours = layout.units.join(DROP_IN);
+    let Some(dir) = ours.parent() else { return Vec::new() };
+    let mut out: Vec<PathBuf> =
+        fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|p| *p != ours).collect();
+    out.sort();
+    out
 }
 
 /// The unit files install writes, by absolute path, with their contents: [`UNITS`] with
@@ -290,13 +685,22 @@ fn unit_paths(layout: &Layout) -> impl Iterator<Item = PathBuf> + '_ {
 }
 
 /// Disables and stops the lane's timers, stops its pool and sccache services, then removes every
-/// lane unit file drawbar wrote and reloads systemd. A unit systemd loads from another file is left
-/// running. When disabling or stopping fails, the unit files stay, so uninstall can stop them later.
+/// lane unit file drawbar wrote and reloads systemd. A unit file install took over is put back in
+/// its place instead, and its timer is left as it is, so it runs the old lane's service once systemd
+/// reloads. A unit systemd loads from another file is left running. When disabling or stopping
+/// fails, the unit files stay, so uninstall can stop them later.
 ///
 /// # Errors
 ///
 /// A message naming the step that failed.
 pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
+    for path in unit_paths(layout) {
+        let aside = displaced_unit(layout, &path);
+        if super::same_file(&path, &aside) {
+            fs::remove_file(&aside).map_err(|err| format!("cannot remove {}: {err}", aside.display()))?;
+            println!("drawbar: removed {}, which an install that stopped set aside", aside.display());
+        }
+    }
     let mut ours = Vec::new();
     for path in unit_paths(layout) {
         match unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? {
@@ -305,12 +709,15 @@ pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
             None => {}
         }
     }
+    let aside = layout.displaced.join(DISPLACED_UNITS);
+    let slice_dir = |dir: &Path| dir.join(DROP_IN).parent().map(Path::to_path_buf);
     if ours.is_empty() {
-        return Ok(());
+        return remove_empty([slice_dir(&aside), Some(aside.clone())].into_iter().flatten());
     }
     let kept = |err: String| {
         format!("{err}; kept the cargo lane's units in {} so uninstall can stop them later", layout.units.display())
     };
+    let replaced = |name: &str| displaced_unit(layout, &layout.units.join(name)).symlink_metadata().is_ok();
     let mut running: Vec<&str> =
         TIMERS.iter().chain(&SERVICES).copied().filter(|name| ours.contains(&layout.units.join(name))).collect();
     if !running.is_empty() {
@@ -325,6 +732,7 @@ pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
         }
     }
     let (timers, services): (Vec<&str>, Vec<&str>) = running.into_iter().partition(|name| TIMERS.contains(name));
+    let timers: Vec<&str> = timers.into_iter().filter(|name| !replaced(name)).collect();
     if !timers.is_empty() {
         let args: Vec<&str> = ["disable", "--now"].into_iter().chain(timers.iter().copied()).collect();
         systemctl(layout, &args, Stdio::inherit()).map_err(kept)?;
@@ -336,20 +744,31 @@ pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
         println!("drawbar: stopped {}", services.join(" and "));
     }
     for path in ours {
-        fs::remove_file(&path).map_err(|err| format!("cannot remove {}: {err}", path.display()))?;
-        println!("drawbar: removed {}", path.display());
+        let aside = displaced_unit(layout, &path);
+        if aside.symlink_metadata().is_ok() {
+            fs::rename(&aside, &path).map_err(|err| format!("cannot put back {}: {err}", path.display()))?;
+            println!("drawbar: put back the {} that install replaced", path.display());
+        } else {
+            fs::remove_file(&path).map_err(|err| format!("cannot remove {}: {err}", path.display()))?;
+            println!("drawbar: removed {}", path.display());
+        }
     }
-    if let Some(dir) = layout.units.join(DROP_IN).parent() {
-        match fs::remove_dir(dir) {
+    remove_empty([slice_dir(&layout.units), slice_dir(&aside), Some(aside.clone())].into_iter().flatten())?;
+    systemctl(layout, &["daemon-reload"], Stdio::inherit()).map_err(|err| {
+        format!("{err}; the cargo lane's units are stopped and removed, so run `systemctl --user daemon-reload`")
+    })
+}
+
+fn remove_empty(dirs: impl IntoIterator<Item = PathBuf>) -> Result<(), String> {
+    for dir in dirs {
+        match fs::remove_dir(&dir) {
             Err(err) if !matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty) => {
                 return Err(format!("cannot remove {}: {err}", dir.display()));
             }
             _ => {}
         }
     }
-    systemctl(layout, &["daemon-reload"], Stdio::inherit()).map_err(|err| {
-        format!("{err}; the cargo lane's units are stopped and removed, so run `systemctl --user daemon-reload`")
-    })
+    Ok(())
 }
 
 /// Removes every lane directory no run holds, then the directory that holds them once it is empty.
@@ -367,8 +786,6 @@ pub(super) fn remove_dirs(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
-/// Moves cargo-lane's old config into drawbar's, once. Each problem is a line of output, never a
-/// failed install: the old file then stays where it is, and the next install tries again.
 /// cargo-lane's old config, waiting to move into drawbar's config file.
 struct Move {
     old: PathBuf,
@@ -385,20 +802,20 @@ struct Readers {
     gid: u32,
 }
 
-/// The move [`convert_config`] makes, worked out without changing anything: `None` when there is
-/// no old file, or drawbar moved one before.
+/// The move [`prepare`] and [`apply`] make, worked out without changing anything: `None` when there
+/// is no old file, or drawbar moved one before. `retry` names the command to run again.
 ///
 /// # Errors
 ///
 /// Why the old file cannot move: it or drawbar's config file cannot be read, drawbar ignores its
 /// config file, or the moved keys would take that file past [`config::MAX_CONFIG_BYTES`].
-fn pending_move(layout: &Layout) -> Result<Option<Move>, String> {
+fn pending_move(layout: &Layout, retry: &str) -> Result<Option<Move>, String> {
     let (Some(old), Some(new)) = (layout.config.old_lane_file(), layout.config.file.clone()) else { return Ok(None) };
     let left = |why: String| format!("left {} where it is: {why}", old.display());
     let old_meta = match old.symlink_metadata() {
         Ok(meta) => meta,
         Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
-        Err(err) => return Err(left(format!("cannot read {}: {err}; run drawbar install again", old.display()))),
+        Err(err) => return Err(left(format!("cannot read {}: {err}; run {retry} again", old.display()))),
     };
     let moved = moved_path(&old);
     if moved.symlink_metadata().is_ok() {
@@ -408,17 +825,17 @@ fn pending_move(layout: &Layout) -> Result<Option<Move>, String> {
     let (old_text, current) = match read(&old).and_then(|text| Ok((text, read(&new)?))) {
         Ok((Some(text), current)) => (text, current),
         Ok((None, _)) => return Ok(None),
-        Err(err) => return Err(left(format!("cannot read {err}; run drawbar install again"))),
+        Err(err) => return Err(left(format!("cannot read {err}; run {retry} again"))),
     };
     let conversion = config::convert::convert(&old_text, current.as_deref(), layout.config.home.as_deref()).map_err(
         |err| match err {
             ConfigError::TooLarge => left(format!(
-                "its keys would take {} past {} bytes, which drawbar ignores; shorten one of them and run drawbar \
-                 install again",
+                "its keys would take {} past {} bytes, which drawbar ignores; shorten one of them and run {retry} \
+                 again",
                 new.display(),
                 config::MAX_CONFIG_BYTES
             )),
-            err => left(format!("drawbar ignores {} ({err}); fix it and run drawbar install again", new.display())),
+            err => left(format!("drawbar ignores {} ({err}); fix it and run {retry} again", new.display())),
         },
     )?;
     let meta = fs::metadata(&old).unwrap_or(old_meta);
@@ -452,34 +869,24 @@ fn reach(old: &Path, new: &Path, gid: u32) -> u32 {
     mask
 }
 
-fn convert_config(layout: &Layout) -> Result<(), String> {
-    let say = |line: String| println!("drawbar: {line}");
-    if let (Some(old), Some(new)) = (layout.config.old_lane_file(), layout.config.file.as_deref()) {
-        let moved = moved_path(&old);
-        if old.symlink_metadata().is_ok() && moved.symlink_metadata().is_ok() {
-            say(format!(
-                "left {0} alone: drawbar moved cargo-lane's config into {1} before, as {2} shows; move any key you \
-                 still want into {1} by hand, then remove {0}",
-                old.display(),
-                new.display(),
-                moved.display()
-            ));
-            return Ok(());
+/// Renames cargo-lane's old config once [`prepare`] moved its keys, so nothing reads it again.
+fn rename_config(layout: &Layout, moving: Option<Move>) -> Result<(), String> {
+    let Some(Move { old, moved, new, .. }) = moving else {
+        if let (Some(old), Some(new)) = (layout.config.old_lane_file(), layout.config.file.as_deref()) {
+            let moved = moved_path(&old);
+            if old.symlink_metadata().is_ok() && moved.symlink_metadata().is_ok() {
+                println!(
+                    "drawbar: left {0} alone: drawbar moved cargo-lane's config into {1} before, as {2} shows; move any \
+                     key you still want into {1} by hand, then remove {0}",
+                    old.display(),
+                    new.display(),
+                    moved.display()
+                );
+            }
         }
-    }
-    let Some(Move { old, moved, new, readers, conversion }) = pending_move(layout)? else { return Ok(()) };
+        return Ok(());
+    };
     let (old_shown, new_shown) = (old.display(), new.display());
-    if let Some(text) = &conversion.text {
-        write_config(&new, text, readers).map_err(|err| {
-            format!("left {old_shown} where it is: cannot write {new_shown}: {err}; run drawbar install again")
-        })?;
-    }
-    say(format!("moved cargo-lane's config from {old_shown} into {new_shown}:"));
-    for report in &conversion.reports {
-        for line in describe(report, &new_shown.to_string()) {
-            say(format!("  {line}"));
-        }
-    }
     fs::rename(&old, &moved).map_err(|err| {
         format!(
             "cannot rename {old_shown} to {}: {err}; {new_shown} holds its keys now, so run drawbar install again \
@@ -487,11 +894,30 @@ fn convert_config(layout: &Layout) -> Result<(), String> {
             moved.display()
         )
     })?;
-    say(format!(
-        "renamed {old_shown} to {}: the cargo lane reads [lane.cargo] and [pool] in {new_shown}, and nothing reads the \
-         old file",
+    println!(
+        "drawbar: renamed {old_shown} to {}: the cargo lane reads [lane.cargo] and [pool] in {new_shown}, and nothing \
+         reads the old file",
         moved.display()
-    ));
+    );
+    Ok(())
+}
+
+/// Gives cargo-lane's old config back its name once the lane's links are gone, so a lane
+/// `contrib/cargo-lane/install.sh` installed reads it again. The keys install moved stay in
+/// drawbar's config file.
+///
+/// # Errors
+///
+/// The error from renaming the file.
+pub(super) fn restore_config(layout: &Layout) -> Result<(), String> {
+    let Some(old) = layout.config.old_lane_file() else { return Ok(()) };
+    let moved = moved_path(&old);
+    if old.symlink_metadata().is_ok() || moved.symlink_metadata().is_err() || linked(layout)? {
+        return Ok(());
+    }
+    fs::rename(&moved, &old)
+        .map_err(|err| format!("cannot rename {} back to {}: {err}", moved.display(), old.display()))?;
+    println!("drawbar: renamed {} back to {}", moved.display(), old.display());
     Ok(())
 }
 

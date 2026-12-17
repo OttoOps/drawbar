@@ -456,11 +456,10 @@ sccache_stats() {
 }
 
 status() {
-  if ! cl_check_drift "$(dirname "$here")"; then
-    echo "install: $CL_DRIFT_INFO"
-    echo "warning: $CL_DRIFT_MSG"
-  elif [ "$CL_DRIFT_STATE" = ok ]; then
-    echo "install: $CL_DRIFT_INFO (up to date)"
+  if [ -n "${CARGO_LANE_RELEASE:-}" ]; then
+    echo "release: drawbar $CARGO_LANE_RELEASE ($(dirname "$here"))"
+  else
+    echo "release: source checkout ($(dirname "$here"))"
   fi
   echo "config: $(cl_config_source)"
   echo "state:  $CL_STATE"
@@ -558,16 +557,10 @@ doctor() {
   check_fail() { printf 'fail  %s: %s\n' "$1" "$2"; [ -z "${3:-}" ] || printf '      fix: %s\n' "$3"; rc=1; }
   echo "cargo-lane doctor"
   echo
-  if cl_check_drift "$(dirname "$here")"; then
-    if [ "$CL_DRIFT_STATE" = ok ]; then
-      check_ok install.drift "installed copy matches source ($CL_DRIFT_INFO)"
-    elif [ -n "${CARGO_LANE_SHIM:-}" ]; then
-      check_ok install.drift "drawbar runs the lane from the files its binary carries"
-    else
-      check_ok install.drift "running from source checkout"
-    fi
+  if [ -n "${CARGO_LANE_RELEASE:-}" ]; then
+    check_ok install "drawbar $CARGO_LANE_RELEASE runs the lane from the files its binary carries"
   else
-    check_warn install.drift "$CL_DRIFT_MSG" "$CL_DRIFT_FIX"
+    check_ok install "running from source checkout"
   fi
   shim=$(readlink -f "$here/cargo")
   if real=$(cl_find_real_cargo "$shim"); then
@@ -584,10 +577,10 @@ doctor() {
   fi
   if [ -n "${CARGO_LANE_SETTINGS+x}" ] && case ${CARGO_LANE_SOURCE:-} in *"(ignored; defaults)"*) true ;; *) false ;; esac; then
     check_warn config "$(cl_config_source)" "fix the config file drawbar names on stderr"
-  elif [ -n "${CARGO_LANE_SETTINGS+x}" ] || [ -r "$CL_CONFIG" ]; then
+  elif [ -n "${CARGO_LANE_SETTINGS+x}" ]; then
     check_ok config "$(cl_config_source)"
   else
-    check_warn config "$CL_CONFIG not found (using defaults)" "copy contrib/cargo-lane/config.example to $CL_CONFIG"
+    check_warn config "$(cl_config_source)" "run cargo through drawbar, which reads the lane's settings from its config"
   fi
   if mkdir -p "$CL_STATE" 2>/dev/null && [ -w "$CL_STATE" ]; then
     check_ok state "$CL_STATE (writable)"

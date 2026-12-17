@@ -323,7 +323,8 @@ fn a_release_that_cannot_be_the_boat_shim_is_refused_while_the_shim_is_installed
     let old = sandbox.root.join("drawbar-old");
     fs::write(
         &old,
-        "#!/bin/sh\ncase \"$1\" in --version) echo 'drawbar 0.0.1' ;; install) echo 'drawbar install [--refresh-units]' ;; esac\n",
+        "#!/bin/sh\ncase \"$1\" in --version) echo 'drawbar 9.0.0' ;; install) echo 'drawbar install ~/.local/bin/cargo' ;; \
+         esac\n",
     )
     .unwrap();
     fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
@@ -337,4 +338,63 @@ fn a_release_that_cannot_be_the_boat_shim_is_refused_while_the_shim_is_installed
 
     fs::remove_file(sandbox.home(".local/bin/boat")).unwrap();
     sandbox.ok(&args, &[]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_release_that_cannot_be_the_cargo_lane_is_refused_while_the_lane_is_installed() {
+    let sandbox = Sandbox::new();
+    let name = sandbox.archive(&host_target());
+    let sums = sandbox.dist("SHA256SUMS");
+    let sums = sums.to_str().unwrap();
+    let archive = sandbox.dist(&name);
+    sandbox.ok(&["--archive", archive.to_str().unwrap(), "--sums", sums], &[]);
+    let installed = sandbox.home(".local/opt/drawbar/drawbar");
+    assert_eq!(fs::read_link(sandbox.home(".local/bin/cargo")).unwrap(), installed);
+    let before = fs::read(&installed).unwrap();
+
+    let old = sandbox.root.join("drawbar-old");
+    let releases = [("0.28.0", "drawbar install"), ("0.30.0", "drawbar install ~/.local/bin/cargo")];
+    for (version, help) in releases {
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo 'drawbar {version}' ;; install) echo '{help}' ;; esac\n"
+        );
+        fs::write(&old, script).unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(sandbox.root.join("stage")).unwrap();
+        let archive = sandbox.dist(&sandbox.archive_of(&host_target(), &old));
+        let args = ["--archive", archive.to_str().unwrap(), "--sums", sums];
+        let err = sandbox.refused(&args, &[]);
+        assert!(err.contains("cannot run as the cargo lane"), "{version}: {err}");
+        assert!(err.contains("set enabled = false under [lane]"), "{version}: {err}");
+        assert_eq!(fs::read(&installed).unwrap(), before);
+    }
+
+    let displaced = sandbox.home(".local/opt/drawbar/displaced/units");
+    fs::create_dir_all(&displaced).unwrap();
+    fs::hard_link(sandbox.home(".config/systemd/user/cargo-lane.slice"), displaced.join("cargo-lane.slice")).unwrap();
+    let legacy = sandbox.home(".local/opt/cargo-lane");
+    fs::create_dir_all(legacy.join("bin")).unwrap();
+    fs::write(legacy.join(".cargo-lane-install"), "dirty=0\n").unwrap();
+    fs::write(legacy.join("bin/cargo"), "#!/bin/sh\n").unwrap();
+    fs::hard_link(sandbox.home(".local/bin/cargo"), displaced.with_file_name("cargo")).unwrap();
+    let script = "#!/bin/sh\ncase \"$1\" in --version) echo 'drawbar 9.0.0' ;; install) echo 'drawbar install \
+                  ~/.local/bin/cargo' ;; esac\n";
+    fs::write(&old, script).unwrap();
+    fs::remove_dir_all(sandbox.root.join("stage")).unwrap();
+    let archive = sandbox.dist(&sandbox.archive_of(&host_target(), &old));
+    let args = ["--archive", archive.to_str().unwrap(), "--sums", sums];
+    sandbox.ok(&args, &[]);
+
+    for (kept, contents) in [("units/cargo-lane.slice", None), ("cargo", Some(legacy.join("bin/cargo")))] {
+        let kept = displaced.with_file_name(kept);
+        fs::remove_file(&kept).unwrap();
+        match contents {
+            None => fs::write(&kept, "[Slice]\n").unwrap(),
+            Some(target) => std::os::unix::fs::symlink(target, &kept).unwrap(),
+        }
+        let err = sandbox.refused(&args, &[]);
+        assert!(err.contains("cannot put back the cargo lane drawbar took over"), "{err}");
+        fs::remove_file(&kept).unwrap();
+    }
 }

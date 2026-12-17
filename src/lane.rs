@@ -38,6 +38,9 @@ pub const DIR: &str = "lane";
 /// The environment variable holding the drawbar binaries that ran a lane script, separated by `:`,
 /// which the script skips when it looks for the real cargo.
 pub const SHIM_ENV: &str = "CARGO_LANE_SHIM";
+/// The environment variable holding the version of the drawbar that ran a lane script, which
+/// `cargo-lane status` and `cargo-lane doctor` report.
+pub const RELEASE_ENV: &str = "CARGO_LANE_RELEASE";
 /// The environment variable counting how many lane runs started this one, as `DRAWBAR_DEPTH` counts
 /// git shims.
 pub const DEPTH_ENV: &str = "CARGO_LANE_DEPTH";
@@ -125,11 +128,8 @@ pub fn root_from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBu
     Some(home.join(crate::install::INSTALL_DIR).join(DIR))
 }
 
-/// Runs the lane script `name` with the arguments after argv\[0\]. Returns only when it cannot run.
-///
-/// The script gets drawbar's settings ([`config::lane::for_run`]), unless cargo-lane's old config
-/// still waits for `drawbar install` to move it ([`config::convert::waiting`]): then the script
-/// reads that file itself, as it did before drawbar read the lane's settings.
+/// Runs the lane script `name` with the arguments after argv\[0\], handing it drawbar's settings
+/// ([`config::lane::for_run`]). Returns only when it cannot run.
 pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let fail = |message: String| {
         eprintln!("drawbar: {message}");
@@ -160,23 +160,19 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let path = dir.join("cargo-lane/bin").join(name);
     let location = config::Location::from_env();
     let mut command = Command::new(&path);
-    command.args(args).env(DEPTH_ENV, (depth + 1).to_string());
-    if location.old_lane_file().is_some_and(|old| config::convert::waiting(&old)) {
-        command.env_remove(SETTINGS_ENV).env_remove(SOURCE_ENV).env_remove(REFUSED_ENV);
+    command.args(args).env(DEPTH_ENV, (depth + 1).to_string()).env(RELEASE_ENV, env!("CARGO_PKG_VERSION"));
+    let settings = config::lane::for_run(
+        &location,
+        |name| std::env::var_os(name),
+        |line| {
+            eprintln!("{line}");
+        },
+    );
+    command.env(SETTINGS_ENV, settings.settings).env(SOURCE_ENV, settings.source);
+    if settings.refused.is_empty() {
+        command.env_remove(REFUSED_ENV);
     } else {
-        let settings = config::lane::for_run(
-            &location,
-            |name| std::env::var_os(name),
-            |line| {
-                eprintln!("{line}");
-            },
-        );
-        command.env(SETTINGS_ENV, settings.settings).env(SOURCE_ENV, settings.source);
-        if settings.refused.is_empty() {
-            command.env_remove(REFUSED_ENV);
-        } else {
-            command.env(REFUSED_ENV, settings.refused.join("\n"));
-        }
+        command.env(REFUSED_ENV, settings.refused.join("\n"));
     }
     if let Ok(exe) = std::env::current_exe() {
         command.env(SHIM_ENV, shim_list(&exe, std::env::var_os(SHIM_ENV)));
