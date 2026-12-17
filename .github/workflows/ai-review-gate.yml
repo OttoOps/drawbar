@@ -20,9 +20,48 @@ on:
 permissions: {}
 
 jobs:
-  gate:
+  left:
     if: >-
-      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') &&
+      github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      sha: ${{ steps.find.outputs.sha }}
+    steps:
+      - name: Find the commit the fork branch left
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+          runs=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+            -f event=pull_request -f branch="$HEAD_BRANCH" -f per_page=100)
+          sha=$(jq -r --arg repo "$HEAD_REPO" --arg head "$HEAD_SHA" --argjson id "$RUN_ID" '
+            [.workflow_runs[] | select(.head_repository.full_name == $repo and .id < $id)]
+            | max_by(.id) // empty | .head_sha | select(. != $head)' <<<"$runs")
+          if [[ -z $sha ]]; then
+            echo "No earlier run on $HEAD_REPO:$HEAD_BRANCH names another commit"
+          elif [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "The earlier run names '$sha', not a commit SHA" >&2
+            exit 1
+          else
+            echo "The push to $HEAD_REPO:$HEAD_BRANCH left ${sha:0:7}"
+            echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          fi
+
+  gate:
+    needs: left
+    if: >-
+      (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') &&
         github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'check_run' &&
         (github.event.check_run.name == 'HeyDeer Review' || github.event.check_run.name == 'CodeRabbit')) ||
@@ -32,17 +71,18 @@ jobs:
         github.event.workflow_run.head_repository.full_name != github.repository) ||
       (github.event.issue.pull_request && (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' ||
         github.event.comment.user.login == 'coderabbitai[bot]' ||
-        startsWith(github.event.comment.body, '/ai-review skip')))
+        startsWith(github.event.comment.body, '/ai-review skip')))) &&
+      !cancelled()
     strategy:
       fail-fast: false
       matrix:
         target: >-
-          ${{ fromJSON(github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
-            '["head","before"]' || '["head"]') }}
+          ${{ fromJSON(((github.event_name == 'pull_request' && github.event.action == 'synchronize') ||
+            needs.left.outputs.sha) && '["head","before"]' || '["head"]') }}
     concurrency:
       group: >-
         ai-review-gate-${{
-          (matrix.target == 'before' && format('head-{0}', github.event.before)) ||
+          (matrix.target == 'before' && format('head-{0}', github.event.before || needs.left.outputs.sha)) ||
           (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') &&
             format('skip-{0}', github.event.comment.id)) ||
           (github.event.issue.number && format('pr-{0}', github.event.issue.number)) ||
@@ -70,7 +110,7 @@ jobs:
           SKIP_COMMAND: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') }}
           SKIP_BODY: ${{ github.event.comment.body }}
           SKIP_BY: ${{ github.event.sender.login }}
-          BEFORE_SHA: ${{ matrix.target == 'before' && github.event.before || '' }}
+          BEFORE_SHA: ${{ matrix.target == 'before' && (github.event.before || needs.left.outputs.sha) || '' }}
         run: |
           set -euo pipefail
           post_on() {
@@ -121,7 +161,7 @@ jobs:
                   }
                 }" --jq '.data.repository.mergeQueue.entries.nodes[]?
                   | [.headCommit.oid, .baseCommit.oid, .pullRequest.number,
-                     (.headCommit.parents.nodes | map(.oid) | join(" ")), .pullRequest.headRefOid] | @tsv') || return 1
+                     (.headCommit.parents.nodes // [] | map(.oid) | join(" ")), .pullRequest.headRefOid] | @tsv') || return 1
               while IFS=$'\t' read -r head_oid base_oid number parents live; do
                 if [[ -n $head_oid ]]; then by_head[$head_oid]="$base_oid"$'\t'"$number"$'\t'"$parents"$'\t'"$live"; fi
               done <<<"$entries"
