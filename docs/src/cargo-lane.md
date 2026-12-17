@@ -111,16 +111,18 @@ while it stays busy ([ADR 0042](https://github.com/OttoOps/drawbar/blob/main/doc
 
 1. When boat failed on a sandbox it was listing, starting, resuming or using,
    cargo-lane tries once more on another sandbox. That covers a pool slot that
-   does not hydrate, extend, sync or start cargo, a resume or create that fails
-   with an error other than `rate_limited`, `limit_reached` or
-   `no_ready_machine`, an unreadable `boat list`, and a one-shot
-   sandbox that does not start, hydrate or take the copy. The retry passes
-   the failed sandbox's id to the pool, which never hands that sandbox out
-   again to it, even when its delete failed; a one-shot retry always starts a
-   new sandbox. A failure before boat had a sandbox to give is not retried:
-   every slot busy for `pool_wait`, no start left above the reserve, one of
-   those three errors, `boat limits` failing or refusing a start, the start
-   lock held, a missing `boat` or `jq`, or a tree that cannot be packed.
+   does not hydrate, extend, sync or start cargo, a pool resume or create that
+   fails with an error other than `rate_limited`, `limit_reached` or
+   `no_ready_machine`, an unreadable `boat list`, and a one-shot sandbox that
+   does not start, whatever the error, or does not hydrate or take the copy.
+   The retry passes the failed sandbox's id and pool slot to the pool, which
+   skips any sandbox with that id or listed under that slot's name, so the
+   retry cannot take it even when its delete failed or boat never reported its
+   id; a one-shot retry always starts a new sandbox. A failure before boat had
+   a sandbox to give is not retried: every slot busy for `pool_wait`, no start
+   left above the reserve, one of those three errors from a pool resume or
+   create, `boat limits` failing or refusing a start, the start lock held, a
+   missing `boat` or `jq`, or a tree that cannot be packed.
 2. When boat still cannot serve the run, cargo-lane checks the machine again
    with the repository's thresholds. If it is no longer busy, the run takes a
    local slot. Otherwise it exits 75 without starting cargo, naming both
@@ -130,8 +132,9 @@ A repository whose thresholds are `:0:0`, such as Inspan's, is busy on every
 check, so its runs exit 75 whenever boat cannot serve them.
 
 `decisions.jsonl` records each step under the run's `run` id. A retry is
-`"decision":"retry"`, with the first failure as `reason` and the failed
-sandbox's id as `sandbox_id` when there was one. The run's last entry is its
+`"decision":"retry"`, with the first failure as `reason`, the failed pool
+slot as `sandbox` and the failed sandbox's id as `sandbox_id` when boat
+reported one. The run's last entry is its
 final route: `offload` when the run stayed on boat; `local`, whose `reason`
 ends in `this machine is no longer busy`; or `"decision":"busy"`, with what
 still makes the machine busy as `reason` and the last failure as

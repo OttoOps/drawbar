@@ -326,7 +326,7 @@ route_offload() {
   read -r min_load min_runs <<<"$th"
   if [ "$offload" != always ] && ! contention "$min_load" "$min_runs"; then queued_run "below the offload thresholds" "$@"; fi
   [ "$offload" = always ] && reason="offload=always"
-  local code why box retry extra infra=${CL_STATE}/boat-cargo.infra.$$
+  local code why box slot retry extra infra=${CL_STATE}/boat-cargo.infra.$$
   boat_run() {
     if [ "$pool" = off ]; then
       cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead (CARGO_LANE=local for a test that needs this machine)"
@@ -335,7 +335,7 @@ route_offload() {
     else
       cl_say "this machine is busy ($reason): running 'cargo $sub' on boat instead (CARGO_LANE=local for a test that needs this machine)"
       cl_run_note where '"boat"'
-      cl_run_child env CARGO_LANE_SUB="$sub" CARGO_LANE_REASON="$reason" CARGO_LANE_AVOID_SANDBOX="${1:-}" \
+      cl_run_child env CARGO_LANE_SUB="$sub" CARGO_LANE_REASON="$reason" CARGO_LANE_AVOID_SANDBOX="${1:-}" CARGO_LANE_AVOID_SLOT="${2:-}" \
         "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
     fi
   }
@@ -346,6 +346,7 @@ route_offload() {
     fi
     why=$(sed -n 1p "$infra" 2>/dev/null)
     box=$(sed -n 's/^sandbox //p' "$infra" 2>/dev/null)
+    slot=$(sed -n 's/^slot //p' "$infra" 2>/dev/null)
     retry=$(sed -n '/^retry$/p' "$infra" 2>/dev/null)
     rm -f "$infra"
   }
@@ -379,11 +380,12 @@ route_offload() {
   fi
   if [ -n "$retry" ]; then
     extra=""
-    [ -z "$box" ] || extra=",\"sandbox_id\":$(cl_json "$box")"
+    [ -z "$slot" ] || extra=",\"sandbox\":$(cl_json "$slot")"
+    [ -z "$box" ] || extra="$extra,\"sandbox_id\":$(cl_json "$box")"
     cl_log "\"cmd\":\"$sub\",\"decision\":\"retry\",\"reason\":$(cl_json "$why"),\"repo\":\"$slug\"$extra"
     cl_say "boat failed before cargo started ($why); trying once more on another sandbox"
     cl_run_reset
-    boat_run "$box"
+    boat_run "$box" "$slot"
     code=$?
     boat_failed "$code" || exit "$code"
   fi

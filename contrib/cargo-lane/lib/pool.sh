@@ -29,7 +29,7 @@ pool_init() {
   PL_DIR=$CL_STATE/pool/$PL_REPO
   PL_MAX=$(pool_slots_for "$PL_SLUG")
   PL_FD="" PL_SFD="" PL_NN="" PL_ID="" PL_VIA="" PL_FROM="" PL_START=false PL_WAITED=0 PL_WHY="" PL_HYDRATED=false PL_HELD=()
-  PL_CHECK="" PL_CHECKED="" PL_AVOID=${CARGO_LANE_AVOID_SANDBOX:-}
+  PL_CHECK="" PL_CHECKED="" PL_FAILED_ID="" PL_FAILED_SLOT="" PL_AVOID_ID=${CARGO_LANE_AVOID_SANDBOX:-} PL_AVOID_SLOT=${CARGO_LANE_AVOID_SLOT:-}
   declare -gA B_ID=() B_STATE=() B_HYD=() B_CREATED=()
   mkdir -p "$PL_DIR" 2>/dev/null && [ -w "$PL_DIR" ]
 }
@@ -306,7 +306,7 @@ pool_replace_stopped() {
 pool_try() {
   local nn id out kind rc
   local -a running=() stopped=()
-  PL_LIMITS="" PL_HELD=() PL_STARTING=""
+  PL_LIMITS="" PL_HELD=() PL_STARTING="" PL_FAILED_ID="" PL_FAILED_SLOT=""
   pool_list || return 2
   for nn in "${!B_ID[@]}"; do
     [ "$((10#$nn))" -gt "$PL_MAX" ] || continue
@@ -317,7 +317,7 @@ pool_try() {
   done
   for nn in "${!B_ID[@]}"; do
     [ "$((10#$nn))" -le "$PL_MAX" ] || continue
-    [ "${B_ID[$nn]}" != "$PL_AVOID" ] || continue
+    [ "${B_ID[$nn]}" != "$PL_AVOID_ID" ] && [ "$(pool_name "$nn")" != "$PL_AVOID_SLOT" ] || continue
     kind=$(pool_state_kind "${B_STATE[$nn]}")
     case $kind in
       running) running+=("$nn") ;;
@@ -366,7 +366,7 @@ pool_try() {
     if pool_soft_error "$out"; then
       PL_WHY="boat resume: $(tail -1 <<<"$out")"; pool_unlock; break
     fi
-    PL_WHY="boat resume of $id failed: $(tail -1 <<<"$out")"
+    PL_WHY="boat resume of $id failed: $(tail -1 <<<"$out")" PL_FAILED_ID=$id PL_FAILED_SLOT=$(pool_name "$nn")
     pool_retire "$nn" "$id"; pool_unlock
     return 2
   done
@@ -390,7 +390,7 @@ pool_create() {
   if [ "$rc" != 0 ] || ! jq -Re 'fromjson? | select(type == "object" and .event == "ready")' >/dev/null 2>&1 <<<"$out"; then
     [ -z "$id" ] || pool_retire "$nn" "$id" || true
     if pool_soft_error "$out"; then PL_WHY="boat new: $(grep -v '^$' <<<"$out" | tail -1)"; return 1; fi
-    PL_WHY="boat new failed: $(grep -v '^$' <<<"$out" | tail -1)"
+    PL_WHY="boat new failed: $(grep -v '^$' <<<"$out" | tail -1)" PL_FAILED_ID=$id PL_FAILED_SLOT=$name
     pool_unlock
     return 2
   fi

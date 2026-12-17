@@ -231,6 +231,12 @@ case $1 in
     [ -n "${FAKE_NEW_WARN:-}" ] && echo "warning: a newer boat CLI is available" >&2
     if [ -n "${FAKE_NEW_POOL_NOTE:-}" ]; then echo "boat pool: started a new pool sandbox" >&2; name=pool-any-fake-01; fi
     echo $(( $(cat "$FAKE_LOG/starts.used" 2>/dev/null || echo 0) + 1 )) > "$FAKE_LOG/starts.used"
+    if [ -n "${FAKE_NEW_BAD_ONCE:-}" ] && [ ! -e "$FAKE_LOG/new.bad" ]; then
+      : > "$FAKE_LOG/new.bad"
+      jq -nc --arg id "$id" --arg n "$name" '{id:$id,name:$n,state:"running",hydrated:true,createdAt:"2026-12-04T10:00:00Z",archiveAfter:(now + 7200 | todate),ttlSeconds:7200}' > "$boxes/$id"
+      [ "$FAKE_NEW_BAD_ONCE" = orphan ] || echo "{\"event\":\"created\",\"id\":\"$id\"}"
+      echo '{"error":"timeout"}'; exit 1
+    fi
     if [ -n "${FAKE_NEW_NOT_READY:-}" ]; then
       jq -nc --arg id "$id" --arg n "$name" '{id:$id,name:$n,state:"pending",hydrated:false,createdAt:"2026-12-04T10:00:00Z"}' > "$boxes/$id"
       echo "{\"event\":\"created\",\"id\":\"$id\"}"; echo '{"error":"timeout"}'; exit 1
@@ -2929,6 +2935,40 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
         self.assertFalse([c for c in self.calls("boat") if avoided in c and c.split()[0] in ("extend", "exec", "ssh")])
         self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
+
+    def test_a_retry_never_takes_a_sandbox_whose_create_failed_without_an_id(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_NEW_BAD_ONCE="orphan")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        orphan = self.boxes()["pool-cargo-drawbar-01"]["id"]
+        used = self.boxes()["pool-cargo-drawbar-02"]["id"]
+        self.assertEqual([line.split()[0] for line in (self.log / "boat.exec").read_text().splitlines()], [used])
+        self.assertFalse([c for c in self.calls("boat") if orphan in c and c.split()[0] in ("extend", "exec", "ssh")])
+        retry, offload = self.decisions()
+        self.assertEqual((retry["decision"], retry["sandbox"]), ("retry", "pool-cargo-drawbar-01"))
+        self.assertNotIn("sandbox_id", retry)
+        self.assertEqual(offload["sandbox"], "pool-cargo-drawbar-02")
+
+    def test_a_retry_after_a_failed_create_names_the_sandbox(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_NEW_BAD_ONCE="created")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        retry, offload = self.decisions()
+        failed = retry["sandbox_id"]
+        self.assertEqual((retry["decision"], retry["sandbox"]), ("retry", "pool-cargo-drawbar-01"))
+        self.assertIn(f"delete {failed} --yes --json", self.calls("boat"))
+        self.assertNotEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], failed)
+        self.assertEqual(offload["decision"], "offload")
+
+    def test_a_retry_after_a_failed_resume_names_the_sandbox(self) -> None:
+        self.contended(pool="auto", pool_wait="0")
+        stopped = self.seed("01", "stopped", stopped=time.time() - 60)
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_RESUME_ERROR="internal")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        retry, offload = self.decisions()
+        self.assertEqual((retry["decision"], retry["sandbox"], retry["sandbox_id"]), ("retry", "pool-cargo-drawbar-01", stopped))
+        self.assertIn(f"delete {stopped} --yes --json", self.calls("boat"))
+        self.assertEqual(offload["decision"], "offload")
 
     def test_a_busy_run_whose_retry_fails_exits_75_with_its_slot_facts(self) -> None:
         self.contended(pool="auto", pool_wait="0")
