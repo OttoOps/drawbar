@@ -16,7 +16,8 @@ use super::{
     remove_units_in, systemctl, unit_is_ours,
 };
 use crate::config;
-use crate::pool::boat::{RECORDED, discover};
+use crate::pool::boat::{RECORDED, discover, runs_through};
+use crate::resolve::is_drawbar_binary;
 
 /// What install does about the `boat` shim, decided before anything changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +62,13 @@ pub fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
         Err(why) => return Ok(Plan::Leave(format!("left the boat shim off: {why}"))),
     };
     let leave = |why: String| Ok(Plan::Leave(format!("left the boat shim off: {why}")));
+    if runs_through(&real, &link) || is_drawbar_binary(&real) {
+        return leave(format!(
+            "{} is the boat shim's own place or drawbar itself, not the real boat CLI; keep the real one elsewhere and \
+             set pool.boat to it",
+            real.display()
+        ));
+    }
     match slot {
         Slot::Directory => return leave(format!("{} is a directory", link.display())),
         Slot::Foreign | Slot::Legacy if !options.force => {

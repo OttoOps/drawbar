@@ -1604,6 +1604,18 @@ mod boat_shim {
     }
 
     #[test]
+    fn a_real_boat_in_the_shims_own_place_is_never_replaced() {
+        let sandbox = with_real_boat("");
+        sandbox.write_script(".local/bin/boat", "#!/bin/sh\necho the real boat\n");
+        let config = format!("{LANE_OFF}[pool]\nboat = \"{}\"\n", sandbox.home(".local/bin/boat").display());
+        fs::write(sandbox.home(CONFIG), config).unwrap();
+        let out = sandbox.ok(&["install", "--force"]);
+        assert!(out.contains("left the boat shim off") && out.contains("keep the real one elsewhere"), "{out}");
+        assert_eq!(fs::read(sandbox.home(".local/bin/boat")).unwrap(), b"#!/bin/sh\necho the real boat\n");
+        sandbox.assert_installed();
+    }
+
+    #[test]
     fn refresh_units_adds_no_boat_shim_and_disabling_the_pool_takes_it_off() {
         let sandbox = with_real_boat("");
         sandbox.ok(&["install", "--refresh-units"]);

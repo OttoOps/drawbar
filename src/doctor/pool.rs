@@ -26,7 +26,9 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
     };
     let ours = slot == Slot::Ours;
     let home = Location::from_lookup(ctx.var).home;
-    let real = locate(cfg.boat.as_deref(), (ctx.var)("PATH"), home.as_deref());
+    let real = locate(cfg.boat.as_deref(), (ctx.var)("PATH"), home.as_deref()).and_then(|boat| {
+        if resolve::is_drawbar_binary(&boat) { Err(format!("{} is drawbar itself", boat.display())) } else { Ok(boat) }
+    });
     let shim = match (&real, slot) {
         _ if !cfg.enabled && ours => Check::warn(
             "pool.shim",
