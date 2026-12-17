@@ -54,6 +54,9 @@ Reports about these components belong here:
   resolution, loop prevention, the lane directory under
   `~/.local/opt/drawbar/lane` and its locks, the lane's scripts in
   `contrib/cargo-lane`, and the systemd user units install writes for them.
+- drawbar's `boat` shim, `~/.local/bin/boat`: the commands it refuses, which
+  sandbox a `boat stop` or `boat delete` hands back, the boat config each call
+  uses, and the `drawbar-pool-reap` units `drawbar install` writes with it.
 - `deploy/install.sh` and `drawbar update`: their checksum and attestation
   checks and what they unpack and install.
 
@@ -79,12 +82,17 @@ In scope, for example:
   a sandbox it neither holds nor names as a pool sandbox, using a state
   directory another user can change, or writing an agent's environment values
   anywhere but to `boat new`.
+- The `boat` shim running a `boat` other than the real CLI, letting a command it
+  refuses reach boat, handing back, stopping or deleting a sandbox another
+  agent's lease holds, or running an agent's command with the pool's boat
+  config outside the cargo-lane path ADR 0044 names.
 
 Out of scope here:
 
 - Vulnerabilities in upstream Git itself (report to the Git security list).
 - Other local processes running as the same user, which share the user's trust
-  boundary.
+  boundary. That includes one that gets around the `boat` shim's refusals or
+  lease owners on purpose, since it can call the real boat or set any variable.
 
 Ordinary bugs, usage questions, and feature requests belong in
 [GitHub Issues](https://github.com/OttoOps/drawbar/issues).

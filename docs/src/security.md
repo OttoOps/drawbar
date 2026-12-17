@@ -247,6 +247,33 @@ changed since the list. A release by lease token ends only that lease, never a
 later borrower's. See
 [The boat pool](boat-pool.md#reaping).
 
+### The boat shim
+
+`~/.local/bin/boat`, a link to the drawbar binary, is the boat shim. For every
+command it does not handle it runs the real boat that the pool finds, by the
+same rules, with its own argument list in place of its process and in the
+caller's environment. It refuses billing, key and account commands, exit `77`,
+before they reach boat. The pool's own boat calls run with `XDG_CONFIG_HOME`
+set to `pool.boat_config_home` and `BOAT_NO_UPDATE=1`, and only when that
+directory is owned by this user and group and others cannot write it;
+otherwise every call that needs the pool exits `75`. So the key that starts,
+stops and deletes sandboxes can live there, apart from the boat config agents
+use.
+
+`boat stop` and `boat delete` hand a pool sandbox back only for the agent that
+leased it, which the lease records as a digest of the agent's session id, or of
+its working directory, never the id itself. The state also keeps the name an
+agent gave `boat new --name`. A `boat` call from a script in a `cargo-lane/bin/`
+directory reaches the real boat unchanged, with the pool's boat config, as
+cargo-lane needs until it takes its slots from the pool.
+
+Every agent runs as the same user, can read the pool's boat config and can set
+any variable, so these rules keep agents from mistakes, such as a late
+`boat delete` that would take another agent's sandbox, and do not stop a
+process that sets out to get around them. See
+[The boat shim](boat-pool.md#the-boat-shim) and
+[ADR 0044](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0044-hand-a-pooled-sandbox-back-only-for-the-agent-that-leased-it.md).
+
 ## Building Git
 
 `drawbar build-git` downloads source and compiles it, so it checks the source

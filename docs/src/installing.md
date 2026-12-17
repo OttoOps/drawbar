@@ -107,6 +107,21 @@ Both commands exit `0` on success, `1` when they refuse or a step fails, and
 `2` for a bad argument. See
 [ADR 0008](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0008-install-by-copy-with-reversible-edits.md).
 
+On Linux, when install finds the real boat CLI (`[pool] boat` in the config,
+else the first `boat` on `PATH` outside `~/.local/bin`) and a systemd user
+manager, it also links `~/.local/bin/boat` to the copy, which makes drawbar the
+`boat` shim, and installs and enables `drawbar-pool-reap.timer`, which runs
+`drawbar pool reap` every minute; see [The boat shim](boat-pool.md#the-boat-shim).
+A `~/.local/bin/boat` drawbar did not make, such as another pool's shim, stays,
+and install says so and leaves the shim off, unless you pass `--force`. With
+it, install keeps the old `boat` in the displaced directory, as above, and
+prints a next step: stop and disable that pool's reaper, since drawbar does
+not, and it may stop or delete the sandboxes drawbar's pool hands out. Set
+`pool.enabled = false` in the config to keep the shim off, or to take it and
+the timer off at the next install. Install leaves the shim off, and says why,
+when it finds no real boat or cannot reach systemd. `drawbar uninstall` removes
+the link and the timer and puts back the `boat` install replaced.
+
 `drawbar install --refresh-units` rewrites each systemd user unit that is
 installed and that drawbar wrote, from the binary's own copy, then runs
 `systemctl --user daemon-reload`. It never adds a unit you do not have and never
@@ -115,8 +130,9 @@ that way, and it leaves a unit drawbar did not write alone. It restarts a
 running `drawbard.service` only when systemd loads drawbar's own unit file with
 no drop-ins; otherwise it prints what to check and leaves the daemon running.
 Unlike `--timers`, `--drawbard` and `--prune-worktrees`, it rewrites drawbar's file even when systemd
-loads that unit from another file. It leaves the cargo lane as it is.
-`drawbar update` runs it for you.
+loads that unit from another file. It leaves the cargo lane as it is, and never
+adds the boat shim or its timer, so a machine gets them from a plain
+`drawbar install`. `drawbar update` runs it for you.
 
 ## Updating
 
@@ -163,6 +179,10 @@ one line and before it downloads anything, when the running binary is not
 when `~/.local/opt/drawbar` or `~/.local/bin` is not writable, when `--version`
 names a release older than v0.7.0 (use `deploy/install.sh --version` for one),
 and when another `drawbar update` holds `~/.local/opt/drawbar/update.lock`.
+While `~/.local/bin/boat` is drawbar's link, update and
+`deploy/install.sh --version` refuse a release too old to run as the boat
+shim, since it would take every `boat` call as one of its own commands: set
+`pool.enabled = false` and run `drawbar install` first.
 `drawbar install` and `drawbar uninstall` refuse, changing nothing, while an
 update holds it, except for the install the update runs itself.
 

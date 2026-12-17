@@ -57,9 +57,11 @@ clone:
   installer of its own until ADR 0041's move lands, which puts it under
   `drawbar install` and `drawbar update` and opens it to toolchains beyond
   cargo.
-- **Sandbox pool:** one machine-wide pool of boat sandboxes for every agent,
-  with one reaper and one count of the day's starts, is planned under ADR 0041.
-  Until then cargo-lane keeps a pool of its own.
+- **Sandbox pool:** [one machine-wide pool](boat-pool.md) of boat sandboxes
+  for every agent, with one reaper and one count of the day's starts. On Linux,
+  `drawbar install` makes drawbar the `boat` on `PATH`, so an agent's
+  `boat new` draws from the pool and its `boat delete` hands the sandbox back.
+  cargo-lane keeps a pool of its own until it moves under ADR 0041.
 
 ## Where to go next
 
@@ -76,6 +78,7 @@ clone:
 - [Measuring shim overhead](bench.md): time what the shim adds to each git call.
 - [Exit codes and auto-GC guard](exit-codes-and-auto-gc.md): when the shim exits with a status of its own.
 - [cargo-lane](cargo-lane.md): the build lane for cargo, its slice, routing and sandbox pool.
+- [The boat pool](boat-pool.md): the machine-wide sandbox pool and the `boat` shim.
 - [Troubleshooting](troubleshooting.md): the usual refusals and failed checks, and their fixes.
 - [Security model](security.md): the trust boundary, how the shim finds the real git, and what install, build and the units check.
 - [Architecture decisions](adr.md): the ADRs behind the design.

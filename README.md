@@ -27,9 +27,11 @@ cargo runs to boat sandboxes or GitHub Actions by cost. It is bash in
 links `~/.local/bin/cargo` to drawbar and installs the lane's slice and units,
 unless `[lane] enabled = false` in the config switches it off.
 [ADR 0041](docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)
-also brings it under `drawbar update`, together with one machine-wide boat
-sandbox pool for every agent, so one install and one update from the verified
-release cover git, builds and sandboxes.
+also brings it under `drawbar update`, so one install and one update from the
+verified release cover git, builds and sandboxes. The
+[boat pool](https://ottoops.com/drawbar/boat-pool.html) is there already: on
+Linux, `drawbar install` makes drawbar the `boat` on `PATH`, so every agent's
+`boat new` draws from one machine-wide pool of sandboxes.
 
 ## Why
 

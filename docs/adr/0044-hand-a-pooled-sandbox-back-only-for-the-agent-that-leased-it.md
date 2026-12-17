@@ -1,0 +1,129 @@
+---
+status: accepted
+date: 2026-12-17
+---
+
+# Hand a pooled sandbox back only for the agent that leased it
+
+This settles what drawbar's `boat` shim does with `boat stop` and `boat delete`
+on a sandbox the pool holds, which boat credential its calls use, and how
+`drawbar install` places the shim. ADR 0041 made the drawbar binary the `boat`
+on `PATH` and left these rules open. ADR 0041 and ADR 0043 stand.
+
+## Context and problem statement
+
+An agent gets a sandbox from the shim with `boat new`, which prints the
+sandbox's id, and is done with it when it runs `boat delete <id>` or
+`boat stop <id>`. The pool hands the same sandbox to the next agent that asks
+for its shape, so a delete must not delete it, and a stop must not stop it under
+another agent.
+
+ADR 0043 gave each lease a token, and `drawbar pool release` with that token
+ends that lease and no later one. An agent does not know the token: it knows the
+id `boat new` printed, and it runs `boat delete` with that id when it is done,
+which can be long after its lease ended and the pool gave the sandbox to another
+agent. `drawbar pool release <id>` ends whatever lease the sandbox has now, so
+the shim cannot map `boat delete <id>` to it.
+
+The shim also calls the real boat for every command it does not handle. The
+pool's own calls start, stop and delete sandboxes, and agents should not be able
+to do the same by calling the real boat directly.
+
+How does the shim hand a sandbox back on `boat stop` or `boat delete`, and whose
+boat credential does each call use?
+
+## Decision drivers
+
+- No call from one agent ends, stops or deletes a sandbox another agent holds.
+- An agent that never heard of the pool works unchanged: `boat new`, use the
+  sandbox, `boat delete <id>`.
+- Only the pool decides when a sandbox it holds starts, stops or is deleted.
+- `drawbar install` and `drawbar update` never fail because a machine has
+  another `boat` shim.
+
+## Considered options
+
+1. Release by id: `boat delete <id>` ends whatever lease the sandbox has now.
+2. Release by token: `boat new` prints the lease token, and `boat delete`
+   takes it.
+3. Release by caller: the lease records which agent took it, and
+   `boat delete <id>` ends it only for that agent.
+
+## Decision outcome
+
+Chosen: option 3, because it hands back on the command an agent already runs
+and never ends another agent's lease.
+
+- **The lease records its caller.** An agent's `boat new` records an owner on
+  the lease: a digest of the first agent session variable set
+  (`T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`), or of the
+  working directory when none is. `boat stop <id>` and `boat delete <id>` on a
+  pool sandbox end its lease only when the sandbox is leased and the caller's
+  owner matches. Otherwise they change nothing, say that the caller holds no
+  lease on it, and exit 0, since what the agent asked for, to be done with the
+  sandbox, already holds. A pooled sandbox is never stopped or deleted for an
+  agent: the pool's reaper stops and retires it.
+- **Names follow the caller too.** `boat new --name X` records `X` on the lease,
+  and the shim resolves `X` to that sandbox only for the same owner, so two
+  agents that pick the same name each reach their own sandbox.
+- **Sandboxes the pool does not hold** are stopped, not deleted, so boat keeps
+  their disk for its 14 days, and a protected name (a cargo-lane slot or run, a
+  golden snapshot sandbox) is refused with exit 77.
+- **The owner is a guardrail, not a boundary.** Every agent runs as the same
+  user and can set any variable, so the owner keeps an agent from handing back
+  another's sandbox by mistake, as a late `boat delete` would, and does not stop
+  one that sets out to.
+- **The pool's calls use the pool's credential.** Every boat call the pool
+  makes runs with `XDG_CONFIG_HOME` set to `[pool] boat_config_home` and with
+  `BOAT_NO_UPDATE=1`. The shim runs every other command in the caller's
+  environment, so the boat config agents see can hold a key that cannot start,
+  stop or delete sandboxes, and only the pool's key can. drawbar does not make
+  or scope either key. The directory must be owned by the user and writable by
+  nobody else, or every pool call exits 75 and `drawbar doctor` fails. Unset,
+  the pool uses boat's default config, as the caller does.
+- **cargo-lane keeps its own path for now.** A `boat` call from a script under a
+  `cargo-lane/bin/` directory reaches the real boat unchanged, with the pool's
+  credential, because the lane manages its slots itself until it asks the pool
+  for them.
+- **Install places the shim and never fails over it.** `drawbar install` links
+  `~/.local/bin/boat` and enables the pool's reaper timer when it finds the real
+  boat CLI and `pool.enabled` is not false. When a `boat` drawbar did not make
+  is there, install says so and leaves both off without `--force`, and with it
+  keeps the old one in the displaced directory and names the other pool's reaper
+  as a step to take. `pool.enabled = false` takes both off at the next install.
+  `drawbar install --refresh-units`, and so `drawbar update`, adds neither, as
+  ADR 0018 step 7 says.
+- **The old shim's config is not converted.** ADR 0041 converts only
+  cargo-lane's config. Each key of the old `boat` shim's config has a `[pool]`
+  key, and its credential is a directory the machine's owner names in
+  `boat_config_home`, so install converts nothing and reads nothing of the old
+  shim.
+
+### Consequences
+
+- Good: a late `boat delete` never takes a sandbox another agent is using.
+- Good: an agent that runs `boat new`, `boat exec` and `boat delete` gets a
+  pooled sandbox with no change to how it calls boat.
+- Bad: an agent that loses its session variable, or runs `boat delete` from
+  another directory when it has none, cannot hand its sandbox back, which then
+  stays leased until its lease ends or goes idle.
+- Bad: the owner of a lease is the agent session, so two subagents in one
+  session share their leases and names.
+- Bad: a machine moving from another `boat` shim sets `boat_config_home` by
+  hand.
+
+## Pros and cons of the other options
+
+### Release by id
+
+- Good: needs no record of the caller.
+- Bad: a `boat delete` that comes after its lease ended, for example after a
+  long build, hands back the sandbox another agent now holds, and the pool gives
+  it to a third agent while the second still uses it.
+
+### Release by token
+
+- Good: the token already ends that lease and no later one (ADR 0043).
+- Bad: agents run `boat delete <id>` with the id `boat new` printed. A token
+  works only for callers that know about the pool, which is what the shim is for
+  not needing.
