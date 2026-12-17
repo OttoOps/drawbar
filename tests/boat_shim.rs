@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
@@ -129,6 +129,26 @@ impl Env {
         let out = self.boat(agent, args);
         assert!(out.status.success(), "{args:?}: {out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Starts `boat exec` in `id` and returns once it reached boat, where it runs until
+    /// `boat/hold` is removed.
+    fn held_exec(&self, agent: &str, id: &str) -> Child {
+        fs::write(self.at("boat/hold"), "").unwrap();
+        let child = self
+            .command(self.at("home/.local/bin/boat"), agent)
+            .args(["exec", id, "--", "make"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if self.calls().iter().any(|c| c.starts_with("exec")) {
+                break;
+            }
+            sleep(Duration::from_millis(25));
+        }
+        child
     }
 
     fn pool(&self, args: &[&str]) -> Output {
@@ -368,7 +388,7 @@ fn a_no_env_sandbox_is_never_handed_out_twice() {
     let env = Env::new("");
     assert_eq!(env.ok("agent-a", &["new", "--no-env"]), "bx_1\n");
     let out = env.boat("agent-a", &["delete", "bx_1"]);
-    assert!(stderr(&out).contains("made with --no-env, so the pool deletes it"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("the pool deletes it rather than hand it out again"), "{}", stderr(&out));
     assert_eq!(env.member("bx_1")["retire"], true);
     assert_eq!(env.ok("agent-b", &["new", "--no-env"]), "bx_2\n");
 }
@@ -404,20 +424,7 @@ fn the_reaper_keeps_the_lease_of_a_stopped_sandbox_while_a_command_runs_in_it() 
     let env = Env::new("");
     assert_eq!(env.ok("agent-a", &["new"]), "bx_1\n");
     sleep(Duration::from_millis(1100));
-    fs::write(env.at("boat/hold"), "").unwrap();
-    let mut exec = env
-        .command(env.at("home/.local/bin/boat"), "agent-a")
-        .args(["exec", "bx_1", "--", "make"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    for _ in 0..200 {
-        if env.calls().iter().any(|c| c.starts_with("exec")) {
-            break;
-        }
-        sleep(Duration::from_millis(25));
-    }
+    let mut exec = env.held_exec("agent-a", "bx_1");
     fs::write(env.at("boat/boxes/bx_1/state"), "stopped\n").unwrap();
     let out = env.pool(&["reap"]);
     assert!(out.status.success(), "{out:?}");
@@ -427,6 +434,20 @@ fn the_reaper_keeps_the_lease_of_a_stopped_sandbox_while_a_command_runs_in_it() 
     assert!(exec.wait().unwrap().success());
     assert!(env.pool(&["reap"]).status.success());
     assert_eq!(env.member("bx_1")["status"], "free");
+}
+
+#[test]
+fn a_sandbox_handed_back_under_a_running_command_is_never_handed_out_again() {
+    let env = Env::new("");
+    assert_eq!(env.ok("agent-a", &["new"]), "bx_1\n");
+    let mut exec = env.held_exec("agent-a", "bx_1");
+    let out = env.boat("agent-a", &["delete", "bx_1"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stderr(&out).contains("still runs a command"), "{}", stderr(&out));
+    assert_eq!(env.ok("agent-b", &["new"]), "bx_2\n");
+    fs::remove_file(env.at("boat/hold")).unwrap();
+    assert!(exec.wait().unwrap().success());
+    assert_eq!(env.member("bx_1")["retire"], true);
 }
 
 #[test]
