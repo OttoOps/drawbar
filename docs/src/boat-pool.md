@@ -43,9 +43,9 @@ answer, or no daily count, no class starts a sandbox.
 
 ## Handing out and taking back
 
-The lane, the `boat` shim and a mutants batch call `drawbar pool acquire` and
-`drawbar pool release`. Each prints one JSON object on stdout and its progress
-on stderr.
+The lane and a mutants batch call `drawbar pool acquire` and
+`drawbar pool release`, and the `boat` shim does the same in its own process.
+Each prints one JSON object on stdout and its progress on stderr.
 
 ```text
 drawbar pool acquire agent [--ttl SECS] [--wait SECS] [--holder-pid PID] [-- BOAT-NEW-ARGS...]
@@ -113,6 +113,76 @@ and `-u`, so two repositories never share a slot name: `acme/foo-bar` gets
 `pool-cargo-acme-dfoo--bar-01`. An acquire deletes only its own
 repository's slots: one numbered above that count, and one marked for
 deletion.
+
+## The boat shim
+
+On Linux, `drawbar install` links `~/.local/bin/boat` to the drawbar binary when
+it finds the real boat CLI, and the binary run as `boat` is the shim every agent
+calls (see [Installing](installing.md)). An agent that has never heard of the
+pool runs `boat new`, uses the sandbox, and runs `boat delete <id>`, and gets a
+pooled sandbox:
+
+| Command | What the shim does |
+| --- | --- |
+| `boat new [OPTIONS]` | an agent acquire of the shape its options give, waiting up to `pool.agent.wait_secs`. It prints the sandbox's id, or with `--json` boat's `created` and `ready` events plus a `pool` object with the lease, and on stderr how it got the sandbox, that it may hold files from earlier runs, and when its lease ends |
+| `boat run [OPTIONS] -- CMD` | an agent acquire held by the shim's own process, `boat push` of `--push`, `boat exec` of the command, and a release, exiting with the command's code |
+| `boat delete ID`, `boat stop ID` | hands a pool sandbox back to the pool, without stopping or deleting it, when the caller holds its lease; stops, never deletes, a sandbox the pool does not hold |
+| billing, key and account commands | refused, exit `77` |
+| every other command | the real boat, by its absolute path, in the caller's environment |
+
+A sandbox the pool hands out may hold files from an earlier run. `boat run`
+removes the `--push` destination before it pushes, and runs the command there
+unless `--cwd` says otherwise.
+
+**Waits and refusals.** A `boat new` or `boat run` that waits says so on stderr
+every 30 seconds, and one that gives up exits `75`, as an acquire does. The shim
+refuses, with exit `77` and a line that says to tell the machine's owner what
+you need, `billing`, `wallet`, `org`, `api-key`, `app`, `webhook`, `telemetry`,
+`ai`, `login`, `logout`, `onboard`, `data-retention`, `ci`, `env`, `host`,
+`desktop`, `browser`, `prompt`, `steer`, `interrupt`, `network`, `share`,
+`unshare`, `key`, `dpa` and `subprocessors`, except their bare forms and
+subcommands that only read, such as `boat billing`, `boat env list` and
+`boat api-key usage`. It also refuses `boat snapshot delete`, `rm`, `share` and
+`unshare`; `resume`, `fork` and `rename` of a pool sandbox; a `boat new` or
+`boat run` the pool never serves; a `--org` or `--api-url` before `new` or
+`run`; a `stop` or `delete` with no sandbox; and a `stop` or `delete` of a
+cargo-lane slot or run or a `golden-*` sandbox. `-h` and `--help` reach boat
+whatever the command.
+
+**Handing back.** A `boat new` records which agent leased the sandbox: its
+session (`T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`,
+the first one set), or its working directory when it has none. `boat delete`
+and `boat stop` end the lease only for that agent. For anyone else, or after
+the lease ended, they change nothing, say so, and exit `0`, so a late
+`boat delete` never takes a sandbox another agent now holds
+([ADR 0044](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0044-hand-a-pooled-sandbox-back-only-for-the-agent-that-leased-it.md)).
+The reaper stops and retires the sandbox later. A command that works in a
+sandbox you lease, such as `boat exec`, `ssh`, `scp`, `push`, `forward` or
+`files`, counts as use, so the lease does not end idle while you use it.
+
+**Names.** The pool names its sandboxes itself. A name you give `boat new` with
+`--name` still works in your later commands: the shim turns it into the
+sandbox's id for the agent that chose it, in the sandbox argument of each
+command and in `boat scp`'s `NAME:` paths.
+
+**The pool's boat config.** The pool's own boat calls run with
+`XDG_CONFIG_HOME` set to `pool.boat_config_home`, when set, and
+`BOAT_NO_UPDATE=1`. Every other command runs in the caller's environment. Put
+the boat key that can start, stop and delete sandboxes in the pool's directory
+and give agents' own boat config a narrower one, and only the pool decides when
+a sandbox starts, stops or is deleted. The directory must be owned by you and
+writable by nobody else; otherwise each call that needs the pool exits `75`.
+
+**cargo-lane.** A `boat` call from a script in a `cargo-lane/bin/` directory
+reaches the real boat unchanged, with the pool's boat config, since cargo-lane
+still manages its own slots.
+
+`drawbar install` also installs `drawbar-pool-reap.timer`, which runs
+`drawbar pool reap` every minute. When install replaces another pool's `boat`
+shim, that pool's reaper may still stop or delete sandboxes, so stop and disable
+it, as install's output says. `drawbar doctor` checks the shim, that it comes
+first on `PATH`, the pool's boat config, the reaper timer and the pool's state;
+see [Status and doctor](status-and-doctor.md#health-checks).
 
 ## Reaping
 

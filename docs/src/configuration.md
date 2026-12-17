@@ -26,7 +26,9 @@ key_ignore_env = []        # variables, or prefixes ending in *, a shared fetch 
 # roots = []               # repositories whose linked worktrees `drawbar worktree` audits and prunes
 
 [pool]
+enabled = true             # false: `drawbar install` takes the boat shim and the pool's reaper off
 # boat = ""                # the real boat CLI; unset, the first `boat` on PATH outside ~/.local/bin
+# boat_config_home = ""    # XDG_CONFIG_HOME of the pool's own boat calls; unset, boat's default config
 hot_idle_secs = 180        # seconds a free sandbox runs before the reaper stops it
 retire_age_secs = 86400    # a stopped sandbox created longer ago than this is deleted
 stopped_retire_secs = 600  # a sandbox stopped longer than this is deleted
@@ -72,7 +74,13 @@ worktree prune timer that `drawbar install --prune-worktrees` installs prunes
 the same repositories; see [Pruning worktrees](worktree-prune.md#on-a-timer).
 
 The `[pool]` table configures the machine-wide boat pool; see
-[The boat pool](boat-pool.md). `boat` is absolute or starts with `~/`. A
+[The boat pool](boat-pool.md). `boat` and `boat_config_home` are absolute or
+start with `~/`. `boat_config_home` names the directory that holds the boat
+key the pool's own calls use, so the key agents see can be one that cannot
+start, stop or delete sandboxes; it must be owned by you and writable by
+nobody else (see [The boat shim](boat-pool.md#the-boat-shim)). `enabled` is
+read by `drawbar install`, which leaves the shim and the reaper off, or takes
+them off, while it is false. A
 sandbox is deleted once either retirement period passes, as
 [ADR 0033](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0033-retire-pool-slots-when-the-free-resume-window-closes.md)
 decided. A broken file leaves every class on its default reserve.
