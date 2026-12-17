@@ -50,13 +50,19 @@ Reports about these components belong here:
   units that `drawbar install --prune-worktrees` writes.
 - `drawbar pool`: how it finds the real boat CLI, its state directory and
   locks, and which boat sandboxes it stops or deletes.
+- The `cargo` shim and the cargo lane that `drawbar install` installs: real-cargo
+  resolution, loop prevention, the lane directory under
+  `~/.local/opt/drawbar/lane` and its locks, the lane's scripts in
+  `contrib/cargo-lane`, and the systemd user units install writes for them.
 - `deploy/install.sh` and `drawbar update`: their checksum and attestation
   checks and what they unpack and install.
 
 In scope, for example:
 
 - Path traversal, symlink attacks, or `PATH` hijacking that lets an untrusted
-  binary execute in place of the real `git`.
+  binary execute in place of the real `git` or the real `cargo`.
+- A lane directory, script or unit that another user can change, or that
+  install or uninstall removes while a cargo run still uses it.
 - Option injection through untrusted arguments or repository paths.
 - Unverified tarball extraction or arbitrary file overwrite during `install`,
   `uninstall`, or `build-git`.
