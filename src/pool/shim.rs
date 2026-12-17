@@ -394,25 +394,35 @@ fn in_place(boat: &Cli, args: &[OsString], at: usize, command: &str, positionals
             if POOL_ONLY.contains(&command) {
                 return refuse(&format!("{command} {reference}, a pool sandbox (`boat new` hands one out)"));
             }
-            let yours =
-                data.members.get(&key).is_some_and(|m| m.status == Status::Leased && m.owner == Some(owner.clone()));
-            if LESSEE_ONLY.contains(&command) && !yours {
-                return refuse(&format!("{command} {reference}, a pool sandbox you hold no lease on"));
-            }
             if alias {
                 args[at + 1 + i] = OsString::from(&key);
             }
             used = Some(key);
         }
     }
-    if let Some(key) = used.filter(|_| IN_SANDBOX.contains(&command)) {
+    let lessee_only = LESSEE_ONLY.contains(&command);
+    if let Some(key) = used.filter(|_| lessee_only || IN_SANDBOX.contains(&command)) {
         let me = Holder::me();
-        let _ = store.with(|d| {
-            if let Some(m) = d.members.get_mut(&key).filter(|m| m.status == Status::Leased) {
+        let registered = store.with(|d| {
+            let Some(m) = d.members.get_mut(&key) else { return !lessee_only };
+            let yours = m.status == Status::Leased && m.owner.as_deref() == Some(owner.as_str());
+            if lessee_only && !yours {
+                return false;
+            }
+            if m.status == Status::Leased {
                 m.last_active = Some(now());
                 m.users.extend(me);
             }
+            true
         });
+        match registered {
+            Ok(true) => {}
+            Ok(false) => return refuse(&format!("{command} {key}, a pool sandbox you hold no lease on")),
+            Err(why) => {
+                say(&format!("cannot record boat {command} on pool sandbox {key}: {why}"));
+                return ExitCode::from(TEMPFAIL);
+            }
+        }
     }
     passthrough(boat, &args)
 }
