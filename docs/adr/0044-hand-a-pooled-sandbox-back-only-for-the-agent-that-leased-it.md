@@ -85,13 +85,13 @@ and never ends another agent's lease.
 - **Names follow the caller too.** `boat new --name X` records `X` on the lease,
   and the shim resolves `X` to that sandbox only for the same owner, so two
   agents that pick the same name each reach their own sandbox.
-- **Sandboxes the pool does not hold** are stopped, not deleted, so boat keeps
-  their disk for its 14 days, and a protected name (a cargo-lane slot or run, a
-  golden snapshot sandbox) is refused with exit 77.
-- **The owner is a guardrail, not a boundary.** Every agent runs as the same
-  user and can set any variable, so the owner keeps an agent from handing back
-  another's sandbox by mistake, as a late `boat delete` would, and does not stop
-  one that sets out to.
+- **Sandboxes the pool does not hold** are only stopped, so boat keeps their
+  disk for its 14 days, and a protected name, such as a cargo-lane slot or run
+  or a golden snapshot sandbox, is refused with exit 77.
+- **The owner guards against mistakes.** Every agent runs as the same user and
+  can set any variable, so the owner keeps an agent from handing back another's
+  sandbox by mistake, as a late `boat delete` would, and does not stop one that
+  sets out to.
 - **The pool's calls use the pool's credential.** Every boat call the pool
   makes runs with `XDG_CONFIG_HOME` set to `[pool] boat_config_home` and with
   `BOAT_NO_UPDATE=1`. The shim runs every other command in the caller's
