@@ -2,7 +2,7 @@ use super::*;
 use crate::config::lane::{render, settings};
 use crate::config::parse;
 
-const EXAMPLE: &str = include_str!("../../../contrib/cargo-lane/config.example");
+const EXAMPLE: &str = include_str!("cargo-lane-config.example");
 
 fn converted(old: &str, current: Option<&str>) -> Conversion {
     convert(old, current, None).unwrap_or_else(|err| panic!("{err}"))

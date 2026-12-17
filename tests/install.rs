@@ -79,6 +79,7 @@ FragmentPath=%s
 DropInPaths=
 
 ' "$arg" "$fragment"
+      [ -e '{root}/need-reload' ] && printf 'NeedDaemonReload=yes\n\n'
     fi
     [ "$arg" = -- ] && units=1
   done
@@ -1381,19 +1382,378 @@ fn the_lane_stays_off_without_a_user_manager_or_with_a_unit_loaded_from_elsewher
 
 #[cfg(target_os = "linux")]
 #[test]
-fn refresh_units_neither_adds_nor_rewrites_the_lane() {
+fn refresh_units_carries_the_lane_and_adds_none() {
     let sandbox = Sandbox::with_lane();
-    sandbox.ok(&["install", "--refresh-units"]);
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(
+        out.contains(
+            "drawbar: the cargo lane is not installed, and an update adds none; run drawbar install to add it"
+        ),
+        "{out}"
+    );
     sandbox.assert_lane(false);
     sandbox.ok(&["uninstall"]);
 
     sandbox.ok(&["install"]);
+    let reloads = || sandbox.systemctl_calls().iter().filter(|call| call.ends_with("daemon-reload")).count();
+    let before = reloads();
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(!out.contains("cargo lane"), "{out}");
+    assert_eq!(reloads(), before);
+
     let slice = sandbox.home(UNIT_DIR).join("cargo-lane.slice");
+    let current = fs::read_to_string(&slice).unwrap();
     fs::write(&slice, "# drawbar unit: an older release wrote this\n[Slice]\n").unwrap();
-    sandbox.ok(&["install", "--refresh-units"]);
-    assert_eq!(fs::read_to_string(&slice).unwrap(), "# drawbar unit: an older release wrote this\n[Slice]\n");
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(out.contains(&format!("drawbar: wrote {}", slice.display())), "{out}");
+    assert!(out.contains("drawbar: refreshed the cargo lane's units"), "{out}");
+    assert_eq!(fs::read_to_string(&slice).unwrap(), current);
+    assert_eq!(reloads(), before + 1);
+    sandbox.assert_lane(true);
+
+    fs::write(sandbox.root.join("need-reload"), "").unwrap();
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(out.contains("drawbar: refreshed the cargo lane's units"), "{out}");
+    assert!(!out.contains("drawbar: wrote"), "{out}");
+    assert_eq!(reloads(), before + 2);
+    fs::remove_file(sandbox.root.join("need-reload")).unwrap();
+    sandbox.ok(&["uninstall"]);
+}
+
+/// Lays out a cargo lane the way `contrib/cargo-lane/install.sh` installed one, with a drop-in of
+/// the user's own and a config, and returns the directory it installed to.
+#[cfg(target_os = "linux")]
+fn legacy_lane(sandbox: &Sandbox) -> PathBuf {
+    let dir = sandbox.home(drawbar::install::LEGACY_DIR);
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::write(dir.join(drawbar::install::LEGACY_MARKER), "dirty=0\n").unwrap();
+    fs::create_dir_all(sandbox.home(".local/bin")).unwrap();
+    for name in drawbar::lane::SCRIPTS {
+        sandbox.write_script(&format!("{}/bin/{name}", drawbar::install::LEGACY_DIR), "#!/bin/sh\necho install.sh\n");
+        symlink(dir.join("bin").join(name), sandbox.home(&format!(".local/bin/{name}"))).unwrap();
+    }
+    let units = sandbox.home(UNIT_DIR);
+    fs::create_dir_all(units.join("cargo-lane.slice.d")).unwrap();
+    fs::create_dir_all(dir.join("systemd")).unwrap();
+    for (name, template) in drawbar::install::LANE_UNITS {
+        fs::write(dir.join("systemd").join(name), template).unwrap();
+        fs::write(units.join(name), legacy_unit(&dir, name)).unwrap();
+    }
+    fs::write(units.join(drawbar::install::LANE_DROP_IN), "[Slice]\nCPUQuota=800%\n").unwrap();
+    fs::write(units.join("cargo-lane.slice.d/60-mine.conf"), "[Slice]\nMemoryMax=10G\n").unwrap();
+    let config = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "local_slots=1\n").unwrap();
+    dir
+}
+
+/// The unit `name` as `contrib/cargo-lane/install.sh` wrote it, installing to `dir`.
+#[cfg(target_os = "linux")]
+fn legacy_unit(dir: &Path, name: &str) -> String {
+    let (_, template) = drawbar::install::LANE_UNITS.into_iter().find(|(unit, _)| *unit == name).unwrap();
+    if !name.ends_with(".service") {
+        return template.to_owned();
+    }
+    let service = template.trim_end_matches('\n').replace("@PREFIX@", &dir.display().to_string());
+    format!(
+        "{}\n",
+        service.replace(
+            "@PATH@",
+            "/opt/acme/bin://opt/acme/boat:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/opt/acme/sccache"
+        )
+    )
+}
+
+/// Checks that the lane [`legacy_lane`] laid out in `legacy` is back as it was.
+#[cfg(target_os = "linux")]
+fn assert_legacy_lane(sandbox: &Sandbox, legacy: &Path) {
+    for name in drawbar::lane::SCRIPTS {
+        assert_eq!(fs::read_link(sandbox.home(&format!(".local/bin/{name}"))).unwrap(), legacy.join("bin").join(name));
+    }
+    let units = sandbox.home(UNIT_DIR);
+    for (name, _) in drawbar::install::LANE_UNITS {
+        assert_eq!(fs::read_to_string(units.join(name)).unwrap(), legacy_unit(legacy, name), "{name}");
+    }
+    assert_eq!(fs::read_to_string(units.join(drawbar::install::LANE_DROP_IN)).unwrap(), "[Slice]\nCPUQuota=800%\n");
+    assert_eq!(fs::read_to_string(units.join("cargo-lane.slice.d/60-mine.conf")).unwrap(), "[Slice]\nMemoryMax=10G\n");
+    assert_eq!(fs::read_to_string(sandbox.home(".config/cargo-lane/config")).unwrap(), "local_slots=1\n");
+    assert!(sandbox.home(".config/cargo-lane/config.moved-to-drawbar").symlink_metadata().is_err());
+    assert!(sandbox.home(".local/opt/drawbar/displaced/units").symlink_metadata().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn install_takes_over_an_install_sh_lane_and_uninstall_puts_it_back() {
+    let sandbox = Sandbox::with_lane();
+    let legacy = legacy_lane(&sandbox);
+    let before = sandbox.snapshot();
+    let out = sandbox.ok(&["install"]);
+    assert!(
+        out.contains(&format!(
+            "drawbar: took over the cargo lane that contrib/cargo-lane/install.sh installed in {}",
+            legacy.display()
+        )),
+        "{out}"
+    );
+    let mine = sandbox.home(UNIT_DIR).join("cargo-lane.slice.d/60-mine.conf");
+    assert!(out.contains(&mine.display().to_string()), "{out}");
+    sandbox.assert_installed();
+    sandbox.assert_lane(true);
+    let displaced = sandbox.home(".local/opt/drawbar/displaced");
+    for name in drawbar::lane::SCRIPTS {
+        assert_eq!(fs::read_link(displaced.join(name)).unwrap(), legacy.join("bin").join(name), "{name}");
+    }
+    let aside = displaced.join(drawbar::install::DISPLACED_UNITS);
+    for (name, _) in drawbar::install::LANE_UNITS {
+        assert_eq!(fs::read_to_string(aside.join(name)).unwrap(), legacy_unit(&legacy, name), "{name}");
+    }
+    assert_eq!(fs::read_to_string(aside.join(drawbar::install::LANE_DROP_IN)).unwrap(), "[Slice]\nCPUQuota=800%\n");
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "[Slice]\nMemoryMax=10G\n");
+    assert!(legacy.join(drawbar::install::LEGACY_MARKER).is_file());
+    assert!(legacy.join("bin/cargo").is_file());
+    assert_eq!(fs::read_to_string(sandbox.home(CONFIG)).unwrap(), "[lane.cargo]\nlocal_slots = 1\n");
+    assert!(sandbox.home(".config/cargo-lane/config").symlink_metadata().is_err());
+
+    let out = sandbox.ok(&["install"]);
+    assert!(!out.contains("took over"), "{out}");
+    sandbox.assert_lane(true);
+    let calls = sandbox.systemctl_calls().len();
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(!out.contains("cargo lane"), "{out}");
+    assert_eq!(sandbox.systemctl_calls()[calls..], [] as [String; 0]);
+
+    for (name, _) in drawbar::install::LANE_UNITS {
+        fs::remove_file(sandbox.home(UNIT_DIR).join(name)).unwrap();
+    }
+    fs::remove_file(sandbox.home(UNIT_DIR).join(drawbar::install::LANE_DROP_IN)).unwrap();
+    fs::write(sandbox.home(UNIT_DIR).join("cargo-lane.slice"), legacy_unit(&legacy, "cargo-lane.slice")).unwrap();
+    fs::remove_file(displaced.join(drawbar::install::DISPLACED_UNITS).join("cargo-lane.slice")).unwrap();
+    for name in drawbar::lane::SCRIPTS {
+        fs::remove_file(sandbox.home(&format!(".local/bin/{name}"))).unwrap();
+    }
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(out.contains("drawbar: took over the cargo lane"), "{out}");
+    assert_eq!(fs::read_to_string(aside.join("cargo-lane.slice")).unwrap(), legacy_unit(&legacy, "cargo-lane.slice"));
+    sandbox.assert_lane(true);
+
+    let calls = sandbox.systemctl_calls().len();
+    sandbox.ok(&["uninstall"]);
+    let calls = &sandbox.systemctl_calls()[calls..];
+    assert!(!calls.iter().any(|call| call.contains("disable") && call.contains("cargo-lane")), "{calls:?}");
+    assert_legacy_lane(&sandbox, &legacy);
+    let mut after = sandbox.snapshot();
+    after.remove(Path::new(CONFIG));
+    after.remove(Path::new(".config/drawbar"));
+    assert_eq!(after, before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn switching_the_lane_off_puts_an_install_sh_lane_back() {
+    let sandbox = Sandbox::with_lane();
+    let legacy = legacy_lane(&sandbox);
     sandbox.ok(&["install"]);
-    assert_ne!(fs::read_to_string(&slice).unwrap(), "# drawbar unit: an older release wrote this\n[Slice]\n");
+    fs::write(sandbox.home(CONFIG), "[lane]\nenabled = false\n\n[lane.cargo]\nlocal_slots = 1\n").unwrap();
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("drawbar: removing the cargo lane"), "{out}");
+    assert_legacy_lane(&sandbox, &legacy);
+    sandbox.assert_installed();
+    sandbox.ok(&["uninstall"]);
+    assert_legacy_lane(&sandbox, &legacy);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_what_resolves_into_a_marked_install_sh_lane_is_taken_over() {
+    let sandbox = Sandbox::with_lane();
+    let legacy = legacy_lane(&sandbox);
+    fs::remove_file(legacy.join(drawbar::install::LEGACY_MARKER)).unwrap();
+    let before = sandbox.snapshot();
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("drawbar: left the cargo lane off:"), "{out}");
+    let lane = |snapshot: &BTreeMap<PathBuf, Entry>| -> Vec<(PathBuf, String)> {
+        snapshot
+            .iter()
+            .filter(|(path, _)| path.starts_with(UNIT_DIR) || path.starts_with(".local/bin/cargo"))
+            .map(|(path, entry)| (path.clone(), format!("{entry:?}")))
+            .collect()
+    };
+    assert_eq!(lane(&sandbox.snapshot()), lane(&before));
+    sandbox.ok(&["uninstall"]);
+
+    fs::write(legacy.join(drawbar::install::LEGACY_MARKER), "dirty=0\n").unwrap();
+    let elsewhere = sandbox.home("tools/mutants-remote");
+    sandbox.write_script("tools/mutants-remote", "#!/bin/sh\n");
+    let link = sandbox.home(".local/bin/mutants-remote");
+    fs::remove_file(&link).unwrap();
+    symlink(&elsewhere, &link).unwrap();
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("drawbar: left the cargo lane off:"), "{out}");
+    assert!(out.contains(&link.display().to_string()), "{out}");
+    assert_eq!(fs::read_link(&link).unwrap(), elsewhere);
+    assert_eq!(fs::read_link(sandbox.home(".local/bin/cargo")).unwrap(), legacy.join("bin/cargo"));
+    sandbox.ok(&["uninstall"]);
+
+    fs::remove_file(&link).unwrap();
+    symlink(legacy.join("bin/mutants-remote"), &link).unwrap();
+    let slice = sandbox.home(UNIT_DIR).join("cargo-lane.slice");
+    fs::write(&slice, "[Slice]\nMemoryMax=4G\n").unwrap();
+    let before = sandbox.snapshot();
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains(&format!("drawbar: left the cargo lane off: {} is not drawbar's", slice.display())), "{out}");
+    assert_eq!(lane(&sandbox.snapshot()), lane(&before));
+    assert!(sandbox.home(".local/opt/drawbar/displaced/units").symlink_metadata().is_err());
+    sandbox.ok(&["uninstall"]);
+    fs::write(&slice, legacy_unit(&legacy, "cargo-lane.slice")).unwrap();
+
+    let units = sandbox.home(UNIT_DIR);
+    let pool = legacy_unit(&legacy, "cargo-lane-pool.service");
+    let path = pool.lines().find(|line| line.starts_with("Environment=\"PATH=")).unwrap();
+    let standard = "%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin";
+    let paths = [
+        String::new(),
+        "/opt/acme/bin:/usr/bin:/bin".to_owned(),
+        "/opt/acme/bin:%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin".to_owned(),
+        "/opt/acme/bin:%h/.local/bin:/opt/mine:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin".to_owned(),
+        format!("/opt/acme/bin:{standard}:/usr/bin"),
+        format!("/opt/../acme/bin:{standard}"),
+        format!("//opt/acme/bin:{standard}"),
+        format!("/opt/acme/bin:{standard}:/opt/acme/sccache/"),
+    ];
+    let changed = [
+        (drawbar::install::LANE_DROP_IN, "[Slice]\nCPUQuota=123%\n".to_owned()),
+        (drawbar::install::LANE_DROP_IN, "[Slice]\nCPUQuota=0%\n".to_owned()),
+    ]
+    .into_iter()
+    .chain(paths.map(|dirs| ("cargo-lane-pool.service", pool.replace(path, &format!("Environment=\"PATH={dirs}\"")))));
+    for (name, contents) in changed {
+        let file = units.join(name);
+        let kept = fs::read_to_string(&file).unwrap();
+        fs::write(&file, &contents).unwrap();
+        let before = sandbox.snapshot();
+        let out = sandbox.ok(&["install"]);
+        assert!(
+            out.contains(&format!("drawbar: left the cargo lane off: {} is not drawbar's", file.display())),
+            "{out}"
+        );
+        assert_eq!(lane(&sandbox.snapshot()), lane(&before), "{contents}");
+        sandbox.ok(&["uninstall"]);
+        fs::write(&file, kept).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_install_sh_lane_linked_from_another_bin_is_left_until_its_links_are_gone() {
+    let sandbox = Sandbox::with_lane();
+    let legacy = legacy_lane(&sandbox);
+    let tools = sandbox.home("tools/bin");
+    fs::create_dir_all(&tools).unwrap();
+    for name in drawbar::lane::SCRIPTS {
+        fs::remove_file(sandbox.home(&format!(".local/bin/{name}"))).unwrap();
+        symlink(legacy.join("bin").join(name), tools.join(name)).unwrap();
+    }
+    let units = sandbox.home(UNIT_DIR);
+    for (name, _) in drawbar::install::LANE_UNITS.into_iter().filter(|(name, _)| name.ends_with(".service")) {
+        let unit = legacy_unit(&legacy, name).replace("PATH=/opt/acme/bin:", &format!("PATH={}:", tools.display()));
+        fs::write(units.join(name), unit).unwrap();
+    }
+    let before = sandbox.snapshot();
+
+    let out = sandbox.ok(&["install"]);
+    assert!(
+        out.contains(&format!(
+            "drawbar: left the cargo lane off: {} still runs the lane install.sh installed in {}",
+            tools.join("cargo").display(),
+            legacy.display()
+        )),
+        "{out}"
+    );
+    let after = sandbox.snapshot();
+    let lane = |snapshot: &BTreeMap<PathBuf, Entry>| -> Vec<String> {
+        snapshot
+            .iter()
+            .filter(|(path, _)| {
+                path.starts_with(UNIT_DIR) || path.starts_with("tools") || path.starts_with(".config/cargo-lane")
+            })
+            .map(|(path, entry)| format!("{path:?} {entry:?}"))
+            .collect()
+    };
+    assert_eq!(lane(&after), lane(&before));
+
+    for name in drawbar::lane::SCRIPTS {
+        fs::remove_file(tools.join(name)).unwrap();
+    }
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("drawbar: took over the cargo lane that contrib/cargo-lane/install.sh installed in"), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_takeover_that_stopped_after_moving_a_unit_and_a_link_aside_finishes() {
+    let sandbox = Sandbox::with_lane();
+    let legacy = legacy_lane(&sandbox);
+    let (slice, cargo) = set_aside_halfway(&sandbox);
+
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("drawbar: took over the cargo lane"), "{out}");
+    assert_eq!(fs::read_to_string(&slice).unwrap(), legacy_unit(&legacy, "cargo-lane.slice"));
+    assert_eq!(fs::read_link(&cargo).unwrap(), legacy.join("bin/cargo"));
+    assert!(
+        fs::read_to_string(sandbox.home(UNIT_DIR).join("cargo-lane.slice")).unwrap().starts_with("# drawbar unit:")
+    );
+
+    sandbox.ok(&["uninstall"]);
+    assert_legacy_lane(&sandbox, &legacy);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uninstall_drops_what_an_install_that_stopped_set_aside() {
+    let sandbox = Sandbox::with_lane();
+    let legacy = legacy_lane(&sandbox);
+    let (slice, cargo) = set_aside_halfway(&sandbox);
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(
+        out.contains(&format!("drawbar: removed {}, which an install that stopped set aside", slice.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("drawbar: removed {}, which an install that stopped set aside", cargo.display())),
+        "{out}"
+    );
+    assert!(slice.symlink_metadata().is_err());
+    assert!(cargo.symlink_metadata().is_err());
+    assert_legacy_lane(&sandbox, &legacy);
+}
+
+/// Hard-links the legacy `cargo-lane.slice` and `~/.local/bin/cargo` link into the displaced
+/// directory, as an install that stopped before replacing them leaves them, and returns both.
+#[cfg(target_os = "linux")]
+fn set_aside_halfway(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
+    let displaced = sandbox.home(".local/opt/drawbar/displaced");
+    let slice = displaced.join("units/cargo-lane.slice");
+    fs::create_dir_all(slice.parent().unwrap()).unwrap();
+    fs::hard_link(sandbox.home(UNIT_DIR).join("cargo-lane.slice"), &slice).unwrap();
+    let cargo = displaced.join("cargo");
+    fs::hard_link(sandbox.home(".local/bin/cargo"), &cargo).unwrap();
+    (slice, cargo)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lane_unit_that_is_a_fifo_is_named_without_being_opened() {
+    use std::os::unix::fs::FileTypeExt;
+    let sandbox = Sandbox::with_lane();
+    legacy_lane(&sandbox);
+    let timer = sandbox.home(UNIT_DIR).join("cargo-lane-golden.timer");
+    fs::remove_file(&timer).unwrap();
+    assert!(Command::new("mkfifo").arg(&timer).status().unwrap().success());
+
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains(&format!("drawbar: left the cargo lane off: {} is not drawbar's", timer.display())), "{out}");
+    assert!(timer.symlink_metadata().unwrap().file_type().is_fifo());
 }
 
 #[cfg(target_os = "linux")]
@@ -1952,18 +2312,19 @@ fn an_old_config_that_cannot_be_renamed_fails_install_and_moves_on_the_next() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_lane_install_that_fails_leaves_cargo_lanes_old_config_where_it_is() {
+fn a_lane_install_that_fails_moves_the_keys_but_leaves_cargo_lanes_old_config() {
     let sandbox = Sandbox::with_lane();
     let old = sandbox.home(".config/cargo-lane/config");
     fs::create_dir_all(old.parent().unwrap()).unwrap();
     fs::write(&old, "local_slots=1\n").unwrap();
     sandbox.fail_systemctl("daemon-reload", true);
-    sandbox.refused(&["install"]);
+    let err = sandbox.refused(&["install"]);
+    assert!(err.contains("daemon-reload"), "{err}");
     assert_eq!(fs::read_to_string(&old).unwrap(), "local_slots=1\n");
-    assert!(sandbox.home(CONFIG).symlink_metadata().is_err());
+    assert_eq!(fs::read_to_string(sandbox.home(CONFIG)).unwrap(), "[lane.cargo]\nlocal_slots = 1\n");
     sandbox.fail_systemctl("daemon-reload", false);
     let out = sandbox.ok(&["install"]);
-    assert!(out.contains("drawbar:   moved local_slots to lane.cargo.local_slots"), "{out}");
+    assert!(out.contains("drawbar:   left local_slots out:"), "{out}");
     assert!(old.symlink_metadata().is_err());
     sandbox.ok(&["uninstall"]);
 }
@@ -2063,15 +2424,10 @@ fn a_lane_run_takes_its_settings_from_drawbars_config() {
     fs::create_dir_all(old.parent().unwrap()).unwrap();
     fs::write(&old, "scope_slice=old.slice\n").unwrap();
     let (calls, err) = scoped_build(&sandbox, &[]);
-    assert!(calls.contains("--slice=old.slice"), "until install moves it, the lane reads the old file: {calls}");
+    assert!(calls.contains("--slice=build.slice"), "the lane reads no old file: {calls}");
     assert!(!err.contains("drawbar:"), "{err}");
-
     sandbox.ok(&["install"]);
     assert!(old.with_file_name("config.moved-to-drawbar").exists());
-    fs::write(&old, "scope_slice=old.slice\n").unwrap();
-    let (calls, err) = scoped_build(&sandbox, &[]);
-    assert!(calls.contains("--slice=build.slice"), "once install moved one, no old file is read: {calls}");
-    assert!(!err.contains("drawbar:"), "{err}");
 
     fs::write(sandbox.home(CONFIG), "[lane.cargo]\nscope_slice = \"wide-open.slice\"\nscope = \"off\"\nbogus = 1\n")
         .unwrap();

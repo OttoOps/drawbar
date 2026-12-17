@@ -42,7 +42,9 @@ use crate::{config, protocol, registry};
 
 mod lane;
 
-pub use lane::{DROP_IN as LANE_DROP_IN, UNITS as LANE_UNITS};
+pub use lane::{
+    DISPLACED_UNITS, DROP_IN as LANE_DROP_IN, LEGACY_DIR, LEGACY_MARKER, UNITS as LANE_UNITS, lane_installed, took_over,
+};
 
 /// Exit status when install or uninstall was refused or failed.
 pub const FAILED: u8 = 1;
@@ -132,7 +134,10 @@ lane: it links ~/.local/bin/cargo, cargo-lane, boat-cargo and mutants-remote
 to the copy, and writes cargo-lane.slice with its CPU drop-in, the
 cargo-lane-sccache service and the cargo-lane golden and pool services and
 timers, enabling no timer. Set enabled = false under [lane] in
-~/.config/drawbar/config.toml to leave the lane off, or to remove it.
+~/.config/drawbar/config.toml to leave the lane off, or to remove it. It takes
+over a lane that contrib/cargo-lane/install.sh installed, keeping the links and
+units it replaces for uninstall to put back, and moves the keys of
+~/.config/cargo-lane/config into ~/.config/drawbar/config.toml.
 
 On Linux, when it finds the real boat CLI (pool.boat, else the first boat on
 PATH outside ~/.local/bin), it also links ~/.local/bin/boat, the boat shim, and
@@ -154,7 +159,8 @@ Options:
                   prune --merged --branches --apply
   --refresh-units Rewrite each installed drawbar unit from this binary, reload
                   systemd, and restart drawbard.service if it is running; adds,
-                  enables and disables no unit, and leaves the cargo lane alone
+                  enables and disables no unit, and carries an installed cargo
+                  lane over to this binary without adding one
   -h, --help      Print this help message
 
 Without --drawbard, an installed drawbard.service is restarted, so drawbard
@@ -169,7 +175,9 @@ pub const UNINSTALL_USAGE: &str = "\
 Usage: drawbar uninstall
 
 Removes the links and the binary copy that drawbar install made, the boat shim
-among them, puts back anything install replaced, removes the
+among them, puts back anything install replaced, a cargo lane that
+contrib/cargo-lane/install.sh installed and ~/.config/cargo-lane/config among
+them, removes the
 init.defaultRefFormat setting install added, stops, disables and removes the
 systemd user units install wrote, removes the cargo lane's directories once no
 cargo run holds them, removes $XDG_RUNTIME_DIR/drawbar once no drawbard holds
@@ -506,6 +514,7 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
     for dir in [&layout.opt, &layout.bin] {
         fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
     }
+    lane::prepare(layout, &lane)?;
     copy_binary(&exe, layout).map_err(|err| format!("cannot copy drawbar to {}: {err}", layout.binary.display()))?;
     println!("drawbar: installed {}", layout.binary.display());
 
@@ -557,9 +566,11 @@ fn link(layout: &Layout, name: &str, slot: Slot) -> Result<(), String> {
         }
         Slot::Legacy | Slot::Foreign | Slot::Directory => {
             let aside = layout.displaced.join(name);
-            fs::create_dir_all(&layout.displaced)
-                .and_then(|()| fs::hard_link(&link, &aside))
-                .map_err(|err| format!("cannot move {} aside to {}: {err}", link.display(), aside.display()))?;
+            if !same_file(&link, &aside) {
+                fs::create_dir_all(&layout.displaced)
+                    .and_then(|()| fs::hard_link(&link, &aside))
+                    .map_err(|err| format!("cannot move {} aside to {}: {err}", link.display(), aside.display()))?;
+            }
             place_link(layout, name).map_err(|err| format!("cannot link {}: {err}", link.display()))?;
             println!("drawbar: linked {} and moved the old one to {}", link.display(), aside.display());
         }
@@ -618,6 +629,7 @@ pub fn stale_units(layout: &Layout) -> Result<Vec<&'static str>, String> {
             stale.push(name);
         }
     }
+    stale.extend(lane::stale(layout)?);
     Ok(stale)
 }
 
@@ -1062,6 +1074,7 @@ pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
         let links = crate::lane::SCRIPTS.iter().chain(&LINKS).chain([&BOAT]);
         results.extend(links.map(|name| remove_link(layout, name)));
         results.push(lane::remove_dirs(layout));
+        results.push(lane::restore_config(layout));
     }
     results.push(remove_ref_format(layout));
     if !units_left {
@@ -1201,22 +1214,30 @@ fn remove_units_in(layout: &Layout, units: &[(&str, &str)]) -> Result<(), String
     systemctl(layout, &["daemon-reload"], Stdio::inherit())
 }
 
+/// Removes the `~/.local/bin` entry `name` when it links to the installed copy, and puts back the
+/// entry install replaced, if any, by renaming it over the link, so a name such as `cargo` resolves
+/// at every moment.
 fn remove_link(layout: &Layout, name: &str) -> Result<(), String> {
     let link = layout.bin.join(name);
+    let aside = layout.displaced.join(name);
+    let replaced = aside.symlink_metadata().is_ok();
     match classify(layout, name).map_err(|err| format!("cannot read {}: {err}", link.display()))? {
+        Slot::Ours if replaced => {}
         Slot::Ours => {
             fs::remove_file(&link).map_err(|err| format!("cannot remove {}: {err}", link.display()))?;
             println!("drawbar: removed {}", link.display());
+            return Ok(());
         }
-        Slot::Missing => {}
+        Slot::Missing if replaced => {}
+        Slot::Missing => return Ok(()),
         Slot::Legacy | Slot::Foreign | Slot::Directory => {
+            if same_file(&link, &aside) {
+                fs::remove_file(&aside).map_err(|err| format!("cannot remove {}: {err}", aside.display()))?;
+                println!("drawbar: removed {}, which an install that stopped set aside", aside.display());
+            }
             println!("drawbar: left {} alone: it does not link to {}", link.display(), layout.binary.display());
             return Ok(());
         }
-    }
-    let aside = layout.displaced.join(name);
-    if aside.symlink_metadata().is_err() {
-        return Ok(());
     }
     fs::rename(&aside, &link).map_err(|err| format!("cannot restore {}: {err}", link.display()))?;
     if link.metadata().is_err() {
@@ -1226,6 +1247,14 @@ fn remove_link(layout: &Layout, name: &str) -> Result<(), String> {
     }
     println!("drawbar: put back the {} that install replaced", link.display());
     Ok(())
+}
+
+/// Whether `a` and `b` are the same file, neither followed if a symlink.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.symlink_metadata(), b.symlink_metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
 }
 
 fn remove_ref_format(layout: &Layout) -> Result<(), String> {

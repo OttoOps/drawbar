@@ -3,8 +3,6 @@
 # Sourced by the cargo-lane scripts. Nothing here runs on its own.
 
 CL_STATE=${CARGO_LANE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/cargo-lane}
-CL_MACHINE_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/cargo-lane/config
-CL_CONFIG=${CARGO_LANE_CONFIG:-$CL_MACHINE_CONFIG}
 CL_RUN_MARK=()
 CL_SCOPE=()
 
@@ -61,45 +59,7 @@ cl_agent_session() {
 
 cl_load_config() {
   cl_defaults
-  if [ -n "${CARGO_LANE_SETTINGS+x}" ]; then
-    cl_read_settings
-    return 0
-  fi
-  if cl_agent_session && [ -r "$CL_MACHINE_CONFIG" ] \
-     && [ "$(readlink -f -- "$CL_CONFIG")" != "$(readlink -f -- "$CL_MACHINE_CONFIG")" ]; then
-    cl_read_config "$CL_MACHINE_CONFIG"
-    cl_read_config "$CL_CONFIG" tighten
-  else
-    cl_read_config "$CL_CONFIG"
-  fi
-  cl_pool_numbers
-}
-
-cl_read_config() {
-  local file=$1 mode=${2:-} key value
-  [ -r "$file" ] || return 0
-  while IFS='=' read -r key value; do
-    key=${key//[[:space:]]/}
-    case $key in ''|\#*) continue ;; esac
-    value=${value%%#*}
-    value=${value#"${value%%[![:space:]]*}"}
-    value=${value%"${value##*[![:space:]]}"}
-    value=${value#\"}; value=${value%\"}
-    if ! cl_known_key "$key"; then
-      cl_say "ignoring unknown config key '$key' in $file"
-      continue
-    fi
-    if [ "$mode" = tighten ] && ! cl_config_tightens "$key" "$value"; then
-      if [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ]; then
-        cl_say "ignoring $key=$value from $file: an agent session's config can only tighten $CL_MACHINE_CONFIG ($key=${!key})"
-        cl_log "\"cmd\":\"config\",\"decision\":\"override-refused\",\"reason\":$(cl_json "$key=$value from $file")"
-      fi
-      continue
-    fi
-    printf -v "$key" '%s' "$value"
-  done < "$file"
-  [ "$mode" = tighten ] && export CARGO_LANE_OVERRIDE_REPORTED=1
-  return 0
+  [ -z "${CARGO_LANE_SETTINGS+x}" ] || cl_read_settings
 }
 
 cl_known_key() {
@@ -133,52 +93,9 @@ cl_read_settings() {
 cl_config_source() {
   if [ -n "${CARGO_LANE_SETTINGS+x}" ]; then
     printf '%s\n' "${CARGO_LANE_SOURCE:-the settings drawbar passed}"
-  elif [ -r "$CL_CONFIG" ]; then
-    printf '%s (present)\n' "$CL_CONFIG"
   else
-    printf '%s (defaults)\n' "$CL_CONFIG"
+    printf 'defaults (drawbar passed no settings)\n'
   fi
-}
-
-cl_mode_rank() {
-  case $1:$2 in
-    offload:off|scope:off|scope:0) echo 0 ;;
-    offload:always|scope:on|scope:1) echo 2 ;;
-    mutants_remote:auto) echo 1 ;;
-    mutants_remote:*) echo 0 ;;
-    *) echo 1 ;;
-  esac
-}
-
-cl_config_tightens() {
-  local key=$1 new=$2 old=${!1}
-  [ "$new" = "$old" ] && return 0
-  case $key in
-    offload|mutants_remote|scope) [ "$(cl_mode_rank "$key" "$new")" -ge "$(cl_mode_rank "$key" "$old")" ] ;;
-    local_slots|offload_min_rustc|offload_min_scopes|mutants_lane_build_jobs|mutants_lane_max_jobs|\
-    mutants_local_max|mutants_local_hard_max)
-      [[ $new =~ ^[0-9]{1,9}$ && $old =~ ^[0-9]{1,9}$ ]] && [ "$((10#$new))" -le "$((10#$old))" ] ;;
-    seed_timeout)
-      [[ $new =~ ^[0-9]{1,9}$ && $old =~ ^[0-9]{1,9}$ ]] && [ "$((10#$new))" -ge 1 ] && [ "$((10#$new))" -le "$((10#$old))" ] ;;
-    offload_min_load) awk -v n="$new" -v o="$old" 'BEGIN{exit !(n ~ /^[0-9]+(\.[0-9]+)?$/ && n + 0 <= o + 0)}' ;;
-    offload_min_mem_avail_gib) awk -v n="$new" -v o="$old" 'BEGIN{exit !(n ~ /^[0-9]+(\.[0-9]+)?$/ && n + 0 >= o + 0)}' ;;
-    scope_slice|offload_repos|mutants_lane_memory_max) return 1 ;;
-    seed_target) [ "$new" = off ] ;;
-  esac
-}
-
-cl_pool_numbers() {
-  local key min value
-  for key in pool_hot_idle:0 pool_ttl:1 pool_retire_age:1 pool_stopped_retire:1 pool_disk_wipe_pct:0 pool_start_reserve:0 pool_wait:0 \
-      pool_resume_window_hours:0 pool_resume_min_runs:1 seed_timeout:1; do
-    min=${key#*:} key=${key%:*} value=${!key}
-    if [[ $value =~ ^[0-9]{1,9}$ ]] && [ "$((10#$value))" -ge "$min" ]; then
-      printf -v "$key" '%d' "$((10#$value))"
-    else
-      printf -v "$key" '%s' "$(cl_defaults; printf '%s' "${!key}")"
-      cl_say "$key needs a whole number of at least $min, not '$value'; using the default ${!key}"
-    fi
-  done
 }
 
 cl_scope_ok() {
@@ -1134,92 +1051,4 @@ cl_delete_named() {
   local prefix=$1
   timeout -k 10 60 boat list --all --json 2>/dev/null | jq -r --arg p "$prefix" '.sandboxes[] | select(.name | startswith($p)) | .id' \
     | while read -r i; do timeout -k 10 60 boat delete "$i" --yes --json >/dev/null 2>&1 && cl_say "deleted sandbox $i"; done
-}
-
-cl_check_drift() {
-  local root=$1 marker=$1/.cargo-lane-install
-  local source="" commit="" dirty=0 k v
-  local cur_commit="" cur_dirty=0 files_differ=0 git_differ=0 d short_old short_new dirty_tag="" detail=""
-  CL_DRIFT_STATE=uninstalled CL_DRIFT_MSG="" CL_DRIFT_FIX="" CL_DRIFT_INFO=""
-  [ -f "$marker" ] || return 0
-  while IFS='=' read -r k v; do
-    case $k in
-      source) source=$v ;;
-      commit) commit=$v ;;
-      dirty) dirty=$v ;;
-    esac
-  done < "$marker"
-  if [ -z "$source" ]; then
-    CL_DRIFT_STATE=no-metadata
-    CL_DRIFT_MSG="installed copy at $root has no source record; reinstall from contrib/cargo-lane/install.sh"
-    CL_DRIFT_FIX="reinstall from your drawbar checkout with contrib/cargo-lane/install.sh"
-    CL_DRIFT_INFO="unknown (no source record)"
-    return 1
-  fi
-  short_old=${commit:0:9}
-  [ "$dirty" != 1 ] || dirty_tag=" (dirty)"
-  CL_DRIFT_INFO="${short_old:-no-git}${dirty_tag} from $source"
-  if [ ! -d "$source" ]; then
-    CL_DRIFT_STATE=missing-source
-    CL_DRIFT_MSG="installed copy (${short_old:-unknown}) points to missing source $source"
-    CL_DRIFT_FIX="reinstall from a current drawbar checkout with contrib/cargo-lane/install.sh"
-    return 1
-  fi
-  for d in bin lib systemd; do
-    if ! diff -rq "$root/$d" "$source/$d" >/dev/null 2>&1; then
-      files_differ=1
-      break
-    fi
-  done
-  cur_commit=$(git -C "$source" --no-optional-locks -c core.fsmonitor=false rev-parse HEAD 2>/dev/null || true)
-  short_new=${cur_commit:0:9}
-  if [ -n "$commit" ] && [ -n "$cur_commit" ] && [ "$commit" != "$cur_commit" ]; then
-    if ! git -C "$source" --no-optional-locks -c core.fsmonitor=false diff --quiet "$commit" "$cur_commit" -- . 2>/dev/null; then
-      git_differ=1
-    fi
-  elif [ -z "$commit" ] && [ -n "$cur_commit" ]; then
-    git_differ=1
-  fi
-  if [ "$files_differ" = 1 ] || [ "$git_differ" = 1 ]; then
-    CL_DRIFT_STATE=drifted
-    if [ -n "$short_old" ] && [ -n "$short_new" ] && [ "$commit" != "$cur_commit" ]; then
-      detail="installed $short_old, source $short_new"
-    else
-      if [ -n "$cur_commit" ] && [ -n "$(git -C "$source" --no-optional-locks -c core.fsmonitor=false status --porcelain -- "$source" 2>/dev/null || true)" ]; then
-        cur_dirty=1
-      fi
-      if [ -n "$short_new" ] && [ "$cur_dirty" = 1 ]; then
-        detail="source $short_new has uncommitted changes"
-      elif [ -n "$short_old" ]; then
-        detail="installed $short_old differs from source files"
-      else
-        detail="installed files differ from source"
-      fi
-    fi
-    CL_DRIFT_MSG="installed copy differs from source $source ($detail); reinstall with $source/install.sh"
-    CL_DRIFT_FIX="run $source/install.sh"
-    return 1
-  fi
-  CL_DRIFT_STATE=ok
-  return 0
-}
-
-cl_drift_daily_check() {
-  local root=$1 stamp=$CL_STATE/drift-warned now last=0
-  if cl_check_drift "$root"; then
-    rm -f "$stamp" 2>/dev/null || true
-    return 0
-  fi
-  now=$(date +%s)
-  if [ -r "$stamp" ]; then
-    last=$(cat "$stamp" 2>/dev/null || echo 0)
-    [[ $last =~ ^[0-9]+$ ]] || last=0
-  fi
-  if [ $((now - last)) -lt 86400 ]; then
-    return 0
-  fi
-  mkdir -p "$CL_STATE" 2>/dev/null || true
-  printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
-  cl_say "warning: $CL_DRIFT_MSG"
-  cl_log "\"cmd\":\"pool-reap\",\"decision\":\"drift\",\"reason\":$(cl_json "$CL_DRIFT_MSG")"
 }

@@ -38,7 +38,9 @@ Finds the latest drawbar release, or the one --version names, and installs it
 when it differs: downloads the archive, checks it against SHA256SUMS and, when
 gh is signed in to github.com, its build attestation, then runs the new
 binary's `drawbar install --refresh-units`, which swaps the installed copy and
-refreshes the systemd user units you have installed. Ends with `drawbar doctor`.
+refreshes the systemd user units you have installed, the cargo lane's among
+them. It takes over a cargo lane that contrib/cargo-lane/install.sh installed,
+and adds no lane where there is none. Ends with `drawbar doctor`.
 `drawbar upgrade` is the same command.
 
 Run it as the installed copy, ~/.local/opt/drawbar/drawbar (`drawbar` on PATH).
@@ -49,7 +51,8 @@ Options:
   --check              Report whether the release differs from this drawbar,
                        and change nothing
   --version <vX.Y.Z>   Use that release instead of the latest, including an
-                       older one, back to v0.7.0
+                       older one, back to v0.7.0, or v0.31.0 while the cargo
+                       lane is installed
   -h, --help           Print this help message
 
 DRAWBAR_RELEASES_URL replaces https://github.com/OttoOps/drawbar/releases as the

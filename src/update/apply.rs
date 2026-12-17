@@ -32,6 +32,16 @@ pub const BOAT_SHIM_HELP: &str = "~/.local/bin/boat";
 /// The first release whose `drawbar install` has `--refresh-units`, so the oldest `--version`
 /// update can install.
 pub const REFRESH_FLOOR: Version = Version { major: 0, minor: 7, patch: 0 };
+/// The first release whose cargo lane reads its settings from drawbar's config, where install
+/// moves cargo-lane's old config, so the oldest `--version` update can install while the lane is
+/// installed: an older binary run as `cargo` would take the call for one of its own commands, or
+/// run the lane on its defaults (ADR 0041).
+pub const LANE_FLOOR: Version = Version { major: 0, minor: 31, patch: 0 };
+/// What `drawbar install --help` says in a release that carries the cargo lane.
+pub const LANE_HELP: &str = "~/.local/bin/cargo";
+/// What `drawbar install --help` says in a release that puts back a cargo lane drawbar took over
+/// from `contrib/cargo-lane/install.sh`.
+pub const TAKEOVER_HELP: &str = "units it replaces for uninstall to put back";
 /// The first gh with `gh attestation`.
 pub const GH_MINIMUM: (u64, u64) = (2, 49);
 const PENDING_HEADER: &str = "drawbar-update 1";
@@ -117,7 +127,30 @@ fn writable_and_floor(layout: &Layout, version: Option<Version>, running: Versio
             version.tag()
         ));
     }
+    if let Some(version) = version.filter(|&v| v < LANE_FLOOR && v != running) {
+        if install::lane_installed(layout) {
+            return Err(lane_refusal(layout, version, &lane_role(layout)));
+        }
+    }
     Ok(())
+}
+
+/// What a release older than [`LANE_FLOOR`] cannot do while the cargo lane is installed.
+fn lane_role(layout: &Layout) -> String {
+    format!("run as the cargo lane that {} is", layout.bin.join("cargo").display())
+}
+
+/// Why update refuses `release` while the cargo lane is installed: it cannot do `what` for it.
+fn lane_refusal(layout: &Layout, release: Version, what: &str) -> String {
+    let config = layout
+        .config
+        .file
+        .as_deref()
+        .map_or_else(|| "~/.config/drawbar/config.toml".to_owned(), |file| file.display().to_string());
+    format!(
+        "drawbar {release} cannot {what}; set enabled = false under [lane] in {config} and run `drawbar install` \
+         first, nothing was changed"
+    )
 }
 
 /// The file this process executes: on Linux `/proc/self/exe`, which stays that file even after
@@ -576,6 +609,13 @@ impl Update<'_> {
                 release.version,
                 release.version.tag()
             )));
+        }
+        if install::lane_installed(&self.layout) && !help.contains(LANE_HELP) {
+            return Err(Stop::Error(lane_refusal(&self.layout, release.version, &lane_role(&self.layout))));
+        }
+        if install::took_over(&self.layout) && !help.contains(TAKEOVER_HELP) {
+            let what = "put back the cargo lane drawbar took over from contrib/cargo-lane/install.sh";
+            return Err(Stop::Error(lane_refusal(&self.layout, release.version, what)));
         }
         let boat_shim = install::classify(&self.layout, install::BOAT).is_ok_and(|slot| slot == install::Slot::Ours);
         if boat_shim && !help.contains(BOAT_SHIM_HELP) {

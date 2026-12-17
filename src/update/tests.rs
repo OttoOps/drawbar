@@ -264,7 +264,7 @@ fn the_cache_keeps_other_hosts_and_never_names_a_host() {
 }
 
 #[test]
-fn a_named_downgrade_is_refused_only_below_the_first_updatable_release() {
+fn a_named_downgrade_is_refused_below_the_first_updatable_release_or_the_lanes() {
     let home = std::env::temp_dir().join(format!("drawbar-floor-{}", std::process::id()));
     std::fs::create_dir_all(home.join(".local/opt/drawbar")).unwrap();
     std::fs::create_dir_all(home.join(".local/bin")).unwrap();
@@ -284,7 +284,24 @@ fn a_named_downgrade_is_refused_only_below_the_first_updatable_release() {
     std::fs::write(&elsewhere, "").unwrap();
     let err = apply::preflight_as(&layout, &elsewhere, None, running).unwrap_err();
     assert!(err.contains("not the installed copy"), "{err}");
+
+    assert!(check(Some(v(0, 28, 0))).is_ok());
+    std::os::unix::fs::symlink(&layout.binary, home.join(".local/bin/cargo")).unwrap();
+    let err = check(Some(v(0, 28, 0))).unwrap_err();
+    assert!(err.starts_with("drawbar 0.28.0 cannot run as the cargo lane that "), "{err}");
+    assert!(check(Some(Version { major: 0, minor: 30, patch: 0 })).is_err());
+    assert!(check(Some(apply::LANE_FLOOR)).is_ok());
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn this_release_can_run_as_the_cargo_lane_and_the_boat_shim() {
+    assert!(crate::install::INSTALL_USAGE.contains(apply::LANE_HELP));
+    assert!(crate::install::INSTALL_USAGE.contains(apply::TAKEOVER_HELP));
+    let deploy = include_str!("../../deploy/install.sh");
+    assert!(deploy.contains(&format!("*\"{}\"*)", apply::TAKEOVER_HELP)));
+    assert!(deploy.contains(&format!("older_than \"${{release%%[-+]*}}\" {}", apply::LANE_FLOOR)));
+    assert!(crate::install::INSTALL_USAGE.contains(apply::BOAT_SHIM_HELP));
 }
 
 #[test]

@@ -417,7 +417,7 @@ class LaneHarness(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_SHIM", "CARGO_LANE_DEPTH", "CARGO_LANE_OVERRIDE_REPORTED", "CARGO_LANE_SETTINGS", "CARGO_LANE_REFUSED", "CARGO_LANE_SOURCE",
+            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_SHIM", "CARGO_LANE_RELEASE", "CARGO_LANE_DEPTH", "CARGO_LANE_OVERRIDE_REPORTED", "CARGO_LANE_SETTINGS", "CARGO_LANE_REFUSED", "CARGO_LANE_SOURCE",
                          "CARGO_LANE_RUN_ID", "CARGO_LANE_RUN_PID", "CARGO_LANE_RUN_T0", "CARGO_LANE_RUN_CMD",
                          "CARGO_HOME", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         }
@@ -426,7 +426,7 @@ class LaneHarness(unittest.TestCase):
             HOME=str(self.tmp),
             XDG_CONFIG_HOME=str(self.tmp / ".config"),
             CARGO_LANE_STATE=str(self.state),
-            CARGO_LANE_CONFIG=str(self.config),
+            CARGO_LANE_SETTINGS=self.config.read_text(encoding="utf-8") if self.config.exists() else "",
             FAKE_LOG=str(self.log),
             CARGO_LANE_SYSTEMD="1",
         )
@@ -548,7 +548,7 @@ class CargoLaneTest(LaneHarness):
         bindir.mkdir()
         write_exe(bindir / "drawbar", "#!/usr/bin/env bash\necho drawbar ran >&2\nexit 99\n")
         (bindir / "cargo").symlink_to(bindir / "drawbar")
-        env = self.env(CARGO_LANE_SHIM=f"/elsewhere/drawbar:{(bindir / 'drawbar').resolve()}")
+        env = self.env(CARGO_LANE_SHIM=f"/elsewhere/drawbar:{(bindir / 'drawbar').resolve()}", CARGO_LANE_RELEASE="0.30.0")
         env["PATH"] = f"{bindir}:{self.fake}:/usr/bin:/bin"
         return bindir, env
 
@@ -565,7 +565,7 @@ class CargoLaneTest(LaneHarness):
         bindir, env = self.drawbar_on_path()
         r = subprocess.run([str(self.lane / "bin" / "cargo-lane"), "doctor"], cwd=self.repo, env=env,
                            capture_output=True, text=True, timeout=60)
-        self.assertIn("ok    install.drift: drawbar runs the lane from the files its binary carries", r.stdout)
+        self.assertIn("ok    install: drawbar 0.30.0 runs the lane from the files its binary carries", r.stdout)
         self.assertIn(f"ok    path.shim: cargo on PATH is {bindir}/cargo (real cargo: {self.fake}/cargo)", r.stdout)
 
     def test_cargo_lane_bypass_passes_everything_through(self) -> None:
@@ -922,25 +922,6 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("ran on boat", r.stdout)
         self.assertEqual(self.calls("cargo"), ["test"])
-
-    def test_the_example_config_offloads_every_inspan_agent_run(self) -> None:
-        r = subprocess.run(
-            ["bash", "-c", f'. "{self.lane}/lib/common.sh"; cl_load_config; echo "$offload_repos"; echo "$mutants_remote_start_reserve"'],
-            env=self.env(CARGO_LANE_CONFIG=str(self.lane / "config.example")), capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(r.stderr, "")
-        repos, reserve = r.stdout.splitlines()
-        self.assertEqual(repos.split(), ["OttoOps/inspan:0:0", "OttoOps/drawbar:1.0:2"])
-        self.assertEqual(reserve, "250")
-        self.git("remote", "set-url", "origin", "https://github.com/OttoOps/inspan.git")
-        self.set_config(
-            offload="auto", offload_repos=repos, offload_min_rustc="100000",
-            offload_min_load="100000", offload_min_scopes="100000", offload_min_mem_avail_gib="0",
-        )
-        r = self.cargo("test", CLAUDECODE="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("ran on boat", r.stdout)
-        self.assertEqual(self.calls("cargo"), [])
 
     def test_offload_falls_back_when_boat_cannot_start(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar")
@@ -1319,104 +1300,12 @@ class CargoLaneTest(LaneHarness):
         diff.write_text("two\n")
         self.assertNotEqual(key(self.repo), before_diff)
 
-    def machine_config(self, **values: str) -> None:
-        path = self.tmp / ".config" / "cargo-lane" / "config"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
-
     def loaded(self, keys: str, **extra: str) -> subprocess.CompletedProcess[str]:
         script = f'. "{self.lane}/lib/common.sh"; cl_load_config; echo ' + " ".join(f'"${k}"' for k in keys.split())
         return subprocess.run(["bash", "-c", script], env=self.env(**extra), capture_output=True, text=True, timeout=30)
 
-    def test_an_agent_override_cannot_loosen_the_machine_config(self) -> None:
-        self.machine_config(
-            offload="auto", offload_repos="OttoOps/inspan:0:0", offload_min_rustc="8", offload_min_load="1.25",
-            offload_min_mem_avail_gib="6", local_slots="2", scope="auto", scope_slice="cargo-lane.slice",
-        )
-        self.set_config(
-            offload="off", offload_repos="OttoOps/inspan:9:9", offload_min_rustc="100", offload_min_load="9",
-            offload_min_mem_avail_gib="0", local_slots="8", scope="off", scope_slice="other.slice", pool_wait="5",
-        )
-        keys = "offload offload_repos offload_min_rustc offload_min_load offload_min_mem_avail_gib local_slots scope scope_slice pool_wait"
-        r = self.loaded(keys, CODEX_THREAD_ID="t")
-        self.assertEqual(r.stdout.split(), ["auto", "OttoOps/inspan:0:0", "8", "1.25", "6", "2", "auto", "cargo-lane.slice", "5"])
-        self.assertIn("ignoring offload=off", r.stderr)
-        refused = [d["reason"] for d in self.decisions() if d["decision"] == "override-refused"]
-        self.assertEqual(len(refused), 8)
-
-    def test_an_agent_override_cannot_downgrade_a_mode(self) -> None:
-        for key, machine, override in [
-            ("offload", "always", "auto"), ("offload", "always", "sometimes"), ("offload", "auto", "off"),
-            ("mutants_remote", "auto", "never"), ("mutants_remote", "auto", ""), ("mutants_remote", "auto", "off"),
-            ("scope", "on", "auto"), ("scope", "1", "auto"), ("scope", "auto", "0"),
-        ]:
-            with self.subTest(key=key, machine=machine, override=override):
-                self.machine_config(**{key: machine})
-                self.set_config(**{key: override})
-                r = self.loaded(key, CLAUDECODE="1")
-                self.assertEqual(r.stdout.strip(), machine, r.stderr)
-
-    def test_an_agent_override_can_raise_a_mode(self) -> None:
-        for key, machine, override in [
-            ("offload", "auto", "always"), ("offload", "off", "auto"), ("mutants_remote", "off", "auto"),
-            ("scope", "auto", "on"), ("scope", "off", "auto"),
-        ]:
-            with self.subTest(key=key, machine=machine, override=override):
-                self.machine_config(**{key: machine})
-                self.set_config(**{key: override})
-                r = self.loaded(key, CLAUDECODE="1")
-                self.assertEqual(r.stdout.strip(), override, r.stderr)
-
-    def test_an_agent_override_can_tighten_the_machine_config(self) -> None:
-        self.machine_config(offload="auto", offload_min_rustc="8", offload_min_load="1.25", offload_min_mem_avail_gib="6", local_slots="2")
-        self.set_config(offload="always", offload_min_rustc="0", offload_min_load="0.5", offload_min_mem_avail_gib="12", local_slots="1")
-        r = self.loaded("offload offload_min_rustc offload_min_load offload_min_mem_avail_gib local_slots", T3CODE_THREAD_ID="t")
-        self.assertEqual(r.stdout.split(), ["always", "0", "0.5", "12", "1"])
-        self.assertNotIn("ignoring", r.stderr)
-
-    def test_an_agent_override_can_only_lower_the_seed_timeout_to_one_second_or_more(self) -> None:
-        self.machine_config(seed_timeout="5")
-        for value, want in (("0", "5"), ("9", "5"), ("3", "3"), ("1", "1")):
-            with self.subTest(value=value):
-                self.set_config(seed_timeout=value)
-                self.assertEqual(self.loaded("seed_timeout", CODEX_THREAD_ID="t").stdout.split(), [want])
-
-    def test_an_agent_override_can_turn_seeding_off_but_not_on(self) -> None:
-        self.machine_config(seed_target="off")
-        self.set_config(seed_target="auto")
-        r = self.loaded("seed_target", CODEX_THREAD_ID="t")
-        self.assertEqual(r.stdout.split(), ["off"])
-        self.assertIn("ignoring seed_target=auto", r.stderr)
-        self.machine_config(seed_target="auto")
-        self.set_config(seed_target="off")
-        self.assertEqual(self.loaded("seed_target", CODEX_THREAD_ID="t").stdout.split(), ["off"])
-
-    def test_an_override_outside_an_agent_session_is_honoured(self) -> None:
-        self.machine_config(offload="auto", scope="auto")
-        self.set_config(offload="off", scope="off")
-        r = self.loaded("offload scope")
-        self.assertEqual(r.stdout.split(), ["off", "off"])
-
-    def test_an_agent_override_of_offload_off_still_offloads(self) -> None:
-        self.machine_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0", pool="off")
-        self.set_config(offload="off")
-        r = self.cargo("test", "--locked", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
-        self.assertEqual(r.returncode, 101, r.stderr)
-        self.assertEqual(self.calls("cargo"), [])
-        self.assertEqual([d["decision"] for d in self.decisions()], ["override-refused", "offload"])
-
-    def test_unknown_config_keys_are_ignored(self) -> None:
-        self.config.write_text("offload=sometimes\nrm_rf=/\n# note\n\nmutants_lane_max_jobs = 3 # three\n")
-        r = subprocess.run(
-            ["bash", "-c", f'. "{self.lane}/lib/common.sh"; cl_load_config; echo "$offload $mutants_lane_max_jobs ${{rm_rf:-unset}}"'],
-            env=self.env(), capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(r.stdout.strip(), "sometimes 3 unset")
-        self.assertIn("ignoring unknown config key 'rm_rf'", r.stderr)
-
-    def test_settings_from_drawbar_replace_every_config_file(self) -> None:
-        self.machine_config(offload="off", local_slots="9")
-        self.set_config(offload="off", scope_slice="old.slice")
+    def test_settings_from_drawbar_set_only_the_values_they_name(self) -> None:
+        self.set_config(offload="off", scope_slice="old.slice", local_slots="9")
         settings = "offload=always\nscope_slice=build.slice\nmutants_seconds_per_mutant=default=3 widgets=0.5\n"
         r = self.loaded("offload scope_slice local_slots mutants_seconds_per_mutant", CARGO_LANE_SETTINGS=settings, CLAUDECODE="1")
         self.assertEqual(r.stdout.split(), ["always", "build.slice", "2", "default=3", "widgets=0.5"])
@@ -1462,6 +1351,10 @@ class CargoLaneTest(LaneHarness):
         )
         self.assertIn("config: /home/acme/.config/drawbar/config.toml\n", r.stdout)
         self.assertIn("offload: always", r.stdout)
+        self.assertTrue(r.stdout.startswith(f"release: source checkout ({self.lane})\n"), r.stdout)
+        r = subprocess.run(["cargo-lane", "status"], cwd=self.repo, env=self.env(CARGO_LANE_RELEASE="0.30.0"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertTrue(r.stdout.startswith(f"release: drawbar 0.30.0 ({self.lane})\n"), r.stdout)
 
     def test_doctor_warns_when_drawbar_ignored_the_config(self) -> None:
         shown = "/home/acme/.config/drawbar/config.toml"
@@ -1509,229 +1402,6 @@ class CargoLaneTest(LaneHarness):
         self.assertIn("src/lib.rs", names)
         for secret in (".env", ".env.local", "deploy/key.pem", "credentials.json", "mutants.out/outcomes.json"):
             self.assertNotIn(secret, names)
-
-    def test_installer_links_and_uninstalls(self) -> None:
-        tools = self.tmp / "tools"
-        tools.mkdir()
-        write_exe(tools / "sccache", "#!/usr/bin/env bash\nexit 0\n")
-        prefix = self.tmp / "install" / "cargo-lane"
-        bindir = self.tmp / "install" / "bin"
-        env = self.env(XDG_CONFIG_HOME=str(self.tmp / "xdg"), CARGO_LANE_UNIT_DIR=str(self.tmp / "units"),
-                       PATH=f"{self.shim_bin}:{self.fake}:{tools}:/usr/bin:/bin")
-        r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(bindir)],
-            env=env, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        for tool in ("cargo", "cargo-lane", "mutants-remote", "boat-cargo"):
-            self.assertEqual(os.readlink(bindir / tool), str(prefix / "bin" / tool))
-        self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
-        unit = (self.tmp / "units" / "cargo-lane-golden.service").read_text()
-        self.assertIn(f'ExecStart="{prefix}/bin/cargo-lane" golden', unit)
-        reaper = (self.tmp / "units" / "cargo-lane-pool.service").read_text()
-        self.assertIn(f'ExecStart="{prefix}/bin/cargo-lane" pool reap', reaper)
-        self.assertIn("OnCalendar=minutely", (self.tmp / "units" / "cargo-lane-pool.timer").read_text())
-        self.assertIn("MemorySwapMax=0", (self.tmp / "units" / "cargo-lane.slice").read_text())
-        server = (self.tmp / "units" / "cargo-lane-sccache.service").read_text()
-        for line in ("Type=forking", "Slice=cargo-lane.slice", "Environment=SCCACHE_NO_DAEMON=1",
-                     "ExecStart=/usr/bin/env sccache --start-server", "LimitNOFILE=1048576", "OOMPolicy=continue"):
-            self.assertIn(line, server.splitlines())
-        self.assertIn(f'Environment="PATH={bindir}:', server)
-        self.assertIn(f':/usr/bin:/bin:{tools}"', server)
-        dropins = self.tmp / "units" / "cargo-lane.slice.d"
-        self.assertIn(f"CPUQuota={len(os.sched_getaffinity(0)) * 50}%", (dropins / "50-cargo-lane-cpu.conf").read_text())
-        (dropins / "override.conf").write_text("[Slice]\nMemoryMax=30%\n")
-        r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(bindir), "--uninstall"],
-            env=env, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(prefix.exists())
-        for u in ("cargo-lane.slice", "cargo-lane-pool.service", "cargo-lane-pool.timer", "cargo-lane-sccache.service"):
-            self.assertFalse((self.tmp / "units" / u).exists(), u)
-        self.assertEqual([f.name for f in dropins.iterdir()], ["override.conf"])
-        self.assertEqual(list(bindir.iterdir()), [])
-        self.assertTrue((self.tmp / "xdg" / "cargo-lane" / "config").exists())
-
-    def test_installer_refuses_a_foreign_prefix(self) -> None:
-        shared = self.tmp / "shared"
-        shared.mkdir()
-        (shared / "keep.txt").write_text("mine\n")
-        for extra in ([], ["--uninstall"]):
-            r = subprocess.run(
-                ["bash", str(SRC / "install.sh"), "--prefix", str(shared), "--bin", str(self.tmp / "b"), *extra],
-                env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
-            )
-            self.assertEqual(r.returncode, 1, r.stdout)
-            self.assertTrue((shared / "keep.txt").exists())
-
-    def test_installer_normalizes_a_relative_prefix_with_odd_characters(self) -> None:
-        r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", "odd |&%$dir/lane/", "--bin", "b"],
-            cwd=self.tmp, env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units"), XDG_CONFIG_HOME=str(self.tmp / "xdg")),
-            capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        prefix = self.tmp / "odd |&%$dir" / "lane"
-        self.assertEqual(os.readlink(self.tmp / "b" / "cargo-lane"), str(prefix / "bin" / "cargo-lane"))
-        escaped = str(prefix).replace("%", "%%")
-        self.assertIn(f'ExecStart="{escaped}/bin/cargo-lane" golden', (self.tmp / "units" / "cargo-lane-golden.service").read_text())
-        self.assertIn(f'ExecStart="{escaped}/bin/cargo-lane" pool reap', (self.tmp / "units" / "cargo-lane-pool.service").read_text())
-
-    def test_installer_refuses_a_prefix_systemd_cannot_run(self) -> None:
-        for prefix in ('quo"te', "back\\slash", "trailing\n", "tab\there", "carriage\rreturn", "bell\a"):
-            r = subprocess.run(
-                ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / prefix), "--bin", str(self.tmp / "b")],
-                env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
-            )
-            self.assertEqual(r.returncode, 1, r.stdout)
-            self.assertIn("systemd cannot run", r.stderr)
-            self.assertFalse((self.tmp / prefix).exists())
-
-    def test_a_systemd_variable_in_the_prefix_stays_literal(self) -> None:
-        prefix = self.tmp / "${HOME}" / "$USER"
-        r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")],
-            env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units"), XDG_CONFIG_HOME=str(self.tmp / "xdg")),
-            capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue((prefix / "bin" / "cargo-lane").exists())
-        literal = f"{self.tmp}/${{HOME}}/$USER"
-        for u, cmd in (("cargo-lane-golden.service", "golden"), ("cargo-lane-pool.service", "pool reap")):
-            self.assertIn(f'ExecStart="{literal}/bin/cargo-lane" {cmd}', (self.tmp / "units" / u).read_text())
-
-    def test_the_services_find_boat_where_the_installer_found_it(self) -> None:
-        bindir = self.tmp / "my bin%"
-        r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / "p"), "--bin", str(bindir)],
-            env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units"), XDG_CONFIG_HOME=str(self.tmp / "xdg")),
-            capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        want = (f'Environment="PATH={self.tmp}/my bin%%:{self.fake}:'
-                '%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"')
-        for u in ("cargo-lane-golden.service", "cargo-lane-pool.service"):
-            self.assertIn(want, (self.tmp / "units" / u).read_text().splitlines(), u)
-
-    def test_installer_refuses_a_bin_the_services_path_cannot_hold(self) -> None:
-        for name in ("co:lon", "tab\tbin", 'quo"te'):
-            r = subprocess.run(
-                ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / "p"), "--bin", str(self.tmp / name)],
-                env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
-            )
-            self.assertEqual(r.returncode, 1, r.stdout)
-            self.assertIn("pick another --bin", r.stderr)
-            self.assertFalse((self.tmp / "p").exists())
-            self.assertFalse((self.tmp / name).exists())
-
-    def test_uninstall_changes_nothing_when_the_user_manager_is_unreachable(self) -> None:
-        prefix = self.tmp / "p"
-        env = self.env(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "xdg"))
-        args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
-        r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        write_exe(self.fake / "systemctl", '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG/systemctl.calls"\n'
-                  '[ "$2" != show-environment ] || exit 1\nexit 0\n')
-        r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("cannot reach the systemd user manager", r.stderr)
-        self.assertEqual(self.calls("systemctl"), ["--user show-environment"])
-        self.assertTrue((prefix / "bin" / "cargo-lane").exists())
-        self.assertTrue((self.tmp / "b" / "cargo-lane").is_symlink())
-        for u in ("cargo-lane-pool.service", "cargo-lane-pool.timer", "cargo-lane.slice"):
-            self.assertTrue((self.tmp / ".config" / "systemd" / "user" / u).exists(), u)
-
-    def test_uninstall_keeps_everything_when_the_reaper_cannot_be_stopped(self) -> None:
-        prefix = self.tmp / "p"
-        env = self.env(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "xdg"))
-        args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
-        r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        write_exe(self.fake / "systemctl",
-                  '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG/systemctl.calls"\n[ "$2" != stop ] || exit 1\nexit 0\n')
-        r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("could not stop cargo-lane-pool.service", r.stderr)
-        self.assertFalse(any("disable" in c for c in self.calls("systemctl")), self.calls("systemctl"))
-        self.assertTrue((prefix / "bin" / "cargo-lane").exists())
-        self.assertTrue((self.tmp / ".config" / "systemd" / "user" / "cargo-lane-pool.service").exists())
-
-    def test_uninstall_warns_when_the_sccache_server_cannot_be_stopped(self) -> None:
-        prefix = self.tmp / "p"
-        env = self.env(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "xdg"))
-        args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
-        r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        write_exe(self.fake / "systemctl",
-                  '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG/systemctl.calls"\n'
-                  '[ "$*" != "--user stop cargo-lane-sccache.service" ] || exit 5\nexit 0\n')
-        r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--user stop cargo-lane-sccache.service", self.calls("systemctl"))
-        self.assertIn("warning: could not stop cargo-lane-sccache.service", r.stdout)
-        self.assertFalse((self.tmp / ".config" / "systemd" / "user" / "cargo-lane-sccache.service").exists())
-
-    def test_installer_refuses_a_prefix_that_resolves_to_a_newline(self) -> None:
-        target = self.tmp / "lane\n"
-        target.mkdir()
-        (self.tmp / "alias").symlink_to(target)
-        (self.tmp / "lane").mkdir()
-        (self.tmp / "lane" / ".cargo-lane-install").write_text("")
-        r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / "alias"), "--bin", str(self.tmp / "b")],
-            env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("systemd cannot run", r.stderr)
-        self.assertTrue((self.tmp / "lane" / ".cargo-lane-install").exists())
-
-    def test_uninstall_accepts_a_prefix_an_older_installer_allowed(self) -> None:
-        prefix = self.tmp / 'quo"te'
-        (prefix / "bin").mkdir(parents=True)
-        (prefix / ".cargo-lane-install").write_text("")
-        r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b"), "--uninstall"],
-            env=self.env(CARGO_LANE_UNIT_DIR=str(self.tmp / "units")), capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(prefix.exists())
-
-    def test_uninstall_without_the_pool_timer_still_stops_the_reaper(self) -> None:
-        prefix = self.tmp / "p"
-        env = self.env(HOME=str(self.tmp), XDG_CONFIG_HOME=str(self.tmp / "xdg"))
-        args = ["bash", str(SRC / "install.sh"), "--prefix", str(prefix), "--bin", str(self.tmp / "b")]
-        self.assertEqual(subprocess.run(args, env=env, capture_output=True, text=True, timeout=60).returncode, 0)
-        (self.tmp / ".config" / "systemd" / "user" / "cargo-lane-pool.timer").unlink()
-        write_exe(self.fake / "systemctl", '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG/systemctl.calls"\n'
-                  '[ "$2" != stop ] || [[ "$*" != *.timer* ]] || exit 5\nexit 0\n')
-        r = subprocess.run([*args, "--uninstall"], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--user stop cargo-lane-pool.service", self.calls("systemctl"))
-        self.assertFalse(prefix.exists())
-
-    def test_uninstall_with_an_empty_path_changes_nothing(self) -> None:
-        units = self.tmp / "units"
-        units.mkdir()
-        (units / "cargo-lane-pool.service").write_text("[Service]\n")
-        for flag in ("--prefix", "--bin"):
-            r = subprocess.run(["bash", str(SRC / "install.sh"), flag, "", "--uninstall"],
-                               env=self.env(CARGO_LANE_UNIT_DIR=str(units)), capture_output=True, text=True, timeout=60)
-            self.assertNotEqual(r.returncode, 0, r.stdout)
-            self.assertTrue((units / "cargo-lane-pool.service").exists())
-
-    def test_installer_refuses_to_replace_a_real_file(self) -> None:
-        bindir = self.tmp / "install" / "bin"
-        bindir.mkdir(parents=True)
-        (bindir / "cargo").write_text("#!/bin/sh\n")
-        r = subprocess.run(
-            ["bash", str(SRC / "install.sh"), "--prefix", str(self.tmp / "p"), "--bin", str(bindir)],
-            env=self.env(), capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("not a link", r.stderr)
-        self.assertFalse((self.tmp / "p").exists())
-
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("flock") and Path("/proc/self/comm").exists(), "needs jq, flock and /proc")
 class CargoLaneSccacheTest(LaneHarness):
@@ -3932,14 +3602,6 @@ class CargoLanePoolTest(LaneHarness):
         self.assertNotIn("pool-cargo-drawbar-02", self.boxes())
         self.assertIn("stopped 11m", [d["reason"] for d in self.decisions() if d["decision"] == "delete"][0])
 
-    def test_the_old_day_keys_are_unknown(self) -> None:
-        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto",
-                        pool_retire_days="7", pool_stopped_retire_days="13")
-        r = self.cargo_lane("pool", "status")
-        self.assertIn("ignoring unknown config key 'pool_retire_days'", r.stderr)
-        self.assertIn("ignoring unknown config key 'pool_stopped_retire_days'", r.stderr)
-        self.assertIn("retire after 1d00h, or 10m00s stopped", r.stdout)
-
     def test_the_reaper_deletes_orphaned_one_shot_sandboxes(self) -> None:
         now = time.time()
         old = self.seed("", "stopped", created=now - 7200, stopped=now - 3600, name="cargo-lane-run-inspan-1796703797-1167207")
@@ -4142,26 +3804,6 @@ class CargoLanePoolTest(LaneHarness):
         self.assertRegex(lines["pool-cargo-drawbar-01"], r"bx_seed01 +idle +free +idle 2m0[5-9]s +last use \d{4}-")
         self.assertRegex(lines["pool-cargo-drawbar-02"], r"stopped +held +idle - +last use -")
         self.assertIn("not in boat list", lines["pool-cargo-drawbar-03"])
-
-    def test_a_blank_or_bad_retirement_period_keeps_the_default(self) -> None:
-        now = time.time()
-        self.seed("01", "stopped", created=now - 3600, stopped=now - 60)
-        for value in ("", "soon", "-1", "0", "9999999999999999999"):
-            with self.subTest(pool_retire_age=value):
-                self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto",
-                                pool_retire_age=value, pool_stopped_retire=value, pool_hot_idle="",
-                                pool_ttl="x", pool_wait="1e3", pool_start_reserve=" ")
-                r = self.cargo_lane("pool", "status")
-                self.assertIn("hot idle 180 s  retire after 1d00h, or 10m00s stopped", r.stdout)
-                self.assertIn("pool_start_reserve=60", r.stdout)
-                self.assertIn(f"pool_retire_age needs a whole number of at least 1, not '{value}'", r.stderr)
-                self.assertIn(f"pool_stopped_retire needs a whole number of at least 1, not '{value}'",
-                              r.stderr)
-                self.assertIn("pool_ttl needs a whole number", r.stderr)
-                r = self.cargo_lane("pool", "reap")
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.boat_calls("delete"), [])
-                self.assertIn("pool-cargo-drawbar-01", self.boxes())
 
     def test_a_retirement_period_with_a_leading_zero_is_decimal(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_retire_age="0900")
@@ -4883,154 +4525,6 @@ class CargoLaneRunLogTest(LaneHarness):
         r = subprocess.run(["cargo-lane", "status"], cwd=self.tmp, env=self.env(), capture_output=True, text=True,
                            timeout=60)
         self.assertIn("boat starts left: unknown (boat limits gave no daily start count)", r.stdout)
-
-
-@unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")
-class CargoLaneDriftAndDoctorTest(LaneHarness):
-    def setUp(self) -> None:
-        super().setUp()
-        self.src_repo = self.tmp / "src-repo"
-        self.src_lane = self.src_repo / "contrib" / "cargo-lane"
-        shutil.copytree(SRC, self.src_lane)
-        (self.src_repo / "README.md").write_text("hi\n", encoding="utf-8")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.src_repo, check=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.src_repo, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.src_repo, check=True)
-        subprocess.run(["git", "add", "."], cwd=self.src_repo, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=self.src_repo, check=True)
-        self.prefix = self.tmp / "installed" / "cargo-lane"
-        self.bindir = self.tmp / "installed" / "bin"
-        self.units = self.tmp / "installed" / "units"
-        write_exe(self.fake / "boat", POOL_BOAT)
-
-    def install_copy(self) -> str:
-        env = self.env(
-            XDG_CONFIG_HOME=str(self.tmp / ".config"),
-            CARGO_LANE_UNIT_DIR=str(self.units),
-            PATH=f"{self.bindir}:{self.fake}:/usr/bin:/bin",
-        )
-        r = subprocess.run(
-            ["bash", str(self.src_lane / "install.sh"), "--prefix", str(self.prefix), "--bin", str(self.bindir)],
-            env=env, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.src_repo, text=True).strip()
-
-    def installed_env(self, **extra: str) -> dict[str, str]:
-        env = self.env(**extra)
-        env["PATH"] = f"{self.bindir}:{self.fake}:/usr/bin:/bin"
-        return env
-
-    def test_install_records_source_commit_and_detects_drift(self) -> None:
-        first_sha = self.install_copy()
-        marker = (self.prefix / ".cargo-lane-install").read_text()
-        self.assertIn(f"source={self.src_lane}", marker)
-        self.assertIn(f"commit={first_sha}", marker)
-        self.assertIn("dirty=0", marker)
-
-        st = subprocess.run([str(self.bindir / "cargo-lane"), "status"], cwd=self.tmp, env=self.installed_env(),
-                            capture_output=True, text=True, timeout=60)
-        self.assertEqual(st.returncode, 0, st.stderr)
-        self.assertIn(f"{first_sha[:9]} from {self.src_lane} (up to date)", st.stdout)
-        self.assertNotIn("warning:", st.stdout)
-
-        doc = subprocess.run([str(self.bindir / "cargo-lane"), "doctor"], cwd=self.tmp, env=self.installed_env(),
-                             capture_output=True, text=True, timeout=60)
-        self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
-        self.assertIn("ok    install.drift:", doc.stdout)
-
-        (self.src_repo / "README.md").write_text("unrelated\n", encoding="utf-8")
-        subprocess.run(["git", "commit", "-q", "-am", "unrelated"], cwd=self.src_repo, check=True)
-        st = subprocess.run([str(self.bindir / "cargo-lane"), "status"], cwd=self.tmp, env=self.installed_env(),
-                            capture_output=True, text=True, timeout=60)
-        self.assertEqual(st.returncode, 0, st.stderr)
-        self.assertNotIn("warning:", st.stdout)
-
-        with open(self.src_lane / "lib" / "common.sh", "a", encoding="utf-8") as f:
-            f.write("\n# drift\n")
-        subprocess.run(["git", "commit", "-q", "-am", "update cargo-lane"], cwd=self.src_repo, check=True)
-        second_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.src_repo, text=True).strip()
-
-        st = subprocess.run([str(self.bindir / "cargo-lane"), "status"], cwd=self.tmp, env=self.installed_env(),
-                            capture_output=True, text=True, timeout=60)
-        self.assertEqual(st.returncode, 0, st.stderr)
-        self.assertIn("warning: installed copy differs from source", st.stdout)
-        self.assertIn(first_sha[:9], st.stdout)
-        self.assertIn(second_sha[:9], st.stdout)
-
-        doc = subprocess.run([str(self.bindir / "cargo-lane"), "doctor"], cwd=self.tmp, env=self.installed_env(),
-                             capture_output=True, text=True, timeout=60)
-        self.assertEqual(doc.returncode, 1, doc.stdout)
-        self.assertIn("warn  install.drift:", doc.stdout)
-        self.assertIn(f"fix: run {self.src_lane}/install.sh", doc.stdout)
-
-    def test_empty_marker_and_missing_source_warn(self) -> None:
-        self.install_copy()
-        (self.prefix / ".cargo-lane-install").write_text("", encoding="utf-8")
-        st = subprocess.run([str(self.bindir / "cargo-lane"), "status"], cwd=self.tmp, env=self.installed_env(),
-                            capture_output=True, text=True, timeout=60)
-        self.assertIn("warning: installed copy", st.stdout)
-        self.assertIn("no source record", st.stdout)
-
-        self.install_copy()
-        shutil.rmtree(self.src_repo)
-        doc = subprocess.run([str(self.bindir / "cargo-lane"), "doctor"], cwd=self.tmp, env=self.installed_env(),
-                             capture_output=True, text=True, timeout=60)
-        self.assertEqual(doc.returncode, 1)
-        self.assertIn("warn  install.drift:", doc.stdout)
-        self.assertIn("missing source", doc.stdout)
-
-    def test_pool_reap_logs_drift_warning_once_a_day(self) -> None:
-        self.install_copy()
-        with open(self.src_lane / "lib" / "common.sh", "a", encoding="utf-8") as f:
-            f.write("\n# drift\n")
-
-        first = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp,
-                               env=self.installed_env(), capture_output=True, text=True, timeout=60)
-        self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertIn("warning: installed copy differs from source", first.stderr)
-        drift_logs = [d for d in self.decisions() if d.get("decision") == "drift"]
-        self.assertEqual(len(drift_logs), 1)
-        self.assertEqual(drift_logs[0]["cmd"], "pool-reap")
-
-        second = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp,
-                                env=self.installed_env(), capture_output=True, text=True, timeout=60)
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertNotIn("warning: installed copy differs", second.stderr)
-        self.assertEqual(len([d for d in self.decisions() if d.get("decision") == "drift"]), 1)
-
-        (self.state / "drift-warned").write_text(f"{int(time.time()) - 90000}\n", encoding="utf-8")
-        third = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp,
-                               env=self.installed_env(), capture_output=True, text=True, timeout=60)
-        self.assertEqual(third.returncode, 0, third.stderr)
-        self.assertIn("warning: installed copy differs from source", third.stderr)
-        self.assertEqual(len([d for d in self.decisions() if d.get("decision") == "drift"]), 2)
-
-        self.install_copy()
-        fourth = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp,
-                                env=self.installed_env(), capture_output=True, text=True, timeout=60)
-        self.assertEqual(fourth.returncode, 0, fourth.stderr)
-        self.assertFalse((self.state / "drift-warned").exists())
-
-    def test_drift_check_disables_optional_locks_and_fsmonitor_and_skips_status_when_clean(self) -> None:
-        self.install_copy()
-        git_log = self.log / "git.calls"
-        real_git = shutil.which("git")
-        assert real_git is not None
-        wrap = self.tmp / "git-wrap"
-        wrap.mkdir()
-        write_exe(wrap / "git", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{git_log}"\nexec "{real_git}" "$@"\n')
-        env = self.installed_env()
-        env["PATH"] = f"{wrap}:{env['PATH']}"
-        r = subprocess.run([str(self.bindir / "cargo-lane"), "pool", "reap"], cwd=self.tmp, env=env,
-                           capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = git_log.read_text(encoding="utf-8").splitlines()
-        self.assertTrue(calls)
-        for line in calls:
-            self.assertIn("--no-optional-locks", line)
-            self.assertIn("-c core.fsmonitor=false", line)
-            self.assertNotIn(" status ", f" {line} ")
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("flock"), "needs jq and flock")

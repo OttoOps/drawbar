@@ -55,6 +55,23 @@ esac
 MODE=install VERSION="" TARGET="" ARCHIVE="" SUMS=""
 PASS=()
 need() { if [ "$#" -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi; }
+older_than() {
+  case "$1" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) return 0 ;;
+  esac
+  local IFS=. i
+  local -a have want
+  read -r -a have <<<"$1"
+  read -r -a want <<<"$2"
+  for i in 0 1 2; do
+    if [ "$((10#${have[i]}))" -ne "$((10#${want[i]}))" ]; then
+      [ "$((10#${have[i]}))" -lt "$((10#${want[i]}))" ]
+      return
+    fi
+  done
+  return 1
+}
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version) need "$@"; VERSION="$2"; shift 2 ;;
@@ -175,8 +192,45 @@ install_release() {
   dir="$WORK/x/${name%.tar.gz}"
   [ -f "$dir/drawbar" ] || die "$name has no ${name%.tar.gz}/drawbar"
   "$dir/drawbar" --version >/dev/null 2>&1 || die "the drawbar in $name does not run on this machine; is it the right target?"
-  if [ "$BIN_DIR/boat" -ef "$INSTALLED" ]; then
+  help=""
+  taken=""
+  displaced="$(dirname "$INSTALLED")/displaced"
+  units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  if [ -d "$displaced/units" ]; then
+    while IFS= read -r -d '' kept; do
+      [ "$kept" -ef "$units/${kept#"$displaced/units/"}" ] || taken=1
+    done < <(find "$displaced/units" -type f -print0)
+  fi
+  for tool in cargo cargo-lane boat-cargo mutants-remote; do
+    kept="$displaced/$tool"
+    if [ -L "$kept" ] && [ ! "$kept" -ef "$BIN_DIR/$tool" ]; then
+      target="$(readlink -f "$kept" || true)"
+      if [ -n "$target" ] && [ -f "$(dirname "$(dirname "$target")")/.cargo-lane-install" ]; then
+        taken=1
+      fi
+    fi
+  done
+  if [ "$BIN_DIR/boat" -ef "$INSTALLED" ] || [ "$BIN_DIR/cargo" -ef "$INSTALLED" ] || [ -n "$taken" ]; then
     help="$("$dir/drawbar" install --help 2>/dev/null || true)"
+  fi
+  if [ "$BIN_DIR/cargo" -ef "$INSTALLED" ]; then
+    release="$("$dir/drawbar" --version 2>/dev/null || true)"
+    release="${release##* }"
+    lane=""
+    case "$help" in
+      *"/.local/bin/cargo"*) older_than "${release%%[-+]*}" 0.31.0 || lane=1 ;;
+    esac
+    if [ -z "$lane" ]; then
+      die "the drawbar in $name cannot run as the cargo lane that $BIN_DIR/cargo is; set enabled = false under [lane] in the drawbar config and run drawbar install first"
+    fi
+  fi
+  if [ -n "$taken" ]; then
+    case "$help" in
+      *"units it replaces for uninstall to put back"*) ;;
+      *) die "the drawbar in $name cannot put back the cargo lane drawbar took over from contrib/cargo-lane/install.sh; set enabled = false under [lane] in the drawbar config and run drawbar install first" ;;
+    esac
+  fi
+  if [ "$BIN_DIR/boat" -ef "$INSTALLED" ]; then
     case "$help" in
       *"/.local/bin/boat"*) ;;
       *) die "the drawbar in $name cannot run as the boat shim that $BIN_DIR/boat is; set pool.enabled = false in the drawbar config and run drawbar install first" ;;
