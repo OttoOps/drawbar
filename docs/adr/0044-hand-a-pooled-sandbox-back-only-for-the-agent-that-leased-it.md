@@ -63,6 +63,25 @@ and never ends another agent's lease.
   lease on it, and exit 0, since what the agent asked for, to be done with the
   sandbox, already holds. A pooled sandbox is never stopped or deleted for an
   agent: the pool's reaper stops and retires it.
+- **A command running in a sandbox keeps its lease.** The shim records each
+  `boat exec`, `ssh`, `scp`, `push`, `forward` or `files` it runs in a leased
+  pool sandbox as a user of the lease, by its process, which the real boat
+  keeps when the shim hands over to it. While a user runs, the lease does not
+  end, idle or by time, so a build longer than the lease is never handed to
+  another agent under it.
+- **The shape of a hand back is checked.** `boat stop` and `boat delete` take
+  one sandbox id. With `--org`, `--api-url` or `--label`, which pick another
+  account, server or set of sandboxes, they exit 77, and with more than one id
+  they exit 2, so nothing is handed back that the caller did not name.
+- **`boat recover`** restarts a sandbox, so on a pool sandbox it reaches boat
+  only for the agent that leases it, and exits 77 for anyone else. `resume`,
+  `fork` and `rename` of a pool sandbox exit 77 for everyone, and all four exit
+  75 when the pool's state cannot be read, since the shim cannot tell then
+  whether they name a pool sandbox.
+- **A `--no-env` sandbox is used once.** boat clears credential files from a
+  sandbox only when it creates one, so the pool marks a sandbox made with
+  `--no-env` for deletion when its lease ends, and the next `--no-env` acquire
+  gets a new one.
 - **Names follow the caller too.** `boat new --name X` records `X` on the lease,
   and the shim resolves `X` to that sandbox only for the same owner, so two
   agents that pick the same name each reach their own sandbox.
@@ -82,9 +101,11 @@ and never ends another agent's lease.
   nobody else, or every pool call exits 75 and `drawbar doctor` fails. Unset,
   the pool uses boat's default config, as the caller does.
 - **cargo-lane keeps its own path for now.** A `boat` call from a script under a
-  `cargo-lane/bin/` directory reaches the real boat unchanged, with the pool's
+  `cargo-lane/bin/` directory, directly or through `timeout`, `env`, `setsid`,
+  `flock`, `nice` or `stdbuf`, reaches the real boat unchanged, with the pool's
   credential, because the lane manages its slots itself until it asks the pool
-  for them.
+  for them. What a lane script runs, such as cargo or a test, is not the lane,
+  so its own `boat` calls go through the pool.
 - **Install places the shim and never fails over it.** `drawbar install` links
   `~/.local/bin/boat` and enables the pool's reaper timer when it finds the real
   boat CLI and `pool.enabled` is not false. When a `boat` drawbar did not make
@@ -109,6 +130,9 @@ and never ends another agent's lease.
   stays leased until its lease ends or goes idle.
 - Bad: the owner of a lease is the agent session, so two subagents in one
   session share their leases and names.
+- Bad: a command left running in a sandbox, such as a forgotten `boat ssh`,
+  keeps its lease until it exits.
+- Bad: every `--no-env` sandbox spends a start.
 - Bad: a machine moving from another `boat` shim sets `boat_config_home` by
   hand.
 
