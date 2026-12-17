@@ -301,6 +301,11 @@ pub struct Member {
     /// The token of the lease it is under, which `drawbar pool release` names to end that lease
     /// and no later one.
     pub lease: Option<String>,
+    /// Who the `boat` shim leased it to: a digest of the caller's agent session, or of its working
+    /// directory, so only that caller hands this lease back.
+    pub owner: Option<String>,
+    /// The `--name` its lessee gave `boat new`, which the shim takes for its id from that lessee.
+    pub alias: Option<String>,
     /// Whether it is to be deleted once nobody holds it.
     pub retire: bool,
     /// The snapshot it was created from, when the pool created it.
@@ -331,6 +336,8 @@ impl Member {
             lease_until: None,
             last_active: None,
             lease: None,
+            owner: None,
+            alias: None,
             retire: false,
             from,
         }
@@ -356,6 +363,8 @@ impl Member {
         self.lease_until = None;
         self.last_active = None;
         self.lease = None;
+        self.owner = None;
+        self.alias = None;
         self.since = now();
     }
 
@@ -405,6 +414,12 @@ impl Member {
         if let Some(lease) = &self.lease {
             map.insert("lease".into(), json!(lease));
         }
+        if let Some(owner) = &self.owner {
+            map.insert("owner".into(), json!(owner));
+        }
+        if let Some(alias) = &self.alias {
+            map.insert("alias".into(), json!(alias));
+        }
         out
     }
 
@@ -452,6 +467,8 @@ impl Member {
             lease_until: opt_number("leaseUntil")?,
             last_active: opt_number("lastActive")?,
             lease: text("lease"),
+            owner: text("owner"),
+            alias: text("alias"),
             retire: o.get("retire")?.as_bool()?,
             from: text("from"),
         };
@@ -612,6 +629,18 @@ impl Data {
     #[must_use]
     pub fn find(&self, reference: &str) -> Option<&Member> {
         self.members.get(reference).or_else(|| self.members.values().find(|m| m.name == reference))
+    }
+
+    /// The member whose id or name is `reference`, or else the one `owner` leased under that
+    /// alias most recently.
+    #[must_use]
+    pub fn find_for(&self, reference: &str, owner: &str) -> Option<&Member> {
+        self.find(reference).or_else(|| {
+            self.members
+                .values()
+                .filter(|m| m.alias.as_deref() == Some(reference) && m.owner.as_deref() == Some(owner))
+                .max_by_key(|m| m.since)
+        })
     }
 
     fn to_json(&self) -> Value {

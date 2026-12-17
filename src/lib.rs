@@ -44,9 +44,24 @@ pub fn is_git_shim_invocation(argv0: Option<&OsStr>) -> bool {
     name == "git" || name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("git.exe"))
 }
 
+/// Determines whether argv[0] names the `boat` shim (ADR 0041).
+#[must_use]
+pub fn is_boat_shim_invocation(argv0: Option<&OsStr>) -> bool {
+    argv0.is_some_and(|raw| Path::new(raw).file_name().unwrap_or(raw) == "boat")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_boat_shim_invocation() {
+        assert!(is_boat_shim_invocation(Some(OsStr::new("boat"))));
+        assert!(is_boat_shim_invocation(Some(OsStr::new("/home/acme/.local/bin/boat"))));
+        assert!(!is_boat_shim_invocation(Some(OsStr::new("drawbar"))));
+        assert!(!is_boat_shim_invocation(Some(OsStr::new("boat-pool"))));
+        assert!(!is_boat_shim_invocation(None));
+    }
 
     #[test]
     fn version_is_non_empty() {

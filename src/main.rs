@@ -12,6 +12,9 @@ fn main() -> ExitCode {
     if let Some(script) = drawbar::lane::script_for(argv0.as_deref()) {
         return drawbar::lane::run(script, args);
     }
+    if drawbar::is_boat_shim_invocation(argv0.as_deref()) {
+        return boat_shim(args);
+    }
 
     let command = args.next();
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
@@ -69,6 +72,17 @@ fn gc_daemons(args: env::ArgsOs) -> ExitCode {
 #[cfg(not(target_os = "linux"))]
 fn gc_daemons(_args: env::ArgsOs) -> ExitCode {
     eprintln!("drawbar: gc-daemons reads Linux /proc and is not supported on this platform");
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+fn boat_shim(args: env::ArgsOs) -> ExitCode {
+    drawbar::pool::shim::run(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boat_shim(_args: env::ArgsOs) -> ExitCode {
+    eprintln!("drawbar: the boat shim needs Linux and is not supported on this platform");
     ExitCode::FAILURE
 }
 

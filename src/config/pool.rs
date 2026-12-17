@@ -23,9 +23,15 @@ pub const MAX_CARGO_SLOTS: u64 = 99;
 /// The `[pool]` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pool {
+    /// `pool.enabled`: whether `drawbar install` puts the `boat` shim on `PATH` and enables the
+    /// reaper. `false` takes them off again.
+    pub enabled: bool,
     /// `pool.boat`: the real boat CLI, called by this absolute path, `~/` already expanded. `None`
     /// takes the first `boat` on `PATH` outside `~/.local/bin` that is not drawbar.
     pub boat: Option<PathBuf>,
+    /// `pool.boat_config_home`: the directory the pool's own boat calls take as `XDG_CONFIG_HOME`,
+    /// which holds the boat credential only the pool uses. `None` leaves boat's default.
+    pub boat_config_home: Option<PathBuf>,
     /// `pool.hot_idle_secs`: how long a running sandbox nobody holds stays up before the reaper stops it.
     pub hot_idle_secs: u64,
     /// `pool.retire_age_secs`: a stopped sandbox created longer ago than this is deleted (ADR 0033).
@@ -45,7 +51,9 @@ pub struct Pool {
 impl Default for Pool {
     fn default() -> Self {
         Self {
+            enabled: true,
             boat: None,
+            boat_config_home: None,
             hot_idle_secs: DEFAULT_HOT_IDLE_SECS,
             retire_age_secs: DEFAULT_RETIRE_AGE_SECS,
             stopped_retire_secs: DEFAULT_STOPPED_RETIRE_SECS,
@@ -154,11 +162,9 @@ pub(super) fn parse_pool(table: &Table, home: Option<&Path>, out: &mut Pool) -> 
     for (name, value) in table {
         let key = format!("pool.{name}");
         match name.as_str() {
-            "boat" => {
-                let what = "an absolute path or a path starting with `~/`";
-                let text = value.as_str().ok_or_else(|| invalid(&key, what, value))?;
-                out.boat = Some(expand(text, home).ok_or_else(|| invalid(&key, what, value))?);
-            }
+            "enabled" => out.enabled = value.as_bool().ok_or_else(|| invalid(&key, "true or false", value))?,
+            "boat" => out.boat = Some(path(&key, value, home)?),
+            "boat_config_home" => out.boat_config_home = Some(path(&key, value, home)?),
             "hot_idle_secs" => out.hot_idle_secs = count(&key, value)?,
             "retire_age_secs" => out.retire_age_secs = count(&key, value)?,
             "stopped_retire_secs" => out.stopped_retire_secs = count(&key, value)?,
@@ -234,6 +240,12 @@ fn parse_mutants(table: &Table, out: &mut MutantsClass) -> Result<(), ConfigErro
         }
     }
     Ok(())
+}
+
+fn path(key: &str, value: &Value, home: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    let what = "an absolute path or a path starting with `~/`";
+    let text = value.as_str().ok_or_else(|| invalid(key, what, value))?;
+    expand(text, home).ok_or_else(|| invalid(key, what, value))
 }
 
 fn positive(key: &str, value: &Value) -> Result<u64, ConfigError> {

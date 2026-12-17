@@ -27,6 +27,7 @@ pub mod names;
 pub mod reap;
 pub mod report;
 pub mod shape;
+pub mod shim;
 pub mod state;
 pub mod time;
 
@@ -113,14 +114,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     let location = Location::from_env();
     let cfg = config::load_at(&location, |line| eprintln!("{line}")).pool;
-    let boat = match boat::locate(cfg.boat.as_deref(), std::env::var_os("PATH"), location.home.as_deref()) {
-        Ok(path) => boat::Cli { path },
+    let boat = match real_boat(&cfg, &location) {
+        Ok(boat) => boat,
         Err(why) => return fail(why, TEMPFAIL),
     };
-    let Some(dir) = state::dir_from_lookup(|name| std::env::var_os(name)) else {
-        return fail("neither XDG_STATE_HOME nor HOME is an absolute path".to_owned(), TEMPFAIL);
-    };
-    let store = match Store::open(dir) {
+    let store = match open_store() {
         Ok(store) => store,
         Err(why) => return fail(why, TEMPFAIL),
     };
@@ -141,6 +139,27 @@ enum Command {
     Reap(output::Options),
     Acquire(acquire::Request),
     Release { reference: String, retire: bool },
+}
+
+/// The real boat CLI the pool calls, as `[pool]` and `PATH` name it, with the pool's boat config.
+///
+/// # Errors
+///
+/// When no real boat is found, or `pool.boat_config_home` is not private to this user.
+pub fn real_boat(cfg: &config::pool::Pool, location: &Location) -> Result<boat::Cli, String> {
+    let path = boat::locate(cfg.boat.as_deref(), std::env::var_os("PATH"), location.home.as_deref())?;
+    boat::Cli::new(path, cfg.boat_config_home.clone())
+}
+
+/// The pool's state directory, opened.
+///
+/// # Errors
+///
+/// When there is no state directory, or it cannot be made private.
+pub fn open_store() -> Result<Store, String> {
+    let dir = state::dir_from_lookup(|name| std::env::var_os(name))
+        .ok_or("neither XDG_STATE_HOME nor HOME is an absolute path")?;
+    Store::open(dir)
 }
 
 fn parse_release(args: &[String]) -> Result<Command, String> {

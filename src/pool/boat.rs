@@ -45,21 +45,63 @@ pub trait Boat {
     fn call(&self, args: &[&str], limit: Duration) -> Answer;
 }
 
-/// The real boat CLI at an absolute path.
+/// The real boat CLI at an absolute path, run with the pool's own boat config.
 #[derive(Debug, Clone)]
 pub struct Cli {
     /// The CLI.
     pub path: PathBuf,
+    /// `pool.boat_config_home`: the `XDG_CONFIG_HOME` every pool call runs with.
+    pub config_home: Option<PathBuf>,
+}
+
+impl Cli {
+    /// The CLI at `path`, run with `config_home` as `XDG_CONFIG_HOME` when it is set.
+    ///
+    /// # Errors
+    ///
+    /// When `config_home` is not a directory this user owns that no other user can write.
+    pub fn new(path: PathBuf, config_home: Option<PathBuf>) -> Result<Self, String> {
+        if let Some(dir) = &config_home {
+            private_dir(dir)?;
+        }
+        Ok(Self { path, config_home })
+    }
+
+    /// A command that runs the CLI as the pool does: with the pool's boat config, and no update of
+    /// the CLI in the middle of a pool call.
+    #[must_use]
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.path);
+        cmd.env("BOAT_NO_UPDATE", "1");
+        if let Some(dir) = &self.config_home {
+            cmd.env("XDG_CONFIG_HOME", dir);
+        }
+        cmd
+    }
+}
+
+/// Checks that `dir` is a directory this user owns and no other user can write, so nobody else can
+/// change the boat config the pool's calls read.
+///
+/// # Errors
+///
+/// What is wrong with it.
+pub fn private_dir(dir: &Path) -> Result<(), String> {
+    let shown = dir.display();
+    let meta = fs::metadata(dir).map_err(|err| format!("pool.boat_config_home {shown} cannot be read: {err}"))?;
+    if !meta.is_dir() {
+        return Err(format!("pool.boat_config_home {shown} is not a directory"));
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+        return Err(format!("pool.boat_config_home {shown} is not owned by this user, or others can write it"));
+    }
+    Ok(())
 }
 
 impl Boat for Cli {
     fn call(&self, args: &[&str], limit: Duration) -> Answer {
-        let child = Command::new(&self.path)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+        let child =
+            self.command().args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
         let mut child = match child {
             Ok(child) => child,
             Err(err) => return Answer { ok: false, text: format!("cannot run {}: {err}", self.path.display()) },
@@ -280,6 +322,21 @@ pub fn info(boat: &dyn Boat, id: &str) -> Option<Sandbox> {
         .rev()
         .find_map(|o| o.get("sandbox").and_then(Sandbox::from_json))
         .filter(|s| s.id == id)
+}
+
+/// `boat info <reference> --json` for a sandbox named by its id or its name, or `None` when boat
+/// fails or answers about another sandbox.
+#[must_use]
+pub fn info_named(boat: &dyn Boat, reference: &str) -> Option<Sandbox> {
+    let answer = boat.call(&["info", reference, "--json"], limit::READ);
+    if !answer.ok {
+        return None;
+    }
+    objects(&answer.text)
+        .iter()
+        .rev()
+        .find_map(|o| o.get("sandbox").and_then(Sandbox::from_json))
+        .filter(|s| s.id == reference || s.name == reference)
 }
 
 /// The parts of `boat limits --json` the start budget reads.
