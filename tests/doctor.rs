@@ -44,6 +44,7 @@ dir='{}'
 if [ -e "$dir/fail" ]; then cat "$dir/fail" >&2; exit 1; fi
 case "$2" in
   list-units) cat "$dir/list-units" ;;
+  is-enabled|is-active) [ -e "$dir/$2-$4" ] ;;
   show-environment) cat "$dir/environment" ;;
   show)
     shift 2
@@ -1056,8 +1057,8 @@ fn the_boat_shim_fails_while_another_boat_comes_first_on_path_or_its_reaper_is_m
     fs::create_dir_all(sb.home(".config/drawbar")).unwrap();
     fs::write(sb.home(".config/drawbar/config.toml"), format!("[pool]\nboat = \"{}\"\n", real.display())).unwrap();
 
-    let missing = assert_problem(&sb, &[], "pool.shim", "warn", "drawbar install");
-    assert!(missing["message"].as_str().unwrap().ends_with("boat is missing"), "{missing}");
+    let missing = assert_problem(&sb, &[], "pool.shim", "fail", "pool.enabled = false");
+    assert!(missing["message"].as_str().unwrap().contains("boat is missing"), "{missing}");
 
     fs::copy(&real, sb.home(".local/bin/boat")).unwrap();
     assert_problem(&sb, &[], "pool.shim", "fail", "pool.enabled = false");
@@ -1074,9 +1075,16 @@ fn the_boat_shim_fails_while_another_boat_comes_first_on_path_or_its_reaper_is_m
     let units = sb.home(".config/systemd/user");
     fs::create_dir_all(&units).unwrap();
     fs::write(units.join("drawbar-pool-reap.timer"), "# drawbar unit: test\n").unwrap();
-    assert_problem(&sb, &[], "pool.reaper", "warn", "systemctl --user enable --now drawbar-pool-reap.timer");
-    let (_, report, text) = sb.report(&[]);
-    for id in ["pool.shim", "pool.path", "pool.credential", "pool.state"] {
+    let off = assert_problem(&sb, &[], "pool.reaper", "warn", "systemctl --user enable --now drawbar-pool-reap.timer");
+    assert!(off["message"].as_str().unwrap().contains("not enabled"), "{off}");
+    fs::write(sb.at("systemd/is-enabled-drawbar-pool-reap.timer"), "").unwrap();
+    let stopped =
+        assert_problem(&sb, &[], "pool.reaper", "warn", "systemctl --user enable --now drawbar-pool-reap.timer");
+    assert!(stopped["message"].as_str().unwrap().contains("not active"), "{stopped}");
+    fs::write(sb.at("systemd/is-active-drawbar-pool-reap.timer"), "").unwrap();
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    for id in ["pool.shim", "pool.path", "pool.credential", "pool.reaper", "pool.state"] {
         assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
     }
 }

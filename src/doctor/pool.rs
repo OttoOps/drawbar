@@ -42,7 +42,11 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
         (Ok(real), Slot::Ours) => {
             Check::ok("pool.shim", format!("{shown} is the boat shim, which calls the real boat at {}", real.display()))
         }
-        (Ok(_), Slot::Missing) => Check::warn("pool.shim", format!("{shown} is missing"), "run `drawbar install`"),
+        (Ok(_), Slot::Missing) => Check::fail(
+            "pool.shim",
+            format!("{shown} is missing, so agents' boat sandboxes skip the pool"),
+            "run `drawbar install`, or set pool.enabled = false to leave the boat shim off",
+        ),
         (Ok(_), Slot::Directory) => Check::fail(
             "pool.shim",
             format!("{shown} is a directory, not the boat shim"),
@@ -112,20 +116,24 @@ fn reaper(ctx: &Context<'_>, layout: &crate::install::Layout) -> Check {
         );
     }
     let systemctl = (ctx.var)(crate::install::SYSTEMCTL_ENV).unwrap_or_else(|| "systemctl".into());
-    let enabled = Command::new(systemctl)
-        .args(["--user", "is-enabled", "--quiet", POOL_TIMER])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if enabled {
-        Check::ok("pool.reaper", format!("{POOL_TIMER} is installed and enabled"))
-    } else {
-        Check::warn(
+    let is = |state: &str| {
+        Command::new(&systemctl)
+            .args(["--user", state, "--quiet", POOL_TIMER])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    match (is("is-enabled"), is("is-active")) {
+        (true, true) => Check::ok("pool.reaper", format!("{POOL_TIMER} is installed, enabled and active")),
+        (enabled, _) => Check::warn(
             "pool.reaper",
-            format!("{POOL_TIMER} is installed but not enabled, so idle pool sandboxes run until their auto-stop"),
+            format!(
+                "{POOL_TIMER} is installed but {}, so idle pool sandboxes run until their auto-stop",
+                if enabled { "not active" } else { "not enabled" }
+            ),
             format!("run `systemctl --user enable --now {POOL_TIMER}`"),
-        )
+        ),
     }
 }
