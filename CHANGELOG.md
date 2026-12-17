@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/OttoOps/drawbar/compare/v0.29.0...v0.30.0) - 2026-12-17
+
+### Added
+
+- *(doctor)* check the boat pool
+- *(install)* link the boat shim and its reaper
+- *(pool)* run drawbar as the boat shim
+
+### Fixed
+
+- *(pool)* keep a run's sandbox from other agents
+- *(pool)* never take the boat shim for the real boat
+- *(pool)* retire a sandbox a command still uses
+- *(pool)* run one real boat and hold every lease
+- *(install)* record the real boat for services
+- *(pool)* hold a lease while its command runs
+- *(pool)* record shim leases under the state lock
+- *(doctor)* fail on a missing boat shim
+- *(pool)* close boat shim review gaps
+
+### Other
+
+- *(pool)* document the boat shim's new limits
+- *(pool)* tighten the boat shim wording
+- *(pool)* document the boat shim review fixes
+- *(pool)* document the boat shim and ADR 0044
+
 ## [0.29.0](https://github.com/OttoOps/drawbar/compare/v0.28.0...v0.29.0) - 2026-12-17
 
 ### Added
