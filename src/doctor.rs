@@ -19,6 +19,8 @@
 //! - `daemons::checks` (Linux): the `git fsmonitor--daemon` processes, their RSS and verdicts, and
 //!   inotify watches against `fs.inotify.max_user_watches`.
 //! - [`drawbard_checks`]: whether `drawbard` answers on its socket in this drawbar's protocol.
+//! - `pool::checks` (Linux): the `boat` shim, that it comes first on `PATH`, the pool's boat config,
+//!   its reaper timer and its state.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -39,6 +41,8 @@ use crate::status::{ConfigState, DaemonState, Status, UnitState};
 #[cfg(target_os = "linux")]
 pub mod daemons;
 pub mod gitconfig;
+#[cfg(target_os = "linux")]
+pub mod pool;
 pub mod repos;
 #[cfg(target_os = "linux")]
 pub mod systemd;
@@ -78,6 +82,9 @@ per check, with a one-line fix under each problem:
              fs.inotify.max_user_watches (Linux)
   drawbard   drawbard answers on $XDG_RUNTIME_DIR/drawbar/drawbard.sock in this
              drawbar's protocol, and runs when drawbard.service is installed
+  pool       ~/.local/bin/boat is the boat shim when the real boat CLI is
+             installed, and comes first on PATH; the pool's boat config is
+             private, its reaper timer is enabled, and its state reads (Linux)
 
 Doctor changes nothing; it asks drawbard only for its protocol version. DRAWBAR_SYSTEMCTL names the systemctl program, and
 DRAWBAR_PROC the /proc tree to read.
@@ -247,7 +254,7 @@ impl Report {
     /// working directory.
     pub fn gather(var: &dyn Fn(&str) -> Option<OsString>, cwd: Option<&Path>) -> Self {
         let ctx = Context { var, cwd, status: Status::gather(var, cwd) };
-        let groups: [fn(&Context<'_>) -> Vec<Check>; 7] = [
+        let groups: [fn(&Context<'_>) -> Vec<Check>; 8] = [
             install_checks,
             path_checks,
             gitconfig::checks,
@@ -255,6 +262,7 @@ impl Report {
             systemd_checks,
             daemon_checks,
             drawbard_checks,
+            pool_checks,
         ];
         Self { version: crate::version(), checks: groups.iter().flat_map(|group| group(&ctx)).collect() }
     }
@@ -568,6 +576,16 @@ fn systemd_checks(ctx: &Context<'_>) -> Vec<Check> {
 #[cfg(target_os = "linux")]
 fn daemon_checks(ctx: &Context<'_>) -> Vec<Check> {
     daemons::checks(ctx)
+}
+
+#[cfg(target_os = "linux")]
+fn pool_checks(ctx: &Context<'_>) -> Vec<Check> {
+    pool::checks(ctx)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pool_checks(_ctx: &Context<'_>) -> Vec<Check> {
+    vec![Check::skip("pool.shim", "the boat pool needs Linux and is checked on Linux only")]
 }
 
 #[cfg(not(target_os = "linux"))]

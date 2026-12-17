@@ -300,12 +300,13 @@ fn a_healthy_install_passes_every_check_and_exits_zero() {
         "daemons.fsmonitor",
         "daemons.inotify",
         "drawbard.daemon",
+        "pool.shim",
     ] {
         assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
     }
     assert_eq!(check(&report, "repos.lease-lock")["message"], "the lease is free in 1 of 1 configured repositories");
     assert_eq!(check(&report, "daemons.fsmonitor")["message"], "no git fsmonitor--daemon is running");
-    assert!(text.contains("\nhealthy: 16 checks passed\n"), "{text}");
+    assert!(text.contains("\nhealthy: 17 checks passed\n"), "{text}");
     assert!(!text.contains("fix:"), "{text}");
 }
 
@@ -1043,4 +1044,39 @@ fn something_that_is_not_a_socket_in_a_directory_others_can_reach_is_not_offered
     let env = [("XDG_RUNTIME_DIR", run.to_str().unwrap())];
     let problem = assert_problem(&sb, &env, "drawbard.daemon", "warn", "`chmod 0700`");
     assert!(!problem["fix"].as_str().unwrap().contains("remove it"), "{problem}");
+}
+
+#[test]
+fn the_boat_shim_fails_while_another_boat_comes_first_on_path_or_its_reaper_is_missing() {
+    let sb = Sandbox::healthy();
+    let real = sb.at("opt/boat/bin/boat");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    fs::write(&real, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(sb.home(".config/drawbar")).unwrap();
+    fs::write(sb.home(".config/drawbar/config.toml"), format!("[pool]\nboat = \"{}\"\n", real.display())).unwrap();
+
+    let missing = assert_problem(&sb, &[], "pool.shim", "warn", "drawbar install");
+    assert!(missing["message"].as_str().unwrap().ends_with("boat is missing"), "{missing}");
+
+    fs::copy(&real, sb.home(".local/bin/boat")).unwrap();
+    assert_problem(&sb, &[], "pool.shim", "fail", "pool.enabled = false");
+    fs::remove_file(sb.home(".local/bin/boat")).unwrap();
+
+    symlink(sb.home(".local/opt/drawbar/drawbar"), sb.home(".local/bin/boat")).unwrap();
+    let other = sb.at("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::copy(&real, other.join("boat")).unwrap();
+    let path = format!("{}:{}", other.display(), sb.path);
+    assert_problem(&sb, &[("PATH", &path)], "pool.path", "fail", "ahead of");
+    assert_problem(&sb, &[], "pool.reaper", "fail", "drawbar install");
+
+    let units = sb.home(".config/systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(units.join("drawbar-pool-reap.timer"), "# drawbar unit: test\n").unwrap();
+    assert_problem(&sb, &[], "pool.reaper", "warn", "systemctl --user enable --now drawbar-pool-reap.timer");
+    let (_, report, text) = sb.report(&[]);
+    for id in ["pool.shim", "pool.path", "pool.credential", "pool.state"] {
+        assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
+    }
 }
