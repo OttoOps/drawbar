@@ -92,9 +92,31 @@ pub const PRUNE_SERVICE: &str = PRUNE_UNITS[0].0;
 pub const DRAWBARD: &str = "drawbard.service";
 /// [`DRAWBARD`]'s unit file, from `deploy/`.
 pub const DRAWBARD_UNIT: &str = include_str!("../deploy/drawbard.service");
-/// Every unit drawbar can write: [`UNITS`], then [`DRAWBARD`], then [`PRUNE_UNITS`].
-pub const ALL_UNITS: [(&str, &str); 7] =
-    [UNITS[0], UNITS[1], UNITS[2], UNITS[3], (DRAWBARD, DRAWBARD_UNIT), PRUNE_UNITS[0], PRUNE_UNITS[1]];
+/// The `boat` shim's entry in `~/.local/bin` (ADR 0041), which install links when it finds the
+/// real boat CLI and `pool.enabled` holds.
+pub const BOAT: &str = "boat";
+/// The boat pool's reaper units, which install writes with the `boat` shim, from `deploy/`.
+pub const POOL_UNITS: [(&str, &str); 2] = [
+    ("drawbar-pool-reap.service", include_str!("../deploy/drawbar-pool-reap.service")),
+    ("drawbar-pool-reap.timer", include_str!("../deploy/drawbar-pool-reap.timer")),
+];
+/// The timer in [`POOL_UNITS`] that install enables.
+pub const POOL_TIMER: &str = "drawbar-pool-reap.timer";
+/// The service [`POOL_TIMER`] starts, which uninstall stops so no reap outlives the install.
+pub const POOL_SERVICE: &str = POOL_UNITS[0].0;
+/// Every unit drawbar can write: [`UNITS`], then [`DRAWBARD`], then [`PRUNE_UNITS`], then
+/// [`POOL_UNITS`].
+pub const ALL_UNITS: [(&str, &str); 9] = [
+    UNITS[0],
+    UNITS[1],
+    UNITS[2],
+    UNITS[3],
+    (DRAWBARD, DRAWBARD_UNIT),
+    PRUNE_UNITS[0],
+    PRUNE_UNITS[1],
+    POOL_UNITS[0],
+    POOL_UNITS[1],
+];
 
 /// `drawbar install`'s help text.
 pub const INSTALL_USAGE: &str = "\
@@ -112,9 +134,14 @@ cargo-lane-sccache service and the cargo-lane golden and pool services and
 timers, enabling no timer. Set enabled = false under [lane] in
 ~/.config/drawbar/config.toml to leave the lane off, or to remove it.
 
+On Linux, when it finds the real boat CLI (pool.boat, else the first boat on
+PATH outside ~/.local/bin), it also links ~/.local/bin/boat, the boat shim, and
+installs and enables the drawbar-pool-reap systemd user timer. Set
+enabled = false under [pool] in that file to leave them off, or to remove them.
+
 Options:
-  --force         Replace a ~/.local/bin/git, drawbar or cargo lane link that
-                  drawbar did not make; uninstall puts it back
+  --force         Replace a ~/.local/bin/git, drawbar, boat or cargo lane link
+                  that drawbar did not make; uninstall puts it back
   --adopt-legacy  Replace a ~/.local/bin/git symlink to the agent-git wrapper
                   at ~/.local/opt/agent-git/git; uninstall puts it back
   --timers        Also install the drawbar-maintenance and drawbar-gc-daemons
@@ -141,13 +168,13 @@ failed; 2 for a bad argument.";
 pub const UNINSTALL_USAGE: &str = "\
 Usage: drawbar uninstall
 
-Removes the links and the binary copy that drawbar install made, puts back
-anything install replaced, removes the init.defaultRefFormat setting install
-added, stops, disables and removes the systemd user units install --timers,
---drawbard and --prune-worktrees wrote, removes the cargo lane, its units and
-its directories once no cargo run holds them, removes $XDG_RUNTIME_DIR/drawbar
-once no drawbard holds it, and removes the shim's record of the repositories it
-leased in, leaving git's own maintenance.repo entries alone.
+Removes the links and the binary copy that drawbar install made, the boat shim
+among them, puts back anything install replaced, removes the
+init.defaultRefFormat setting install added, stops, disables and removes the
+systemd user units install wrote, removes the cargo lane's directories once no
+cargo run holds them, removes $XDG_RUNTIME_DIR/drawbar once no drawbard holds
+it, and removes the shim's record of the repositories it leased in, leaving
+git's own maintenance.repo entries alone.
 
 Options:
   -h, --help  Print this help message
@@ -467,6 +494,8 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
         slots.push((name, slot));
     }
     let config = plan_config(layout)?;
+    #[cfg(target_os = "linux")]
+    let pool = boat::plan(layout, options)?;
     let units = planned_units(layout, options)?;
     if !units.is_empty() {
         let asked: Vec<(&str, &str)> = requested_units(options);
@@ -491,6 +520,8 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
     if !units.is_empty() {
         install_units(layout, options, &units)?;
     }
+    #[cfg(target_os = "linux")]
+    boat::apply(layout, pool)?;
     let drawbard_ours = unit_is_ours(&layout.units.join(DRAWBARD)).ok().flatten() == Some(true);
     if options.refresh_units && !options.drawbard && drawbard_ours {
         match restart_hazard(layout) {
@@ -541,9 +572,12 @@ fn requested_units(options: &Options) -> Vec<(&'static str, &'static str)> {
     ALL_UNITS.into_iter().filter(|(name, _)| asks_for(options, name)).collect()
 }
 
-/// Whether the flag that installs the unit `name` was given.
+/// Whether the flag that installs the unit `name` was given. No flag asks for [`POOL_UNITS`],
+/// which install writes with the `boat` shim.
 fn asks_for(options: &Options, name: &str) -> bool {
-    if name == DRAWBARD {
+    if POOL_UNITS.iter().any(|(unit, _)| *unit == name) {
+        false
+    } else if name == DRAWBARD {
         options.drawbard
     } else if PRUNE_UNITS.iter().any(|(unit, _)| *unit == name) {
         options.prune_worktrees
@@ -1002,7 +1036,10 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// The units install enables, which uninstall stops and disables before it removes them.
-const ENABLED: [&str; 4] = [TIMERS[0], TIMERS[1], DRAWBARD, PRUNE_TIMER];
+const ENABLED: [&str; 5] = [TIMERS[0], TIMERS[1], DRAWBARD, PRUNE_TIMER, POOL_TIMER];
+
+/// The services a timer starts, which uninstall stops before it removes them.
+const STARTED: [&str; 2] = [PRUNE_SERVICE, POOL_SERVICE];
 
 /// Removes what [`install`] put in `layout`, putting back what it replaced. Every step runs even
 /// when an earlier one fails, and each step's error is in the result, except that the links and the
@@ -1017,12 +1054,13 @@ pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
     let units_left = lane::units_left(layout)
         || ENABLED
             .iter()
-            .chain([&PRUNE_SERVICE])
+            .chain(&STARTED)
             .any(|name| unit_is_ours(&layout.units.join(name)).ok().flatten() == Some(true));
     if units_left {
         println!("drawbar: kept the links and {} while drawbar's units are installed", layout.binary.display());
     } else {
-        results.extend(crate::lane::SCRIPTS.iter().chain(&LINKS).map(|name| remove_link(layout, name)));
+        let links = crate::lane::SCRIPTS.iter().chain(&LINKS).chain([&BOAT]);
+        results.extend(links.map(|name| remove_link(layout, name)));
         results.push(lane::remove_dirs(layout));
     }
     results.push(remove_ref_format(layout));
@@ -1107,8 +1145,13 @@ fn remove_socket_dir(layout: &Layout) -> Result<(), String> {
 }
 
 fn remove_units(layout: &Layout) -> Result<(), String> {
+    remove_units_in(layout, &ALL_UNITS)
+}
+
+/// Stops, disables and removes those of `units` that are drawbar's, then reloads systemd.
+fn remove_units_in(layout: &Layout, units: &[(&str, &str)]) -> Result<(), String> {
     let mut ours = Vec::new();
-    for (name, _) in ALL_UNITS {
+    for &(name, _) in units {
         let path = layout.units.join(name);
         match unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? {
             Some(true) => ours.push(name),
@@ -1120,7 +1163,7 @@ fn remove_units(layout: &Layout) -> Result<(), String> {
         return Ok(());
     }
     let mut enabled: Vec<&str> =
-        ours.iter().copied().filter(|name| ENABLED.contains(name) || *name == PRUNE_SERVICE).collect();
+        ours.iter().copied().filter(|name| ENABLED.contains(name) || STARTED.contains(name)).collect();
     if !enabled.is_empty() {
         let loaded = fragments(layout, &enabled).map_err(|err| {
             format!("{err}; kept the units in {} so uninstall can disable them later", layout.units.display())
@@ -1135,7 +1178,7 @@ fn remove_units(layout: &Layout) -> Result<(), String> {
             }
         }
     }
-    let (stop, enabled): (Vec<&str>, Vec<&str>) = enabled.into_iter().partition(|name| *name == PRUNE_SERVICE);
+    let (stop, enabled): (Vec<&str>, Vec<&str>) = enabled.into_iter().partition(|name| STARTED.contains(name));
     if !enabled.is_empty() {
         let disable = ["disable", "--now"].into_iter().chain(enabled.iter().copied()).collect::<Vec<_>>();
         systemctl(layout, &disable, Stdio::inherit()).map_err(|err| {
@@ -1300,5 +1343,7 @@ fn remove_install_dir(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub mod boat;
 #[cfg(test)]
 mod tests;

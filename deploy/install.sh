@@ -175,6 +175,13 @@ install_release() {
   dir="$WORK/x/${name%.tar.gz}"
   [ -f "$dir/drawbar" ] || die "$name has no ${name%.tar.gz}/drawbar"
   "$dir/drawbar" --version >/dev/null 2>&1 || die "the drawbar in $name does not run on this machine; is it the right target?"
+  if [ "$BIN_DIR/boat" -ef "$INSTALLED" ]; then
+    help="$("$dir/drawbar" install --help 2>/dev/null || true)"
+    case "$help" in
+      *"/.local/bin/boat"*) ;;
+      *) die "the drawbar in $name cannot run as the boat shim that $BIN_DIR/boat is; set pool.enabled = false in the drawbar config and run drawbar install first" ;;
+    esac
+  fi
   "$dir/drawbar" install ${PASS[@]+"${PASS[@]}"} || rc=$?
   [ "$rc" -eq 0 ] || exit "$rc"
   echo "$("$BIN_DIR/drawbar" --version) installed. Remove it with: $0 --uninstall"

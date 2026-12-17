@@ -25,6 +25,10 @@ pub const LOCK: &str = install::UPDATE_LOCK;
 pub const PENDING: &str = install::UPDATE_PENDING;
 /// The environment variable naming the `gh` program, `gh` when unset or empty.
 pub const GH_ENV: &str = "DRAWBAR_GH";
+/// What `drawbar install --help` says in a release that can run as the `boat` shim, which an update
+/// needs while `~/.local/bin/boat` links to drawbar (ADR 0041).
+pub const BOAT_SHIM_HELP: &str = "~/.local/bin/boat";
+
 /// The first release whose `drawbar install` has `--refresh-units`, so the oldest `--version`
 /// update can install.
 pub const REFRESH_FLOOR: Version = Version { major: 0, minor: 7, patch: 0 };
@@ -565,11 +569,21 @@ impl Update<'_> {
             )));
         }
         let out = self.output(Command::new(&binary).args(["install", "--help"]), "the new drawbar")?;
-        if !String::from_utf8_lossy(&out.stdout).contains("--refresh-units") {
+        let help = String::from_utf8_lossy(&out.stdout);
+        if !help.contains("--refresh-units") {
             return Err(Stop::Error(format!(
                 "drawbar {} cannot refresh units during an update; run deploy/install.sh --version {} for it",
                 release.version,
                 release.version.tag()
+            )));
+        }
+        let boat_shim = install::classify(&self.layout, install::BOAT).is_ok_and(|slot| slot == install::Slot::Ours);
+        if boat_shim && !help.contains(BOAT_SHIM_HELP) {
+            return Err(Stop::Error(format!(
+                "drawbar {} cannot run as the boat shim that {} is; set pool.enabled = false in the drawbar config and \
+                 run `drawbar install` first, nothing was changed",
+                release.version,
+                self.layout.bin.join(install::BOAT).display()
             )));
         }
         Ok(binary)

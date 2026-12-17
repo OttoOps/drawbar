@@ -691,3 +691,25 @@ fn a_failure_after_the_swap_is_finished_offline_from_the_marker_it_wrote() {
     assert!(!sandbox.pending().exists());
     assert_eq!(sandbox.releases.requests().len(), requests);
 }
+
+#[test]
+fn a_release_that_cannot_be_the_boat_shim_is_refused_while_the_shim_is_installed() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    std::os::unix::fs::symlink(sandbox.installed(), sandbox.home(".local/bin/boat")).unwrap();
+    let old = sandbox.root.join("drawbar-old");
+    script(
+        &old,
+        &format!(
+            "case \"$1\" in --version) echo 'drawbar {NEWER}' ;; install) echo 'drawbar install [--refresh-units]' ;; esac\n"
+        ),
+    );
+    sandbox.releases.release(NEWER, &[&host_target()], &old);
+    sandbox.releases.set_latest(&format!("v{NEWER}"));
+    let before = sandbox.snapshot();
+
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains(&format!("drawbar {NEWER} cannot run as the boat shim")), "{stderr}");
+    assert!(stderr.contains("set pool.enabled = false"), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+}
