@@ -15,7 +15,11 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
+pub mod convert;
+pub mod lane;
 pub mod pool;
+
+pub use lane::Lane;
 
 /// Config file path below the config directory.
 pub const CONFIG_FILE: &str = "drawbar/config.toml";
@@ -124,19 +128,6 @@ pub struct Worktree {
     pub roots: Option<Vec<PathBuf>>,
 }
 
-/// The `[lane]` settings for the cargo lane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Lane {
-    /// `lane.enabled`: whether `drawbar install` installs the cargo lane on Linux, and keeps it.
-    pub enabled: bool,
-}
-
-impl Default for Lane {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
 /// Why a config file was ignored.
 #[derive(Debug)]
 pub enum ConfigError {
@@ -194,6 +185,12 @@ pub struct Location {
 }
 
 impl Location {
+    /// cargo-lane's old config file, in the config directory beside drawbar's.
+    #[must_use]
+    pub fn old_lane_file(&self) -> Option<PathBuf> {
+        Some(self.file.as_deref()?.parent()?.parent()?.join(convert::OLD_FILE))
+    }
+
     /// Reads the process environment.
     #[must_use]
     pub fn from_env() -> Self {
@@ -235,9 +232,31 @@ pub fn load_at(location: &Location, warn: impl FnOnce(&str)) -> Config {
 ///
 /// Any [`ConfigError`]: the file is unreadable, too large, not UTF-8, not TOML, or holds a bad value.
 pub fn load_file(path: &Path, home: Option<&Path>) -> Result<Config, ConfigError> {
+    Ok(read_table(path, home)?.map(|(_, config)| config).unwrap_or_default())
+}
+
+/// Reads `path` as [`load_file`] does: `None` when it is missing, else its TOML table and the
+/// settings it holds.
+///
+/// # Errors
+///
+/// As [`load_file`].
+pub fn read_table(path: &Path, home: Option<&Path>) -> Result<Option<(Table, Config)>, ConfigError> {
+    let Some(text) = read_text(path)? else { return Ok(None) };
+    let table: Table = text.parse().map_err(|err: toml::de::Error| syntax_error(&text, &err))?;
+    let config = parse_table(&table, home)?;
+    Ok(Some((table, config)))
+}
+
+/// The text of `path`, or `None` when it is missing.
+///
+/// # Errors
+///
+/// [`ConfigError::Read`], [`ConfigError::TooLarge`] or [`ConfigError::NotUtf8`].
+pub fn read_text(path: &Path) -> Result<Option<String>, ConfigError> {
     let file = match open_regular(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(ConfigError::Read(err)),
     };
     let mut bytes = Vec::new();
@@ -245,8 +264,7 @@ pub fn load_file(path: &Path, home: Option<&Path>) -> Result<Config, ConfigError
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge);
     }
-    let text = String::from_utf8(bytes).map_err(|_| ConfigError::NotUtf8)?;
-    parse(&text, home)
+    String::from_utf8(bytes).map(Some).map_err(|_| ConfigError::NotUtf8)
 }
 
 /// Opens `path` for reading without blocking, and only when it is a regular file.
@@ -273,15 +291,24 @@ pub fn open_regular(path: &Path) -> io::Result<File> {
 /// for a key drawbar does not accept.
 pub fn parse(text: &str, home: Option<&Path>) -> Result<Config, ConfigError> {
     let table: Table = text.parse().map_err(|err: toml::de::Error| syntax_error(text, &err))?;
+    parse_table(&table, home)
+}
+
+/// Reads the settings in a parsed TOML table, expanding `~/` in path lists against `home`.
+///
+/// # Errors
+///
+/// [`ConfigError::UnknownKey`] or [`ConfigError::Invalid`] for a key drawbar does not accept.
+pub fn parse_table(table: &Table, home: Option<&Path>) -> Result<Config, ConfigError> {
     let mut config = Config::default();
-    for (name, value) in &table {
+    for (name, value) in table {
         match name.as_str() {
             "fsmonitor" => parse_fsmonitor(section(name, value)?, home, &mut config.fsmonitor)?,
             "lease" => parse_lease(section(name, value)?, &mut config.lease)?,
             "drawbard" => parse_drawbard(section(name, value)?, &mut config.drawbard)?,
             "worktree" => parse_worktree(section(name, value)?, home, &mut config.worktree)?,
             "pool" => pool::parse_pool(section(name, value)?, home, &mut config.pool)?,
-            "lane" => parse_lane(section(name, value)?, &mut config.lane)?,
+            "lane" => lane::parse_lane(section(name, value)?, &mut config.lane)?,
             _ => return Err(ConfigError::UnknownKey(name.clone())),
         }
     }
@@ -359,17 +386,6 @@ fn parse_worktree(table: &Table, home: Option<&Path>, out: &mut Worktree) -> Res
         let key = format!("worktree.{name}");
         match name.as_str() {
             "roots" => out.roots = Some(paths(&key, value, home)?),
-            _ => return Err(ConfigError::UnknownKey(key)),
-        }
-    }
-    Ok(())
-}
-
-fn parse_lane(table: &Table, out: &mut Lane) -> Result<(), ConfigError> {
-    for (name, value) in table {
-        let key = format!("lane.{name}");
-        match name.as_str() {
-            "enabled" => out.enabled = value.as_bool().ok_or_else(|| invalid(&key, "true or false", value))?,
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }

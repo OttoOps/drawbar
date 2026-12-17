@@ -417,7 +417,7 @@ class LaneHarness(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_SHIM", "CARGO_LANE_DEPTH", "CARGO_LANE_OVERRIDE_REPORTED",
+            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_SHIM", "CARGO_LANE_DEPTH", "CARGO_LANE_OVERRIDE_REPORTED", "CARGO_LANE_SETTINGS", "CARGO_LANE_REFUSED", "CARGO_LANE_SOURCE",
                          "CARGO_LANE_RUN_ID", "CARGO_LANE_RUN_PID", "CARGO_LANE_RUN_T0", "CARGO_LANE_RUN_CMD",
                          "CARGO_HOME", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         }
@@ -1413,6 +1413,73 @@ class CargoLaneTest(LaneHarness):
         )
         self.assertEqual(r.stdout.strip(), "sometimes 3 unset")
         self.assertIn("ignoring unknown config key 'rm_rf'", r.stderr)
+
+    def test_settings_from_drawbar_replace_every_config_file(self) -> None:
+        self.machine_config(offload="off", local_slots="9")
+        self.set_config(offload="off", scope_slice="old.slice")
+        settings = "offload=always\nscope_slice=build.slice\nmutants_seconds_per_mutant=default=3 widgets=0.5\n"
+        r = self.loaded("offload scope_slice local_slots mutants_seconds_per_mutant", CARGO_LANE_SETTINGS=settings, CLAUDECODE="1")
+        self.assertEqual(r.stdout.split(), ["always", "build.slice", "2", "default=3", "widgets=0.5"])
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(self.decisions(), [])
+
+    def test_empty_settings_from_drawbar_mean_the_defaults(self) -> None:
+        self.set_config(offload="off")
+        r = self.loaded("offload pool_stopped_retire", CARGO_LANE_SETTINGS="")
+        self.assertEqual(r.stdout.split(), ["auto", "600"])
+
+    def test_settings_set_only_the_lanes_own_names(self) -> None:
+        settings = "PATH=/nowhere\nrm_rf=/\nnot a setting\n=x\noffload=always\n"
+        script = f'. "{self.lane}/lib/common.sh"; cl_load_config; echo "$offload ${{rm_rf:-unset}} $PATH"'
+        r = subprocess.run(["bash", "-c", script], env=self.env(CARGO_LANE_SETTINGS=settings), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.split(), ["always", "unset", self.env()["PATH"]])
+        self.assertEqual(r.stderr, "")
+
+    def test_drawbar_values_skip_the_old_number_checks(self) -> None:
+        r = self.loaded("pool_stopped_retire pool_hot_idle", CARGO_LANE_SETTINGS="pool_stopped_retire=0\npool_hot_idle=12345678901\n")
+        self.assertEqual(r.stdout.split(), ["0", "12345678901"])
+        self.assertEqual(r.stderr, "")
+
+    def test_refused_override_keys_are_reported_once_per_run(self) -> None:
+        refused = "ignoring lane.cargo.offload = \"off\" from /o.toml: an agent session's override can only tighten /c.toml"
+        script = f'. "{self.lane}/lib/common.sh"; cl_load_config; cl_load_config; echo "$CARGO_LANE_OVERRIDE_REPORTED"'
+        r = subprocess.run(
+            ["bash", "-c", script], env=self.env(CARGO_LANE_SETTINGS="offload=auto\n", CARGO_LANE_REFUSED=refused),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.stdout.strip(), "1")
+        self.assertEqual(r.stderr, f"cargo-lane: {refused}\n")
+        self.assertEqual([(d["decision"], d["reason"]) for d in self.decisions()], [("override-refused", refused)])
+        r = self.loaded("offload", CARGO_LANE_SETTINGS="offload=auto\n", CARGO_LANE_REFUSED=refused, CARGO_LANE_OVERRIDE_REPORTED="1")
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(len(self.decisions()), 1)
+
+    def test_status_names_where_drawbar_read_the_settings(self) -> None:
+        r = subprocess.run(
+            ["cargo-lane", "status"], cwd=self.repo,
+            env=self.env(CARGO_LANE_SETTINGS="offload=always\n", CARGO_LANE_SOURCE="/home/acme/.config/drawbar/config.toml"),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertIn("config: /home/acme/.config/drawbar/config.toml\n", r.stdout)
+        self.assertIn("offload: always", r.stdout)
+
+    def test_doctor_warns_when_drawbar_ignored_the_config(self) -> None:
+        shown = "/home/acme/.config/drawbar/config.toml"
+        for source, line in [(f"{shown} (ignored; defaults)", f"warn  config: {shown} (ignored; defaults)\n"),
+                             (shown, f"ok    config: {shown}\n")]:
+            r = subprocess.run(["cargo-lane", "doctor"], cwd=self.repo,
+                               env=self.env(CARGO_LANE_SETTINGS="", CARGO_LANE_SOURCE=source),
+                               capture_output=True, text=True, timeout=60)
+            self.assertIn(line, r.stdout)
+
+    def test_pool_slot_counts_match_repositories_in_any_case(self) -> None:
+        script = (f'. "{self.lane}/lib/common.sh"; . "{self.lane}/lib/pool.sh"; cl_load_config; '
+                  'pool_slots_for OttoOps/Drawbar; pool_slots_for acme/gears')
+        r = subprocess.run(
+            ["bash", "-c", script], env=self.env(CARGO_LANE_SETTINGS="pool_max=ottoops/drawbar:6 acme/WIDGETS:2 3\n"),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.stdout.split(), ["6", "3"], r.stderr)
 
     def test_worktree_tarball_skips_deleted_tracked_files(self) -> None:
         (self.repo / "src" / "lib.rs").unlink()

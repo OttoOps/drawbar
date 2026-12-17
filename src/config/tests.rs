@@ -80,6 +80,13 @@ fn defaults_match_the_documented_values() {
 }
 
 #[test]
+fn the_documented_defaults_are_the_defaults() {
+    let docs = include_str!("../../docs/src/configuration.md");
+    let block = docs.split("```toml\n").nth(1).and_then(|rest| rest.split("```").next()).unwrap();
+    assert_eq!(parse(block, Some(Path::new(HOME))).unwrap(), Config::default());
+}
+
+#[test]
 fn missing_file_yields_defaults_without_a_warning() {
     let dir = TempDir::new();
     let (config, lines) = load_warning(&dir.location());
@@ -159,7 +166,7 @@ fn parses_every_key() {
                 roots: Some(vec![PathBuf::from("/srv/acme/widgets"), PathBuf::from("/home/acme/src/acme/gadgets")]),
             },
             pool: pool::Pool::default(),
-            lane: Lane { enabled: false },
+            lane: Lane { enabled: false, ..Lane::default() },
         }
     );
 }

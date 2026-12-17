@@ -3,22 +3,23 @@
 # Sourced by boat-cargo: the warm sandbox pool (ADR 0019).
 
 pool_slots_for() {
-  local slug=$1 item n def=4 bad=""
+  local slug=${1,,} item repo n def=4 bad=""
   for item in $pool_max; do
-    n=${item##*:}
+    n=${item##*:} repo=${item%:*}
     if ! [[ $n =~ ^[0-9]{1,4}$ ]]; then
       cl_say "ignoring pool_max entry '$item': the slot count needs a whole number"
-      [ "${item%:*}" != "$slug" ] || bad=1
+      [ "${repo,,}" != "$slug" ] || bad=1
       continue
     fi
     case $item in
-      *:*) [ "${item%:*}" = "$slug" ] && { printf '%s\n' "$((10#$n))"; return; } ;;
+      *:*) [ "${repo,,}" = "$slug" ] && { printf '%s\n' "$((10#$n))"; return; } ;;
       *) def=$((10#$n)) ;;
     esac
   done
   if [ -n "$bad" ]; then
     for item in $(cl_defaults; printf '%s' "$pool_max"); do
-      [ "${item%:*}" = "$slug" ] && { printf '%s\n' "${item##*:}"; return; }
+      repo=${item%:*}
+      [ "${repo,,}" = "$slug" ] && { printf '%s\n' "${item##*:}"; return; }
     done
   fi
   printf '%s\n' "$def"

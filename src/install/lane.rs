@@ -7,16 +7,26 @@
 //! drawbar's, or the user manager does not answer, install leaves the lane off and says why, and
 //! installs the rest. With `lane.enabled = false`, install removes a lane it installed, as
 //! uninstall does. `install --refresh-units`, which `drawbar update` runs, leaves the lane alone.
+//!
+//! When install has put the lane in place and finds cargo-lane's old config, it moves the keys into
+//! drawbar's config file ([`config::convert`]), reports each one, and renames the old file with
+//! [`config::convert::MOVED_SUFFIX`], so nothing reads it again and no later install moves it
+//! twice. Until then the lane reads the old file itself ([`crate::lane::run`]). When the old file
+//! or drawbar's config file cannot be read, drawbar ignores its config file, or the moved keys would
+//! take that file past [`config::MAX_CONFIG_BYTES`], install stops before it changes anything; when
+//! writing or renaming fails, install fails. Either way the old file stays for the next install.
 
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use super::{Layout, Loaded, Options, Slot, UNIT_HEADER, classify, fragments, loads_ours, systemctl, unit_is_ours};
-use crate::config;
+use crate::config::convert::{Conversion, Report, What, moved_path};
+use crate::config::{self, ConfigError};
 use crate::lane::{self as embedded, Removal};
 
 /// The cargo lane's systemd user units, by file name, from `contrib/cargo-lane/systemd`. The
@@ -115,6 +125,7 @@ pub(super) fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
             ));
         }
     }
+    pending_move(layout)?;
     Ok(Plan::Install { links, files })
 }
 
@@ -174,7 +185,7 @@ fn install(layout: &Layout, links: &[(&'static str, Slot)], files: &[(PathBuf, S
          drawbar install again",
         config_file(layout)
     );
-    Ok(())
+    convert_config(layout)
 }
 
 /// The unit files install writes, by absolute path, with their contents: [`UNITS`] with
@@ -354,6 +365,189 @@ pub(super) fn remove_dirs(layout: &Layout) -> Result<(), String> {
         Err(err) => return Err(format!("cannot remove {}: {err}", layout.lane.display())),
     }
     Ok(())
+}
+
+/// Moves cargo-lane's old config into drawbar's, once. Each problem is a line of output, never a
+/// failed install: the old file then stays where it is, and the next install tries again.
+/// cargo-lane's old config, waiting to move into drawbar's config file.
+struct Move {
+    old: PathBuf,
+    moved: PathBuf,
+    new: PathBuf,
+    readers: Readers,
+    conversion: Conversion,
+}
+
+/// Who may read cargo-lane's old config: its permission bits and its group.
+#[derive(Clone, Copy)]
+struct Readers {
+    mode: u32,
+    gid: u32,
+}
+
+/// The move [`convert_config`] makes, worked out without changing anything: `None` when there is
+/// no old file, or drawbar moved one before.
+///
+/// # Errors
+///
+/// Why the old file cannot move: it or drawbar's config file cannot be read, drawbar ignores its
+/// config file, or the moved keys would take that file past [`config::MAX_CONFIG_BYTES`].
+fn pending_move(layout: &Layout) -> Result<Option<Move>, String> {
+    let (Some(old), Some(new)) = (layout.config.old_lane_file(), layout.config.file.clone()) else { return Ok(None) };
+    let left = |why: String| format!("left {} where it is: {why}", old.display());
+    let old_meta = match old.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
+        Err(err) => return Err(left(format!("cannot read {}: {err}; run drawbar install again", old.display()))),
+    };
+    let moved = moved_path(&old);
+    if moved.symlink_metadata().is_ok() {
+        return Ok(None);
+    }
+    let read = |path: &Path| config::read_text(path).map_err(|err| format!("{}: {err}", path.display()));
+    let (old_text, current) = match read(&old).and_then(|text| Ok((text, read(&new)?))) {
+        Ok((Some(text), current)) => (text, current),
+        Ok((None, _)) => return Ok(None),
+        Err(err) => return Err(left(format!("cannot read {err}; run drawbar install again"))),
+    };
+    let conversion = config::convert::convert(&old_text, current.as_deref(), layout.config.home.as_deref()).map_err(
+        |err| match err {
+            ConfigError::TooLarge => left(format!(
+                "its keys would take {} past {} bytes, which drawbar ignores; shorten one of them and run drawbar \
+                 install again",
+                new.display(),
+                config::MAX_CONFIG_BYTES
+            )),
+            err => left(format!("drawbar ignores {} ({err}); fix it and run drawbar install again", new.display())),
+        },
+    )?;
+    let meta = fs::metadata(&old).unwrap_or(old_meta);
+    let readers = Readers { mode: meta.permissions().mode() & 0o777 & reach(&old, &new, meta.gid()), gid: meta.gid() };
+    Ok(Some(Move { old, moved, new, readers, conversion }))
+}
+
+/// The permission bits that the directories on the way to `old`, and not on the way to `new`, let
+/// through to the old file's group `gid` and to everyone else: a directory those readers cannot
+/// search keeps the old file from them, whatever its own bits say.
+fn reach(old: &Path, new: &Path, gid: u32) -> u32 {
+    let Ok(old) = fs::canonicalize(old) else { return 0o700 };
+    let new = fs::canonicalize(new).unwrap_or_else(|_| new.to_owned());
+    let shared: Vec<PathBuf> = new
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| fs::canonicalize(dir).ok())
+        .map(|dir| dir.ancestors().map(Path::to_path_buf).collect())
+        .unwrap_or_default();
+    let mut mask = 0o777;
+    for dir in old.ancestors().skip(1).take_while(|dir| !shared.iter().any(|seen| seen == dir)) {
+        let Ok(meta) = fs::metadata(dir) else { return 0o700 };
+        let (mode, ours) = (meta.mode(), meta.gid() == gid);
+        if mode & 0o010 == 0 || !(ours || mode & 0o001 != 0) {
+            mask &= !0o070;
+        }
+        if mode & 0o001 == 0 || !(ours || mode & 0o010 != 0) {
+            mask &= !0o007;
+        }
+    }
+    mask
+}
+
+fn convert_config(layout: &Layout) -> Result<(), String> {
+    let say = |line: String| println!("drawbar: {line}");
+    if let (Some(old), Some(new)) = (layout.config.old_lane_file(), layout.config.file.as_deref()) {
+        let moved = moved_path(&old);
+        if old.symlink_metadata().is_ok() && moved.symlink_metadata().is_ok() {
+            say(format!(
+                "left {0} alone: drawbar moved cargo-lane's config into {1} before, as {2} shows; move any key you \
+                 still want into {1} by hand, then remove {0}",
+                old.display(),
+                new.display(),
+                moved.display()
+            ));
+            return Ok(());
+        }
+    }
+    let Some(Move { old, moved, new, readers, conversion }) = pending_move(layout)? else { return Ok(()) };
+    let (old_shown, new_shown) = (old.display(), new.display());
+    if let Some(text) = &conversion.text {
+        write_config(&new, text, readers).map_err(|err| {
+            format!("left {old_shown} where it is: cannot write {new_shown}: {err}; run drawbar install again")
+        })?;
+    }
+    say(format!("moved cargo-lane's config from {old_shown} into {new_shown}:"));
+    for report in &conversion.reports {
+        for line in describe(report, &new_shown.to_string()) {
+            say(format!("  {line}"));
+        }
+    }
+    fs::rename(&old, &moved).map_err(|err| {
+        format!(
+            "cannot rename {old_shown} to {}: {err}; {new_shown} holds its keys now, so run drawbar install again \
+             or remove {old_shown}",
+            moved.display()
+        )
+    })?;
+    say(format!(
+        "renamed {old_shown} to {}: the cargo lane reads [lane.cargo] and [pool] in {new_shown}, and nothing reads the \
+         old file",
+        moved.display()
+    ));
+    Ok(())
+}
+
+fn describe(report: &Report, new: &str) -> Vec<String> {
+    let name = &report.name;
+    match &report.what {
+        What::Moved(keys) => vec![format!("moved {name} to {}", keys.join(" and "))],
+        What::Kept(key) => vec![format!("left {name} out: {new} already sets {key}")],
+        What::Unknown => vec![format!("left {name} out: drawbar does not know it, and cargo-lane ignored it")],
+        What::Invalid(why) => vec![format!("left {name} out: {why}")],
+        What::Unread => {
+            vec![format!("left {name} out: it is on the last line, which has no newline, so cargo-lane never read it")]
+        }
+        What::ByHand(lines) => lines
+            .iter()
+            .map(|(table, line)| format!("left {name} out: add `{line}` under [{table}] in {new} by hand"))
+            .collect(),
+    }
+}
+
+/// Replaces the file `path` resolves to with `text` through a rename, so a config file linked from
+/// elsewhere stays linked. It keeps the file's permissions and group, less any group or other bit
+/// the old file's `readers` lack, counting the directories that kept it private ([`reach`]), and a new file gets the old file's permissions and group. When the
+/// group cannot be kept, or differs from the old file's, the file loses its group bits, so moved
+/// keys are never readable by more users than before.
+fn write_config(path: &Path, text: &str, readers: Readers) -> io::Result<()> {
+    let target = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && path.symlink_metadata().is_err() => path.to_owned(),
+        Err(err) => return Err(err),
+    };
+    let existing = fs::metadata(&target).ok();
+    let gid = existing.as_ref().map_or(readers.gid, MetadataExt::gid);
+    let mode = existing.as_ref().map_or(readers.mode, |meta| meta.mode() & 0o7777 & (readers.mode | 0o7700));
+    let dir = target.parent().ok_or_else(|| io::Error::other("it has no directory"))?;
+    fs::create_dir_all(dir)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            let _ = fchown(&file, None, Some(gid));
+            let held = file.metadata()?.gid();
+            let mode = if held == gid && held == readers.gid { mode } else { mode & !0o070 };
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn report(removals: Vec<Removal>) {

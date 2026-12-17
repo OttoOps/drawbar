@@ -1658,3 +1658,292 @@ mod boat_shim {
         sandbox.assert_installed();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn install_moves_cargo_lanes_old_config_into_drawbars_once() {
+    let sandbox = Sandbox::with_lane();
+    let old = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(
+        &old,
+        "offload_repos=acme/widgets:0.5:1 acme/gears\nscope=1\npool_max=acme/widgets:6\nbogus=1\noffload=sometimes\n",
+    )
+    .unwrap();
+    fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+    fs::write(sandbox.home(CONFIG), "# mine\n[lane]\nenabled = true\n").unwrap();
+    fs::set_permissions(sandbox.home(CONFIG), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let out = sandbox.ok(&["install"]);
+    let moved = sandbox.home(".config/cargo-lane/config.moved-to-drawbar");
+    for line in [
+        format!("drawbar: moved cargo-lane's config from {} into {}:", old.display(), sandbox.home(CONFIG).display()),
+        "drawbar:   moved offload_repos to lane.cargo.offload_repos".to_owned(),
+        "drawbar:   moved scope to lane.cargo.scope".to_owned(),
+        "drawbar:   moved pool_max to pool.cargo.repo_slots".to_owned(),
+        "drawbar:   left bogus out: drawbar does not know it, and cargo-lane ignored it".to_owned(),
+        "drawbar:   left offload out: `lane.cargo.offload` must be \"auto\", \"off\" or \"always\", not \"sometimes\""
+            .to_owned(),
+        format!("drawbar: renamed {} to {}", old.display(), moved.display()),
+    ] {
+        assert!(out.contains(&line), "{line}\n{out}");
+    }
+    let text = fs::read_to_string(sandbox.home(CONFIG)).unwrap();
+    assert_eq!(
+        text,
+        "# mine\n[lane]\nenabled = true\n\n[lane.cargo]\noffload_repos = [\"acme/widgets:0.5:1\", \"acme/gears\"]\n\
+         scope = \"on\"\n\n[pool.cargo]\nrepo_slots = { \"acme/widgets\" = 6 }\n"
+    );
+    assert_eq!(fs::metadata(sandbox.home(CONFIG)).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(old.symlink_metadata().is_err());
+    assert!(moved.is_file());
+    sandbox.assert_lane(true);
+
+    let out = sandbox.ok(&["install"]);
+    assert!(!out.contains("cargo-lane's config"), "{out}");
+    fs::write(&old, "offload_repos=acme/other\n").unwrap();
+    let out = sandbox.ok(&["install"]);
+    assert!(
+        out.contains(&format!("drawbar: left {} alone: drawbar moved cargo-lane's config into", old.display())),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(sandbox.home(CONFIG)).unwrap(), text);
+    assert!(old.is_file());
+    sandbox.ok(&["uninstall"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lane_left_off_leaves_cargo_lanes_old_config_alone() {
+    let sandbox = Sandbox::new();
+    let old = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "offload=off\n").unwrap();
+    let out = sandbox.ok(&["install"]);
+    assert!(!out.contains("cargo-lane's config"), "{out}");
+    assert_eq!(fs::read_to_string(&old).unwrap(), "offload=off\n");
+    assert_eq!(fs::read_to_string(sandbox.home(CONFIG)).unwrap(), LANE_OFF);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_broken_config_leaves_cargo_lanes_old_config_where_it_is() {
+    let sandbox = Sandbox::with_lane();
+    let old = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "offload=off\n").unwrap();
+    fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+    fs::write(sandbox.home(CONFIG), "[lane.cargo]\nbogus = 1\n").unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install"]);
+    assert!(err.contains(&format!("drawbar: left {} where it is: drawbar ignores", old.display())), "{err}");
+    assert!(err.contains("(unknown key `lane.cargo.bogus`); fix it and run drawbar install again"), "{err}");
+    assert_eq!(sandbox.snapshot(), before, "install changes nothing until the old config can move");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_move_that_would_outgrow_drawbars_config_stops_install() {
+    let sandbox = Sandbox::with_lane();
+    let old = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "local_slots=1\n").unwrap();
+    fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+    fs::write(sandbox.home(CONFIG), format!("# {}\n", "x".repeat(65_520))).unwrap();
+    let before = sandbox.snapshot();
+    let err = sandbox.refused(&["install"]);
+    assert!(err.contains(&format!("drawbar: left {} where it is: its keys would take", old.display())), "{err}");
+    assert!(err.contains("past 65536 bytes, which drawbar ignores"), "{err}");
+    assert_eq!(sandbox.snapshot(), before, "install changes nothing until the old config can move");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_old_config_drawbar_cannot_reach_stops_install_before_it_changes_anything() {
+    let sandbox = Sandbox::with_lane();
+    let dir = sandbox.home(".config/cargo-lane");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config"), "local_slots=1\n").unwrap();
+    let before = sandbox.snapshot();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = sandbox.drawbar(&["install"]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(&format!("drawbar: left {} where it is: cannot read", dir.join("config").display())), "{err}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_old_config_that_cannot_be_renamed_fails_install_and_moves_on_the_next() {
+    let sandbox = Sandbox::with_lane();
+    let dir = sandbox.home(".config/cargo-lane");
+    let old = dir.join("config");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&old, "local_slots=1\n").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let err = sandbox.refused(&["install"]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(err.contains(&format!("drawbar: cannot rename {}", old.display())), "{err}");
+    assert_eq!(fs::read_to_string(sandbox.home(CONFIG)).unwrap(), "[lane.cargo]\nlocal_slots = 1\n");
+    sandbox.assert_lane(true);
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("drawbar:   left local_slots out:"), "{out}");
+    assert!(old.symlink_metadata().is_err());
+    assert_eq!(fs::read_to_string(sandbox.home(CONFIG)).unwrap(), "[lane.cargo]\nlocal_slots = 1\n");
+    sandbox.ok(&["uninstall"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lane_install_that_fails_leaves_cargo_lanes_old_config_where_it_is() {
+    let sandbox = Sandbox::with_lane();
+    let old = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "local_slots=1\n").unwrap();
+    sandbox.fail_systemctl("daemon-reload", true);
+    sandbox.refused(&["install"]);
+    assert_eq!(fs::read_to_string(&old).unwrap(), "local_slots=1\n");
+    assert!(sandbox.home(CONFIG).symlink_metadata().is_err());
+    sandbox.fail_systemctl("daemon-reload", false);
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("drawbar:   moved local_slots to lane.cargo.local_slots"), "{out}");
+    assert!(old.symlink_metadata().is_err());
+    sandbox.ok(&["uninstall"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn moved_keys_are_no_more_readable_than_in_cargo_lanes_old_config() {
+    let sandbox = Sandbox::with_lane();
+    let old = sandbox.home(".config/cargo-lane/config");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "golden_repos=acme/private\n").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+    sandbox.ok(&["install"]);
+    assert_eq!(fs::read_to_string(sandbox.home(CONFIG)).unwrap(), "[lane.cargo]\ngolden_repos = [\"acme/private\"]\n");
+    assert_eq!(mode(&sandbox.home(CONFIG)), 0o600);
+
+    let moved = sandbox.home(".config/cargo-lane/config.moved-to-drawbar");
+    fs::remove_file(&moved).unwrap();
+    fs::write(&old, "local_slots=1\n").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(sandbox.home(CONFIG), fs::Permissions::from_mode(0o644)).unwrap();
+    sandbox.ok(&["install"]);
+    assert_eq!(mode(&sandbox.home(CONFIG)), 0o640);
+
+    fs::remove_file(&moved).unwrap();
+    fs::write(&old, "seed_timeout=5\n").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(old.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(sandbox.home(CONFIG), fs::Permissions::from_mode(0o644)).unwrap();
+    sandbox.ok(&["install"]);
+    assert!(fs::read_to_string(sandbox.home(CONFIG)).unwrap().contains("seed_timeout = 5"));
+    assert_eq!(mode(&sandbox.home(CONFIG)), 0o600, "a private directory kept the old file private");
+    sandbox.ok(&["uninstall"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linked_config_stays_linked_when_install_moves_keys_into_it() {
+    let sandbox = Sandbox::with_lane();
+    let old = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "local_slots=1\n").unwrap();
+    let real = sandbox.root.join("dotfiles/config.toml");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    fs::write(&real, "[lane]\nenabled = true\n").unwrap();
+    fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+    symlink(&real, sandbox.home(CONFIG)).unwrap();
+    sandbox.ok(&["install"]);
+    assert_eq!(fs::read_link(sandbox.home(CONFIG)).unwrap(), real);
+    assert_eq!(fs::read_to_string(&real).unwrap(), "[lane]\nenabled = true\n\n[lane.cargo]\nlocal_slots = 1\n");
+    sandbox.ok(&["uninstall"]);
+}
+
+/// Runs `cargo build` through the installed lane with a `systemd-run` that records its arguments,
+/// and returns them with the run's stderr.
+#[cfg(target_os = "linux")]
+fn scoped_build(sandbox: &Sandbox, extra: &[(&str, &str)]) -> (String, String) {
+    let mut cmd = sandbox.with_real_cargo(sandbox.home(".local/bin/cargo"));
+    let fake = sandbox.root.join("fake");
+    let log = sandbox.root.join("systemd-run.log");
+    let _ = fs::remove_file(&log);
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --help ] && exit 0\necho \"$*\" >> '{}'\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        log.display()
+    );
+    fs::write(fake.join("systemd-run"), script).unwrap();
+    fs::set_permissions(fake.join("systemd-run"), fs::Permissions::from_mode(0o755)).unwrap();
+    let work = sandbox.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    cmd.current_dir(&work).env("CARGO_LANE_SYSTEMD", "1").arg("build");
+    for (name, value) in extra {
+        cmd.env(name, value);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("real cargo build"), "{out:?}");
+    (fs::read_to_string(&log).unwrap_or_default(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lane_run_takes_its_settings_from_drawbars_config() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    let (calls, err) = scoped_build(&sandbox, &[]);
+    assert!(calls.contains("--slice=cargo-lane.slice"), "{calls}");
+    assert!(!err.contains("drawbar:"), "{err}");
+
+    fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+    fs::write(sandbox.home(CONFIG), "[lane.cargo]\nscope_slice = \"build.slice\"\n").unwrap();
+    let (calls, err) = scoped_build(&sandbox, &[]);
+    assert!(calls.contains("--slice=build.slice"), "{calls}");
+    assert!(!err.contains("drawbar:"), "{err}");
+
+    let old = sandbox.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "scope_slice=old.slice\n").unwrap();
+    let (calls, err) = scoped_build(&sandbox, &[]);
+    assert!(calls.contains("--slice=old.slice"), "until install moves it, the lane reads the old file: {calls}");
+    assert!(!err.contains("drawbar:"), "{err}");
+
+    sandbox.ok(&["install"]);
+    assert!(old.with_file_name("config.moved-to-drawbar").exists());
+    fs::write(&old, "scope_slice=old.slice\n").unwrap();
+    let (calls, err) = scoped_build(&sandbox, &[]);
+    assert!(calls.contains("--slice=build.slice"), "once install moved one, no old file is read: {calls}");
+    assert!(!err.contains("drawbar:"), "{err}");
+
+    fs::write(sandbox.home(CONFIG), "[lane.cargo]\nscope_slice = \"wide-open.slice\"\nscope = \"off\"\nbogus = 1\n")
+        .unwrap();
+    let (calls, err) = scoped_build(&sandbox, &[]);
+    assert!(calls.contains("--slice=cargo-lane.slice"), "a broken config keeps the cap: {calls}");
+    let warnings: Vec<&str> = err.lines().filter(|line| line.starts_with("drawbar:")).collect();
+    assert_eq!(warnings.len(), 1, "{err}");
+    assert!(warnings[0].contains("unknown key `lane.cargo.bogus`"), "{err}");
+    sandbox.ok(&["uninstall"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_override_cannot_move_the_lane_out_of_its_slice() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    let over = sandbox.root.join("override.toml");
+    fs::write(&over, "[lane.cargo]\nscope_slice = \"wide-open.slice\"\n").unwrap();
+    fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+    fs::write(sandbox.home(CONFIG), "[lane]\nenabled = true\n").unwrap();
+    let over_shown = over.display().to_string();
+    let (calls, err) = scoped_build(&sandbox, &[("CARGO_LANE_CONFIG", &over_shown), ("CLAUDECODE", "1")]);
+    assert!(calls.contains("--slice=cargo-lane.slice"), "{calls}");
+    assert!(err.contains("cargo-lane: ignoring lane.cargo.scope_slice = \"wide-open.slice\" from"), "{err}");
+    let decisions = fs::read_to_string(sandbox.home(".local/state/cargo-lane/decisions.jsonl")).unwrap();
+    assert!(decisions.contains("\"decision\":\"override-refused\""), "{decisions}");
+    let (calls, _) = scoped_build(&sandbox, &[("CARGO_LANE_CONFIG", &over_shown)]);
+    assert!(calls.contains("--slice=wide-open.slice"), "outside an agent session the override replaces: {calls}");
+    sandbox.ok(&["uninstall"]);
+}
