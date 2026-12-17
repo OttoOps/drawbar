@@ -235,6 +235,9 @@ fn billing_key_and_admin_commands_exit_77_without_reaching_boat() {
         &["run", "--personal", "--", "ls"],
         &["delete", "cargo-lane-run-widgets-1-2"],
         &["stop"],
+        &["delete", "--org", "acme", "bx_7"],
+        &["--api-url", "https://boat.acme.test", "stop", "bx_7"],
+        &["delete", "--label", "team=acme"],
     ] {
         let out = env.boat("agent-a", args);
         assert_eq!(out.status.code(), Some(77), "{args:?}: {out:?}");
@@ -248,6 +251,8 @@ fn billing_key_and_admin_commands_exit_77_without_reaching_boat() {
         assert_eq!(env.boat("agent-a", args).status.code(), Some(2), "{args:?}");
     }
     assert!(env.calls().contains(&"api-key list".to_owned()));
+    assert_eq!(env.boat("agent-a", &["delete", "bx_7", "bx_8"]).status.code(), Some(2));
+    assert_eq!((env.state_of("bx_7"), env.state_of("bx_8")), ("running".to_owned(), "running".to_owned()));
 }
 
 #[test]
@@ -290,9 +295,14 @@ fn other_commands_reach_the_real_boat_in_the_callers_environment_by_the_callers_
     assert!(calls.contains(&"scp bx_1:out.txt .".to_owned()), "{calls:?}");
     assert_eq!(env.homes("exec"), [caller.clone(), caller]);
     assert!(env.member("bx_1")["lastActive"].is_u64());
+    assert_eq!(env.member("bx_1")["users"].as_array().map(Vec::len), Some(1));
 
     let out = env.boat("agent-a", &["resume", "build"]);
     assert_eq!(out.status.code(), Some(77), "{out:?}");
+    let out = env.boat("agent-b", &["recover", "bx_1"]);
+    assert_eq!(out.status.code(), Some(77), "{out:?}");
+    assert_eq!(env.boat("agent-a", &["recover", "build"]).status.code(), Some(2));
+    assert!(env.calls().contains(&"recover bx_1".to_owned()));
     let out = env.boat("agent-a", &["list", "--json"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("\"bx_1\""), "{out:?}");
 }
@@ -310,16 +320,54 @@ fn a_sandbox_outside_the_pool_is_stopped_never_deleted() {
 }
 
 #[test]
-fn cargo_lane_reaches_the_real_boat_unchanged() {
+fn cargo_lane_reaches_the_real_boat_unchanged_but_what_it_runs_does_not() {
     let env = Env::new("");
     let lane = env.at("opt/cargo-lane/bin/cargo-lane");
     fs::create_dir_all(lane.parent().unwrap()).unwrap();
-    fs::write(&lane, "#!/bin/sh\nboat new --name cargo-lane-run-widgets-1-2 --json\nexit $?\n").unwrap();
+    let build = env.at("work/build.sh");
+    fs::write(&build, "#!/bin/sh\nboat new --type large\nexit $?\n").unwrap();
+    fs::write(
+        &lane,
+        format!(
+            "#!/bin/sh\ntimeout 30 boat new --name cargo-lane-run-widgets-1-2 --json || exit 1\n/bin/sh {}\nexit $?\n",
+            build.display()
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&lane, fs::Permissions::from_mode(0o755)).unwrap();
     let out = env.command("/bin/sh", "agent-a").arg(&lane).output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(env.calls(), ["new --name cargo-lane-run-widgets-1-2 --json"]);
-    assert_eq!(env.homes("new"), [env.at("credential").display().to_string()]);
+    let calls = env.calls();
+    assert_eq!(calls[0], "new --name cargo-lane-run-widgets-1-2 --json");
+    assert!(
+        calls[1..].iter().any(|c| c.starts_with("new --type large --ttl ") && c.contains("--name pool-any-")),
+        "{calls:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().last(), Some("bx_2"));
+    assert_eq!(env.member("bx_2")["status"], "leased");
+}
+
+#[test]
+fn a_no_env_sandbox_is_never_handed_out_twice() {
+    let env = Env::new("");
+    assert_eq!(env.ok("agent-a", &["new", "--no-env"]), "bx_1\n");
+    let out = env.boat("agent-a", &["delete", "bx_1"]);
+    assert!(stderr(&out).contains("made with --no-env, so the pool deletes it"), "{}", stderr(&out));
+    assert_eq!(env.member("bx_1")["retire"], true);
+    assert_eq!(env.ok("agent-b", &["new", "--no-env"]), "bx_2\n");
+}
+
+#[test]
+fn an_unreadable_pool_state_refuses_what_could_take_a_pool_sandbox() {
+    let env = Env::new("");
+    assert_eq!(env.ok("agent-a", &["new"]), "bx_1\n");
+    fs::write(env.at("state/drawbar/pool/pool.json"), "{").unwrap();
+    for args in [&["resume", "bx_1"][..], &["recover", "bx_1"]] {
+        let out = env.boat("agent-a", args);
+        assert_eq!(out.status.code(), Some(75), "{args:?}: {out:?}");
+        assert!(stderr(&out).contains("cannot tell whether"), "{}", stderr(&out));
+    }
+    assert!(!env.calls().iter().any(|c| c.starts_with("resume") || c.starts_with("recover")));
 }
 
 #[test]
