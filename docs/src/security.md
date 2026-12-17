@@ -264,8 +264,10 @@ use.
 leased it, which the lease records as a digest of the agent's session id, or of
 its working directory, never the id itself. The state also keeps the name an
 agent gave `boat new --name`. A `boat` call from a script in a `cargo-lane/bin/`
-directory reaches the real boat unchanged, with the pool's boat config, as
-cargo-lane needs until it takes its slots from the pool.
+directory, directly or through a wrapper such as `timeout`, reaches the real
+boat unchanged, with the pool's boat config, as cargo-lane needs until it
+takes its slots from the pool. A program the script runs, such as cargo or a
+test, is not the script, so its `boat` calls go through the pool.
 
 Every agent runs as the same user, can read the pool's boat config and can set
 any variable, so these rules keep agents from mistakes, such as a late
