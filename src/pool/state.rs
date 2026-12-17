@@ -5,7 +5,8 @@
 //! and since when. Every record a process makes for its own work is a guard: a [`Claim`] on a
 //! member, a [`Ticket`] for a start in flight and a [`Waiting`] mark. Each undoes its record when
 //! it goes out of scope, and a record whose process died without undoing it is dropped by the next
-//! process that reads the state, because its [`Holder`] is gone.
+//! process that reads the state, because its [`Holder`] is gone. A claim only changes the member
+//! while its own process still holds it.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -22,14 +23,17 @@ use serde_json::{Map, Value, json};
 
 use super::holder::Holder;
 use super::shape::Opt;
-use super::time::now;
+use super::time::{now, now_ms};
 use crate::registry;
 
 /// The state directory below `$XDG_STATE_HOME`.
 pub const DIR: &str = "drawbar/pool";
-/// How long a member may stay starting or stopping, or a start stay in flight, before it counts as
-/// abandoned whoever holds it.
+/// How long a start stays in flight, or a record no process holds stays, before it counts as
+/// abandoned.
 pub const STALE_SECS: u64 = 900;
+/// How long a start that left the count is remembered, in milliseconds: longer than any `boat
+/// limits` read that came before it can take to reach its budget check.
+const LEFT_MS: u64 = 600_000;
 
 const STATE: &str = "pool.json";
 const STATE_LOCK: &str = "pool.lock";
@@ -294,6 +298,9 @@ pub struct Member {
     pub lease_until: Option<u64>,
     /// When the lease was last used.
     pub last_active: Option<u64>,
+    /// The token of the lease it is under, which `drawbar pool release` names to end that lease
+    /// and no later one.
+    pub lease: Option<String>,
     /// Whether it is to be deleted once nobody holds it.
     pub retire: bool,
     /// The snapshot it was created from, when the pool created it.
@@ -323,6 +330,7 @@ impl Member {
             holder: Some(holder),
             lease_until: None,
             last_active: None,
+            lease: None,
             retire: false,
             from,
         }
@@ -347,6 +355,7 @@ impl Member {
         self.holder = None;
         self.lease_until = None;
         self.last_active = None;
+        self.lease = None;
         self.since = now();
     }
 
@@ -392,6 +401,9 @@ impl Member {
         }
         if let Some(from) = &self.from {
             map.insert("from".into(), json!(from));
+        }
+        if let Some(lease) = &self.lease {
+            map.insert("lease".into(), json!(lease));
         }
         out
     }
@@ -439,6 +451,7 @@ impl Member {
             },
             lease_until: opt_number("leaseUntil")?,
             last_active: opt_number("lastActive")?,
+            lease: text("lease"),
             retire: o.get("retire")?.as_bool()?,
             from: text("from"),
         };
@@ -510,6 +523,16 @@ pub struct Waiter {
     pub at: u64,
 }
 
+/// Starts that left the count: boat counts them by now, but a `boat limits` read before they left
+/// may not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    /// When they left, in milliseconds since the epoch.
+    pub at_ms: u64,
+    /// How many starts.
+    pub count: u64,
+}
+
 /// Everything in the state file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Data {
@@ -517,23 +540,30 @@ pub struct Data {
     pub members: BTreeMap<String, Member>,
     /// Starts in flight.
     pub starts: Vec<Start>,
+    /// Starts that left the count lately.
+    pub left: Vec<Left>,
     /// Acquires waiting.
     pub waiters: Vec<Waiter>,
 }
 
 impl Data {
     /// Drops what a dead process left: its starts and waits, its pending creates, and its claims,
-    /// which go back to free. Ends a lease no process holds once it is over.
+    /// which go back to free. Drops a start after [`STALE_SECS`] too. Ends a lease no process
+    /// holds once it is over.
     pub fn settle(&mut self, t: u64) {
-        let live =
-            |holder: Option<&Holder>, at: u64| t.saturating_sub(at) < STALE_SECS && holder.is_none_or(Holder::alive);
-        self.starts.retain(|s| live(s.holder.as_ref(), s.at));
-        self.waiters.retain(|w| live(Some(&w.holder), w.at));
-        self.members.retain(|_, m| m.id.is_some() || live(m.holder.as_ref(), m.since));
+        let held = |holder: Option<&Holder>, at: u64| match holder {
+            Some(holder) => holder.alive(),
+            None => t.saturating_sub(at) < STALE_SECS,
+        };
+        let ms = now_ms();
+        self.end_starts(ms, |s| !(t.saturating_sub(s.at) < STALE_SECS && s.holder.as_ref().is_none_or(Holder::alive)));
+        self.left.retain(|l| ms.saturating_sub(l.at_ms) < LEFT_MS);
+        self.waiters.retain(|w| w.holder.alive());
+        self.members.retain(|_, m| m.id.is_some() || held(m.holder.as_ref(), m.since));
         for m in self.members.values_mut() {
             let abandoned = match m.status {
                 Status::Free => false,
-                Status::Starting | Status::Stopping => !live(m.holder.as_ref(), m.since),
+                Status::Starting | Status::Stopping => !held(m.holder.as_ref(), m.since),
                 Status::Leased => match &m.holder {
                     Some(holder) => !holder.alive(),
                     None => m.lease_until.is_some_and(|until| t >= until),
@@ -551,6 +581,25 @@ impl Data {
     #[must_use]
     pub fn in_flight(&self) -> u64 {
         self.starts.iter().map(|s| s.count).sum()
+    }
+
+    /// Starts a `boat limits` read begun at `read_ms` may not count: those in flight, and those
+    /// that left the count since it began.
+    #[must_use]
+    pub fn in_flight_since(&self, read_ms: u64) -> u64 {
+        self.in_flight() + self.left.iter().filter(|l| l.at_ms >= read_ms).map(|l| l.count).sum::<u64>()
+    }
+
+    /// Takes the starts `gone` picks out of the count, and remembers that they left at `ms`.
+    pub fn end_starts(&mut self, ms: u64, gone: impl Fn(&Start) -> bool) -> u64 {
+        let (ended, kept): (Vec<Start>, Vec<Start>) =
+            std::mem::take(&mut self.starts).into_iter().partition(|s| gone(s));
+        self.starts = kept;
+        let count = ended.iter().map(|s| s.count).sum();
+        if count > 0 {
+            self.left.push(Left { at_ms: ms, count });
+        }
+        count
     }
 
     /// Whether an acquire that an agent is waiting on is waiting.
@@ -582,7 +631,8 @@ impl Data {
             .iter()
             .map(|w| json!({ "class": w.policy.name(), "holder": w.holder.to_json(), "at": w.at }))
             .collect();
-        json!({ "version": 1, "members": members, "starts": starts, "waiters": waiters })
+        let left: Vec<Value> = self.left.iter().map(|l| json!({ "atMs": l.at_ms, "count": l.count })).collect();
+        json!({ "version": 1, "members": members, "starts": starts, "left": left, "waiters": waiters })
     }
 
     fn from_json(value: &Value) -> Result<Self, String> {
@@ -622,30 +672,53 @@ impl Data {
             })
             .collect::<Option<_>>()
             .ok_or("a waiting acquire is malformed")?;
-        Ok(Self { members, starts, waiters })
+        let left = match value.get("left") {
+            None => Vec::new(),
+            Some(left) => left
+                .as_array()
+                .ok_or("it has no left")?
+                .iter()
+                .map(|l| Some(Left { at_ms: l.get("atMs")?.as_u64()?, count: l.get("count")?.as_u64()? }))
+                .collect::<Option<_>>()
+                .ok_or("a start that left is malformed")?,
+        };
+        Ok(Self { members, starts, left, waiters })
     }
 }
 
 /// A member this process is starting, checking or stopping. Dropped armed, it goes back to free,
-/// or out of the state when its create never got an id.
+/// or out of the state when its create never got an id. Once another process holds the member,
+/// the claim changes nothing.
 #[derive(Debug)]
 pub struct Claim<'s> {
     store: &'s Store,
     key: String,
+    holder: Holder,
     armed: bool,
 }
 
 impl<'s> Claim<'s> {
-    /// A claim on the member at `key`, which the caller has just taken under the state lock.
+    /// A claim on the member at `key`, which `holder`, this process, has just taken under the
+    /// state lock.
     #[must_use]
-    pub fn new(store: &'s Store, key: String) -> Self {
-        Self { store, key, armed: true }
+    pub fn new(store: &'s Store, key: String, holder: Holder) -> Self {
+        Self { store, key, holder, armed: true }
     }
 
     /// The member's key.
     #[must_use]
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    fn ours(&self, m: &Member) -> bool {
+        matches!(m.status, Status::Starting | Status::Stopping) && m.holder == Some(self.holder)
+    }
+
+    /// Whether this process still holds the member.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        self.store.read().is_ok_and(|d| d.members.get(&self.key).is_some_and(|m| self.ours(m)))
     }
 
     /// Gives the pending member its boat id.
@@ -655,12 +728,15 @@ impl<'s> Claim<'s> {
     /// When the state cannot be read or written.
     pub fn set_id(&mut self, id: &str) -> Result<(), String> {
         let old = self.key.clone();
-        self.store.with(|d| {
-            if let Some(mut m) = d.members.remove(&old) {
-                m.id = Some(id.to_owned());
-                d.members.insert(id.to_owned(), m);
+        let moved = self.store.with(|d| {
+            if !d.members.get(&old).is_some_and(|m| self.ours(m)) {
+                return None;
             }
+            let m = d.members.remove(&old)?;
+            d.members.insert(id.to_owned(), Member { id: Some(id.to_owned()), ..m });
+            Some(())
         })?;
+        moved.ok_or_else(|| format!("the pool lost track of {old}"))?;
         id.clone_into(&mut self.key);
         Ok(())
     }
@@ -672,7 +748,7 @@ impl<'s> Claim<'s> {
     /// When the state cannot be read or written, or the member is gone; the claim is undone then.
     pub fn finish<T>(mut self, f: impl FnOnce(&mut Member) -> T) -> Result<T, String> {
         let key = self.key.clone();
-        let out = self.store.with(|d| d.members.get_mut(&key).map(f))?;
+        let out = self.store.with(|d| d.members.get_mut(&key).filter(|m| self.ours(m)).map(f))?;
         let out = out.ok_or_else(|| format!("the pool lost track of {key}"))?;
         self.armed = false;
         Ok(out)
@@ -685,7 +761,11 @@ impl<'s> Claim<'s> {
     /// When the state cannot be read or written.
     pub fn forget(mut self) -> Result<(), String> {
         let key = self.key.clone();
-        self.store.with(|d| d.members.remove(&key))?;
+        self.store.with(|d| {
+            if d.members.get(&key).is_some_and(|m| self.ours(m)) {
+                d.members.remove(&key);
+            }
+        })?;
         self.armed = false;
         Ok(())
     }
@@ -698,10 +778,10 @@ impl Drop for Claim<'_> {
         }
         let key = self.key.clone();
         let _ = self.store.with(|d| {
-            let Some(m) = d.members.get_mut(&key) else { return };
+            let Some(m) = d.members.get_mut(&key).filter(|m| self.ours(m)) else { return };
             if m.id.is_none() {
                 d.members.remove(&key);
-            } else if matches!(m.status, Status::Starting | Status::Stopping) {
+            } else {
                 m.free();
             }
         });
@@ -736,7 +816,7 @@ impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         if self.armed {
             let token = self.token.clone();
-            let _ = self.store.with(|d| d.starts.retain(|s| s.token != token));
+            let _ = self.store.with(|d| d.end_starts(now_ms(), |s| s.token == token));
         }
     }
 }
@@ -767,11 +847,12 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// A token for a start record: this process's id and the time in nanoseconds.
+/// A token for a `kind` record, such as a start or a lease: this process's id and the time in
+/// nanoseconds.
 #[must_use]
-pub fn token() -> String {
+pub fn token(kind: &str) -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    format!("start-{}-{nanos}", std::process::id())
+    format!("{kind}-{}-{nanos}", std::process::id())
 }
 
 #[cfg(test)]
@@ -779,7 +860,7 @@ mod tests {
     use super::*;
 
     fn store() -> (Store, PathBuf) {
-        let base = std::env::temp_dir().join(format!("drawbar-pool-state-{}-{}", std::process::id(), token()));
+        let base = std::env::temp_dir().join(format!("drawbar-pool-state-{}-{}", std::process::id(), token("test")));
         fs::create_dir_all(&base).unwrap();
         fs::set_permissions(&base, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         (Store::open(base.join("pool")).unwrap(), base)
@@ -810,7 +891,13 @@ mod tests {
                 c.id = Some("bx_c".into());
                 d.members.insert(a.key(), a);
                 d.members.insert(c.key(), c);
-                d.starts.push(Start { token: token(), policy: Policy::Mutants, count: 8, holder: Some(me), at: now() });
+                d.starts.push(Start {
+                    token: token("start"),
+                    policy: Policy::Mutants,
+                    count: 8,
+                    holder: Some(me),
+                    at: now(),
+                });
             })
             .unwrap();
         let data = store.read().unwrap();
@@ -833,7 +920,7 @@ mod tests {
                 )
             })
             .unwrap();
-        drop(Claim::new(&store, "pending-pool-cargo-widgets-02".into()));
+        drop(Claim::new(&store, "pending-pool-cargo-widgets-02".into(), me));
         assert!(store.read().unwrap().members.is_empty());
 
         store
@@ -850,7 +937,7 @@ mod tests {
                 });
             })
             .unwrap();
-        drop(Claim::new(&store, "bx_1".into()));
+        drop(Claim::new(&store, "bx_1".into(), me));
         drop(Ticket::new(&store, "t1".into()));
         {
             let _waiting = Waiting::begin(&store, Policy::Agent, me).unwrap();
@@ -891,6 +978,76 @@ mod tests {
         assert_eq!(d.members["bx_3"].status, Status::Leased);
         assert!(!d.members.contains_key("pending-d"));
         assert!(d.starts.is_empty());
+    }
+
+    #[test]
+    fn a_start_that_left_after_a_limits_read_still_counts_for_it() {
+        let me = Holder::me().unwrap();
+        let dead = Holder { start: me.start + 1, ..me };
+        let read_ms = now_ms();
+        let mut d = Data::default();
+        for (token, holder) in [("done", Some(me)), ("dead", Some(dead))] {
+            d.starts.push(Start { token: token.into(), policy: Policy::Agent, count: 1, holder, at: now() });
+        }
+        assert_eq!(d.end_starts(now_ms(), |s| s.token == "done"), 1);
+        d.settle(now());
+        assert_eq!(d.in_flight(), 0);
+        assert_eq!(d.in_flight_since(read_ms), 2);
+        assert_eq!(d.in_flight_since(now_ms() + 1), 0);
+        d.left.push(Left { at_ms: now_ms() - LEFT_MS, count: 3 });
+        d.settle(now());
+        assert_eq!(d.in_flight_since(0), 2);
+    }
+
+    #[test]
+    fn live_holders_keep_their_claims_and_waits_past_the_stale_time() {
+        let me = Holder::me().unwrap();
+        let t = now();
+        let old = t - STALE_SECS - 60;
+        let mut d = Data::default();
+        let mut stopping = Member::pending("a".into(), cargo(1), me, None);
+        stopping.id = Some("bx_1".into());
+        stopping.status = Status::Stopping;
+        stopping.since = old;
+        let mut creating = Member::pending("b".into(), cargo(2), me, None);
+        creating.since = old;
+        d.members.insert("bx_1".into(), stopping);
+        d.members.insert("pending-b".into(), creating);
+        d.waiters.push(Waiter { policy: Policy::Agent, holder: me, at: old });
+        d.starts.push(Start { token: "t".into(), policy: Policy::Agent, count: 1, holder: Some(me), at: old });
+        d.settle(t);
+        assert_eq!(d.members["bx_1"].status, Status::Stopping);
+        assert!(d.members.contains_key("pending-b"));
+        assert!(d.interactive_waiting());
+        assert!(d.starts.is_empty());
+    }
+
+    #[test]
+    fn a_claim_changes_nothing_once_another_process_holds_the_member() {
+        let (store, base) = store();
+        let me = Holder::me().unwrap();
+        let other = Holder::of(std::os::unix::process::parent_id()).unwrap();
+        store
+            .with(|d| {
+                let mut m = Member::pending("pool-cargo-acme--widgets-01".into(), cargo(1), other, None);
+                m.id = Some("bx_1".into());
+                m.status = Status::Stopping;
+                d.members.insert("bx_1".into(), m);
+                d.members.insert("pending-x".into(), Member::pending("x".into(), cargo(2), other, None));
+            })
+            .unwrap();
+        let claim = Claim::new(&store, "bx_1".into(), me);
+        assert!(!claim.held());
+        assert!(claim.finish(Member::free).is_err());
+        drop(Claim::new(&store, "bx_1".into(), me));
+        assert!(Claim::new(&store, "pending-x".into(), me).set_id("bx_2").is_err());
+        drop(Claim::new(&store, "pending-x".into(), me));
+        assert!(Claim::new(&store, "bx_1".into(), me).forget().is_ok());
+        let data = store.read().unwrap();
+        assert_eq!(data.members["bx_1"].status, Status::Stopping);
+        assert_eq!(data.members["bx_1"].holder, Some(other));
+        assert!(data.members.contains_key("pending-x"));
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

@@ -53,7 +53,8 @@ Commands:
                             Hand out one of the repository's cargo-lane slots
   acquire mutants --count N [--holder-pid PID]
                             Count N one-shot starts for a mutants batch against its reserve
-  release REF [--retire]    Hand back the sandbox or batch REF names, and with --retire delete the sandbox
+  release REF [--retire]    End the lease or batch whose token REF is, or, by a sandbox's id or name,
+                            whatever lease it has now; with --retire also delete the sandbox
 
 acquire and release print one JSON object on stdout. acquire exits 0 with what it handed out, 75 with
 {\"error\", \"retry\", \"sandbox\", \"slot\"} when the pool cannot serve it now, and 77 when it never will.
@@ -77,7 +78,7 @@ pub struct Pool<'a> {
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let args: Vec<String> = match args.into_iter().map(OsString::into_string).collect() {
         Ok(args) => args,
-        Err(arg) => return usage(&format!("argument '{}' is not UTF-8", arg.to_string_lossy())),
+        Err(_) => return usage("an argument is not UTF-8"),
     };
     let Some((command, rest)) = args.split_first() else {
         println!("{USAGE}");

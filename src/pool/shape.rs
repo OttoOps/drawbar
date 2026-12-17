@@ -32,21 +32,12 @@ const VALUE_OPTIONS: [&str; 19] = [
 ];
 
 /// Options that do not change what sandbox `boat new` makes.
-const NOT_SHAPE: [&str; 13] = [
-    "--name",
-    "--ttl",
-    "--json",
-    "--no-update",
-    "--fail-fast",
-    "--no-auto-stop",
-    "--api-url",
-    "--org",
-    "--personal",
-    "--count",
-    "--wait",
-    "--yes",
-    "-y",
-];
+const NOT_SHAPE: [&str; 10] =
+    ["--name", "--ttl", "--json", "--no-update", "--fail-fast", "--no-auto-stop", "--count", "--wait", "--yes", "-y"];
+
+/// Options that pick another boat account or server, which every boat call of the pool would have
+/// to use too, or another machine.
+const NOT_SERVED: [&str; 4] = ["--host", "--org", "--personal", "--api-url"];
 
 /// Options whose value can hold an environment variable's value.
 const ENV_OPTIONS: [&str; 2] = ["--env", "--environment"];
@@ -76,15 +67,17 @@ pub struct Refused(pub String);
 ///
 /// # Errors
 ///
-/// [`Refused`] for `--count` other than 1 and for `--host`, which the pool does not serve.
+/// [`Refused`] for `--count` other than 1, and for `--host`, `--org`, `--personal` and
+/// `--api-url`, which the pool does not serve.
 pub fn parse(args: &[String]) -> Result<Request, Refused> {
     let pairs = options(args);
     let last = |key: &str| pairs.iter().rev().find(|(k, _)| k == key).and_then(|(_, v)| v.as_deref());
     if last("--count").is_some_and(|n| n != "1") {
         return Err(Refused("new --count".to_owned()));
     }
-    if pairs.iter().any(|(k, _)| k == "--host") {
-        return Err(Refused("new --host".to_owned()));
+    let name = |k: &str| k.split_once('=').map_or(k, |(name, _)| name).to_owned();
+    if let Some(k) = pairs.iter().map(|(k, _)| name(k)).find(|k| NOT_SERVED.contains(&k.as_str())) {
+        return Err(Refused(format!("new {k}")));
     }
     let parse_secs = |v: &str| v.parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -241,6 +234,15 @@ mod tests {
     fn refuses_what_the_pool_does_not_serve() {
         assert_eq!(req(&["--count", "3"]), Err(Refused("new --count".to_owned())));
         assert_eq!(req(&["--host", "x"]), Err(Refused("new --host".to_owned())));
+        for (args, flag) in [
+            (&["--org", "acme"][..], "--org"),
+            (&["--org=acme"], "--org"),
+            (&["--personal"], "--personal"),
+            (&["--personal=yes"], "--personal"),
+            (&["--api-url", "https://boat.example"], "--api-url"),
+        ] {
+            assert_eq!(req(args), Err(Refused(format!("new {flag}"))), "{args:?}");
+        }
         assert!(req(&["--count", "1"]).is_ok());
     }
 

@@ -223,8 +223,9 @@ entry fails. See
 
 `drawbar pool` runs the boat CLI that `boat` in the `[pool]` table names, by its
 absolute path. With no `boat` key it takes the first executable `boat` on
-`PATH` that is outside `~/.local/bin` and is not the drawbar binary, so it never
-runs a `boat` shim in the real CLI's place. It passes boat an argument list,
+`PATH` that is outside `~/.local/bin`, compared by the directory itself so a
+symlink or `..` that leads there is skipped too, and is not the drawbar binary,
+so it never runs a `boat` shim in the real CLI's place. It passes boat an argument list,
 never a shell line, and kills a call that outlives its deadline.
 
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`. drawbar creates the
@@ -234,13 +235,16 @@ it; otherwise every pool command refuses. It writes the state file `0600`
 through a rename. The state and every answer keep only the names of the
 variables an agent passes with `--env`, `-e` or `--environment`, never their
 values, which go to `boat new` alone, and only the name of a `boat new` option
-the pool does not know.
+the pool does not know. An argument that is not UTF-8 is refused without being
+printed.
 
 The pool stops and deletes only sandboxes it holds in its state, and stopped
 sandboxes named as the pool names them: `pool-any-*`, `pool-cargo-*` and
 cargo-lane's one-shot `cargo-lane-run-*`. It never stops a running sandbox it
-does not hold. Just before each stop or delete it asks boat about that sandbox
-again, and leaves it when its name or state changed since the list. See
+does not hold. Just before each stop or delete it checks that it still holds
+the sandbox, asks boat about it again, and leaves it when its name or state
+changed since the list. A release by lease token ends only that lease, never a
+later borrower's. See
 [The boat pool](boat-pool.md#reaping).
 
 ## Building Git
