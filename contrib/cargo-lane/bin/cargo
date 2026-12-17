@@ -21,14 +21,10 @@ for a in "$@"; do
   esac
 done
 
-if [ "${CARGO_LANE:-}" = off ] || [ -n "${CARGO_LANE_ACTIVE:-}" ]; then
-  if [ "${CARGO_LANE:-}" = off ] && [ -n "${CARGO_LANE_ACTIVE:-}" ]; then
-    reason="CARGO_LANE=off,CARGO_LANE_ACTIVE"
-  elif [ "${CARGO_LANE:-}" = off ]; then
-    reason="CARGO_LANE=off"
-  else
-    reason="CARGO_LANE_ACTIVE"
-  fi
+if [ "${CARGO_LANE:-}" = bypass ] || [ -n "${CARGO_LANE_ACTIVE:-}" ]; then
+  reason=""
+  case ${CARGO_LANE:-} in off|local|bypass) reason="CARGO_LANE=$CARGO_LANE" ;; esac
+  [ -z "${CARGO_LANE_ACTIVE:-}" ] || reason="${reason:+$reason,}CARGO_LANE_ACTIVE"
   cl_log_bypass "${sub:-${1:-cargo}}" "$reason"
   exec "$real" "$@"
 fi
@@ -39,6 +35,9 @@ case $sub in
   build|b|check|c|bench|doc|d|rustc|rustdoc|install|fix|llvm-cov|udeps|miri)
     cl_run_begin "$sub"
     cl_load_config
+    if cl_lane_local; then
+      cl_log "\"cmd\":\"$sub\",\"decision\":\"local\",\"reason\":$(cl_json "CARGO_LANE=$CARGO_LANE")"
+    fi
     cl_scope_exec "$sub" "$real" "$@" ;;
 esac
 exec "$real" "$@"

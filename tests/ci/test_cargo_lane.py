@@ -515,16 +515,16 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["fetch"])
 
-    def test_cargo_lane_off_passes_everything_through(self) -> None:
+    def test_cargo_lane_bypass_passes_everything_through(self) -> None:
         cg = self.tmp / "cgroup"
         cg.write_text("0::/user.slice/user-1000.slice/session-2.scope\n")
-        r = self.cargo("mutants", "--timeout", "60", CARGO_LANE="off", CARGO_LANE_PROC_CGROUP=str(cg))
+        r = self.cargo("mutants", "--timeout", "60", CARGO_LANE="bypass", CARGO_LANE_PROC_CGROUP=str(cg))
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.calls("cargo"), ["mutants --timeout 60"])
         self.assertEqual(self.calls("systemd-run"), [])
         (entry,) = self.decisions()
         self.assertEqual((entry["decision"], entry["cmd"], entry["reason"], entry["in_slice"]),
-                         ("bypass", "mutants", "CARGO_LANE=off", False))
+                         ("bypass", "mutants", "CARGO_LANE=bypass", False))
         self.assertEqual(entry["cwd"], str(self.repo))
         self.assertIsInstance(entry["pid"], int)
         self.assertNotIn("run", entry)
@@ -547,7 +547,7 @@ class CargoLaneTest(LaneHarness):
         r = self.cargo("test")
         self.assertEqual(r.returncode, 0, r.stderr)
         for _ in range(12):
-            b = self.cargo("check", CARGO_LANE="off")
+            b = self.cargo("check", CARGO_LANE="bypass")
             self.assertEqual(b.returncode, 0, b.stderr)
         st = subprocess.run(["cargo-lane", "status"], cwd=self.repo, env=self.env(),
                             capture_output=True, text=True, timeout=60)
@@ -556,6 +556,100 @@ class CargoLaneTest(LaneHarness):
         recent = st.stdout.split("recent decisions:\n", 1)[1].splitlines()
         self.assertTrue(any('"decision":"local"' in line for line in recent), recent)
         self.assertFalse(any('"decision":"bypass"' in line for line in recent), recent)
+
+    def assert_local_mode_test_in_the_slice(self, mode: str) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("test", "--locked", CARGO_LANE=mode, CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test --locked"])
+        self.assertEqual(self.calls("boat"), [])
+        (scope,) = self.calls("systemd-run")
+        self.assertIn("--slice=cargo-lane.slice", scope)
+        self.assertIn("ACTIVE=1", (self.log / "cargo.env").read_text())
+        (entry,) = self.decisions()
+        self.assertEqual((entry["cmd"], entry["decision"], entry["reason"]), ("test", "local", f"CARGO_LANE={mode}"))
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["cmd"], run["outcome"], run["where"]), ("test", "ok", "local"))
+
+    def test_local_mode_runs_a_test_in_the_slice(self) -> None:
+        self.assert_local_mode_test_in_the_slice("local")
+
+    def test_cargo_lane_off_is_the_local_mode(self) -> None:
+        self.assert_local_mode_test_in_the_slice("off")
+
+    def test_local_mode_waits_for_a_local_slot(self) -> None:
+        self.set_config(local_slots="1", local_slot_wait="0")
+        self.state.mkdir(parents=True, exist_ok=True)
+        held = os.open(self.state / "local-slot.1.lock", os.O_WRONLY | os.O_CREAT)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            r = self.cargo("clippy", CARGO_LANE="local", CLAUDECODE="1")
+        finally:
+            os.close(held)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("no local slot freed up", r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual((self.decisions()[-1]["decision"], self.decisions()[-1]["reason"]),
+                         ("lane-busy", "CARGO_LANE=local"))
+
+    def test_local_mode_keeps_a_build_in_the_slice(self) -> None:
+        r = self.cargo("build", CARGO_LANE="off")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["build"])
+        (scope,) = self.calls("systemd-run")
+        self.assertIn("--slice=cargo-lane.slice", scope)
+        (entry,) = self.decisions()
+        self.assertEqual((entry["cmd"], entry["decision"], entry["reason"]), ("build", "local", "CARGO_LANE=off"))
+        (run,) = self.assert_runs_complete()
+        self.assertEqual((run["cmd"], run["outcome"], run["where"]), ("build", "ok", "local"))
+
+    def test_local_mode_grades_mutants_on_the_local_lane(self) -> None:
+        write_exe(self.lane / "bin" / "mutants-remote", FAKE_MUTANTS_REMOTE)
+        r = self.cargo("mutants", "--timeout", "60", CARGO_LANE="local", FAKE_MUTANTS="100")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.calls("mutants-remote"), [])
+        self.assertEqual(self.calls("cargo")[-1], "mutants --timeout 60")
+        self.assertIn("MemoryMax=12G", self.calls("systemd-run")[-1])
+        self.assertIn("--slice=cargo-lane.slice", self.calls("systemd-run")[-1])
+        entry = self.decisions()[-1]
+        self.assertEqual((entry["decision"], entry["reason"]), ("local-lane", "CARGO_LANE=local"))
+        self.assertIn("(CARGO_LANE=local)", r.stderr)
+
+    def test_local_mode_reuses_only_a_local_lane_result(self) -> None:
+        write_exe(self.lane / "bin" / "mutants-remote", FAKE_MUTANTS_REMOTE)
+        boat = self.cargo("mutants", "--timeout", "60", FAKE_MUTANTS="100")
+        self.assertEqual(boat.returncode, 2, boat.stderr)
+        self.assertEqual(len(self.calls("mutants-remote")), 1)
+        local = self.cargo("mutants", "--timeout", "60", CARGO_LANE="local", FAKE_MUTANTS="100")
+        self.assertEqual(local.returncode, 2, local.stderr)
+        self.assertNotIn("reusing the mutants result", local.stderr)
+        self.assertEqual(self.calls("cargo")[-1], "mutants --timeout 60")
+        self.assertNotIn("graded_on", (self.repo / "mutants.out" / "outcomes.json").read_text())
+        runs = len(self.calls("cargo"))
+        again = self.cargo("mutants", "--timeout", "60", CARGO_LANE="local", FAKE_MUTANTS="100")
+        self.assertEqual(again.returncode, 2, again.stderr)
+        self.assertIn("reusing the mutants result", again.stderr)
+        self.assertIn("(local lane)", again.stderr)
+        self.assertEqual(len(self.calls("cargo")), runs)
+        self.assertEqual(len(self.calls("mutants-remote")), 1)
+
+    def test_local_mode_passes_light_subcommands_through(self) -> None:
+        r = self.cargo("fmt", "--check", CARGO_LANE="local")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["fmt --check"])
+        self.assertEqual(self.calls("systemd-run"), [])
+        self.assertEqual(self.decisions(), [])
+
+    def test_nested_cargo_in_local_mode_skips_the_lane(self) -> None:
+        cg = self.tmp / "cgroup"
+        cg.write_text("0::/user.slice/user-1000.slice/user@1000.service/cargo-lane.slice/cargo-lane-test-1.scope\n")
+        r = self.cargo("build", CARGO_LANE="local", CARGO_LANE_ACTIVE="1", CARGO_LANE_PROC_CGROUP=str(cg))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["build"])
+        self.assertEqual(self.calls("systemd-run"), [])
+        (entry,) = self.decisions()
+        self.assertEqual((entry["decision"], entry["reason"], entry["in_slice"]),
+                         ("bypass", "CARGO_LANE=local,CARGO_LANE_ACTIVE", True))
 
     def test_test_outside_an_agent_session_runs_locally(self) -> None:
         self.set_config(offload="auto", offload_repos="OttoOps/drawbar", offload_min_rustc="0")
