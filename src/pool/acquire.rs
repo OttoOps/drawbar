@@ -233,6 +233,42 @@ impl Refusal {
     }
 }
 
+/// Who an agent lease is for, as the `boat` shim names its caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lessee {
+    /// A digest of the caller's agent session or working directory, which only that caller
+    /// matches when it hands the lease back.
+    pub owner: Option<String>,
+    /// The `--name` the caller gave `boat new`, which stands for the sandbox's id in its later calls.
+    pub alias: Option<String>,
+}
+
+/// What a `boat stop` or `boat delete` from the shim did with a pooled sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandBack {
+    /// It ended the caller's lease, and the sandbox is free for the next agent.
+    Released {
+        /// Its key.
+        id: String,
+        /// Its name in boat.
+        name: String,
+    },
+    /// The sandbox is in the pool, but the caller holds no lease on it now.
+    NotHeld {
+        /// Its key.
+        id: String,
+        /// Its name in boat.
+        name: String,
+    },
+    /// A cargo-lane slot, which only cargo-lane hands back.
+    Cargo {
+        /// Its name in boat.
+        name: String,
+    },
+    /// No pooled sandbox has that id or name, and it is none of the caller's names.
+    Unknown,
+}
+
 /// A mutants batch's starts, counted until its holder exits or releases them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
@@ -266,6 +302,12 @@ enum Slot {
 
 fn hold_for(pid: Option<u32>) -> Result<Option<Holder>, Refusal> {
     pid.map(|pid| Holder::of(pid).ok_or_else(|| Refusal::now(format!("process {pid} is not running")))).transpose()
+}
+
+fn lease_to(m: &mut Member, holder: Option<Holder>, ttl: u64, lessee: &Lessee) {
+    lease(m, holder, ttl);
+    m.owner.clone_from(&lessee.owner);
+    m.alias.clone_from(&lessee.alias);
 }
 
 fn lease(m: &mut Member, holder: Option<Holder>, ttl: u64) {
@@ -345,6 +387,7 @@ impl Pool<'_> {
         ttl: Option<u64>,
         wait: u64,
         holder: Option<Holder>,
+        lessee: &Lessee,
     ) -> Result<Grant, Refusal> {
         let request = shape::parse(args).map_err(|refused| Refusal {
             refused: true,
@@ -358,7 +401,7 @@ impl Pool<'_> {
         let mut waiting = None;
         let mut noted: Option<Instant> = None;
         loop {
-            let (why, pause) = match self.agent_attempt(&request, ttl, backstop, holder)? {
+            let (why, pause) = match self.agent_attempt(&request, ttl, backstop, holder, lessee)? {
                 Agent::Got(grant) => return Ok(Grant { waited: began.elapsed().as_secs(), ..grant }),
                 Agent::Again(pause) if pause.is_zero() => continue,
                 Agent::Again(pause) => ("a pool sandbox could not be changed".to_owned(), pause),
@@ -385,6 +428,7 @@ impl Pool<'_> {
         ttl: u64,
         backstop: u64,
         holder: Option<Holder>,
+        lessee: &Lessee,
     ) -> Result<Agent, Refusal> {
         let listed_at = now();
         let list = match boat::list(self.boat) {
@@ -422,7 +466,7 @@ impl Pool<'_> {
                 let extended = self.boat.call(&["extend", &key, "--ttl", &backstop, "--json"], limit::CHANGE).ok;
                 if extended {
                     let grant = claim.finish(|m| {
-                        lease(m, holder, ttl);
+                        lease_to(m, holder, ttl, lessee);
                         self.agent_grant(m, "running", false)
                     });
                     return grant.map(Agent::Got).map_err(Refusal::now);
@@ -457,7 +501,7 @@ impl Pool<'_> {
                 drop(ticket);
                 if answer.ok {
                     let grant = claim.finish(|m| {
-                        lease(m, holder, ttl);
+                        lease_to(m, holder, ttl, lessee);
                         self.agent_grant(m, "resumed", true)
                     });
                     return grant.map(Agent::Got).map_err(Refusal::now);
@@ -489,7 +533,7 @@ impl Pool<'_> {
                     Some(id) => {
                         claim.set_id(&id).map_err(Refusal::now)?;
                         let grant = claim.finish(|m| {
-                            lease(m, holder, ttl);
+                            lease_to(m, holder, ttl, lessee);
                             self.agent_grant(m, "created", true)
                         });
                         grant.map(Agent::Got).map_err(Refusal::now)
@@ -1011,6 +1055,30 @@ impl Pool<'_> {
         Ok(out)
     }
 
+    /// Hands back the sandbox `reference` names, by its id, its name or `owner`'s alias for it,
+    /// when `owner` holds its lease now. A lease that ended, or that another caller holds, stays as
+    /// it is, so a late `boat delete` never takes a sandbox from the agent that has it now.
+    ///
+    /// # Errors
+    ///
+    /// When the state cannot be read or written.
+    pub fn hand_back(&self, reference: &str, owner: &str) -> Result<HandBack, String> {
+        self.store.with(|d| {
+            let Some(key) = d.find_for(reference, owner).map(Member::key) else { return HandBack::Unknown };
+            let Some(m) = d.members.get_mut(&key) else { return HandBack::Unknown };
+            if let Class::Cargo { .. } = m.class {
+                return HandBack::Cargo { name: m.name.clone() };
+            }
+            let name = m.name.clone();
+            if m.status == Status::Leased && m.owner.as_deref() == Some(owner) {
+                m.release();
+                HandBack::Released { id: key, name }
+            } else {
+                HandBack::NotHeld { id: key, name }
+            }
+        })
+    }
+
     /// Records that the leased sandbox `reference` was used now, which keeps a lease no process
     /// holds from ending for idleness.
     ///
@@ -1032,7 +1100,7 @@ impl Pool<'_> {
 pub fn run(pool: &Pool<'_>, request: &Request) -> ExitCode {
     let answer = match request {
         Request::Agent { args, ttl, wait, holder } => hold_for(*holder)
-            .and_then(|h| pool.agent(args, *ttl, wait.unwrap_or(pool.cfg.agent.wait_secs), h))
+            .and_then(|h| pool.agent(args, *ttl, wait.unwrap_or(pool.cfg.agent.wait_secs), h, &Lessee::default()))
             .map(|g| g.to_json()),
         Request::Cargo(req) => hold_for(req.holder)
             .and_then(|h| pool.cargo(req, req.wait.unwrap_or(pool.cfg.cargo.wait_secs), h))

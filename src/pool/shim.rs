@@ -1,0 +1,698 @@
+//! The `boat` shim (ADR 0041, ADR 0044): the drawbar binary run as `boat`, first on `PATH`.
+//!
+//! `boat new`, `boat run`, and `boat stop` or `boat delete` go through the pool in this process.
+//! Billing, key and admin commands, and the ones that would start or rename a pooled sandbox
+//! behind the pool's back, exit [`REFUSED`]. Every other command runs the real boat by its absolute
+//! path in the caller's own environment, with a `--name` the caller gave `boat new` turned into
+//! its sandbox's id, and a command run in a pooled sandbox keeps the caller's lease from ending
+//! idle. A call from cargo-lane's scripts runs the real boat unchanged, with the pool's boat config.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use super::acquire::{Grant, HandBack, Lessee, Refusal};
+use super::boat::{self, Cli, limit};
+use super::holder::Holder;
+use super::names::{self, Named};
+use super::state::{Data, Status};
+use super::time::now;
+use super::{Pool, REFUSED, TEMPFAIL, USAGE_ERROR, open_store, real_boat, say};
+use crate::config::{self, Location};
+
+/// Commands that change billing, keys, the account or an agent's session, which exit 77.
+pub const REFUSED_COMMANDS: [&str; 26] = [
+    "billing",
+    "wallet",
+    "org",
+    "api-key",
+    "app",
+    "webhook",
+    "telemetry",
+    "ai",
+    "login",
+    "logout",
+    "onboard",
+    "data-retention",
+    "ci",
+    "env",
+    "host",
+    "desktop",
+    "browser",
+    "prompt",
+    "steer",
+    "interrupt",
+    "network",
+    "share",
+    "unshare",
+    "key",
+    "dpa",
+    "subprocessors",
+];
+
+/// Subcommands of a refused command that only read, which reach the real boat.
+const READ_SUBCOMMANDS: [(&str, &[&str]); 6] = [
+    ("env", &["list", "info", "help"]),
+    ("api-key", &["list", "usage", "help"]),
+    ("ci", &["repos", "job", "logs", "help"]),
+    ("org", &["list", "help"]),
+    ("webhook", &["list", "help"]),
+    ("data-retention", &["status", "help"]),
+];
+
+/// Refused commands that only read when they are given no subcommand.
+const BARE_READS: [&str; 10] =
+    ["billing", "wallet", "org", "telemetry", "ci", "env", "api-key", "webhook", "dpa", "subprocessors"];
+
+/// `boat snapshot` subcommands that delete or share a snapshot.
+const SNAPSHOT_REFUSED: [&str; 4] = ["delete", "rm", "share", "unshare"];
+
+/// Commands that would start or rename a sandbox, which the pool alone does to its own.
+const POOL_ONLY: [&str; 3] = ["resume", "fork", "rename"];
+
+/// Commands that work in a sandbox, so their use keeps the caller's lease on it from ending idle.
+const IN_SANDBOX: [&str; 6] = ["exec", "ssh", "scp", "push", "forward", "files"];
+
+/// boat's global options that take a value.
+const GLOBAL_VALUE: [&str; 3] = ["--api-url", "--org", "--key-file"];
+
+/// boat's command options that take a value, which are never the sandbox an argument names.
+const VALUE_OPTIONS: [&str; 26] = [
+    "--api-url",
+    "--org",
+    "--key-file",
+    "--cwd",
+    "--timeout",
+    "--status",
+    "--kill",
+    "--attach",
+    "--to",
+    "--ttl",
+    "--hours",
+    "-e",
+    "--env",
+    "--environment",
+    "--type",
+    "--from",
+    "--name",
+    "--network",
+    "--allow",
+    "--inbound",
+    "--allow-from",
+    "--visibility",
+    "--file",
+    "--setup-file",
+    "--count",
+    "--push",
+];
+
+/// `boat run` options that pick the sandbox it runs in.
+const RUN_SHAPE: [&str; 6] = ["--from", "--type", "--env", "--environment", "--org", "--api-url"];
+
+/// `boat run` options with a value that the pool's run handles itself, or drops: the pool's calls
+/// use the pool's own boat config.
+const RUN_VALUE: [&str; 4] = ["--push", "--cwd", "--timeout", "--key-file"];
+
+/// Where cargo-lane's scripts live, under any prefix. A call from a process running one of them
+/// runs the real boat unchanged, since cargo-lane keeps its own sandboxes.
+pub const DIRECT_CALLERS: [&str; 1] = ["/cargo-lane/bin/"];
+
+/// How many ancestors of the shim are checked for a direct caller.
+const ANCESTORS: usize = 10;
+
+/// The variables that name the agent session a call comes from, first match wins.
+pub const SESSION_VARS: [&str; 3] = ["T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"];
+
+/// Runs the shim with the arguments after `boat`.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let args: Vec<OsString> = args.into_iter().collect();
+    let location = Location::from_env();
+    let cfg = config::load_at(&location, |line| eprintln!("{line}")).pool;
+    let boat = match real_boat(&cfg, &location) {
+        Ok(boat) => boat,
+        Err(why) => {
+            say(&why);
+            return ExitCode::from(TEMPFAIL);
+        }
+    };
+    if direct_caller() {
+        return exec(boat.command().args(&args), &boat.path);
+    }
+    let call = Call::parse(&args);
+    let Some(command) = call.command.clone().filter(|_| !call.help) else {
+        return passthrough(&boat, &args);
+    };
+    let rest = &args[call.at + 1..];
+    let positionals = positionals(rest);
+    let first = positionals.first().map(|(_, a)| a.as_str());
+    if REFUSED_COMMANDS.contains(&command.as_str()) {
+        let read = match first {
+            None => BARE_READS.contains(&command.as_str()),
+            Some(sub) => READ_SUBCOMMANDS.iter().any(|(c, subs)| *c == command && subs.contains(&sub)),
+        };
+        if read {
+            return passthrough(&boat, &args);
+        }
+        return refuse(&[command.as_str()].into_iter().chain(first).collect::<Vec<_>>().join(" "));
+    }
+    if command == "snapshot" && first.is_some_and(|sub| SNAPSHOT_REFUSED.contains(&sub)) {
+        return refuse(&format!("snapshot {}", first.unwrap_or_default()));
+    }
+    match command.as_str() {
+        "new" | "run" | "stop" | "delete" => {}
+        _ => return in_place(&boat, &args, call.at, &command, &positionals),
+    }
+    let Some(words) = utf8(&args) else {
+        say("an argument to boat is not UTF-8");
+        return ExitCode::from(USAGE_ERROR);
+    };
+    let rest = &words[call.at + 1..];
+    let globals = &words[..call.at];
+    if command == "stop" || command == "delete" {
+        if rest.iter().any(|a| a == "--status" || a.starts_with("--status=")) {
+            return passthrough(&boat, &args);
+        }
+        let Some(target) = first else { return refuse(&format!("{command} without a sandbox id")) };
+        return with_pool(&cfg, &boat, |pool| stop(pool, &command, target, json_asked(&words)));
+    }
+    if let Some(flag) = globals.iter().find(|a| ["--org", "--api-url"].contains(&option_name(a))) {
+        return refuse(&format!("{} {command}", option_name(flag)));
+    }
+    if command == "new" {
+        let lessee = Lessee { owner: Some(owner()), alias: last_value(rest, "--name") };
+        return with_pool(&cfg, &boat, |pool| new(pool, rest, &lessee, json_asked(&words)));
+    }
+    let Some(run) = Run::parse(rest) else { return passthrough(&boat, &args) };
+    with_pool(&cfg, &boat, |pool| run_in_pool(pool, &boat, &run, json_asked(&words)))
+}
+
+/// The arguments before the command: the command's index, and whether help or a version was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Call {
+    command: Option<String>,
+    at: usize,
+    help: bool,
+}
+
+impl Call {
+    fn parse(args: &[OsString]) -> Self {
+        let mut i = 0;
+        let mut help = false;
+        while let Some(arg) = args.get(i).map(|a| a.to_string_lossy()) {
+            if !arg.starts_with('-') || arg == "-" {
+                break;
+            }
+            help |= ["-h", "--help", "-V", "--version"].contains(&arg.as_ref());
+            i += if GLOBAL_VALUE.contains(&arg.as_ref()) { 2 } else { 1 };
+        }
+        let command = args.get(i).map(|a| a.to_string_lossy().into_owned());
+        let at = i.min(args.len());
+        let help = help
+            || args
+                .get(at + 1..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| a == "-h" || a == "--help");
+        Self { command, at, help }
+    }
+}
+
+/// The positional arguments of a command's arguments, with their index, up to `--`.
+fn positionals(rest: &[OsString]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = rest.get(i) {
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            break;
+        }
+        if VALUE_OPTIONS.contains(&text.as_ref()) {
+            i += 2;
+            continue;
+        }
+        if !text.starts_with('-') || text == "-" {
+            out.push((i, text.into_owned()));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn option_name(arg: &str) -> &str {
+    arg.split_once('=').map_or(arg, |(name, _)| name)
+}
+
+fn utf8(args: &[OsString]) -> Option<Vec<String>> {
+    args.iter().map(|a| a.to_str().map(str::to_owned)).collect()
+}
+
+fn json_asked(words: &[String]) -> bool {
+    words.iter().take_while(|a| *a != "--").any(|a| a == "--json")
+}
+
+fn last_value(args: &[String], flag: &str) -> Option<String> {
+    let mut found = None;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if arg == "--" {
+            break;
+        }
+        if arg == flag {
+            found = args.get(i + 1).cloned();
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix(flag).and_then(|v| v.strip_prefix('=')) {
+            found = Some(value.to_owned());
+        }
+        i += 1;
+    }
+    found.filter(|v| !v.is_empty())
+}
+
+/// Who is calling: a digest of the agent session [`SESSION_VARS`] names, or of the working
+/// directory when none is set. Only the same caller hands back a lease it took.
+#[must_use]
+pub fn owner() -> String {
+    let session = SESSION_VARS
+        .iter()
+        .find_map(|name| env::var(name).ok().filter(|v| !v.is_empty()).map(|v| format!("{name}={v}")));
+    let key = session
+        .unwrap_or_else(|| format!("cwd={}", env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()));
+    Sha256::digest(key.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether a process above this one runs a script from one of the [`DIRECT_CALLERS`] directories.
+fn direct_caller() -> bool {
+    let mut pid = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get().unsigned_abs());
+    for _ in 0..ANCESTORS {
+        if pid <= 1 {
+            return false;
+        }
+        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+        let runs_lane = cmdline.split(|b| *b == 0).take(2).any(|arg| {
+            let arg = String::from_utf8_lossy(arg);
+            !arg.starts_with('-')
+                && DIRECT_CALLERS.iter().any(|dir| arg.contains(dir))
+                && Path::new(arg.as_ref()).is_file()
+        });
+        if runs_lane {
+            return true;
+        }
+        pid = parent_of(pid);
+    }
+    false
+}
+
+fn parent_of(pid: u32) -> u32 {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat.rsplit_once(')').and_then(|(_, after)| after.split_whitespace().nth(1)?.parse().ok()))
+        .unwrap_or(0)
+}
+
+fn exec(cmd: &mut Command, path: &Path) -> ExitCode {
+    let err = cmd.exec();
+    say(&format!("cannot run {}: {err}", path.display()));
+    ExitCode::from(TEMPFAIL)
+}
+
+/// Runs the real boat in the caller's own environment.
+fn passthrough(boat: &Cli, args: &[OsString]) -> ExitCode {
+    exec(Command::new(&boat.path).args(args), &boat.path)
+}
+
+fn refuse(what: &str) -> ExitCode {
+    say(&format!(
+        "`boat {what}` is not available to agents on this machine (ADR 0041); tell the machine's owner what you \
+         need and why"
+    ));
+    ExitCode::from(REFUSED)
+}
+
+/// Runs a command on the real boat, after turning the caller's alias for a pooled sandbox into its
+/// id, refusing to start or rename a pooled sandbox, and recording the use of a pooled sandbox.
+fn in_place(boat: &Cli, args: &[OsString], at: usize, command: &str, positionals: &[(usize, String)]) -> ExitCode {
+    let Ok(store) = open_store() else { return passthrough(boat, args) };
+    let Ok(data) = store.read() else { return passthrough(boat, args) };
+    let owner = owner();
+    let mut args = args.to_vec();
+    let target = if command == "files" { positionals.get(1) } else { positionals.first() };
+    let mut used = None;
+    if command == "scp" {
+        for (i, arg) in positionals {
+            let Some((reference, path)) = arg.split_once(':') else { continue };
+            if let Some((key, alias)) = resolve(&data, reference, &owner) {
+                if alias {
+                    args[at + 1 + i] = OsString::from(format!("{key}:{path}"));
+                }
+                used.get_or_insert(key);
+            }
+        }
+    } else if let Some((i, reference)) = target {
+        if let Some((key, alias)) = resolve(&data, reference, &owner) {
+            if POOL_ONLY.contains(&command) {
+                return refuse(&format!("{command} {reference}, a pool sandbox (`boat new` hands one out)"));
+            }
+            if alias {
+                args[at + 1 + i] = OsString::from(&key);
+            }
+            used = Some(key);
+        }
+    }
+    if let Some(key) = used.filter(|_| IN_SANDBOX.contains(&command)) {
+        let _ = store.with(|d| {
+            if let Some(m) = d.members.get_mut(&key).filter(|m| m.status == Status::Leased) {
+                m.last_active = Some(now());
+            }
+        });
+    }
+    passthrough(boat, &args)
+}
+
+/// The key of the pooled sandbox `reference` names, and whether it named it by the caller's alias.
+fn resolve(data: &Data, reference: &str, owner: &str) -> Option<(String, bool)> {
+    let m = data.find_for(reference, owner)?;
+    let key = m.key();
+    m.id.as_ref()?;
+    let alias = data.find(reference).is_none();
+    Some((key, alias))
+}
+
+fn with_pool(cfg: &config::pool::Pool, boat: &Cli, f: impl FnOnce(&Pool<'_>) -> ExitCode) -> ExitCode {
+    let store = match open_store() {
+        Ok(store) => store,
+        Err(why) => {
+            say(&why);
+            return ExitCode::from(TEMPFAIL);
+        }
+    };
+    let Some(me) = Holder::me() else {
+        say("cannot read this process's start time from /proc");
+        return ExitCode::from(TEMPFAIL);
+    };
+    f(&Pool { cfg, boat, store: &store, say: &say, me })
+}
+
+fn new(pool: &Pool<'_>, args: &[String], lessee: &Lessee, json: bool) -> ExitCode {
+    match pool.agent(args, None, pool.cfg.agent.wait_secs, None, lessee) {
+        Ok(grant) => {
+            announce(pool, &grant, json);
+            ExitCode::SUCCESS
+        }
+        Err(refusal) => refused(&refusal),
+    }
+}
+
+fn refused(refusal: &Refusal) -> ExitCode {
+    if refusal.refused {
+        say(&format!("{}; it is not available to agents on this machine (ADR 0041)", refusal.why));
+        ExitCode::from(REFUSED)
+    } else {
+        say(&refusal.why);
+        ExitCode::from(TEMPFAIL)
+    }
+}
+
+fn how(grant: &Grant) -> &'static str {
+    match grant.via {
+        "running" => "reused a running pool sandbox",
+        "resumed" => "resumed a stopped pool sandbox",
+        _ => "started a new pool sandbox",
+    }
+}
+
+fn announce(pool: &Pool<'_>, grant: &Grant, json: bool) {
+    let shape = grant.detail.get("options").cloned().unwrap_or_default();
+    if json {
+        super::print_line(&json!({ "event": "created", "id": grant.id, "name": grant.name }));
+        super::print_line(&json!({
+            "event": "ready", "id": grant.id, "name": grant.name, "state": "running",
+            "pool": { "note": how(grant), "shape": shape, "leaseUntil": grant.lease_until, "lease": grant.lease },
+        }));
+    } else {
+        println!("{}", grant.id);
+    }
+    let minutes = grant.lease_until.map_or(0, |until| until.saturating_sub(now()) / 60);
+    say(&format!(
+        "{}: {} {}. It may hold files from earlier runs. `boat delete {}` hands it back; it is reclaimed after {minutes} \
+         min, or {} min without boat commands.",
+        how(grant),
+        grant.id,
+        grant.name,
+        grant.id,
+        pool.cfg.agent.lease_idle_secs / 60
+    ));
+}
+
+/// Hands a pooled sandbox back, refuses a cargo-lane one, and stops, never deletes, any other.
+fn stop(pool: &Pool<'_>, command: &str, target: &str, json: bool) -> ExitCode {
+    let event = if command == "delete" { "deleted" } else { "stopped" };
+    match pool.hand_back(target, &owner()) {
+        Err(why) => {
+            say(&why);
+            ExitCode::from(TEMPFAIL)
+        }
+        Ok(HandBack::Released { id, .. }) => {
+            if json {
+                super::print_line(&json!({ "id": id, "event": event, "pooled": true }));
+            } else {
+                println!("{id} handed back to the pool");
+            }
+            say(&format!(
+                "{id} goes back to the pool for the next agent; it stops after {} min idle. Nothing is deleted.",
+                pool.cfg.hot_idle_secs / 60
+            ));
+            ExitCode::SUCCESS
+        }
+        Ok(HandBack::NotHeld { id, name }) => {
+            if json {
+                super::print_line(&json!({ "id": id, "event": event, "pooled": true, "held": false }));
+            } else {
+                println!("{id} is not yours to hand back");
+            }
+            say(&format!(
+                "{id} ({name}) is a pool sandbox you hold no lease on now: your lease ended, or another agent has it; \
+                 nothing was changed"
+            ));
+            ExitCode::SUCCESS
+        }
+        Ok(HandBack::Cargo { name }) => refuse(&format!("{command} {name} (cargo-lane manages it)")),
+        Ok(HandBack::Unknown) => stop_foreign(pool, command, target, json),
+    }
+}
+
+fn stop_foreign(pool: &Pool<'_>, command: &str, target: &str, json: bool) -> ExitCode {
+    let Some(sandbox) = boat::info_named(pool.boat, target) else {
+        say(&format!("cannot look up {target} in boat"));
+        return ExitCode::FAILURE;
+    };
+    if protected(&sandbox.name) {
+        return refuse(&format!("{command} {} (cargo-lane manages it)", sandbox.name));
+    }
+    let answer = pool.boat.call(&["stop", &sandbox.id, "--json"], limit::STOP);
+    if !answer.ok {
+        say(&format!("boat stop {} failed: {}", sandbox.id, boat::last_error(&answer.text)));
+        return ExitCode::FAILURE;
+    }
+    if json {
+        super::print_line(&json!({ "id": target, "event": "stopped" }));
+    } else {
+        println!("{target} stopped");
+    }
+    say(&format!("{target} is not a pool sandbox; it was stopped, not deleted, and boat keeps its disk for 14 days"));
+    ExitCode::SUCCESS
+}
+
+/// Whether a sandbox's name marks it as cargo-lane's.
+#[must_use]
+pub fn protected(name: &str) -> bool {
+    matches!(names::parse(name), Some(Named::Cargo { .. }))
+        || name.starts_with("cargo-lane-")
+        || name.starts_with("golden-")
+}
+
+/// A `boat run`, as the pool runs it: in a pooled sandbox it holds while the command runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Run {
+    shape: Vec<String>,
+    push: Option<String>,
+    cwd: Option<String>,
+    timeout: Option<String>,
+    command: Vec<String>,
+}
+
+impl Run {
+    /// Parses `boat run`'s arguments, `None` when they name no command.
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut run = Self { shape: Vec::new(), push: None, cwd: None, timeout: None, command: Vec::new() };
+        let mut i = 0;
+        while let Some(arg) = args.get(i) {
+            if arg == "--" {
+                run.command = args[i + 1..].to_vec();
+                break;
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                run.command = args[i..].to_vec();
+                break;
+            }
+            let (name, joined) = arg.split_once('=').map_or((arg.as_str(), None), |(n, v)| (n, Some(v.to_owned())));
+            let name = if name == "-e" { "--env" } else { name };
+            let valued = RUN_SHAPE.contains(&name) || RUN_VALUE.contains(&name);
+            if valued {
+                let value = match joined {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        args.get(i).cloned().unwrap_or_default()
+                    }
+                };
+                match name {
+                    "--push" => run.push = Some(value),
+                    "--cwd" => run.cwd = Some(value),
+                    "--timeout" => run.timeout = Some(value),
+                    "--key-file" => {}
+                    _ => run.shape.extend([name.to_owned(), value]),
+                }
+            } else if ["--no-env", "--personal"].contains(&name) {
+                run.shape.push(name.to_owned());
+            }
+            i += 1;
+        }
+        (!run.command.is_empty()).then_some(run)
+    }
+
+    fn lease_secs(&self, cfg: &config::pool::Pool) -> u64 {
+        self.timeout.as_deref().and_then(|t| t.parse::<u64>().ok()).map_or(cfg.agent.lease_secs, |t| t + 600)
+    }
+}
+
+fn run_in_pool(pool: &Pool<'_>, boat: &Cli, run: &Run, json: bool) -> ExitCode {
+    let lessee = Lessee { owner: Some(owner()), alias: None };
+    let grant = match pool.agent(
+        &run.shape,
+        Some(run.lease_secs(pool.cfg)),
+        pool.cfg.agent.wait_secs,
+        Some(pool.me),
+        &lessee,
+    ) {
+        Ok(grant) => grant,
+        Err(refusal) => return refused(&refusal),
+    };
+    say(&format!("{}: {}; running the command there, then handing it back", how(&grant), grant.id));
+    let code = run_command(boat, &grant.id, run, json);
+    if let Some(lease) = &grant.lease {
+        if let Err(why) = pool.release(lease, false) {
+            say(&format!("could not hand {} back: {why}; the pool reclaims it once this run exits", grant.id));
+        }
+    }
+    code
+}
+
+fn run_command(boat: &Cli, id: &str, run: &Run, json: bool) -> ExitCode {
+    let status = |cmd: &mut Command| cmd.status().ok().and_then(|s| s.code()).unwrap_or(1);
+    let mut cwd = run.cwd.clone();
+    if let Some(push) = &run.push {
+        let dest = fs::canonicalize(push)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| {
+                PathBuf::from(push).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            });
+        if !dest.is_empty() {
+            let clear = format!("rm -rf -- '/home/user/{}'", dest.replace('\'', "'\\''"));
+            let _ = boat.command().args(["exec", id, "--timeout", "600", "--", &clear]).output();
+            cwd.get_or_insert(dest);
+        }
+        let pushed = status(boat.command().args(["push", id, push]));
+        if pushed != 0 {
+            say("pushing the directory failed");
+            return code(pushed);
+        }
+    }
+    let mut exec = boat.command();
+    exec.args(["exec", id, "--timeout", run.timeout.as_deref().unwrap_or("0")]);
+    if let Some(cwd) = &cwd {
+        exec.args(["--cwd", cwd]);
+    }
+    if json {
+        exec.arg("--json");
+    }
+    exec.arg("--").args(&run.command);
+    code(status(&mut exec))
+}
+
+fn code(status: i32) -> ExitCode {
+    ExitCode::from(u8::try_from(status).unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn finds_the_command_after_global_options() {
+        let call = Call::parse(&os(&["--org", "acme", "--json", "new", "--type", "large"]));
+        assert_eq!(call, Call { command: Some("new".into()), at: 3, help: false });
+        assert!(Call::parse(&os(&["--version"])).help);
+        assert!(Call::parse(&os(&["new", "--help"])).help);
+        assert!(!Call::parse(&os(&["exec", "bx_1", "--", "ls", "--help"])).help);
+        assert_eq!(Call::parse(&os(&[])).command, None);
+    }
+
+    #[test]
+    fn positionals_skip_option_values() {
+        let found = positionals(&os(&["--cwd", "build", "mine", "--json", "--", "build"]));
+        assert_eq!(found, [(2, "mine".to_owned())]);
+        assert_eq!(positionals(&os(&["get", "mine", "a.txt"])).len(), 3);
+    }
+
+    #[test]
+    fn parses_a_run() {
+        let run = Run::parse(&words(&["--type", "large", "-e", "A=1", "--push=.", "--timeout", "60", "make", "-j4"]))
+            .unwrap();
+        assert_eq!(run.shape, words(&["--type", "large", "--env", "A=1"]));
+        assert_eq!((run.push.as_deref(), run.timeout.as_deref()), (Some("."), Some("60")));
+        assert_eq!(run.command, words(&["make", "-j4"]));
+        assert_eq!(Run::parse(&words(&["--", "ls", "-l"])).unwrap().command, words(&["ls", "-l"]));
+        assert!(Run::parse(&words(&["--type", "large"])).is_none());
+        let cfg = config::pool::Pool::default();
+        assert_eq!(run.lease_secs(&cfg), 660);
+        assert_eq!(Run::parse(&words(&["ls"])).unwrap().lease_secs(&cfg), cfg.agent.lease_secs);
+    }
+
+    #[test]
+    fn finds_the_last_name() {
+        assert_eq!(last_value(&words(&["--name", "a", "--name=b"]), "--name").as_deref(), Some("b"));
+        assert_eq!(last_value(&words(&["--", "--name", "a"]), "--name"), None);
+        assert_eq!(last_value(&words(&["--name="]), "--name"), None);
+    }
+
+    #[test]
+    fn cargo_lane_names_are_protected() {
+        assert!(protected("pool-cargo-acme--widgets-01"));
+        assert!(protected("cargo-lane-run-widgets-1-2"));
+        assert!(protected("golden-widgets"));
+        assert!(!protected("pool-any-abcd1234-01"));
+        assert!(!protected("mine"));
+    }
+
+    #[test]
+    fn the_owner_is_stable_and_short() {
+        assert_eq!(owner(), owner());
+        assert_eq!(owner().len(), 16);
+    }
+}

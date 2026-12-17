@@ -169,7 +169,9 @@ fn parses_every_pool_key() {
     let config = parse(
         r#"
         [pool]
+        enabled = false
         boat = "~/opt/boat/bin/boat"
+        boat_config_home = "~/.local/share/acme/boat"
         hot_idle_secs = 60
         retire_age_secs = 3600
         stopped_retire_secs = 300
@@ -199,7 +201,9 @@ fn parses_every_pool_key() {
     )
     .unwrap();
     let pool = config.pool;
+    assert!(!pool.enabled);
     assert_eq!(pool.boat, Some(PathBuf::from("/home/acme/opt/boat/bin/boat")));
+    assert_eq!(pool.boat_config_home, Some(PathBuf::from("/home/acme/.local/share/acme/boat")));
     assert_eq!(
         (pool.hot_idle_secs, pool.retire_age_secs, pool.stopped_retire_secs, pool.min_plan_hours),
         (60, 3600, 300, 0)
@@ -231,7 +235,8 @@ fn parses_every_pool_key() {
 #[test]
 fn pool_defaults_keep_todays_reserves_and_retirement() {
     let pool = Config::default().pool;
-    assert_eq!(pool.boat, None);
+    assert!(pool.enabled);
+    assert_eq!((pool.boat, pool.boat_config_home), (None, None));
     assert_eq!((pool.cargo.start_reserve, pool.agent.start_reserve, pool.mutants.start_reserve), (60, 150, 250));
     assert_eq!((pool.hot_idle_secs, pool.retire_age_secs, pool.stopped_retire_secs), (180, 86_400, 600));
     assert_eq!((pool.cargo.slots, pool.cargo.ttl_secs, pool.cargo.wait_secs), (4, 7200, 600));
@@ -241,6 +246,8 @@ fn pool_defaults_keep_todays_reserves_and_retirement() {
 #[test]
 fn bad_pool_values_warn_once_and_yield_defaults() {
     assert_invalid("pool.boat = \"boat\"", "pool.boat", "absolute path");
+    assert_invalid("pool.boat_config_home = \"cfg\"", "pool.boat_config_home", "absolute path");
+    assert_invalid("pool.enabled = \"yes\"", "pool.enabled", "true or false");
     assert_invalid("pool.agent.max_running = 0", "pool.agent.max_running", "1 or more");
     assert_invalid("pool.cargo.slots = 100", "pool.cargo.slots", "from 0 to 99");
     assert_invalid("pool.cargo.type = \"x l\"", "pool.cargo.type", "machine type");
