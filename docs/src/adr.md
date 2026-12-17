@@ -46,3 +46,4 @@ them all and has the template.
 - [ADR 0039: Narrow the repository key's config digest and record config and upstream part ids](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0039-narrow-repository-key-config-and-record-part-ids.md)
 - [ADR 0040: Keep `CARGO_LANE=off` runs in the slice, and name the uncapped bypass](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0040-keep-cargo-lane-off-runs-in-the-slice.md)
 - [ADR 0041: Make drawbar the contention layer for git, builds and sandboxes, under one install](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)
+- [ADR 0042: Retry a busy offload once on another sandbox, and never fall back to a busy desktop](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0042-retry-a-busy-offload-once-and-never-fall-back-to-a-busy-desktop.md)

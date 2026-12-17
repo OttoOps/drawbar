@@ -3,8 +3,9 @@
 # usage: boat-cargo [--type T] [--ttl SECS] -- CARGO-ARGS...
 # Runs one cargo command for the current worktree on boat and exits with its code: on a warm pool
 # sandbox (pool=auto, ADR 0019), or on a fresh sandbox deleted afterwards (pool=off, ADR 0012).
-# Exits 75 and leaves $CL_STATE/boat-cargo.infra.$PPID, holding the reason, when boat failed before
-# cargo started.
+# Exits 75 and leaves $CL_STATE/boat-cargo.infra.$PPID when boat failed before cargo started: the
+# reason on its first line, then "retry" when another sandbox may serve the run, and "sandbox ID"
+# naming the sandbox that failed.
 set -uo pipefail
 self=$(readlink -f "${BASH_SOURCE[0]}")
 here=$(dirname "$self")
@@ -36,10 +37,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+infra_retry="" infra_box=""
 infra() {
-  cl_say "$*"
-  cl_run_note boat_failure "$(cl_json "$*")"
-  mkdir -p "$CL_STATE" && printf '%s\n' "$*" > "$CL_STATE/boat-cargo.infra.$PPID"
+  local why="$*"
+  why=${why//$'\n'/ }
+  cl_say "$why"
+  cl_run_note boat_failure "$(cl_json "$why")"
+  mkdir -p "$CL_STATE" && {
+    printf '%s\n' "$why"
+    [ -z "$infra_retry" ] || echo retry
+    [ -z "$infra_box" ] || printf 'sandbox %s\n' "$infra_box"
+  } > "$CL_STATE/boat-cargo.infra.$PPID"
   exit 75
 }
 
@@ -52,7 +60,7 @@ stop_child() {
 pool_run() {
   # shellcheck source=../lib/pool.sh
   . "$here/../lib/pool.sh"
-  local code t0 out digest sync quoted inner token qslug qseen seen path sync_rc
+  local code t0 out digest sync quoted inner token qslug qseen seen path sync_rc rc
   local slot_start slot_start_json="" slot_end="" slot_end_json="" probe res got_result="" infra_why="" stats_cmd
   started=0 child=""
   work=$(mktemp -d "${TMPDIR:-/tmp}/cargo-lane-pool-$repo.XXXX")
@@ -65,7 +73,7 @@ pool_run() {
     rm -rf "$work"
   }
   pool_fail() {
-    started=0
+    started=0 infra_retry=1 infra_box=$PL_ID
     [ -z "$PL_NN" ] || pool_retire "$PL_NN" "$PL_ID" || true
     pool_unlock
     PL_NN=""
@@ -78,8 +86,11 @@ pool_run() {
   token=$$-$(date +%s%N)
   if ! command -v boat >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then infra "boat or jq not found"; fi
   cl_tar_worktree "$top" "$work/src.tar.gz" || infra "could not pack $top"
-  if ! pool_acquire; then
+  pool_acquire
+  rc=$?
+  if [ "$rc" != 0 ]; then
     pool_release
+    [ "$rc" = 1 ] || infra_retry=1
     infra "no pool sandbox for $slug: $PL_WHY"
   fi
   path=$PL_VIA
@@ -248,7 +259,9 @@ trap 'trap "" INT TERM HUP; stop_child; exit 130' INT TERM HUP
 if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || infra "boat is not ready"; fi
 t0=$(date +%s)
 cl_tar_worktree "$top" "$work/src.tar.gz" || infra "could not pack $top"
+infra_retry=1
 id=$(cl_create_sandbox "$name" "$type" "$ttl" "$from") || infra "could not start a sandbox"
+infra_box=$id
 [ -z "${startfd:-}" ] || exec {startfd}>&-
 cl_wait_hydrated "$id" >/dev/null || infra "could not start a sandbox"
 stats_cmd='dp=$(df -BM --output=pcent,used,size -- "$HOME" 2>/dev/null | awk '\''NR>1{gsub(/[^0-9]/,"",$1);gsub(/[^0-9]/,"",$2);gsub(/[^0-9]/,"",$3);p=$1;u=$2;t=$3}END{printf "%s %s %s",length(p)?p:"-",length(u)?u:"-",length(t)?t:"-"}'\''); mp=$(awk '\''/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2;ha=1}/^MemFree:/{f=$2}END{if(!ha)a=f;if(t>0){u=t-a;if(u<0)u=0;printf "%d %d %d",int((u*100+t/2)/t),int(u/1024),int(t/1024)}else printf "- - -"}'\'' /proc/meminfo 2>/dev/null); printf "stats %s %s\n" "${dp:-- - -}" "${mp:-- - -}"'

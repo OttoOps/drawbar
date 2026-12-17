@@ -29,7 +29,7 @@ pool_init() {
   PL_DIR=$CL_STATE/pool/$PL_REPO
   PL_MAX=$(pool_slots_for "$PL_SLUG")
   PL_FD="" PL_SFD="" PL_NN="" PL_ID="" PL_VIA="" PL_FROM="" PL_START=false PL_WAITED=0 PL_WHY="" PL_HYDRATED=false PL_HELD=()
-  PL_CHECK="" PL_CHECKED=""
+  PL_CHECK="" PL_CHECKED="" PL_AVOID=${CARGO_LANE_AVOID_SANDBOX:-}
   declare -gA B_ID=() B_STATE=() B_HYD=() B_CREATED=()
   mkdir -p "$PL_DIR" 2>/dev/null && [ -w "$PL_DIR" ]
 }
@@ -317,6 +317,7 @@ pool_try() {
   done
   for nn in "${!B_ID[@]}"; do
     [ "$((10#$nn))" -le "$PL_MAX" ] || continue
+    [ "${B_ID[$nn]}" != "$PL_AVOID" ] || continue
     kind=$(pool_state_kind "${B_STATE[$nn]}")
     case $kind in
       running) running+=("$nn") ;;
