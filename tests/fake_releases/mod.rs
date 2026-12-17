@@ -205,14 +205,8 @@ pub fn rebuilt(dir: &Path, real: &Path, version: &str) -> PathBuf {
     let current = env!("CARGO_PKG_VERSION").as_bytes();
     assert_eq!(version.len(), current.len(), "{version} must be as long as {}", env!("CARGO_PKG_VERSION"));
     let mut bytes = fs::read(real).unwrap();
-    let part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_digit() || *b == b'.');
-    let hits: Vec<usize> = (1..bytes.len().saturating_sub(current.len()))
-        .filter(|&at| {
-            bytes[at..].starts_with(current)
-                && !part(bytes.get(at - 1))
-                && !bytes.get(at + current.len()).is_some_and(u8::is_ascii_digit)
-        })
-        .collect();
+    let hits: Vec<usize> =
+        bytes.windows(current.len()).enumerate().filter_map(|(at, window)| (window == current).then_some(at)).collect();
     assert!(!hits.is_empty(), "{} embeds no {}", real.display(), env!("CARGO_PKG_VERSION"));
     for at in hits {
         bytes[at..at + current.len()].copy_from_slice(version.as_bytes());
