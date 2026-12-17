@@ -81,6 +81,7 @@ impl Env {
         for dir in ["home/.local/bin", "opt/boat/bin", "boat", "config/drawbar", "state", "work", "credential"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
+        set_modes(&root);
         fs::set_permissions(root.join("credential"), fs::Permissions::from_mode(0o700)).unwrap();
         let boat = root.join("opt/boat/bin/boat");
         fs::write(&boat, FAKE_BOAT).unwrap();
@@ -162,6 +163,16 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn set_modes(dir: &std::path::Path) {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            set_modes(&path);
+        }
     }
 }
 
@@ -368,6 +379,19 @@ fn an_unreadable_pool_state_refuses_what_could_take_a_pool_sandbox() {
         assert!(stderr(&out).contains("cannot tell whether"), "{}", stderr(&out));
     }
     assert!(!env.calls().iter().any(|c| c.starts_with("resume") || c.starts_with("recover")));
+}
+
+#[test]
+fn a_command_in_a_pool_sandbox_waits_for_its_lease_to_be_recorded() {
+    let env = Env::new("");
+    assert_eq!(env.ok("agent-a", &["new"]), "bx_1\n");
+    let dir = env.at("state/drawbar/pool");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let out = env.boat("agent-a", &["exec", "bx_1", "--", "make"]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert!(stderr(&out).contains("cannot record boat exec on pool sandbox bx_1"), "{}", stderr(&out));
+    assert!(!env.calls().iter().any(|c| c.starts_with("exec")));
 }
 
 #[test]
