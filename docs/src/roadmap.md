@@ -10,3 +10,8 @@
   `drawbar status` and `doctor` report it. See [Running drawbard](drawbard.md).
 - **Phase 3 (`track: phase-3`):** Cross-repo `drawbar worktree audit` / `prune`
   with safe `fsmonitor--daemon` teardown and build-artifact disk reporting.
+- **Phase 4 (`track: swarm-efficiency`):** drawbar as the contention layer
+  ([ADR 0041](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)):
+  cargo-lane installed and updated by drawbar from the verified release, one
+  machine-wide boat sandbox pool for every agent, and a lane that toolchains
+  beyond cargo can join.

@@ -6,6 +6,9 @@ It keeps `cargo mutants` and the bigger `cargo test` and `clippy` runs from
 piling onto one desktop, and sends each run to wherever it costs least: the
 local machine, a [boat](https://boat.dev) sandbox, or GitHub Actions. It is
 bash, not part of the `drawbar` binary, and is installed on its own.
+[ADR 0041](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)
+moves it under `drawbar install` and `drawbar update`; until that ships,
+install it as [Installing](#installing) says.
 
 ## Where each run goes
 
