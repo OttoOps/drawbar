@@ -1546,6 +1546,27 @@ mod boat_shim {
     }
 
     #[test]
+    fn a_boat_found_on_path_serves_callers_whose_path_lacks_it() {
+        let sandbox = with_real_boat("");
+        let config = sandbox.home(CONFIG);
+        fs::write(&config, LANE_OFF).unwrap();
+        let real = sandbox.root.join("opt/boat/bin/boat");
+        fs::write(&real, "#!/bin/sh\necho \"real boat $*\"\n").unwrap();
+
+        let path = format!("{}:/usr/bin:/bin", real.parent().unwrap().display());
+        let out = sandbox.command(DRAWBAR).env("PATH", path).arg("install").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read_link(sandbox.home(".local/opt/drawbar/real-boat")).unwrap(), real);
+        let out = sandbox.command(sandbox.home(".local/bin/boat")).arg("list").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "real boat list\n", "{out:?}");
+
+        let out = sandbox.ok(&["install"]);
+        assert!(out.contains(&format!("calls the real boat at {}", real.display())), "{out}");
+        sandbox.ok(&["uninstall"]);
+        assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+    }
+
+    #[test]
     fn a_boat_drawbar_did_not_make_stays_without_force_and_comes_back_after_uninstall() {
         let sandbox = with_real_boat("");
         sandbox.write_script(".local/bin/boat", "#!/bin/sh\necho other pool\n");

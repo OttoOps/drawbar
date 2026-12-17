@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use super::{Check, Context, is_executable_file};
 use crate::config::Location;
 use crate::install::{BOAT, POOL_TIMER, Slot, classify, unit_is_ours};
-use crate::pool::boat::{locate, private_dir};
+use crate::pool::boat::{SERVICE_PATH, locate, private_dir};
 use crate::pool::state::{Store, dir_from_lookup};
 use crate::resolve;
 
@@ -113,6 +113,13 @@ fn reaper(ctx: &Context<'_>, layout: &crate::install::Layout) -> Check {
             "pool.reaper",
             format!("{POOL_TIMER} is not installed, so idle pool sandboxes run until their auto-stop"),
             "run `drawbar install`",
+        );
+    }
+    if let Err(why) = locate(ctx.settings().pool.boat.as_deref(), Some(SERVICE_PATH.into()), Some(&layout.home)) {
+        return Check::fail(
+            "pool.reaper",
+            format!("{POOL_TIMER} is installed, but its service finds no real boat: {why}"),
+            "run `drawbar install`, which records where the real boat is, or set pool.boat to its absolute path",
         );
     }
     let systemctl = (ctx.var)(crate::install::SYSTEMCTL_ENV).unwrap_or_else(|| "systemctl".into());

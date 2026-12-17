@@ -142,8 +142,14 @@ impl Boat for Cli {
     }
 }
 
+/// The symbolic link, relative to the home directory, to the real boat CLI install last found. It
+/// serves callers whose `PATH` lacks that boat, such as systemd user services.
+pub const RECORDED: &str = ".local/opt/drawbar/real-boat";
+/// The `PATH` the reaper's service runs with, `~/.local/bin` left out.
+pub const SERVICE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
 /// The real boat CLI: `configured` when the config names one, else the first `boat` on `path`
-/// outside `~/.local/bin` that is not this binary.
+/// outside `~/.local/bin` that is not this binary, else the one install recorded in [`RECORDED`].
 ///
 /// # Errors
 ///
@@ -162,6 +168,7 @@ pub fn locate(configured: Option<&Path>, path: Option<OsString>, home: Option<&P
     env::split_paths(&path.unwrap_or_default())
         .filter(|dir| dir.is_absolute() && (skip.is_none() || identity(dir) != skip))
         .map(|dir| dir.join("boat"))
+        .chain(home.and_then(|h| fs::read_link(h.join(RECORDED)).ok()))
         .find(|boat| executable(boat) && identity(boat) != me)
         .ok_or_else(|| "no boat CLI on PATH outside ~/.local/bin; set pool.boat in the config".to_owned())
 }
@@ -488,6 +495,13 @@ mod tests {
         assert_eq!(locate(None, Some(env::join_paths([&local]).unwrap()), Some(&root.join("home"))).ok(), None);
         assert_eq!(locate(Some(&real.join("boat")), None, None), Ok(real.join("boat")));
         assert!(locate(Some(&root.join("missing")), Some(path), None).unwrap_err().contains("pool.boat"));
+        let bare = env::join_paths([&local]).unwrap();
+        fs::create_dir_all(root.join("home").join(RECORDED).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(real.join("boat"), root.join("home").join(RECORDED)).unwrap();
+        assert_eq!(locate(None, Some(bare.clone()), Some(&root.join("home"))), Ok(real.join("boat")));
+        fs::remove_file(root.join("home").join(RECORDED)).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("home").join(RECORDED)).unwrap();
+        assert_eq!(locate(None, Some(bare), Some(&root.join("home"))).ok(), None);
         let alias = root.join("alias");
         std::os::unix::fs::symlink(&local, &alias).unwrap();
         let dotted = root.join("home/.local/share/../bin");

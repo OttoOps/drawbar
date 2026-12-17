@@ -1313,10 +1313,12 @@ fn held_by_parent(lock: &Path, holder: &std::ffi::OsStr) -> bool {
     holder == parent.as_str() && fs::read_to_string(lock).is_ok_and(|held| held.trim_end() == parent)
 }
 
-/// Removes the installed copy, then the update marker and lock, then the install directory. The lock
+/// Removes the record of the real boat, the installed copy, then the update marker and lock, then the install directory. The lock
 /// goes after the copy, so an update that starts once the lock file is gone finds no installed copy
 /// and refuses.
 fn remove_install_dir(layout: &Layout) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    boat::forget(layout)?;
     match fs::remove_file(&layout.binary) {
         Ok(()) => println!("drawbar: removed {}", layout.binary.display()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}

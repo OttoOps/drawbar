@@ -110,7 +110,8 @@ Both commands exit `0` on success, `1` when they refuse or a step fails, and
 On Linux, when install finds the real boat CLI (`[pool] boat` in the config,
 else the first `boat` on `PATH` outside `~/.local/bin`) and a systemd user
 manager, it also links `~/.local/bin/boat` to the copy, which makes drawbar the
-`boat` shim, and installs and enables `drawbar-pool-reap.timer`, which runs
+`boat` shim, records where the real boat is for services whose `PATH` lacks it,
+and installs and enables `drawbar-pool-reap.timer`, which runs
 `drawbar pool reap` every minute; see [The boat shim](boat-pool.md#the-boat-shim).
 A `~/.local/bin/boat` drawbar did not make, such as another pool's shim, stays,
 and install says so and leaves the shim off, unless you pass `--force`. With

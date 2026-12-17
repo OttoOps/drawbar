@@ -5,6 +5,10 @@
 //! uninstall to put back. Unlike `git`, a `boat` install cannot do leaves the rest of the install
 //! alone: it says why and goes on, so `drawbar update` never fails on another pool's shim.
 
+use std::fs;
+use std::io;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use super::{
@@ -12,17 +16,20 @@ use super::{
     remove_units_in, systemctl, unit_is_ours,
 };
 use crate::config;
-use crate::pool::boat::locate;
+use crate::pool::boat::{RECORDED, locate};
 
 /// What install does about the `boat` shim, decided before anything changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     /// Leave it as it is, for the reason given.
     Leave(String),
-    /// Enable the reaper and link the shim, moving aside a `boat` drawbar did not make.
+    /// Record the real boat, enable the reaper and link the shim, moving aside a `boat` drawbar did
+    /// not make.
     Add {
         /// What sits at `~/.local/bin/boat` now.
         slot: Slot,
+        /// The real boat CLI.
+        real: PathBuf,
     },
     /// Take the shim and the reaper off, as `pool.enabled = false` asks.
     Remove,
@@ -71,7 +78,7 @@ pub fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
         return leave(why.trim_end_matches(", nothing was changed").to_owned());
     }
     println!("drawbar: the boat pool calls the real boat at {}", real.display());
-    Ok(Plan::Add { slot })
+    Ok(Plan::Add { slot, real })
 }
 
 fn pool_units_installed(layout: &Layout) -> Result<bool, String> {
@@ -99,14 +106,42 @@ pub fn apply(layout: &Layout, plan: Plan) -> Result<(), String> {
         Plan::Remove => {
             remove_units_in(layout, &POOL_UNITS)?;
             remove_link(layout, BOAT)?;
+            forget(layout)?;
             println!("drawbar: took the boat shim and the pool's reaper off, as pool.enabled = false asks");
             Ok(())
         }
-        Plan::Add { slot } => add(layout, slot),
+        Plan::Add { slot, real } => add(layout, slot, &real),
     }
 }
 
-fn add(layout: &Layout, slot: Slot) -> Result<(), String> {
+/// Points [`RECORDED`] at `real`.
+fn record(layout: &Layout, real: &Path) -> Result<(), String> {
+    let link = layout.home.join(RECORDED);
+    let tmp = layout.opt.join(format!(".real-boat-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    symlink(real, &tmp)
+        .and_then(|()| fs::rename(&tmp, &link))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+        .map_err(|err| format!("cannot record the real boat in {}: {err}", link.display()))
+}
+
+/// Removes [`RECORDED`].
+///
+/// # Errors
+///
+/// When it cannot be removed.
+pub fn forget(layout: &Layout) -> Result<(), String> {
+    let link = layout.home.join(RECORDED);
+    match fs::remove_file(&link) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(format!("cannot remove {}: {err}", link.display())),
+        _ => Ok(()),
+    }
+}
+
+fn add(layout: &Layout, slot: Slot, real: &Path) -> Result<(), String> {
+    record(layout, real)?;
     install_units(layout, &Options::default(), &POOL_UNITS)?;
     systemctl(layout, &["enable", "--now", POOL_TIMER], Stdio::inherit()).map_err(|err| {
         format!("{err}; the units are in {}, and drawbar uninstall removes them", layout.units.display())
