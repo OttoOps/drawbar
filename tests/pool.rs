@@ -1,0 +1,603 @@
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+const DRAWBAR: &str = env!("CARGO_BIN_EXE_drawbar");
+
+const FAKE_BOAT: &str = r#"#!/bin/sh
+D=$FAKE_BOAT_DIR
+printf '%s\n' "$*" >> "$D/calls"
+mkdir -p "$D/boxes"
+stamp() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+now=$(date +%s)
+box_json() {
+  b=$D/boxes/$1
+  stopped=null
+  [ -s "$b/stopped" ] && stopped="\"$(cat "$b/stopped")\""
+  ttl=$(cat "$b/ttl")
+  printf '{"id":"%s","name":"%s","state":"%s","hydrated":true,"createdAt":"%s","stoppedAt":%s,"archiveAfter":"%s","ttlSeconds":%s}' \
+    "$1" "$(cat "$b/name")" "$(cat "$b/state")" "$(cat "$b/created")" "$stopped" "$(stamp $(( $(cat "$b/touched") + ttl )))" "$ttl"
+}
+arg_after() {
+  want=$1; shift
+  while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { printf '%s' "$2"; return; }; shift; done
+}
+spend() { echo $(( $(cat "$D/used" 2>/dev/null || echo 0) + 1 )) > "$D/used"; }
+case $1 in
+  limits)
+    used=$(cat "$D/used" 2>/dev/null || echo 0)
+    left=$(cat "$D/starts_left" 2>/dev/null || echo 500)
+    printf '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"used":%s,"remaining":%s},"hour":{"remaining":100},"minute":{"remaining":10}}}\n' "$used" $((left - used)) ;;
+  list)
+    printf '{"sandboxes":['
+    sep=""
+    for b in "$D"/boxes/*; do
+      [ -d "$b" ] || continue
+      printf '%s' "$sep"; box_json "${b##*/}"; sep=","
+    done
+    printf ']}\n' ;;
+  info)
+    [ -d "$D/boxes/$2" ] || { echo '{"error":"not_found"}'; exit 1; }
+    printf '{"sandbox":'; box_json "$2"; printf '}\n' ;;
+  new)
+    if [ -s "$D/new_fails" ]; then cat "$D/new_fails"; exit 1; fi
+    spend
+    seq=$(( $(cat "$D/seq" 2>/dev/null || echo 0) + 1 )); echo $seq > "$D/seq"
+    id=bx_$seq
+    mkdir -p "$D/boxes/$id"
+    arg_after --name "$@" > "$D/boxes/$id/name"
+    echo running > "$D/boxes/$id/state"
+    stamp "$now" > "$D/boxes/$id/created"
+    : > "$D/boxes/$id/stopped"
+    echo "$now" > "$D/boxes/$id/touched"
+    arg_after --ttl "$@" > "$D/boxes/$id/ttl"
+    printf '{"event":"created","id":"%s"}\n{"event":"ready","id":"%s"}\n' "$id" "$id" ;;
+  resume)
+    [ -d "$D/boxes/$2" ] || { echo '{"error":"not_found"}'; exit 1; }
+    if [ -s "$D/resume_fails" ]; then cat "$D/resume_fails"; exit 1; fi
+    spend
+    echo running > "$D/boxes/$2/state"; : > "$D/boxes/$2/stopped"
+    echo "$now" > "$D/boxes/$2/touched"; arg_after --ttl "$@" > "$D/boxes/$2/ttl"
+    echo '{"event":"resumed"}' ;;
+  extend)
+    [ -d "$D/boxes/$2" ] || exit 1
+    echo "$now" > "$D/boxes/$2/touched"; arg_after --ttl "$@" > "$D/boxes/$2/ttl" ;;
+  stop)
+    [ -d "$D/boxes/$2" ] || exit 1
+    echo stopped > "$D/boxes/$2/state"; stamp "$now" > "$D/boxes/$2/stopped" ;;
+  delete)
+    [ -d "$D/boxes/$2" ] || exit 1
+    rm -r "$D/boxes/$2" ;;
+  *) exit 2 ;;
+esac
+"#;
+
+struct Env {
+    root: PathBuf,
+}
+
+impl Env {
+    fn new(config: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = format!("drawbar-pool-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for dir in ["home", "bin", "boat", "config", "config/drawbar", "state"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let boat = root.join("bin/boat");
+        fs::write(&boat, FAKE_BOAT).unwrap();
+        fs::set_permissions(&boat, fs::Permissions::from_mode(0o755)).unwrap();
+        let env = Self { root };
+        let body = format!("[pool]\nboat = \"{}\"\n{config}", boat.display());
+        fs::write(env.root.join("config/drawbar/config.toml"), body).unwrap();
+        env
+    }
+
+    fn at(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(DRAWBAR);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.at("home"))
+            .env("XDG_CONFIG_HOME", self.at("config"))
+            .env("XDG_STATE_HOME", self.at("state"))
+            .env("FAKE_BOAT_DIR", self.at("boat"))
+            .arg("pool")
+            .args(args)
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn pool(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> (i32, Value) {
+        let out = self.pool(args);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let value = serde_json::from_str(text.trim())
+            .unwrap_or_else(|_| panic!("{args:?}: not JSON: {text}\nstderr: {}", String::from_utf8_lossy(&out.stderr)));
+        (out.status.code().unwrap_or(-1), value)
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let (code, value) = self.json(args);
+        assert_eq!(code, 0, "{args:?}: {value}");
+        value
+    }
+
+    fn starts_left(&self, n: u64) {
+        fs::write(self.at("boat/starts_left"), n.to_string()).unwrap();
+    }
+
+    fn used(&self) -> u64 {
+        fs::read_to_string(self.at("boat/used")).map_or(0, |s| s.trim().parse().unwrap())
+    }
+
+    fn boxes(&self) -> Vec<(String, String, String)> {
+        let mut out: Vec<_> = fs::read_dir(self.at("boat/boxes"))
+            .map(|dir| {
+                dir.map(|e| {
+                    let e = e.unwrap();
+                    let read = |f: &str| fs::read_to_string(e.path().join(f)).unwrap().trim().to_owned();
+                    (e.file_name().into_string().unwrap(), read("name"), read("state"))
+                })
+                .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    fn set(&self, id: &str, field: &str, value: &str) {
+        fs::write(self.at(&format!("boat/boxes/{id}/{field}")), format!("{value}\n")).unwrap();
+    }
+
+    fn add_box(&self, id: &str, name: &str, state: &str, stopped: &str) {
+        let dir = self.at(&format!("boat/boxes/{id}"));
+        fs::create_dir_all(&dir).unwrap();
+        for (field, value) in [
+            ("name", name),
+            ("state", state),
+            ("created", "2026-12-01T00:00:00Z"),
+            ("stopped", stopped),
+            ("touched", "1796000000"),
+            ("ttl", "7200"),
+        ] {
+            fs::write(dir.join(field), format!("{value}\n")).unwrap();
+        }
+    }
+
+    fn calls(&self, verb: &str) -> Vec<String> {
+        fs::read_to_string(self.at("boat/calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.split(' ').next() == Some(verb))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn status(&self) -> Value {
+        let out = self.pool(&["status", "--json"]);
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+const QUICK: &str = "[pool.agent]\nwait_secs = 0\n[pool.cargo]\nwait_secs = 0\n";
+
+fn cargo(repo: &str) -> Vec<&str> {
+    vec!["acquire", "cargo", "--repo", repo, "--from", "golden-widgets"]
+}
+
+fn class_may_start(status: &Value, class: &str) -> bool {
+    status["classes"].as_array().unwrap().iter().find(|c| c["class"] == class).unwrap()["mayStart"].as_bool().unwrap()
+}
+
+struct Sleeper(Child);
+
+impl Sleeper {
+    fn new() -> Self {
+        Self(Command::new("/bin/sleep").arg("60").spawn().unwrap())
+    }
+
+    fn pid(&self) -> String {
+        self.0.id().to_string()
+    }
+
+    fn end(mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn agent_and_cargo_acquires_draw_on_one_start_count_with_class_reserves() {
+    let env = Env::new(QUICK);
+    env.starts_left(152);
+
+    let first = env.ok(&["acquire", "agent", "--", "--type", "large"]);
+    assert_eq!(
+        (first["class"].as_str(), first["via"].as_str(), first["start"].as_bool()),
+        (Some("agent"), Some("created"), Some(true))
+    );
+    assert!(first["name"].as_str().unwrap().starts_with("pool-any-"), "{first}");
+    let second = env.ok(&["acquire", "agent", "--", "--type", "small"]);
+    assert_eq!(second["via"], "created");
+    assert_eq!(env.used(), 2);
+
+    let (code, refused) = env.json(&["acquire", "agent", "--", "--type", "xlarge"]);
+    assert_eq!(code, 75, "{refused}");
+    let why = refused["error"].as_str().unwrap();
+    assert!(why.contains("150 boat starts are left today") && why.contains("the agent class"), "{why}");
+    assert_eq!(refused["retry"], false);
+    assert_eq!(env.used(), 2);
+
+    let status = env.status();
+    assert!(
+        !class_may_start(&status, "agent") && class_may_start(&status, "cargo") && !class_may_start(&status, "mutants")
+    );
+
+    let slot = env.ok(&cargo("acme/widgets"));
+    assert_eq!(
+        (slot["class"].as_str(), slot["via"].as_str(), slot["start"].as_bool()),
+        (Some("cargo"), Some("created"), Some(true))
+    );
+    assert_eq!(
+        (slot["name"].as_str(), slot["slot"].as_str(), slot["repo"].as_str()),
+        (Some("pool-cargo-acme--widgets-01"), Some("01"), Some("acme/widgets"))
+    );
+    assert_eq!(slot["from"], "golden-widgets");
+    assert_eq!(slot["hydrated"], false);
+    assert_eq!(env.used(), 3);
+    let create = env.calls("new").pop().unwrap();
+    assert!(
+        create.contains(
+            "--from golden-widgets --type large --ttl 7200 --no-env --name pool-cargo-acme--widgets-01 --json"
+        ),
+        "{create}"
+    );
+
+    let status = env.status();
+    assert_eq!(status["starts"]["dayUsed"], 3);
+    assert_eq!(status["starts"]["dayRemaining"], 149);
+    assert_eq!(status["members"].as_array().unwrap().len(), 3);
+    assert_eq!(status["inFlight"], 0);
+}
+
+#[test]
+fn an_agents_environment_values_reach_boat_and_nothing_else() {
+    let env = Env::new(QUICK);
+    let got = env.ok(&["acquire", "agent", "--", "--env", "TOKEN=s3cret", "--type", "large"]);
+    assert!(env.calls("new").iter().any(|c| c.contains("--env TOKEN=s3cret")), "{:?}", env.calls("new"));
+    assert_eq!(got["options"], "env=TOKEN type=large");
+    let spelled = env.ok(&["acquire", "agent", "--", "--environment", "KEY=s3cret", "-eOTHER=s3cret"]);
+    assert_eq!(spelled["options"], "env=OTHER environment=KEY");
+    let state = fs::read_to_string(env.at("state/drawbar/pool/pool.json")).unwrap();
+    let status = env.pool(&["status"]);
+    for (what, text) in [
+        ("acquire", got.to_string()),
+        ("acquire --environment", spelled.to_string()),
+        ("the state file", state),
+        ("status", String::from_utf8_lossy(&status.stdout).into_owned()),
+        ("status --json", env.status().to_string()),
+    ] {
+        assert!(!text.contains("s3cret"), "{what} holds the value: {text}");
+    }
+}
+
+#[test]
+fn a_released_sandbox_is_handed_out_again_without_a_start() {
+    let env = Env::new(QUICK);
+    let first = env.ok(&["acquire", "agent", "--ttl", "600", "--", "--type", "large", "--name", "mine"]);
+    let id = first["id"].as_str().unwrap().to_owned();
+    assert!(first["leaseUntil"].as_u64().is_some());
+
+    let (code, busy) = env.json(&["acquire", "agent", "--", "--type", "large"]);
+    assert_eq!(code, 0, "{busy}");
+    assert_ne!(busy["id"], first["id"], "a leased sandbox was handed out twice");
+    assert_eq!(env.used(), 2);
+
+    let released = env.ok(&["release", &id]);
+    assert_eq!(released["released"], id.as_str());
+    let again = env.ok(&["acquire", "agent", "--", "--type", "large", "--json"]);
+    assert_eq!(
+        (again["id"].as_str(), again["via"].as_str(), again["start"].as_bool()),
+        (Some(id.as_str()), Some("running"), Some(false))
+    );
+    assert_eq!(env.used(), 2);
+    assert!(env.calls("extend").iter().any(|c| c.starts_with(&format!("extend {id} --ttl "))));
+
+    let (code, gone) = env.json(&["release", "bx_nope"]);
+    assert_eq!(code, 1);
+    assert!(gone["error"].as_str().unwrap().contains("no pool sandbox or batch is named bx_nope"));
+}
+
+#[test]
+fn an_agent_lease_never_passes_the_configured_maximum() {
+    let env = Env::new("[pool.agent]\nwait_secs = 0\nlease_max_secs = 60\n");
+    let got = env.ok(&["acquire", "agent", "--ttl", "600", "--", "--type", "large"]);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(got["leaseUntil"].as_u64().unwrap() <= now + 60, "{got}");
+}
+
+#[test]
+fn two_owners_repositories_of_one_name_keep_their_own_slots() {
+    let env = Env::new(QUICK);
+    let mine = env.ok(&cargo("acme/widgets"));
+    env.ok(&["release", mine["id"].as_str().unwrap()]);
+    let theirs = env.ok(&cargo("other/widgets"));
+    assert_eq!(
+        (theirs["name"].as_str(), theirs["via"].as_str(), theirs["repo"].as_str()),
+        (Some("pool-cargo-other--widgets-01"), Some("created"), Some("other/widgets"))
+    );
+    assert!(env.calls("delete").is_empty(), "{:?}", env.calls("delete"));
+    let again = env.ok(&cargo("Acme/Widgets"));
+    assert_eq!((again["id"].as_str(), again["via"].as_str()), (mine["id"].as_str(), Some("running")));
+    assert_eq!(again["repo"], "acme/widgets");
+
+    let one = Env::new("[pool.cargo]\nwait_secs = 0\nslots = 1\n");
+    let dashed = one.ok(&cargo("acme/foo-bar"));
+    let other = one.ok(&cargo("acme-foo/bar"));
+    assert_ne!(dashed["name"], other["name"]);
+    assert_eq!((dashed["via"].as_str(), other["via"].as_str()), (Some("created"), Some("created")));
+}
+
+#[test]
+fn a_cargo_slot_is_held_until_its_holder_exits() {
+    let env = Env::new(QUICK);
+    let holder = Sleeper::new();
+    let pid = holder.pid();
+    let mut args = cargo("acme/widgets");
+    args.extend(["--holder-pid", &pid]);
+    let held = env.ok(&args);
+    assert_eq!(held["holderPid"].as_u64().map(|p| p.to_string()).as_deref(), Some(pid.as_str()));
+    assert_eq!(held["leaseUntil"], Value::Null);
+
+    let other = env.ok(&cargo("acme/widgets"));
+    assert_eq!(other["name"], "pool-cargo-acme--widgets-02");
+    env.ok(&["release", "pool-cargo-acme--widgets-02"]);
+
+    holder.end();
+    let mut first = cargo("acme/widgets");
+    first.extend(["--avoid-slot", "pool-cargo-acme--widgets-02"]);
+    let reused = env.ok(&first);
+    assert_eq!(
+        (reused["name"].as_str(), reused["via"].as_str(), reused["start"].as_bool()),
+        (Some("pool-cargo-acme--widgets-01"), Some("running"), Some(false))
+    );
+    assert_eq!(env.used(), 2);
+}
+
+#[test]
+fn a_stopped_slot_is_resumed_unless_a_create_is_preferred() {
+    let env = Env::new(QUICK);
+    let slot = env.ok(&cargo("acme/widgets"));
+    let id = slot["id"].as_str().unwrap().to_owned();
+    env.ok(&["release", &id]);
+    env.set(&id, "state", "stopped");
+
+    let mut prefer = cargo("acme/widgets");
+    prefer.push("--prefer-create");
+    let created = env.ok(&prefer);
+    assert_eq!(
+        (created["name"].as_str(), created["via"].as_str()),
+        (Some("pool-cargo-acme--widgets-02"), Some("created"))
+    );
+    env.ok(&["release", "pool-cargo-acme--widgets-02"]);
+    env.set(created["id"].as_str().unwrap(), "state", "stopped");
+
+    let resumed = env.ok(&cargo("acme/widgets"));
+    assert_eq!((resumed["via"].as_str(), resumed["start"].as_bool()), (Some("resumed"), Some(true)));
+    assert!(env.calls("resume").iter().any(|c| c.contains("--ttl 7200")));
+    assert_eq!(env.used(), 3);
+}
+
+#[test]
+fn boat_failures_say_whether_another_sandbox_may_serve_a_retry() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/new_fails"), "{\"error\":\"disk_failure\"}\n").unwrap();
+    let (code, failed) = env.json(&cargo("acme/widgets"));
+    assert_eq!(code, 75, "{failed}");
+    assert_eq!((failed["retry"].as_bool(), failed["slot"].as_str()), (Some(true), Some("pool-cargo-acme--widgets-01")));
+    assert!(failed["error"].as_str().unwrap().contains("boat new failed: disk_failure"));
+
+    fs::write(env.at("boat/new_fails"), "{\"error\":\"rate_limited\"}\n").unwrap();
+    let (code, soft) = env.json(&cargo("acme/widgets"));
+    assert_eq!(code, 75);
+    assert_eq!(soft["retry"], false, "{soft}");
+    assert!(env.status()["members"].as_array().unwrap().is_empty(), "a failed create left a member behind");
+}
+
+#[test]
+fn a_mutants_batch_counts_every_start_first_and_yields_to_a_waiting_agent() {
+    let env = Env::new("[pool.agent]\nmax_running = 1\nwait_secs = 30\n");
+    env.starts_left(300);
+    let (code, refused) = env.json(&["acquire", "mutants", "--count", "60"]);
+    assert_eq!(code, 75);
+    assert!(refused["error"].as_str().unwrap().contains("more than 250 remain, and needs 60"), "{refused}");
+
+    let batch = env.ok(&["acquire", "mutants", "--count", "50"]);
+    let token = batch["token"].as_str().unwrap().to_owned();
+    assert_eq!(env.status()["inFlight"], 50);
+    let (code, after) = env.json(&["acquire", "mutants", "--count", "1"]);
+    assert_eq!(code, 75, "{after}");
+    env.ok(&["release", &token]);
+    assert_eq!(env.status()["inFlight"], 0);
+
+    let holder = Sleeper::new();
+    env.ok(&["acquire", "agent", "--holder-pid", &holder.pid(), "--", "--type", "large"]);
+    let mut waiter = env
+        .command(&["acquire", "agent", "--wait", "30", "--", "--type", "small"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while env.status()["waiting"] != 1 {
+        assert!(Instant::now() < deadline, "the second agent never waited");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (code, yielded) = env.json(&["acquire", "mutants", "--count", "1"]);
+    assert_eq!(code, 75);
+    assert!(yielded["error"].as_str().unwrap().contains("an agent is waiting"), "{yielded}");
+    let _ = waiter.kill();
+    let _ = waiter.wait();
+    holder.end();
+}
+
+#[test]
+fn one_reap_stops_then_retires_both_classes() {
+    let env = Env::new(
+        "hot_idle_secs = 0\nstopped_retire_secs = 0\n[pool.agent]\nwait_secs = 0\n[pool.cargo]\nwait_secs = 0\n",
+    );
+    let agent = env.ok(&["acquire", "agent", "--", "--type", "large"]);
+    let slot = env.ok(&cargo("acme/widgets"));
+    let (agent_id, slot_id) = (agent["id"].as_str().unwrap().to_owned(), slot["id"].as_str().unwrap().to_owned());
+
+    let held = env.pool(&["reap"]);
+    assert!(held.status.success());
+    assert!(env.boxes().iter().all(|(_, _, state)| state == "running"), "a leased sandbox was stopped");
+
+    env.ok(&["release", &agent_id]);
+    env.ok(&["release", &slot_id]);
+    thread::sleep(Duration::from_millis(1100));
+    let reaped = env.pool(&["reap", "--json"]);
+    assert!(reaped.status.success(), "{}", String::from_utf8_lossy(&reaped.stderr));
+    let decisions: Value = serde_json::from_slice(&reaped.stdout).unwrap();
+    let stops: Vec<&str> = decisions["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["decision"] == "stop")
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(stops.len(), 2, "{decisions}");
+    assert!(stops.contains(&agent_id.as_str()) && stops.contains(&slot_id.as_str()));
+    assert!(env.boxes().iter().all(|(_, _, state)| state == "stopped"));
+
+    thread::sleep(Duration::from_millis(1100));
+    let retired = env.pool(&["reap"]);
+    assert!(retired.status.success());
+    let text = String::from_utf8_lossy(&retired.stdout);
+    assert!(text.contains(&format!("deleted {} ({agent_id}): stopped", agent["name"].as_str().unwrap())), "{text}");
+    assert!(text.contains(&format!("deleted pool-cargo-acme--widgets-01 ({slot_id}): stopped")), "{text}");
+    assert!(env.boxes().is_empty());
+    assert!(env.status()["members"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn the_reaper_retires_stopped_sandboxes_it_does_not_know_and_leaves_the_rest() {
+    let env = Env::new(QUICK);
+    let old = "2026-12-01T00:10:00Z";
+    env.add_box("bx_orphan_slot", "pool-cargo-widgets-07", "stopped", old);
+    env.add_box("bx_orphan_agent", "pool-any-0123abcd-01", "stopped", old);
+    env.add_box("bx_one_shot", "cargo-lane-run-widgets-1796000000-4242", "stopped", old);
+    env.add_box("bx_running", "pool-cargo-widgets-08", "running", "");
+    env.add_box("bx_foreign", "golden-widgets", "stopped", old);
+    let out = env.pool(&["reap"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let left: Vec<String> = env.boxes().into_iter().map(|(id, _, _)| id).collect();
+    assert_eq!(left, ["bx_foreign", "bx_running"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("deleted pool-cargo-widgets-07 (bx_orphan_slot): created"), "{text}");
+    assert!(text.contains("deleted cargo-lane-run-widgets-1796000000-4242 (bx_one_shot): stopped"), "{text}");
+}
+
+#[test]
+fn the_reaper_forgets_what_boat_no_longer_lists() {
+    let env = Env::new(QUICK);
+    let slot = env.ok(&cargo("acme/widgets"));
+    let id = slot["id"].as_str().unwrap();
+    env.ok(&["release", id]);
+    fs::remove_dir_all(env.at(&format!("boat/boxes/{id}"))).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    let out = env.pool(&["reap"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(&format!("forgot pool-cargo-acme--widgets-01 ({id}): boat no longer lists it")), "{text}");
+    assert!(env.status()["members"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn refuses_what_the_pool_never_serves_and_bad_usage() {
+    let env = Env::new(QUICK);
+    let (code, refused) = env.json(&["acquire", "agent", "--", "--count", "3"]);
+    assert_eq!(code, 77);
+    assert!(refused["error"].as_str().unwrap().contains("`boat new --count` is not served"), "{refused}");
+    assert_eq!(env.pool(&["acquire", "pets"]).status.code(), Some(2));
+    assert_eq!(env.pool(&["frobnicate"]).status.code(), Some(2));
+    assert!(env.pool(&["--help"]).status.success());
+    let none = Env::new("[pool.cargo]\nwait_secs = 0\nrepo_slots = { \"acme/widgets\" = 0 }\n");
+    let (code, refused) = none.json(&cargo("acme/widgets"));
+    assert_eq!(code, 77, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("no pool slots"), "{refused}");
+    assert!(env.calls("new").is_empty() && none.calls("new").is_empty());
+}
+
+#[test]
+fn a_broken_config_warns_and_keeps_the_default_reserves() {
+    let env = Env::new("[pool.cargo]\nstart_reserve = \"none\"\n");
+    env.starts_left(100);
+    fs::write(
+        env.at("config/drawbar/config.toml"),
+        format!("[pool]\nboat = \"{}\"\nstart_reserve = 0\n", env.at("bin/boat").display()),
+    )
+    .unwrap();
+    let out = env.pool(&["acquire", "agent", "--wait", "0", "--", "--type", "large"]);
+    assert_eq!(out.status.code(), Some(75));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("drawbar: ignoring") && stderr.contains("unknown key `pool.start_reserve`"), "{stderr}");
+    assert!(env.calls("new").is_empty());
+}
+
+#[test]
+fn a_dead_acquire_leaves_no_claim_behind() {
+    let env = Env::new(QUICK);
+    let state = env.at("state/drawbar/pool");
+    fs::create_dir_all(&state).unwrap();
+    for dir in [env.at("state/drawbar"), state.clone()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let dead = {
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    };
+    let record = format!(
+        r#"{{"version":1,"members":{{"pending-pool-cargo-acme--widgets-01":{{"name":"pool-cargo-acme--widgets-01","class":"cargo","slug":"acme/widgets","slot":1,"status":"starting","running":false,"created":1,"released":1,"since":{now},"retire":false,"holder":{{"pid":{dead},"start":1}}}}}},"starts":[{{"token":"t","class":"cargo","count":5,"holder":{{"pid":{dead},"start":1}},"at":{now}}}],"waiters":[]}}"#,
+        now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+    );
+    fs::write(state.join("pool.json"), record).unwrap();
+    let slot = env.ok(&cargo("acme/widgets"));
+    assert_eq!(slot["name"], "pool-cargo-acme--widgets-01");
+    assert_eq!(env.status()["inFlight"], 0);
+    assert_eq!(Path::new(&state.join("pool.json")).metadata().unwrap().permissions().mode() & 0o777, 0o600);
+}

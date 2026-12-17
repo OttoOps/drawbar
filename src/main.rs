@@ -20,6 +20,7 @@ fn main() -> ExitCode {
         Some("install") => drawbar::install::run_install(args),
         Some("uninstall") => drawbar::install::run_uninstall(args),
         Some("maintenance") => drawbar::maintenance::run(args),
+        Some("pool") => pool(args),
         Some("status") => drawbar::status::run(args),
         Some("update" | "upgrade") => drawbar::update::run(args),
         Some("worktree") => drawbar::worktree::run(args),
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
                    gc-daemons  Stop orphaned, unneeded or idle git fsmonitor--daemon processes\n  \
                    install     Install drawbar as ~/.local/bin/git and ~/.local/bin/drawbar\n  \
                    maintenance Run git maintenance in each registered repository under its lease\n  \
+                   pool        Hand out, take back and reap the machine-wide pool of boat sandboxes\n  \
                    status      Report the install, the real git, the config and the current repo's fsmonitor\n  \
                    uninstall   Remove what install added and put back what it replaced\n  \
                    update      Install the latest release in place, or check for one with --check (alias: upgrade)\n  \
@@ -64,5 +66,16 @@ fn gc_daemons(args: env::ArgsOs) -> ExitCode {
 #[cfg(not(target_os = "linux"))]
 fn gc_daemons(_args: env::ArgsOs) -> ExitCode {
     eprintln!("drawbar: gc-daemons reads Linux /proc and is not supported on this platform");
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+fn pool(args: env::ArgsOs) -> ExitCode {
+    drawbar::pool::run(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pool(_args: env::ArgsOs) -> ExitCode {
+    eprintln!("drawbar: the boat pool needs Linux and is not supported on this platform");
     ExitCode::FAILURE
 }

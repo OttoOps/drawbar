@@ -117,7 +117,7 @@ pub fn record(dir: &Path, common_dir: &Path) -> io::Result<()> {
 }
 
 /// Creates `dir` and each missing directory above it as `0700`, whatever the umask.
-fn make_private(dir: &Path) -> io::Result<()> {
+pub(crate) fn make_private(dir: &Path) -> io::Result<()> {
     if fs::symlink_metadata(dir).is_ok() {
         return Ok(());
     }

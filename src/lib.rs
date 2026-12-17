@@ -17,6 +17,8 @@ pub mod install;
 pub mod lease;
 pub mod maintenance;
 pub mod output;
+#[cfg(target_os = "linux")]
+pub mod pool;
 pub mod protocol;
 pub mod registry;
 pub mod resolve;
