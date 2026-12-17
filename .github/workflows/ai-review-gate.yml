@@ -27,47 +27,61 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read
+      contents: read
+      pull-requests: read
+      statuses: read
     outputs:
-      sha: ${{ steps.find.outputs.sha }}
+      targets: ${{ steps.find.outputs.targets }}
     steps:
-      - name: Find the commit the fork branch left
+      - name: Find the passed commits the fork pull request left
         id: find
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           set -euo pipefail
-          found=end
-          for page in {1..10}; do
-            runs=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
-              -f event=pull_request -f branch="$HEAD_BRANCH" -f per_page=100 -f page="$page")
-            found=$(jq -r --arg repo "$HEAD_REPO" --argjson id "$RUN_ID" '
-              if (.workflow_runs | length) == 0 then "end"
-              else [.workflow_runs[] | select(.head_repository.full_name == $repo and .id < $id)]
-                | if length == 0 then "next" else max_by(.id).head_sha end
-              end' <<<"$runs")
-            if [[ $found != next ]]; then break; fi
+          if [[ ! $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo "The run names '$HEAD_SHA', not a commit SHA" >&2
+            exit 1
+          fi
+          prs=$(gh api --paginate -X GET "repos/$REPO/pulls" -f state=open -f per_page=100 |
+            jq -r --arg head "$HEAD_SHA" --arg repo "$HEAD_REPO" \
+              '.[] | select(.head.sha == $head and .head.repo.full_name == $repo) | .number')
+          left=()
+          for pr in $prs; do
+            oids=$(gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -F number="$pr" -f query="
+              query(\$owner: String!, \$name: String!, \$number: Int!) {
+                repository(owner: \$owner, name: \$name) {
+                  pullRequest(number: \$number) {
+                    commits(last: 100) {
+                      nodes { commit { oid status { context(name: \"ai-review\") { state } } } }
+                    }
+                    timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+                      nodes {
+                        ... on HeadRefForcePushedEvent {
+                          beforeCommit { oid status { context(name: \"ai-review\") { state } } }
+                        }
+                      }
+                    }
+                  }
+                }
+              }" --jq '.data.repository.pullRequest
+                | (.commits.nodes[].commit), (.timelineItems.nodes[].beforeCommit // empty)
+                | select(.status.context.state == "SUCCESS") | .oid')
+            for oid in $oids; do
+              if [[ $oid != "$HEAD_SHA" && $oid =~ ^[0-9a-f]{40}$ && " ${left[*]} " != *" $oid "* ]]; then
+                left+=("$oid")
+              fi
+            done
           done
-          if [[ $found == next ]]; then
-            echo "No earlier run on $HEAD_REPO:$HEAD_BRANCH in the newest 1000 runs on that branch name" >&2
-            exit 1
+          if [[ ${#left[@]} -eq 0 ]]; then
+            echo "No commit the pull request left holds a passing ai-review"
+            exit 0
           fi
-          sha=$found
-          if [[ $sha == end || $sha == "$HEAD_SHA" ]]; then
-            echo "No earlier run on $HEAD_REPO:$HEAD_BRANCH names another commit"
-          elif [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
-            echo "The earlier run names '$sha', not a commit SHA" >&2
-            exit 1
-          else
-            echo "The push to $HEAD_REPO:$HEAD_BRANCH left ${sha:0:7}"
-            echo "sha=$sha" >>"$GITHUB_OUTPUT"
-          fi
+          printf 'Checking %s again\n' "${left[@]}"
+          echo "targets=$(jq -cn '["head"] + $ARGS.positional' --args "${left[@]}")" >>"$GITHUB_OUTPUT"
 
   gate:
     needs: left
@@ -88,12 +102,14 @@ jobs:
       fail-fast: false
       matrix:
         target: >-
-          ${{ fromJSON(((github.event_name == 'pull_request' && github.event.action == 'synchronize') ||
-            needs.left.outputs.sha) && '["head","before"]' || '["head"]') }}
+          ${{ fromJSON(needs.left.outputs.targets ||
+            (github.event_name == 'pull_request' && github.event.action == 'synchronize' && '["head","before"]') ||
+            '["head"]') }}
     concurrency:
       group: >-
         ai-review-gate-${{
-          (matrix.target == 'before' && format('head-{0}', github.event.before || needs.left.outputs.sha)) ||
+          (matrix.target == 'before' && format('head-{0}', github.event.before)) ||
+          (matrix.target != 'head' && format('head-{0}', matrix.target)) ||
           (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') &&
             format('skip-{0}', github.event.comment.id)) ||
           (github.event.issue.number && format('pr-{0}', github.event.issue.number)) ||
@@ -121,7 +137,9 @@ jobs:
           SKIP_COMMAND: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ai-review skip') }}
           SKIP_BODY: ${{ github.event.comment.body }}
           SKIP_BY: ${{ github.event.sender.login }}
-          BEFORE_SHA: ${{ matrix.target == 'before' && (github.event.before || needs.left.outputs.sha) || '' }}
+          BEFORE_SHA: >-
+            ${{ (matrix.target == 'before' && github.event.before) ||
+              (matrix.target != 'head' && matrix.target) || '' }}
         run: |
           set -euo pipefail
           post_on() {
@@ -170,9 +188,9 @@ jobs:
                       }
                     }
                   }
-                }" --jq '.data.repository.mergeQueue.entries.nodes[]?
-                  | [.headCommit.oid, .baseCommit.oid, .pullRequest.number,
-                     (.headCommit.parents.nodes // [] | map(.oid) | join(" ")), .pullRequest.headRefOid] | @tsv') || return 1
+                }" --jq '.data.repository.mergeQueue.entries.nodes[]? | select(.headCommit != null)
+                  | [.headCommit.oid, (.baseCommit.oid // "-"), (.pullRequest.number // "-"),
+                     (.headCommit.parents.nodes | map(.oid) | join(" ")), (.pullRequest.headRefOid // "-")] | @tsv') || return 1
               while IFS=$'\t' read -r head_oid base_oid number parents live; do
                 if [[ -n $head_oid ]]; then by_head[$head_oid]="$base_oid"$'\t'"$number"$'\t'"$parents"$'\t'"$live"; fi
               done <<<"$entries"
@@ -202,6 +220,10 @@ jobs:
               mapfile -t entries <<<"$group"
               for entry in "${entries[@]}"; do
                 IFS=$'\t' read -r number revision <<<"$entry"
+                if [[ $number == - || $revision == - ]]; then
+                  verdict failure "A merge queue entry in ${QUEUE_HEAD_SHA:0:7} has no pull request"
+                  return
+                fi
                 latest=$(latest_status "$revision")
                 IFS=$'\t' read -r state creator target <<<"$latest"
                 if [[ $state != success || $creator != "github-actions[bot]" ||

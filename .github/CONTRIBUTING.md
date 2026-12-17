@@ -265,8 +265,10 @@ and on the commit a push left. The gate checks a commit again when a pull
 request on it closes or moves to a new commit, so a pass on a commit that a
 pull request left turns to failure, and a pull request left alone on a shared
 head is checked on its own. The event of a push from a fork does not name the
-commit the push left, so the `ai-review relay` workflow reads it from the
-gate's last earlier run on that fork branch.
+commit the push left, and GitHub runs no workflow for a push while the pull
+request has a merge conflict. After a push from a fork, the `ai-review relay`
+workflow checks again every commit whose `ai-review` passed among the pull
+request's last 100 commits and the commits its last 100 force pushes replaced.
 Runs that check the same commit go one at a time, and a newer one cancels an
 older one, so the last check of a commit sees every pull request that moved to
 or from it. Runs started by a comment do not wait for the others, so every run
