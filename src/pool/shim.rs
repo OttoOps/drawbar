@@ -406,7 +406,7 @@ fn in_place(boat: &Cli, args: &[OsString], at: usize, command: &str, positionals
     }
     let me = Holder::me();
     let registered = store.with(|d| record(d, &used, &owner, lessee_only, me));
-    let key = &used[0].1.key;
+    let key = used.iter().map(|(_, seen)| seen.key.as_str()).collect::<Vec<_>>().join(" or ");
     match registered {
         Ok(Use::Recorded) => {}
         Ok(Use::NotYours) => return refuse(&format!("{command} {key}, a pool sandbox you hold no lease on")),
@@ -422,20 +422,21 @@ fn in_place(boat: &Cli, args: &[OsString], at: usize, command: &str, positionals
     passthrough(boat, &args)
 }
 
-/// Records `me` as a user of the pooled sandbox the first of `used` names, when every reference in
-/// `used` still names the sandbox and lease it named when the command was read.
+/// Records `me` as a user of each pooled sandbox `used` names, when every reference in `used` still
+/// names the sandbox and lease it named when the command was read.
 fn record(d: &mut Data, used: &[(String, Lease)], owner: &str, lessee_only: bool, me: Option<Holder>) -> Use {
     if used.iter().any(|(reference, seen)| resolve(d, reference, owner).is_none_or(|(found, _)| found != *seen)) {
         return Use::Moved;
     }
-    let Some(m) = used.first().and_then(|(_, seen)| d.members.get_mut(&seen.key)) else { return Use::Moved };
-    let yours = m.status == Status::Leased && m.owner.as_deref() == Some(owner);
-    if lessee_only && !yours {
+    let yours = |lease: &Lease| lease.status == Status::Leased && lease.owner.as_deref() == Some(owner);
+    if lessee_only && !used.iter().all(|(_, seen)| yours(seen)) {
         return Use::NotYours;
     }
-    if m.status == Status::Leased {
-        m.last_active = Some(now());
-        m.users.extend(me);
+    for (_, seen) in used {
+        if let Some(m) = d.members.get_mut(&seen.key).filter(|m| m.status == Status::Leased) {
+            m.last_active = Some(now());
+            m.users.extend(me.filter(|me| !m.users.contains(me)));
+        }
     }
     Use::Recorded
 }
@@ -807,6 +808,15 @@ mod tests {
             assert_eq!(record(&mut moved, used, "a", false, Some(me)), Use::Moved);
         }
         assert!(moved.members["bx_1"].users.is_empty());
+
+        let mut other = d.members["bx_1"].clone();
+        other.id = Some("bx_2".into());
+        other.name = "pool-any-abcd1234-02".into();
+        other.alias = None;
+        d.members.insert(other.key(), other);
+        let both = [named(&d, "build", "a"), named(&d, "bx_2", "a"), named(&d, "bx_1", "a")].into_iter().flatten();
+        assert_eq!(record(&mut d, &both.collect::<Vec<_>>(), "a", false, Some(me)), Use::Recorded);
+        assert!(["bx_1", "bx_2"].iter().all(|key| d.members[*key].users == [me]));
     }
 
     #[test]

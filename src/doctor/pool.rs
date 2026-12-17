@@ -1,6 +1,7 @@
 //! The boat pool's checks (ADR 0041): the `boat` shim in `~/.local/bin`, that it comes first on
 //! `PATH`, the real boat it calls, the pool's boat config, its reaper timer, and its state.
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::{Check, Context, is_executable_file};
@@ -88,7 +89,9 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
             ),
         },
     });
-    out.push(reaper(ctx, &layout));
+    if let Ok(real) = &real {
+        out.push(reaper(ctx, &layout, real));
+    }
     out.push(state(ctx));
     out
 }
@@ -106,7 +109,7 @@ fn state(ctx: &Context<'_>) -> Check {
     }
 }
 
-fn reaper(ctx: &Context<'_>, layout: &crate::install::Layout) -> Check {
+fn reaper(ctx: &Context<'_>, layout: &crate::install::Layout, real: &Path) -> Check {
     let unit = layout.units.join(POOL_TIMER);
     if unit_is_ours(&unit).ok().flatten() != Some(true) {
         return Check::fail(
@@ -115,10 +118,17 @@ fn reaper(ctx: &Context<'_>, layout: &crate::install::Layout) -> Check {
             "run `drawbar install`",
         );
     }
-    if let Err(why) = locate(ctx.settings().pool.boat.as_deref(), Some(SERVICE_PATH.into()), Some(&layout.home)) {
+    let problem = match locate(ctx.settings().pool.boat.as_deref(), Some(SERVICE_PATH.into()), Some(&layout.home)) {
+        Err(why) => Some(format!("finds no real boat: {why}")),
+        Ok(boat) if boat.canonicalize().ok() != real.canonicalize().ok() => {
+            Some(format!("runs the boat at {}, while the shim runs {}", boat.display(), real.display()))
+        }
+        Ok(_) => None,
+    };
+    if let Some(problem) = problem {
         return Check::fail(
             "pool.reaper",
-            format!("{POOL_TIMER} is installed, but its service finds no real boat: {why}"),
+            format!("{POOL_TIMER} is installed, but its service {problem}"),
             "run `drawbar install`, which records where the real boat is, or set pool.boat to its absolute path",
         );
     }

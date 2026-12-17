@@ -11,11 +11,13 @@ to every sandbox it holds. The pool needs Linux. On other platforms
 
 The pool calls the real boat CLI by absolute path, from `boat` in the `[pool]`
 table (see [Configuration](configuration.md)). When that key is unset, it uses
-the first executable `boat` on `PATH` that is outside `~/.local/bin`, under any
-path that leads there, and is not the drawbar binary itself, so it never calls a
-shim in place of the real CLI. When `PATH` has none, as in a systemd service, it
-uses the one `drawbar install` last found, which install records as the link
-`~/.local/opt/drawbar/real-boat`. Run install again after you move the CLI.
+the one `drawbar install` recorded as the link
+`~/.local/opt/drawbar/real-boat`, so agents and systemd services run the same CLI
+whatever their `PATH`. Install takes the first executable `boat` on its `PATH`
+that is outside `~/.local/bin`, under any path that leads there, and is not the
+drawbar binary itself, so the pool never calls a shim in place of the real CLI.
+With no record, or one whose CLI is gone, the pool searches `PATH` by the same
+rule. Run install again after you move the CLI or want another one.
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`
 (`~/.local/state/drawbar/pool` when `XDG_STATE_HOME` is unset or not an
 absolute path), a private directory that holds `pool.json` and its locks.

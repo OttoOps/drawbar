@@ -142,35 +142,60 @@ impl Boat for Cli {
     }
 }
 
-/// The symbolic link, relative to the home directory, to the real boat CLI install last found. It
-/// serves callers whose `PATH` lacks that boat, such as systemd user services.
+/// The symbolic link, relative to the home directory, to the real boat CLI install last found, so
+/// every caller runs that one whatever its `PATH`, systemd user services included.
 pub const RECORDED: &str = ".local/opt/drawbar/real-boat";
 /// The `PATH` the reaper's service runs with, `~/.local/bin` left out.
 pub const SERVICE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-/// The real boat CLI: `configured` when the config names one, else the first `boat` on `path`
-/// outside `~/.local/bin` that is not this binary, else the one install recorded in [`RECORDED`].
+/// The real boat CLI: `configured` when the config names one, else the one install recorded in
+/// [`RECORDED`], else the first `boat` on `path` outside `~/.local/bin` that is not this binary.
 ///
 /// # Errors
 ///
 /// Why none was found.
 pub fn locate(configured: Option<&Path>, path: Option<OsString>, home: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(boat) = configured {
-        return if executable(boat) {
-            Ok(boat.to_owned())
-        } else {
-            Err(format!("pool.boat is {}, which is not an executable file", boat.display()))
-        };
+    choose(configured, || recorded(home).or_else(|| on_path(path, home)))
+}
+
+/// The real boat CLI install records: as [`locate`], but a `boat` on `path` comes before the one an
+/// earlier install recorded.
+///
+/// # Errors
+///
+/// Why none was found.
+pub fn discover(configured: Option<&Path>, path: Option<OsString>, home: Option<&Path>) -> Result<PathBuf, String> {
+    choose(configured, || on_path(path, home).or_else(|| recorded(home)))
+}
+
+fn choose(configured: Option<&Path>, found: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
+    match configured {
+        Some(boat) if executable(boat) => Ok(boat.to_owned()),
+        Some(boat) => Err(format!("pool.boat is {}, which is not an executable file", boat.display())),
+        None => {
+            found().ok_or_else(|| "no boat CLI on PATH outside ~/.local/bin; set pool.boat in the config".to_owned())
+        }
     }
-    let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+}
+
+fn recorded(home: Option<&Path>) -> Option<PathBuf> {
+    fs::read_link(home?.join(RECORDED)).ok().filter(|boat| usable(boat))
+}
+
+fn on_path(path: Option<OsString>, home: Option<&Path>) -> Option<PathBuf> {
     let skip = home.and_then(|h| identity(&h.join(".local/bin")));
-    let me = env::current_exe().ok().and_then(|p| identity(&p));
-    env::split_paths(&path.unwrap_or_default())
+    env::split_paths(&path?)
         .filter(|dir| dir.is_absolute() && (skip.is_none() || identity(dir) != skip))
         .map(|dir| dir.join("boat"))
-        .chain(home.and_then(|h| fs::read_link(h.join(RECORDED)).ok()))
-        .find(|boat| executable(boat) && identity(boat) != me)
-        .ok_or_else(|| "no boat CLI on PATH outside ~/.local/bin; set pool.boat in the config".to_owned())
+        .find(|boat| usable(boat))
+}
+
+fn usable(boat: &Path) -> bool {
+    executable(boat) && identity(boat) != env::current_exe().ok().and_then(|me| identity(&me))
+}
+
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 fn executable(path: &Path) -> bool {
@@ -499,6 +524,12 @@ mod tests {
         fs::create_dir_all(root.join("home").join(RECORDED).parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(real.join("boat"), root.join("home").join(RECORDED)).unwrap();
         assert_eq!(locate(None, Some(bare.clone()), Some(&root.join("home"))), Ok(real.join("boat")));
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::copy(real.join("boat"), other.join("boat")).unwrap();
+        let service = env::join_paths([&other]).unwrap();
+        assert_eq!(locate(None, Some(service.clone()), Some(&root.join("home"))), Ok(real.join("boat")));
+        assert_eq!(discover(None, Some(service), Some(&root.join("home"))), Ok(other.join("boat")));
         fs::remove_file(root.join("home").join(RECORDED)).unwrap();
         std::os::unix::fs::symlink(root.join("gone"), root.join("home").join(RECORDED)).unwrap();
         assert_eq!(locate(None, Some(bare), Some(&root.join("home"))).ok(), None);

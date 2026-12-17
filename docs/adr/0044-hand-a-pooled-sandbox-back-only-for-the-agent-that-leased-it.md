@@ -119,11 +119,13 @@ and never ends another agent's lease.
   ADR 0018 step 7 says.
 - **Install records the real boat.** ADR 0041 has install take the real boat's
   path from the config or from `PATH`. The reaper's service, cargo-lane's
-  services and some agents run with a `PATH` that lacks it, so install keeps
-  what it found as the link `~/.local/opt/drawbar/real-boat`, which the pool
-  uses when neither the config nor `PATH` names a boat. A fixed `PATH` in each
-  unit would have to be computed at install and lost at every refresh.
-  `drawbar doctor` fails when the reaper's service would find no boat.
+  services and some agents run with a `PATH` that lacks it or finds another
+  `boat` first, so install keeps what it found as the link
+  `~/.local/opt/drawbar/real-boat`. With no `[pool] boat`, the pool uses that
+  one ahead of `PATH`, so the shim and the reaper act through one CLI. A fixed
+  `PATH` in each unit would have to be computed at install and lost at every
+  refresh. `drawbar doctor` fails when the reaper's service would find no boat,
+  or another one than the shim runs.
 - **The old shim's config is not converted.** ADR 0041 converts only
   cargo-lane's config. Each key of the old `boat` shim's config has a `[pool]`
   key, and its credential is a directory the machine's owner names in

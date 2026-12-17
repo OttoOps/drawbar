@@ -1562,6 +1562,17 @@ mod boat_shim {
 
         let out = sandbox.ok(&["install"]);
         assert!(out.contains(&format!("calls the real boat at {}", real.display())), "{out}");
+
+        let other = sandbox.root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("boat"), "#!/bin/sh\necho \"other boat $*\"\n").unwrap();
+        fs::set_permissions(other.join("boat"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", other.display());
+        let mut list = sandbox.command(sandbox.home(".local/bin/boat"));
+        list.env("PATH", &path).arg("list");
+        assert_eq!(String::from_utf8_lossy(&list.output().unwrap().stdout), "real boat list\n");
+        assert!(sandbox.command(DRAWBAR).env("PATH", &path).arg("install").output().unwrap().status.success());
+        assert_eq!(String::from_utf8_lossy(&list.output().unwrap().stdout), "other boat list\n");
         sandbox.ok(&["uninstall"]);
         assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
     }
@@ -1612,6 +1623,12 @@ mod boat_shim {
         assert!(sandbox.home(".local/bin/boat").symlink_metadata().is_err());
         assert!(sandbox.unit_files().is_empty());
         sandbox.assert_installed();
+
+        let record = sandbox.home(".local/opt/drawbar/real-boat");
+        assert!(record.symlink_metadata().is_err());
+        std::os::unix::fs::symlink("/opt/boat", &record).unwrap();
+        sandbox.ok(&["install"]);
+        assert!(record.symlink_metadata().is_err(), "a failed install left the record behind");
     }
 
     #[test]
