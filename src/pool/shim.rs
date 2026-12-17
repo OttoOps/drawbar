@@ -378,62 +378,90 @@ fn in_place(boat: &Cli, args: &[OsString], at: usize, command: &str, positionals
     let owner = owner();
     let mut args = args.to_vec();
     let target = if command == "files" { positionals.get(1) } else { positionals.first() };
-    let mut used = None;
+    let mut used = Vec::new();
     if command == "scp" {
         for (i, arg) in positionals {
             let Some((reference, path)) = arg.split_once(':') else { continue };
-            if let Some((key, alias)) = resolve(&data, reference, &owner) {
+            if let Some((lease, alias)) = resolve(&data, reference, &owner) {
                 if alias {
-                    args[at + 1 + i] = OsString::from(format!("{key}:{path}"));
+                    args[at + 1 + i] = OsString::from(format!("{}:{path}", lease.key));
                 }
-                used.get_or_insert(key);
+                used.push((reference.to_owned(), lease));
             }
         }
     } else if let Some((i, reference)) = target {
-        if let Some((key, alias)) = resolve(&data, reference, &owner) {
+        if let Some((lease, alias)) = resolve(&data, reference, &owner) {
             if POOL_ONLY.contains(&command) {
                 return refuse(&format!("{command} {reference}, a pool sandbox (`boat new` hands one out)"));
             }
             if alias {
-                args[at + 1 + i] = OsString::from(&key);
+                args[at + 1 + i] = OsString::from(&lease.key);
             }
-            used = Some(key);
+            used.push((reference.clone(), lease));
         }
     }
     let lessee_only = LESSEE_ONLY.contains(&command);
-    if let Some(key) = used.filter(|_| lessee_only || IN_SANDBOX.contains(&command)) {
-        let me = Holder::me();
-        let registered = store.with(|d| {
-            let Some(m) = d.members.get_mut(&key) else { return !lessee_only };
-            let yours = m.status == Status::Leased && m.owner.as_deref() == Some(owner.as_str());
-            if lessee_only && !yours {
-                return false;
-            }
-            if m.status == Status::Leased {
-                m.last_active = Some(now());
-                m.users.extend(me);
-            }
-            true
-        });
-        match registered {
-            Ok(true) => {}
-            Ok(false) => return refuse(&format!("{command} {key}, a pool sandbox you hold no lease on")),
-            Err(why) => {
-                say(&format!("cannot record boat {command} on pool sandbox {key}: {why}"));
-                return ExitCode::from(TEMPFAIL);
-            }
+    if used.is_empty() || !(lessee_only || IN_SANDBOX.contains(&command)) {
+        return passthrough(boat, &args);
+    }
+    let me = Holder::me();
+    let registered = store.with(|d| record(d, &used, &owner, lessee_only, me));
+    let key = &used[0].1.key;
+    match registered {
+        Ok(Use::Recorded) => {}
+        Ok(Use::NotYours) => return refuse(&format!("{command} {key}, a pool sandbox you hold no lease on")),
+        Ok(Use::Moved) => {
+            say(&format!("pool sandbox {key} changed hands while boat {command} started; run it again"));
+            return ExitCode::from(TEMPFAIL);
+        }
+        Err(why) => {
+            say(&format!("cannot record boat {command} on pool sandbox {key}: {why}"));
+            return ExitCode::from(TEMPFAIL);
         }
     }
     passthrough(boat, &args)
 }
 
-/// The key of the pooled sandbox `reference` names, and whether it named it by the caller's alias.
-fn resolve(data: &Data, reference: &str, owner: &str) -> Option<(String, bool)> {
+/// Records `me` as a user of the pooled sandbox the first of `used` names, when every reference in
+/// `used` still names the sandbox and lease it named when the command was read.
+fn record(d: &mut Data, used: &[(String, Lease)], owner: &str, lessee_only: bool, me: Option<Holder>) -> Use {
+    if used.iter().any(|(reference, seen)| resolve(d, reference, owner).is_none_or(|(found, _)| found != *seen)) {
+        return Use::Moved;
+    }
+    let Some(m) = used.first().and_then(|(_, seen)| d.members.get_mut(&seen.key)) else { return Use::Moved };
+    let yours = m.status == Status::Leased && m.owner.as_deref() == Some(owner);
+    if lessee_only && !yours {
+        return Use::NotYours;
+    }
+    if m.status == Status::Leased {
+        m.last_active = Some(now());
+        m.users.extend(me);
+    }
+    Use::Recorded
+}
+
+/// A pooled sandbox as a command named it: a command in it runs only while this is unchanged.
+#[derive(Debug, PartialEq)]
+struct Lease {
+    key: String,
+    status: Status,
+    owner: Option<String>,
+    since: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Use {
+    Recorded,
+    NotYours,
+    Moved,
+}
+
+/// The pooled sandbox `reference` names, and whether it named it by the caller's alias.
+fn resolve(data: &Data, reference: &str, owner: &str) -> Option<(Lease, bool)> {
     let m = data.find_for(reference, owner)?;
-    let key = m.key();
     m.id.as_ref()?;
     let alias = data.find(reference).is_none();
-    Some((key, alias))
+    Some((Lease { key: m.key(), status: m.status, owner: m.owner.clone(), since: m.since }, alias))
 }
 
 fn with_pool(cfg: &config::pool::Pool, boat: &Cli, f: impl FnOnce(&Pool<'_>) -> ExitCode) -> ExitCode {
@@ -744,6 +772,41 @@ mod tests {
         assert!(protected("golden-widgets"));
         assert!(!protected("pool-any-abcd1234-01"));
         assert!(!protected("mine"));
+    }
+
+    #[test]
+    fn a_use_is_recorded_only_while_its_reference_names_the_lease_it_named() {
+        use crate::pool::state::{Class, Member};
+        let me = Holder::me().unwrap();
+        let mut d = Data::default();
+        let class = Class::Agent { shape: "abcd1234".into(), options: Vec::new() };
+        let mut m = Member::pending("pool-any-abcd1234-01".into(), class, me, None);
+        m.id = Some("bx_1".into());
+        m.status = Status::Leased;
+        m.owner = Some("a".into());
+        m.alias = Some("build".into());
+        d.members.insert(m.key(), m);
+        let named = |d: &Data, reference: &str, owner: &str| {
+            vec![(reference.to_owned(), resolve(d, reference, owner).unwrap().0)]
+        };
+        let (by_alias, by_id) = (named(&d, "build", "a"), named(&d, "bx_1", "a"));
+
+        let mut same = d.clone();
+        assert_eq!(record(&mut same, &by_alias, "a", true, Some(me)), Use::Recorded);
+        assert_eq!(same.members["bx_1"].users, [me]);
+        assert_eq!(record(&mut d.clone(), &named(&d, "bx_1", "b"), "b", true, Some(me)), Use::NotYours);
+
+        let mut moved = d.clone();
+        let m = moved.members.get_mut("bx_1").unwrap();
+        m.release();
+        m.status = Status::Leased;
+        m.owner = Some("b".into());
+        m.alias = Some("build".into());
+        m.since += 1;
+        for used in [&by_alias, &by_id] {
+            assert_eq!(record(&mut moved, used, "a", false, Some(me)), Use::Moved);
+        }
+        assert!(moved.members["bx_1"].users.is_empty());
     }
 
     #[test]

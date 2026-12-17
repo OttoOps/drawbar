@@ -67,8 +67,11 @@ and never ends another agent's lease.
   `boat exec`, `ssh`, `scp`, `push`, `forward` or `files` it runs in a leased
   pool sandbox as a user of the lease, by its process, which the real boat
   keeps when the shim hands over to it. While a user runs, the lease does not
-  end, idle or by time, so a build longer than the lease is never handed to
-  another agent under it.
+  end, idle, by time or when the sandbox stops, so a build longer than the lease
+  is never handed to another agent under it. The shim records the user under
+  the state lock only while the name or id it was given still names the lease
+  it named when the shim read it, and exits 75 when that changed, so a command
+  never runs in a sandbox another agent leased in between.
 - **The shape of a hand back is checked.** `boat stop` and `boat delete` take
   one sandbox id. With `--org`, `--api-url` or `--label`, which pick another
   account, server or set of sandboxes, they exit 77, and with more than one id

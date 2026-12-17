@@ -5,6 +5,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -63,7 +65,10 @@ case $1 in
   delete)
     [ -d "$D/boxes/$2" ] || exit 1
     rm -r "$D/boxes/$2" ;;
-  exec|push) exit "$(cat "$D/exec_code" 2>/dev/null || echo 0)" ;;
+  exec|push)
+    i=0
+    while [ -e "$D/hold" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+    exit "$(cat "$D/exec_code" 2>/dev/null || echo 0)" ;;
   *) exit 2 ;;
 esac
 "#;
@@ -392,6 +397,36 @@ fn a_command_in_a_pool_sandbox_waits_for_its_lease_to_be_recorded() {
     assert_eq!(out.status.code(), Some(75), "{out:?}");
     assert!(stderr(&out).contains("cannot record boat exec on pool sandbox bx_1"), "{}", stderr(&out));
     assert!(!env.calls().iter().any(|c| c.starts_with("exec")));
+}
+
+#[test]
+fn the_reaper_keeps_the_lease_of_a_stopped_sandbox_while_a_command_runs_in_it() {
+    let env = Env::new("");
+    assert_eq!(env.ok("agent-a", &["new"]), "bx_1\n");
+    sleep(Duration::from_millis(1100));
+    fs::write(env.at("boat/hold"), "").unwrap();
+    let mut exec = env
+        .command(env.at("home/.local/bin/boat"), "agent-a")
+        .args(["exec", "bx_1", "--", "make"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if env.calls().iter().any(|c| c.starts_with("exec")) {
+            break;
+        }
+        sleep(Duration::from_millis(25));
+    }
+    fs::write(env.at("boat/boxes/bx_1/state"), "stopped\n").unwrap();
+    let out = env.pool(&["reap"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.member("bx_1")["status"], "leased");
+
+    fs::remove_file(env.at("boat/hold")).unwrap();
+    assert!(exec.wait().unwrap().success());
+    assert!(env.pool(&["reap"]).status.success());
+    assert_eq!(env.member("bx_1")["status"], "free");
 }
 
 #[test]
