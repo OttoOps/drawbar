@@ -136,7 +136,8 @@ pooled sandbox:
 
 A sandbox the pool hands out may hold files from an earlier run. `boat run`
 removes the `--push` destination before it pushes, and runs the command there
-unless `--cwd` says otherwise.
+unless `--cwd` says otherwise. When it cannot remove the destination, it pushes
+and runs nothing and exits `1`.
 
 **Waits and refusals.** A `boat new` or `boat run` that waits says so on stderr
 every 30 seconds, and one that gives up exits `75`, as an acquire does. The shim
@@ -152,9 +153,11 @@ subcommands that only read, such as `boat billing`, `boat env list` and
 `run`; a `stop` or `delete` with no sandbox, or with `--org`, `--api-url` or
 `--label`; a `stop` or `delete` of a cargo-lane slot or run or a `golden-*`
 sandbox; and `recover` of a pool sandbox another agent leases. When the pool's
-state cannot be read, `resume`, `fork`, `rename` and `recover` exit `75`, and so
-does a command in a pool sandbox when the pool cannot record its use. `-h` and `--help` reach boat
-whatever the command.
+state cannot be read, `resume`, `fork`, `rename`, `recover` and the commands that
+work in a sandbox, such as `exec`, exit `75`, and so does a command in a pool
+sandbox when the pool cannot record its use. `-h` and `--help` reach boat
+whatever the command, and so does `boat stop --status`, which only reports an
+earlier stop.
 
 **Handing back.** A `boat new` records which agent leased the sandbox: its
 session (`T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`,
@@ -163,14 +166,18 @@ and `boat stop` end the lease only for that agent. For anyone else, or after
 the lease ended, they change nothing, say so, and exit `0`, so a late
 `boat delete` never takes a sandbox another agent now holds
 ([ADR 0044](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0044-hand-a-pooled-sandbox-back-only-for-the-agent-that-leased-it.md)).
-The reaper stops and retires the sandbox later. A command that works in a
+The same holds for a sandbox with a pool name that this state does not hold. The
+reaper stops and retires the sandbox later. While a `boat run` of yours holds a
+sandbox, `boat delete` and `boat stop` leave it alone and exit `0`: the run hands
+it back when its command ends. A command that works in a
 sandbox you lease, such as `boat exec`, `ssh`, `scp`, `push`, `forward` or
 `files`, counts as use, and the lease does not end, idle, by time or when the
 sandbox stops, while that command runs. Such a command exits `75` when the
 sandbox changed hands between the shim reading it and recording its use. The
-pool deletes a sandbox you hand back while such a command still runs in it, and
-one made with `--no-env`, since boat clears credential files only when it creates
-a sandbox. Neither reaches another agent.
+pool deletes a sandbox you hand back while such a command still runs in it, one
+whose `boat run` was killed before it handed it back, and one made with
+`--no-env`, since boat clears credential files only when it creates a sandbox.
+None of them reaches another agent.
 
 **Names.** The pool names its sandboxes itself. A name you give `boat new` with
 `--name` still works in your later commands: the shim turns it into the

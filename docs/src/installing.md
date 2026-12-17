@@ -120,8 +120,10 @@ prints a next step: stop and disable that pool's reaper, since drawbar does
 not, and it may stop or delete the sandboxes drawbar's pool hands out. Set
 `pool.enabled = false` in the config to keep the shim off, or to take it and
 the timer off at the next install. Install leaves the shim off, and says why,
-when it finds no real boat or cannot reach systemd. `drawbar uninstall` removes
-the link and the timer and puts back the `boat` install replaced.
+when it finds no real boat, when the one it finds is `~/.local/bin/boat` itself,
+or when it cannot reach systemd; keep the real boat in another directory and set
+`[pool] boat` to it. `drawbar uninstall` removes the link and the timer and puts
+back the `boat` install replaced.
 
 `drawbar install --refresh-units` rewrites each systemd user unit that is
 installed and that drawbar wrote, from the binary's own copy, then runs
