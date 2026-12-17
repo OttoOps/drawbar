@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0](https://github.com/OttoOps/drawbar/compare/v0.30.0...v0.31.0) - 2026-12-17
+
+### Added
+
+- *(config)* read cargo-lane settings from drawbar
+
+### Fixed
+
+- detect off-PATH Boat and shim conflicts
+
+### Other
+
+- move cargo-lane settings into config.toml
+
 ## [0.30.0](https://github.com/OttoOps/drawbar/compare/v0.29.0...v0.30.0) - 2026-12-17
 
 ### Added
