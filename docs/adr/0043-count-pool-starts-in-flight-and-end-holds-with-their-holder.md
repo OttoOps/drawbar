@@ -53,7 +53,10 @@ Chosen: option 2, because it keeps one count without serializing starts.
   starts minus every start in flight, then records its own and lets the start
   lock go. The record is dropped when boat answers, when its owner exits, or
   after 15 minutes. A start boat has already counted may be counted twice until
-  then, which errs toward refusing.
+  then, which errs toward refusing. A dropped record is remembered for ten
+  minutes with the time it left, and a check counts every start that left after
+  its own `boat limits` read began, so a start that finishes between that read
+  and the check is not missed by both.
 - **A mutants batch** records all of its starts at once, before its first, and
   keeps them until its holder exits, it releases its token, or 15 minutes pass,
   by which time boat counts the starts it made. It starts nothing while an
@@ -66,7 +69,10 @@ Chosen: option 2, because it keeps one count without serializing starts.
   keep the hold. The hold ends when that process exits. An acquire without one
   holds by time: an agent sandbox's lease, or a cargo slot's TTL. A claim the
   pool makes for its own boat call is held by the drawbar process and freed by
-  a guard when that process returns, or by the next reader when it died.
+  a guard when that process returns, or by the next reader when it died, and
+  never by age while that process lives. A claim changes the sandbox only while
+  its process still holds it. A waiting acquire is kept the same way. Each lease
+  has a token, and a release by that token ends that lease and no later one.
 - **Slot names carry the owner.** A cargo slot is
   `pool-cargo-<owner>--<repo>-NN`: the slug in lowercase, with `-` starting an
   escape (`--` for `/`, `-d` for `-`, `-p` for `.`, `-u` for `_`), so each name
@@ -82,9 +88,10 @@ Chosen: option 2, because it keeps one count without serializing starts.
   the state does not know, it deletes stopped ones with a pool name by ADR
   0033's rule, and cargo-lane's stopped one-shot sandboxes once stopped for
   `stopped_retire_secs`, and it never stops a running one: boat's auto-stop
-  ends those. Before each stop or delete it asks boat about the sandbox again,
-  and leaves it when its name or state changed, or, before a stop, when its TTL
-  was extended after the pool last saw it used.
+  ends those. It leaves a sandbox whose hold changed after its list. Before each
+  stop or delete it checks that it still holds the sandbox, asks boat about it
+  again, and leaves it when its name or state changed, or, before a stop, when
+  its TTL was extended after the pool last saw it used.
 
 ### Consequences
 

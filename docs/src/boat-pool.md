@@ -11,8 +11,9 @@ to every sandbox it holds. The pool needs Linux. On other platforms
 
 The pool calls the real boat CLI by absolute path, from `boat` in the `[pool]`
 table (see [Configuration](configuration.md)). When that key is unset, it uses
-the first executable `boat` on `PATH` that is outside `~/.local/bin` and is not
-the drawbar binary itself, so it never calls a shim in place of the real CLI.
+the first executable `boat` on `PATH` that is outside `~/.local/bin`, under any
+path that leads there, and is not the drawbar binary itself, so it never calls a
+shim in place of the real CLI.
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`
 (`~/.local/state/drawbar/pool` when `XDG_STATE_HOME` is unset or not an
 absolute path), a private directory that holds `pool.json` and its locks.
@@ -61,15 +62,18 @@ after `--ttl` seconds (`pool.agent.lease_secs` by default, at most
 with no use recorded since its acquire, and a cargo slot's after
 `pool.cargo.ttl_secs`. A mutants batch keeps its starts
 counted until its holder exits or 15 minutes pass, by which time boat counts the
-starts it made. `release` ends a hold at once: `REF` is a sandbox's id or name,
-or a batch's token. `release --retire` also deletes the sandbox.
+starts it made. `release` ends a hold at once. With the `lease` token an acquire
+printed, it ends that lease and no later one, so a release that comes after the
+lease ended changes nothing and prints `"released":null`. With a sandbox's id or
+name it ends whatever lease the sandbox has now, and with a batch's token it
+ends the batch. `release --retire` also deletes the sandbox.
 
 An acquire exits 0 and prints what it handed out:
 
 ```json
 {"id":"bx_1","name":"pool-cargo-acme--widgets-01","class":"cargo","via":"created","start":true,
  "waited":0,"hydrated":false,"leaseUntil":1796385600,"holderPid":4242,
- "from":"golden-widgets","repo":"acme/widgets","slot":"01"}
+ "lease":"lease-4242-1796383800123456789","from":"golden-widgets","repo":"acme/widgets","slot":"01"}
 ```
 
 `via` is `running`, `resumed` or `created`, and `start` says whether it spent a
@@ -82,8 +86,9 @@ failed on one sandbox, which `sandbox` and `slot` name, so a retry with
 `--avoid-id` and `--avoid-slot` may get another
 ([ADR 0042](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0042-retry-a-busy-offload-once-and-never-fall-back-to-a-busy-desktop.md)).
 An acquire the pool never serves, such as a `boat new` with `--count` other
-than 1 or with `--host`, or a cargo acquire for a repository with no slots,
-exits 77. A usage error exits 2.
+than 1, or with `--host`, `--org`, `--personal` or `--api-url`, which pick a
+machine, account or server the pool's own boat calls would not use, or a cargo
+acquire for a repository with no slots, exits 77. A usage error exits 2.
 
 An agent acquire reuses a running sandbox of the same shape first. When
 `pool.agent.max_running` sandboxes run, it stops the one idle longest. It then
@@ -98,7 +103,8 @@ A cargo acquire takes a running slot of the repository first. Then, with
 ([ADR 0028](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0028-prefer-a-golden-create-over-a-slower-resume.md)),
 replacing a stopped slot when no number is free. Otherwise it resumes the
 stopped slot used last, and creates one in the first free number when none
-resumes. A repository has `pool.cargo.slots` slots, or
+resumes. It extends a running slot's TTL before handing it out, and never
+creates the slot `--avoid-slot` names. A repository has `pool.cargo.slots` slots, or
 the number `pool.cargo.repo_slots` gives it. The pool matches `OWNER/REPO`
 without regard to case, as GitHub does. A slot's name holds the repository in
 lowercase, with `/` written `--` and each `-`, `.` and `_` written `-d`, `-p`
@@ -124,8 +130,10 @@ nobody holds:
 It applies the same rule to a stopped sandbox with a pool name that the pool
 does not know, and deletes a stopped one-shot `cargo-lane-run-*` sandbox once it
 has been stopped longer than `pool.stopped_retire_secs`. It never stops a
-running sandbox it does not know. Before each stop or delete it asks boat about
-that sandbox again, and leaves it when it changed since the list. Each line of
+running sandbox it does not know. It leaves a sandbox an acquire or release
+changed since the list, and before each stop or delete it checks that no other
+process took the sandbox, asks boat about it again, and leaves it when it
+changed. Each line of
 its output names what it did and why; `--json` prints them as one object. Only
 one reap runs at a time: a second one exits 0 at once.
 

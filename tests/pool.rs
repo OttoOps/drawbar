@@ -59,6 +59,7 @@ case $1 in
     : > "$D/boxes/$id/stopped"
     echo "$now" > "$D/boxes/$id/touched"
     arg_after --ttl "$@" > "$D/boxes/$id/ttl"
+    if [ -e "$D/new_partial" ]; then printf '{"event":"created","id":"%s"}\n{"error":"setup_failed"}\n' "$id"; exit 1; fi
     printf '{"event":"created","id":"%s"}\n{"event":"ready","id":"%s"}\n' "$id" "$id" ;;
   resume)
     [ -d "$D/boxes/$2" ] || { echo '{"error":"not_found"}'; exit 1; }
@@ -74,7 +75,7 @@ case $1 in
     [ -d "$D/boxes/$2" ] || exit 1
     echo stopped > "$D/boxes/$2/state"; stamp "$now" > "$D/boxes/$2/stopped" ;;
   delete)
-    [ -d "$D/boxes/$2" ] || exit 1
+    [ -d "$D/boxes/$2" ] && [ ! -e "$D/delete_fails" ] || exit 1
     rm -r "$D/boxes/$2" ;;
   *) exit 2 ;;
 esac
@@ -341,6 +342,37 @@ fn a_released_sandbox_is_handed_out_again_without_a_start() {
 }
 
 #[test]
+fn a_lease_token_ends_its_own_lease_and_no_later_one() {
+    let env = Env::new(QUICK);
+    let first = env.ok(&["acquire", "agent", "--", "--type", "large"]);
+    let (id, old) = (first["id"].as_str().unwrap().to_owned(), first["lease"].as_str().unwrap().to_owned());
+    assert!(old.starts_with("lease-"), "{first}");
+    assert_eq!(env.ok(&["release", &old])["released"], id.as_str());
+
+    let second = env.ok(&["acquire", "agent", "--", "--type", "large"]);
+    assert_eq!(second["id"], id.as_str());
+    assert_ne!(second["lease"], first["lease"]);
+    let late = env.ok(&["release", &old, "--retire"]);
+    assert_eq!((late["released"].clone(), late["lease"].as_str()), (Value::Null, Some(old.as_str())), "{late}");
+    assert!(env.calls("delete").is_empty());
+    let other = env.ok(&["acquire", "agent", "--", "--type", "large"]);
+    assert_ne!(other["id"], id.as_str(), "the late release ended the second lease");
+}
+
+#[test]
+fn an_argument_that_is_not_utf8_is_refused_without_echoing_it() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::new(QUICK);
+    let out =
+        env.command(&["acquire", "agent", "--", "--env"]).arg(OsStr::from_bytes(b"TOKEN=s3cret\xff")).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not UTF-8") && !stderr.contains("s3cret"), "{stderr}");
+    assert!(env.calls("new").is_empty());
+}
+
+#[test]
 fn an_agent_lease_never_passes_the_configured_maximum() {
     let env = Env::new("[pool.agent]\nwait_secs = 0\nlease_max_secs = 60\n");
     let got = env.ok(&["acquire", "agent", "--ttl", "600", "--", "--type", "large"]);
@@ -394,6 +426,61 @@ fn a_cargo_slot_is_held_until_its_holder_exits() {
         (Some("pool-cargo-acme--widgets-01"), Some("running"), Some(false))
     );
     assert_eq!(env.used(), 2);
+    let id = reused["id"].as_str().unwrap();
+    assert!(
+        env.calls("extend").iter().any(|c| c.starts_with(&format!("extend {id} --ttl 7200"))),
+        "{:?}",
+        env.calls("extend")
+    );
+}
+
+#[test]
+fn a_retry_never_gets_the_slot_it_avoids() {
+    let env = Env::new("[pool.cargo]\nwait_secs = 0\nslots = 2\n");
+    let mut avoid_first = cargo("acme/widgets");
+    avoid_first.extend(["--avoid-slot", "pool-cargo-acme--widgets-01"]);
+    let got = env.ok(&avoid_first);
+    assert_eq!((got["name"].as_str(), got["via"].as_str()), (Some("pool-cargo-acme--widgets-02"), Some("created")));
+
+    let one = Env::new("[pool.cargo]\nwait_secs = 0\nslots = 1\n");
+    let (code, refused) = one.json(&avoid_first);
+    assert_eq!(code, 75, "{refused}");
+    assert!(one.calls("new").is_empty(), "{:?}", one.calls("new"));
+}
+
+#[test]
+fn a_slot_deleted_for_a_lost_snapshot_is_created_again() {
+    let env = Env::new("[pool.cargo]\nwait_secs = 0\nslots = 1\n");
+    let slot = env.ok(&cargo("acme/widgets"));
+    let id = slot["id"].as_str().unwrap().to_owned();
+    env.ok(&["release", &id]);
+    env.set(&id, "state", "stopped");
+    fs::write(env.at("boat/resume_fails"), "{\"error\":\"snapshot_data_expired\"}\n").unwrap();
+    let again = env.ok(&cargo("acme/widgets"));
+    assert_eq!((again["name"].as_str(), again["via"].as_str()), (Some("pool-cargo-acme--widgets-01"), Some("created")));
+    assert_ne!(again["id"], id.as_str());
+    assert!(env.calls("delete").iter().any(|c| c.starts_with(&format!("delete {id} "))));
+}
+
+#[test]
+fn a_failed_create_boat_could_not_delete_is_left_for_the_reaper() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/new_partial"), "").unwrap();
+    fs::write(env.at("boat/delete_fails"), "").unwrap();
+    let (code, failed) = env.json(&cargo("acme/widgets"));
+    assert_eq!(code, 75, "{failed}");
+    assert_eq!(failed["sandbox"], "bx_1");
+    let status = env.status();
+    let member = &status["members"][0];
+    assert_eq!((member["id"].as_str(), member["retire"].as_bool()), (Some("bx_1"), Some(true)), "{status}");
+
+    fs::remove_file(env.at("boat/new_partial")).unwrap();
+    fs::remove_file(env.at("boat/delete_fails")).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    let out = env.pool(&["reap"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("deleted pool-cargo-acme--widgets-01 (bx_1): marked for deletion"), "{text}");
+    assert!(env.boxes().is_empty());
 }
 
 #[test]
@@ -551,6 +638,12 @@ fn refuses_what_the_pool_never_serves_and_bad_usage() {
     let (code, refused) = env.json(&["acquire", "agent", "--", "--count", "3"]);
     assert_eq!(code, 77);
     assert!(refused["error"].as_str().unwrap().contains("`boat new --count` is not served"), "{refused}");
+    for flag in [&["--org", "acme"][..], &["--personal"], &["--api-url=https://boat.example"]] {
+        let mut args = vec!["acquire", "agent", "--"];
+        args.extend(flag);
+        let (code, refused) = env.json(&args);
+        assert_eq!(code, 77, "{flag:?}: {refused}");
+    }
     assert_eq!(env.pool(&["acquire", "pets"]).status.code(), Some(2));
     assert_eq!(env.pool(&["frobnicate"]).status.code(), Some(2));
     assert!(env.pool(&["--help"]).status.success());

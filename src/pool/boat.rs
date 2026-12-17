@@ -114,12 +114,13 @@ pub fn locate(configured: Option<&Path>, path: Option<OsString>, home: Option<&P
             Err(format!("pool.boat is {}, which is not an executable file", boat.display()))
         };
     }
-    let skip = home.map(|h| h.join(".local/bin"));
-    let me = env::current_exe().ok().and_then(|p| fs::metadata(p).ok()).map(|m| (m.dev(), m.ino()));
+    let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let skip = home.and_then(|h| identity(&h.join(".local/bin")));
+    let me = env::current_exe().ok().and_then(|p| identity(&p));
     env::split_paths(&path.unwrap_or_default())
-        .filter(|dir| dir.is_absolute() && skip.as_deref() != Some(dir.as_path()))
+        .filter(|dir| dir.is_absolute() && (skip.is_none() || identity(dir) != skip))
         .map(|dir| dir.join("boat"))
-        .find(|boat| executable(boat) && fs::metadata(boat).ok().map(|m| (m.dev(), m.ino())) != me)
+        .find(|boat| executable(boat) && identity(boat) != me)
         .ok_or_else(|| "no boat CLI on PATH outside ~/.local/bin; set pool.boat in the config".to_owned())
 }
 
@@ -430,6 +431,19 @@ mod tests {
         assert_eq!(locate(None, Some(env::join_paths([&local]).unwrap()), Some(&root.join("home"))).ok(), None);
         assert_eq!(locate(Some(&real.join("boat")), None, None), Ok(real.join("boat")));
         assert!(locate(Some(&root.join("missing")), Some(path), None).unwrap_err().contains("pool.boat"));
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&local, &alias).unwrap();
+        let dotted = root.join("home/.local/share/../bin");
+        fs::create_dir_all(root.join("home/.local/share")).unwrap();
+        for first in [alias, dotted] {
+            let path = env::join_paths([&first, &real]).unwrap();
+            assert_eq!(
+                locate(None, Some(path), Some(&root.join("home"))),
+                Ok(real.join("boat")),
+                "{}",
+                first.display()
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

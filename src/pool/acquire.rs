@@ -5,6 +5,7 @@
 //! create, first passes the start budget under the start lock and leaves a [`Ticket`] counting it
 //! until boat does.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::thread;
@@ -18,7 +19,7 @@ use super::holder::Holder;
 use super::names;
 use super::shape;
 use super::state::{Claim, Class, Data, Member, Policy, Start, Status, Ticket, Waiting, token};
-use super::time::now;
+use super::time::{now, now_ms};
 use super::{Pool, REFUSED, TEMPFAIL, print_line};
 use crate::config::pool::valid_slug;
 
@@ -179,6 +180,8 @@ pub struct Grant {
     pub lease_until: Option<u64>,
     /// The process whose exit ends the lease.
     pub holder: Option<u32>,
+    /// The lease's token, which `drawbar pool release` takes to end this lease and no later one.
+    pub lease: Option<String>,
     /// The snapshot it was created from, for a slot the pool created.
     pub from: Option<String>,
     /// Class details: `repo` and `slot`, or `shape`.
@@ -192,7 +195,7 @@ impl Grant {
         let mut out = json!({
             "id": self.id, "name": self.name, "class": self.class, "via": self.via, "start": self.started,
             "waited": self.waited, "hydrated": self.hydrated, "leaseUntil": self.lease_until,
-            "holderPid": self.holder, "from": self.from,
+            "holderPid": self.holder, "lease": self.lease, "from": self.from,
         });
         if let (Some(out), Some(detail)) = (out.as_object_mut(), self.detail.as_object()) {
             out.extend(detail.clone());
@@ -271,6 +274,7 @@ fn lease(m: &mut Member, holder: Option<Holder>, ttl: u64) {
     m.holder = holder;
     m.lease_until = Some(t + ttl);
     m.last_active = Some(t);
+    m.lease = Some(token("lease"));
     m.since = t;
     m.running = true;
 }
@@ -308,10 +312,11 @@ impl Pool<'_> {
     /// Why the budget refuses them, or why it could not be read.
     pub fn begin_start(&self, policy: Policy, count: u64, holder: Option<Holder>) -> Result<Ticket<'_>, String> {
         let _lock = self.store.start_lock(START_LOCK_WAIT)?;
+        let read_ms = now_ms();
         let lim = boat::limits(self.boat)?;
-        let token = token();
+        let token = token("start");
         self.store.with(|d| {
-            budget::verdict(&lim, self.cfg, policy, count, d.in_flight(), d.interactive_waiting())?;
+            budget::verdict(&lim, self.cfg, policy, count, d.in_flight_since(read_ms), d.interactive_waiting())?;
             d.starts.push(Start { token: token.clone(), policy, count, holder, at: now() });
             Ok::<_, String>(())
         })??;
@@ -397,7 +402,7 @@ impl Pool<'_> {
         match plan {
             Plan::Wait(why) => Ok(Agent::Wait(why, Duration::from_secs(5))),
             Plan::Evict(key) => {
-                let claim = Claim::new(self.store, key.clone());
+                let claim = Claim::new(self.store, key.clone(), self.me);
                 if self.boat.call(&["stop", &key, "--json"], limit::STOP).ok {
                     let _ = claim.finish(|m| {
                         m.free();
@@ -408,12 +413,12 @@ impl Pool<'_> {
                 Ok(Agent::Again(Duration::from_secs(5)))
             }
             Plan::Retire(key) => {
-                let claim = Claim::new(self.store, key.clone());
+                let claim = Claim::new(self.store, key.clone(), self.me);
                 let deleted = self.delete(claim, &key, "to stay under pool.agent.max_members");
                 Ok(Agent::Again(if deleted { Duration::ZERO } else { Duration::from_secs(5) }))
             }
             Plan::Reuse(key) => {
-                let claim = Claim::new(self.store, key.clone());
+                let claim = Claim::new(self.store, key.clone(), self.me);
                 let extended = self.boat.call(&["extend", &key, "--ttl", &backstop, "--json"], limit::CHANGE).ok;
                 if extended {
                     let grant = claim.finish(|m| {
@@ -441,7 +446,7 @@ impl Pool<'_> {
                 }
             }
             Plan::Resume(key) => {
-                let claim = Claim::new(self.store, key.clone());
+                let claim = Claim::new(self.store, key.clone(), self.me);
                 let ticket = match self.begin_start(Policy::Agent, 1, Some(self.me)) {
                     Ok(ticket) => ticket,
                     Err(why) => {
@@ -466,7 +471,7 @@ impl Pool<'_> {
                 self.start_failed(&err)
             }
             Plan::Create(key) => {
-                let mut claim = Claim::new(self.store, key);
+                let mut claim = Claim::new(self.store, key, self.me);
                 let ticket = match self.begin_start(Policy::Agent, 1, Some(self.me)) {
                     Ok(ticket) => ticket,
                     Err(why) => {
@@ -490,15 +495,26 @@ impl Pool<'_> {
                         grant.map(Agent::Got).map_err(Refusal::now)
                     }
                     None => {
-                        if let Some(id) = boat::any_id(&answer.text) {
-                            let _ = self.boat.call(&["delete", &id, "--yes", "--json"], limit::CHANGE);
-                        }
-                        drop(claim);
+                        self.discard(claim, &answer.text);
                         self.start_failed(&boat::last_error(&answer.text))
                     }
                 }
             }
         }
+    }
+
+    /// Deletes what a failed `boat new` left, when its answer names an id, and returns that id. When
+    /// the delete fails too, keeps the sandbox as a member marked for deletion, for the reaper.
+    fn discard(&self, mut claim: Claim<'_>, text: &str) -> Option<String> {
+        let id = boat::any_id(text)?;
+        if !self.boat.call(&["delete", &id, "--yes", "--json"], limit::CHANGE).ok && claim.set_id(&id).is_ok() {
+            let _ = claim.finish(|m| {
+                m.retire = true;
+                m.free();
+            });
+            (self.say)(&format!("could not delete the failed create {id}; the reaper will retry"));
+        }
+        Some(id)
     }
 
     fn start_failed(&self, err: &str) -> Result<Agent, Refusal> {
@@ -523,6 +539,7 @@ impl Pool<'_> {
             hydrated: None,
             lease_until: if m.holder.is_some() { None } else { m.lease_until },
             holder: m.holder.map(|h| h.pid),
+            lease: m.lease.clone(),
             from: None,
             detail: json!({ "shape": shape, "options": options }),
         }
@@ -699,30 +716,50 @@ impl Pool<'_> {
                 (deletes, take, stopped, held)
             })
             .map_err(Refusal::now)?;
+        let deleted = RefCell::new(BTreeSet::new());
         for (key, why) in deletes {
-            let claim = Claim::new(self.store, key.clone());
-            self.delete(claim, &key, &why);
+            let claim = Claim::new(self.store, key.clone(), self.me);
+            if self.delete(claim, &key, &why) {
+                deleted.borrow_mut().insert(key);
+            }
         }
         let ttl = self.cfg.cargo.ttl_secs;
         if let Some(key) = take {
             let hydrated = list.get(&key).and_then(|s| s.hydrated);
-            let claim = Claim::new(self.store, key);
+            let claim = Claim::new(self.store, key.clone(), self.me);
+            if !self.boat.call(&["extend", &key, "--ttl", &ttl.to_string(), "--json"], limit::CHANGE).ok {
+                match boat::info(self.boat, &key) {
+                    None => {
+                        let _ = claim.forget();
+                    }
+                    Some(sb) if sb.kind() == Kind::Stopped => drop(claim),
+                    Some(_) => {
+                        let _ = claim.finish(|m| {
+                            m.retire = true;
+                            m.free();
+                        });
+                    }
+                }
+                return Ok(Err((format!("boat extend of {key} failed"), true)));
+            }
             let grant = claim.finish(|m| {
                 lease(m, holder, ttl);
                 self.cargo_grant(m, "running", false, hydrated, &req.slug)
             });
             return grant.map(Ok).map_err(Refusal::now);
         }
+        let slot_of = |name: &str| match names::parse(name) {
+            Some(names::Named::Cargo { repo: r, slot }) if r == repo => Some(slot),
+            _ => None,
+        };
+        let avoided_slot = req.avoid_slot.as_deref().and_then(slot_of);
         let taken = |d: &Data| -> BTreeSet<u32> {
             let in_state = d.members.values().filter_map(|m| match &m.class {
                 Class::Cargo { slug, slot } if *slug == req.slug => Some(*slot),
                 _ => None,
             });
-            let in_boat = list.values().filter_map(|s| match names::parse(&s.name) {
-                Some(names::Named::Cargo { repo: r, slot }) if r == repo => Some(slot),
-                _ => None,
-            });
-            in_state.chain(in_boat).collect()
+            let in_boat = list.values().filter(|s| !deleted.borrow().contains(&s.id)).filter_map(|s| slot_of(&s.name));
+            in_state.chain(in_boat).chain(avoided_slot).collect()
         };
         if req.prefer_create && !stopped.is_empty() {
             match self.cargo_create(req, holder, max, &taken, None) {
@@ -752,7 +789,9 @@ impl Pool<'_> {
                 return grant.map(Ok).map_err(Refusal::now);
             }
             if answer.text.contains("snapshot_data_expired") {
-                self.delete(claim, key, "it lost its snapshot");
+                if self.delete(claim, key, "it lost its snapshot") {
+                    deleted.borrow_mut().insert(key.clone());
+                }
                 continue;
             }
             let err = boat::last_error(&answer.text);
@@ -795,7 +834,7 @@ impl Pool<'_> {
                 _ => false,
             })
             .unwrap_or(false);
-        taken.then(|| Claim::new(self.store, key.to_owned()))
+        taken.then(|| Claim::new(self.store, key.to_owned(), self.me))
     }
 
     fn cargo_replace(
@@ -861,7 +900,7 @@ impl Pool<'_> {
             Ok(None) => return Slot::NoNumber,
             Err(why) => return Slot::Failed(Refusal::now(why)),
         };
-        let mut claim = Claim::new(self.store, key);
+        let mut claim = Claim::new(self.store, key, self.me);
         let ticket = match ticket {
             Some(ticket) => ticket,
             None => match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
@@ -896,11 +935,7 @@ impl Pool<'_> {
             });
             return grant.map_or_else(|why| Slot::Failed(Refusal::now(why)), Slot::Got);
         }
-        let id = boat::any_id(&answer.text);
-        if let Some(id) = &id {
-            let _ = self.boat.call(&["delete", id, "--yes", "--json"], limit::CHANGE);
-        }
-        drop(claim);
+        let id = self.discard(claim, &answer.text);
         let err = boat::last_error(&answer.text);
         if boat::soft_error(&answer.text) {
             return Slot::Nothing(format!("boat new: {err}"));
@@ -929,28 +964,30 @@ impl Pool<'_> {
             hydrated,
             lease_until: if m.holder.is_some() { None } else { m.lease_until },
             holder: m.holder.map(|h| h.pid),
+            lease: m.lease.clone(),
             from: m.from.clone(),
             detail: json!({ "repo": slug, "slot": format!("{slot:02}") }),
         }
     }
 
-    /// Hands back the sandbox whose id or pool name is `reference`, or the mutants batch whose
-    /// token it is. With `retire`, deletes the sandbox.
+    /// Hands back what `reference` names: the lease whose token it is, the mutants batch whose
+    /// token it is, or the sandbox whose id or pool name it is, under whatever lease it has now. A
+    /// lease that has already ended changes nothing. With `retire`, deletes the sandbox.
     ///
     /// # Errors
     ///
     /// When nothing has that name, or another process is starting or stopping it.
     pub fn release(&self, reference: &str, retire: bool) -> Result<Value, String> {
-        let batch = self.store.with(|d| {
-            let before = d.starts.len();
-            d.starts.retain(|s| s.token != reference);
-            before != d.starts.len()
-        })?;
-        if batch {
+        if self.store.with(|d| d.end_starts(now_ms(), |s| s.token == reference))? > 0 {
             return Ok(json!({ "released": reference, "class": "mutants" }));
         }
         let found = self.store.with(|d| {
-            let key = d.find(reference).map(Member::key)?;
+            let leased = d.members.iter().find(|(_, m)| m.lease.as_deref() == Some(reference));
+            let key = match leased.map(|(key, _)| key.clone()) {
+                Some(key) => key,
+                None if reference.starts_with("lease-") => return Some(Ok(None)),
+                None => d.find(reference).map(Member::key)?,
+            };
             let m = d.members.get_mut(&key)?;
             if matches!(m.status, Status::Starting | Status::Stopping) {
                 return Some(Err(format!("{} is being started or stopped by another process", m.name)));
@@ -960,12 +997,15 @@ impl Pool<'_> {
                 m.retire = true;
                 m.take(Status::Stopping, self.me);
             }
-            Some(Ok((key, m.name.clone(), m.class.name())))
+            Some(Ok(Some((key, m.name.clone(), m.class.name()))))
         })?;
-        let (key, name, class) = found.ok_or_else(|| format!("no pool sandbox or batch is named {reference}"))??;
+        let found = found.ok_or_else(|| format!("no pool sandbox or batch is named {reference}"))??;
+        let Some((key, name, class)) = found else {
+            return Ok(json!({ "released": null, "lease": reference, "note": "that lease had already ended" }));
+        };
         let mut out = json!({ "released": key, "name": name, "class": class, "retired": false });
         if retire {
-            let deleted = self.delete(Claim::new(self.store, key.clone()), &key, "released for retirement");
+            let deleted = self.delete(Claim::new(self.store, key.clone(), self.me), &key, "released for retirement");
             out["retired"] = json!(deleted);
         }
         Ok(out)

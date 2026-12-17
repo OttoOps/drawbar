@@ -10,8 +10,9 @@
 //!
 //! It applies the same retirement rule to stopped sandboxes with a pool name that the state does
 //! not know, and the stop rule alone to cargo-lane's one-shot sandboxes, and leaves running ones it
-//! does not know to their auto-stop. Before each stop or delete it asks boat about that sandbox
-//! again, and leaves it when it changed since the list.
+//! does not know to their auto-stop. It leaves a member whose hold changed since the list, and
+//! before each stop or delete it checks that it still holds the member and asks boat about that
+//! sandbox again, and leaves it when either changed.
 
 use std::process::ExitCode;
 
@@ -122,6 +123,9 @@ impl Pool<'_> {
             let mut actions = Vec::new();
             for (key, m) in &mut d.members {
                 let Some(sb) = m.id.as_ref().and_then(|id| list.get(id)) else { continue };
+                if m.since >= listed_at {
+                    continue;
+                }
                 let kind = sb.kind();
                 if m.status == Status::Leased {
                     let idle = t.saturating_sub(m.last_active.unwrap_or(m.since));
@@ -193,9 +197,12 @@ impl Pool<'_> {
     fn act(&self, action: Action) -> Decision {
         match action {
             Action::Stop { key, name, last_use } => {
-                let claim = Claim::new(self.store, key.clone());
+                let claim = Claim::new(self.store, key.clone(), self.me);
                 let decision =
                     |decision, reason: String| Decision { decision, name: name.clone(), id: key.clone(), reason };
+                if !claim.held() {
+                    return decision("leave", "another process took it; leaving it".into());
+                }
                 let Some(sb) = boat::info(self.boat, &key).filter(|s| s.name == name && s.kind() == Kind::Running)
                 else {
                     return decision("leave", "it changed since the list; leaving it for the next reap".into());
@@ -222,9 +229,12 @@ impl Pool<'_> {
                 decision("stop", format!("idle {}", span(now().saturating_sub(last_use))))
             }
             Action::Delete { key, id, name, kind, why, rule } => {
-                let claim = key.map(|k| Claim::new(self.store, k));
+                let claim = key.map(|k| Claim::new(self.store, k, self.me));
                 let decision =
                     |decision, reason: String| Decision { decision, name: name.clone(), id: id.clone(), reason };
+                if claim.as_ref().is_some_and(|c| !c.held()) {
+                    return decision("leave", "another process took it; leaving it".into());
+                }
                 let current = boat::info(self.boat, &id).filter(|s| s.name == name && s.kind() == kind);
                 let still = current.is_some_and(|sb| match rule {
                     Rule::Marked => true,
@@ -277,5 +287,72 @@ pub fn run(pool: &Pool<'_>, json: bool) -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config;
+    use crate::pool::boat::{Answer, Boat};
+    use crate::pool::holder::Holder;
+    use crate::pool::state::{Member, Store, token};
+
+    struct LeasedAfterTheList<'a> {
+        store: &'a Store,
+        borrower: Holder,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl Boat for LeasedAfterTheList<'_> {
+        fn call(&self, args: &[&str], _: Duration) -> Answer {
+            self.calls.borrow_mut().push(args.join(" "));
+            if args.first() != Some(&"list") {
+                return Answer { ok: false, text: String::new() };
+            }
+            self.store
+                .with(|d| {
+                    let m = d.members.get_mut("bx_1").unwrap();
+                    m.status = Status::Leased;
+                    m.holder = Some(self.borrower);
+                    m.since = now();
+                })
+                .unwrap();
+            let text = r#"{"sandboxes":[{"id":"bx_1","name":"pool-cargo-acme--widgets-01","state":"stopped","createdAt":"2026-12-01T00:00:00Z","stoppedAt":"2026-12-01T01:00:00Z"}]}"#;
+            Answer { ok: true, text: text.to_owned() }
+        }
+    }
+
+    #[test]
+    fn a_lease_granted_after_the_list_is_left_alone() {
+        let base = std::env::temp_dir().join(format!("drawbar-pool-reap-{}", token("test")));
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let store = Store::open(base.join("pool")).unwrap();
+        let me = Holder::me().unwrap();
+        let borrower = Holder::of(std::os::unix::process::parent_id()).unwrap();
+        store
+            .with(|d| {
+                let class = Class::Cargo { slug: "acme/widgets".into(), slot: 1 };
+                let mut m = Member::pending("pool-cargo-acme--widgets-01".into(), class, me, None);
+                m.id = Some("bx_1".into());
+                m.free();
+                m.released = 1;
+                d.members.insert("bx_1".into(), m);
+            })
+            .unwrap();
+        let cfg = config::pool::Pool::default();
+        let boat = LeasedAfterTheList { store: &store, borrower, calls: RefCell::default() };
+        let pool = Pool { cfg: &cfg, boat: &boat, store: &store, say: &|_| {}, me };
+        let reaped = pool.reap().unwrap();
+        assert!(reaped.decisions.is_empty(), "{:?}", reaped.decisions);
+        assert_eq!(*boat.calls.borrow(), ["list --all --json"]);
+        let m = &store.read().unwrap().members["bx_1"];
+        assert_eq!((m.status, m.holder), (Status::Leased, Some(borrower)));
+        let _ = fs::remove_dir_all(base);
     }
 }

@@ -8,6 +8,12 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Milliseconds since the epoch.
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Seconds since the epoch for an RFC 3339 timestamp such as `2026-12-04T10:00:00Z` or
 /// `2026-12-04T10:00:00.123+01:00`, or `None` when `text` is not one or falls before the epoch.
 #[must_use]
