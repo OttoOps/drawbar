@@ -117,6 +117,13 @@ and never ends another agent's lease.
   as a step to take. `pool.enabled = false` takes both off at the next install.
   `drawbar install --refresh-units`, and so `drawbar update`, adds neither, as
   ADR 0018 step 7 says.
+- **Install records the real boat.** ADR 0041 has install take the real boat's
+  path from the config or from `PATH`. The reaper's service, cargo-lane's
+  services and some agents run with a `PATH` that lacks it, so install keeps
+  what it found as the link `~/.local/opt/drawbar/real-boat`, which the pool
+  uses when neither the config nor `PATH` names a boat. A fixed `PATH` in each
+  unit would have to be computed at install and lost at every refresh.
+  `drawbar doctor` fails when the reaper's service would find no boat.
 - **The old shim's config is not converted.** ADR 0041 converts only
   cargo-lane's config. Each key of the old `boat` shim's config has a `[pool]`
   key, and its credential is a directory the machine's owner names in

@@ -13,7 +13,9 @@ The pool calls the real boat CLI by absolute path, from `boat` in the `[pool]`
 table (see [Configuration](configuration.md)). When that key is unset, it uses
 the first executable `boat` on `PATH` that is outside `~/.local/bin`, under any
 path that leads there, and is not the drawbar binary itself, so it never calls a
-shim in place of the real CLI.
+shim in place of the real CLI. When `PATH` has none, as in a systemd service, it
+uses the one `drawbar install` last found, which install records as the link
+`~/.local/opt/drawbar/real-boat`. Run install again after you move the CLI.
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`
 (`~/.local/state/drawbar/pool` when `XDG_STATE_HOME` is unset or not an
 absolute path), a private directory that holds `pool.json` and its locks.

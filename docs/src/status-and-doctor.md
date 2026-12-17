@@ -232,7 +232,7 @@ unhealthy: 3 failed, 2 warned
 | `pool.shim` | fail, or warn | The real boat CLI is installed and `~/.local/bin/boat` is missing, a directory, or a `boat` drawbar did not make, such as another pool's shim, so agents' sandboxes skip the pool; or it is drawbar's link but no real boat CLI is found. A link left in place while `pool.enabled = false` is a warning. No real boat, or `pool.enabled = false` with no link, passes. Linux only. |
 | `pool.path` | fail | The first `boat` on `PATH` is not drawbar's boat shim. Checked, like the three below, only while `~/.local/bin/boat` is drawbar's link. |
 | `pool.credential` | fail | `pool.boat_config_home` is not a directory owned by you that nobody else can write, so every call that needs the pool exits `75`. |
-| `pool.reaper` | fail, or warn | `drawbar-pool-reap.timer` is not installed, so idle pool sandboxes run until boat's auto-stop. Installed but not enabled, or not active, is a warning. |
+| `pool.reaper` | fail, or warn | `drawbar-pool-reap.timer` is not installed, or its service finds no real boat CLI, so idle pool sandboxes run until boat's auto-stop. Installed but not enabled, or not active, is a warning. |
 | `pool.state` | fail | The pool's state in `$XDG_STATE_HOME/drawbar/pool` cannot be read. |
 
 The configured repositories are the `maintenance.repo` registry that

@@ -1087,4 +1087,12 @@ fn the_boat_shim_fails_while_another_boat_comes_first_on_path_or_its_reaper_is_m
     for id in ["pool.shim", "pool.path", "pool.credential", "pool.reaper", "pool.state"] {
         assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
     }
+
+    fs::write(sb.home(".config/drawbar/config.toml"), "").unwrap();
+    let path = format!("{}:{}", sb.path, real.parent().unwrap().display());
+    let lost = assert_problem(&sb, &[("PATH", &path)], "pool.reaper", "fail", "drawbar install");
+    assert!(lost["message"].as_str().unwrap().contains("its service finds no real boat"), "{lost}");
+    symlink(&real, sb.home(".local/opt/drawbar/real-boat")).unwrap();
+    let (code, _, text) = sb.report(&[("PATH", &path)]);
+    assert_eq!(code, Some(0), "{text}");
 }
