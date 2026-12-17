@@ -228,7 +228,9 @@ caller's `PATH` does not choose the CLI. Install records, and the pool takes whe
 there is no record or its CLI is gone, the first executable `boat` on
 `PATH` that is outside `~/.local/bin`, compared by the directory itself so a
 symlink or `..` that leads there is skipped too, and is not the drawbar binary,
-so it never runs a `boat` shim in the real CLI's place. It passes boat an argument list,
+so it never runs a `boat` shim in the real CLI's place. A `boat` key that names
+the drawbar binary is an error, and install leaves the shim off when the real boat
+is at `~/.local/bin/boat` or runs through it. It passes boat an argument list,
 never a shell line, and kills a call that outlives its deadline.
 
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`. drawbar creates the

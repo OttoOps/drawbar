@@ -75,19 +75,29 @@ and never ends another agent's lease.
   anyway, as when the agent hands the sandbox back with a `boat forward` still
   running, the pool deletes the sandbox, which ends that command as a real
   `boat delete` would, and gives the next agent another one.
+- **A `boat run` keeps its sandbox until its command ends.** The shim's own
+  process holds that lease and hands it back, so a `boat stop` or `boat delete`
+  from the same agent meanwhile changes nothing, says so and exits 0. When that
+  process dies before it hands the sandbox back, nothing tells the pool whether
+  the command still runs there, so the pool deletes the sandbox.
 - **The shape of a hand back is checked.** `boat stop` and `boat delete` take
   one sandbox id. With `--org`, `--api-url` or `--label`, which pick another
   account, server or set of sandboxes, they exit 77, and with more than one id
   they exit 2, so nothing is handed back that the caller did not name.
+  `boat stop --status`, which reports an earlier stop and stops nothing, reaches
+  boat.
+- **A sandbox named as the pool names its own is the pool's.** When the state
+  does not hold it, as for a caller with another `XDG_STATE_HOME`, `boat stop`
+  and `boat delete` leave it as they leave one another agent leases.
 - **`boat recover`** restarts a sandbox, so on a pool sandbox it reaches boat
   only for the agent that leases it, and exits 77 for anyone else. `resume`,
-  `fork` and `rename` of a pool sandbox exit 77 for everyone, and all four exit
-  75 when the pool's state cannot be read, since the shim cannot tell then
-  whether they name a pool sandbox.
+  `fork` and `rename` of a pool sandbox exit 77 for everyone. All four, and the
+  commands that work in a sandbox, exit 75 when the pool's state cannot be read,
+  since the shim cannot tell then whether they name a pool sandbox.
 - **A `--no-env` sandbox is used once.** boat clears credential files from a
   sandbox only when it creates one, so the pool marks a sandbox made with
   `--no-env` for deletion when its lease ends, and the next `--no-env` acquire
-  gets a new one.
+  gets a new one. One an earlier drawbar left free is marked too.
 - **Names follow the caller too.** `boat new --name X` records `X` on the lease,
   and the shim resolves `X` to that sandbox only for the same owner, so two
   agents that pick the same name each reach their own sandbox.
@@ -117,7 +127,10 @@ and never ends another agent's lease.
   boat CLI and `pool.enabled` is not false. When a `boat` drawbar did not make
   is there, install says so and leaves both off without `--force`, and with it
   keeps the old one in the displaced directory and names the other pool's reaper
-  as a step to take. `pool.enabled = false` takes both off at the next install.
+  as a step to take. It leaves both off, even with `--force`, when the real boat
+  it finds is at `~/.local/bin/boat` or runs through it, since the link would
+  make the shim call itself. `pool.enabled = false` takes both off at the next
+  install.
   `drawbar install --refresh-units`, and so `drawbar update`, adds neither, as
   ADR 0018 step 7 says.
 - **Install records the real boat.** ADR 0041 has install take the real boat's
@@ -147,7 +160,8 @@ and never ends another agent's lease.
   session share their leases and names.
 - Bad: a command left running in a sandbox, such as a forgotten `boat ssh`,
   keeps its lease until it exits.
-- Bad: every `--no-env` sandbox spends a start.
+- Bad: every `--no-env` sandbox spends a start, and so does a `boat run` that is
+  killed.
 - Bad: a machine moving from another `boat` shim sets `boat_config_home` by
   hand.
 
