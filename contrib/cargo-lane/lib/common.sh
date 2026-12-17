@@ -61,6 +61,10 @@ cl_agent_session() {
 
 cl_load_config() {
   cl_defaults
+  if [ -n "${CARGO_LANE_SETTINGS+x}" ]; then
+    cl_read_settings
+    return 0
+  fi
   if cl_agent_session && [ -r "$CL_MACHINE_CONFIG" ] \
      && [ "$(readlink -f -- "$CL_CONFIG")" != "$(readlink -f -- "$CL_MACHINE_CONFIG")" ]; then
     cl_read_config "$CL_MACHINE_CONFIG"
@@ -81,27 +85,59 @@ cl_read_config() {
     value=${value#"${value%%[![:space:]]*}"}
     value=${value%"${value##*[![:space:]]}"}
     value=${value#\"}; value=${value%\"}
-    case $key in
-      mutants_lane_memory_max|mutants_lane_build_jobs|mutants_lane_max_jobs|mutants_lane_wait|\
-      mutants_local_max|mutants_cache_hours|mutants_remote|mutants_remote_type|mutants_remote_shards|\
-      mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_remote_start_reserve|mutants_seconds_per_mutant|\
-      mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
-      offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
-      local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_age|pool_stopped_retire|pool_disk_wipe_pct|\
-      pool_start_reserve|pool_wait|pool_resume_window_hours|pool_resume_min_runs|seed_target|seed_timeout)
-        if [ "$mode" = tighten ] && ! cl_config_tightens "$key" "$value"; then
-          if [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ]; then
-            cl_say "ignoring $key=$value from $file: an agent session's config can only tighten $CL_MACHINE_CONFIG ($key=${!key})"
-            cl_log "\"cmd\":\"config\",\"decision\":\"override-refused\",\"reason\":$(cl_json "$key=$value from $file")"
-          fi
-          continue
-        fi
-        printf -v "$key" '%s' "$value" ;;
-      *) cl_say "ignoring unknown config key '$key' in $file" ;;
-    esac
+    if ! cl_known_key "$key"; then
+      cl_say "ignoring unknown config key '$key' in $file"
+      continue
+    fi
+    if [ "$mode" = tighten ] && ! cl_config_tightens "$key" "$value"; then
+      if [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ]; then
+        cl_say "ignoring $key=$value from $file: an agent session's config can only tighten $CL_MACHINE_CONFIG ($key=${!key})"
+        cl_log "\"cmd\":\"config\",\"decision\":\"override-refused\",\"reason\":$(cl_json "$key=$value from $file")"
+      fi
+      continue
+    fi
+    printf -v "$key" '%s' "$value"
   done < "$file"
   [ "$mode" = tighten ] && export CARGO_LANE_OVERRIDE_REPORTED=1
   return 0
+}
+
+cl_known_key() {
+  case $1 in
+    mutants_lane_memory_max|mutants_lane_build_jobs|mutants_lane_max_jobs|mutants_lane_wait|\
+    mutants_local_max|mutants_cache_hours|mutants_remote|mutants_remote_type|mutants_remote_shards|\
+    mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_remote_start_reserve|mutants_seconds_per_mutant|\
+    mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
+    offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
+    local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_age|pool_stopped_retire|pool_disk_wipe_pct|\
+    pool_start_reserve|pool_wait|pool_resume_window_hours|pool_resume_min_runs|seed_target|seed_timeout) return 0 ;;
+  esac
+  return 1
+}
+
+cl_read_settings() {
+  local line key
+  while IFS= read -r line; do
+    key=${line%%=*}
+    [ "$key" != "$line" ] && cl_known_key "$key" && printf -v "$key" '%s' "${line#*=}"
+  done <<<"$CARGO_LANE_SETTINGS"
+  [ -n "${CARGO_LANE_REFUSED:-}" ] && [ -z "${CARGO_LANE_OVERRIDE_REPORTED:-}" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    cl_say "$line"
+    cl_log "\"cmd\":\"config\",\"decision\":\"override-refused\",\"reason\":$(cl_json "$line")"
+  done <<<"$CARGO_LANE_REFUSED"
+  export CARGO_LANE_OVERRIDE_REPORTED=1
+}
+
+cl_config_source() {
+  if [ -n "${CARGO_LANE_SETTINGS+x}" ]; then
+    printf '%s\n' "${CARGO_LANE_SOURCE:-the settings drawbar passed}"
+  elif [ -r "$CL_CONFIG" ]; then
+    printf '%s (present)\n' "$CL_CONFIG"
+  else
+    printf '%s (defaults)\n' "$CL_CONFIG"
+  fi
 }
 
 cl_mode_rank() {

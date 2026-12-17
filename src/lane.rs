@@ -10,7 +10,8 @@
 //! the directory for as long as it lasts, through a descriptor the script and every process it
 //! starts inherit, and [`remove_unused`] removes a directory only when it can take that lock
 //! exclusively without waiting. The binary also adds its own path to [`SHIM_ENV`], which the
-//! scripts skip when they look for the real cargo on `PATH`.
+//! scripts skip when they look for the real cargo on `PATH`, and hands the script the settings it
+//! read from the config file ([`config::lane::for_run`]), so the scripts parse no config file.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
@@ -27,6 +28,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 use rustix::io::{Errno, FdFlags};
 use sha2::{Digest, Sha256};
+
+use crate::config::{self, lane::REFUSED_ENV, lane::SETTINGS_ENV, lane::SOURCE_ENV};
 
 /// The names the binary runs a lane script for, which install links in `~/.local/bin`.
 pub const SCRIPTS: [&str; 4] = ["cargo", "cargo-lane", "boat-cargo", "mutants-remote"];
@@ -123,6 +126,10 @@ pub fn root_from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBu
 }
 
 /// Runs the lane script `name` with the arguments after argv\[0\]. Returns only when it cannot run.
+///
+/// The script gets drawbar's settings ([`config::lane::for_run`]), unless cargo-lane's old config
+/// still waits for `drawbar install` to move it ([`config::convert::waiting`]): then the script
+/// reads that file itself, as it did before drawbar read the lane's settings.
 pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let fail = |message: String| {
         eprintln!("drawbar: {message}");
@@ -151,8 +158,26 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
         return fail(format!("cannot keep the cargo lane in {} locked for its run: {err}", dir.display()));
     }
     let path = dir.join("cargo-lane/bin").join(name);
+    let location = config::Location::from_env();
     let mut command = Command::new(&path);
     command.args(args).env(DEPTH_ENV, (depth + 1).to_string());
+    if location.old_lane_file().is_some_and(|old| config::convert::waiting(&old)) {
+        command.env_remove(SETTINGS_ENV).env_remove(SOURCE_ENV).env_remove(REFUSED_ENV);
+    } else {
+        let settings = config::lane::for_run(
+            &location,
+            |name| std::env::var_os(name),
+            |line| {
+                eprintln!("{line}");
+            },
+        );
+        command.env(SETTINGS_ENV, settings.settings).env(SOURCE_ENV, settings.source);
+        if settings.refused.is_empty() {
+            command.env_remove(REFUSED_ENV);
+        } else {
+            command.env(REFUSED_ENV, settings.refused.join("\n"));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         command.env(SHIM_ENV, shim_list(&exe, std::env::var_os(SHIM_ENV)));
     }

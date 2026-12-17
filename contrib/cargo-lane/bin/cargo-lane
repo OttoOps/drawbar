@@ -462,7 +462,7 @@ status() {
   elif [ "$CL_DRIFT_STATE" = ok ]; then
     echo "install: $CL_DRIFT_INFO (up to date)"
   fi
-  echo "config: $CL_CONFIG $( [ -r "$CL_CONFIG" ] && echo '(present)' || echo '(defaults)')"
+  echo "config: $(cl_config_source)"
   echo "state:  $CL_STATE"
   echo "real cargo: $(cl_find_real_cargo "$(readlink -f "$here/cargo")" || echo 'NOT FOUND')"
   echo "lane: $( [ -s "$CL_STATE/mutants.holder" ] && cat "$CL_STATE/mutants.holder" || echo idle)"
@@ -582,8 +582,10 @@ doctor() {
   else
     check_fail path.shim "no real cargo found on PATH after $shim" "ensure ~/.cargo/bin is on PATH"
   fi
-  if [ -r "$CL_CONFIG" ]; then
-    check_ok config "$CL_CONFIG (present)"
+  if [ -n "${CARGO_LANE_SETTINGS+x}" ] && case ${CARGO_LANE_SOURCE:-} in *"(ignored; defaults)"*) true ;; *) false ;; esac; then
+    check_warn config "$(cl_config_source)" "fix the config file drawbar names on stderr"
+  elif [ -n "${CARGO_LANE_SETTINGS+x}" ] || [ -r "$CL_CONFIG" ]; then
+    check_ok config "$(cl_config_source)"
   else
     check_warn config "$CL_CONFIG not found (using defaults)" "copy contrib/cargo-lane/config.example to $CL_CONFIG"
   fi
@@ -753,7 +755,7 @@ case ${1:-} in
   golden) shift
     # shellcheck disable=SC2086
     [ $# -ge 1 ] || set -- $golden_repos
-    [ $# -ge 1 ] || { echo "usage: cargo-lane golden OWNER/REPO... (or set golden_repos in $CL_CONFIG)" >&2; exit 2; }
+    [ $# -ge 1 ] || { echo "usage: cargo-lane golden OWNER/REPO... (or set golden_repos in $(cl_config_source))" >&2; exit 2; }
     rc=0; for s in "$@"; do ( golden "$s" ) || rc=$?; done; exit $rc ;;
   *) echo "usage: cargo-lane route REAL SUB ARGS... | cargo-lane status | cargo-lane doctor | cargo-lane runs [--since DUR] [--failed] [--json] | cargo-lane golden OWNER/REPO... | cargo-lane pool reap|status" >&2; exit 2 ;;
 esac
