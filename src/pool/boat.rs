@@ -145,6 +145,8 @@ impl Boat for Cli {
 /// The symbolic link, relative to the home directory, to the real boat CLI install last found, so
 /// every caller runs that one whatever its `PATH`, systemd user services included.
 pub const RECORDED: &str = ".local/opt/drawbar/real-boat";
+/// How many links the kernel follows before it gives up on a path.
+const MAX_LINKS: usize = 40;
 /// The `PATH` the reaper's service runs with, `~/.local/bin` left out.
 pub const SERVICE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
@@ -170,7 +172,10 @@ pub fn discover(configured: Option<&Path>, path: Option<OsString>, home: Option<
 
 fn choose(configured: Option<&Path>, found: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
     match configured {
-        Some(boat) if executable(boat) => Ok(boat.to_owned()),
+        Some(boat) if usable(boat) => Ok(boat.to_owned()),
+        Some(boat) if executable(boat) => {
+            Err(format!("pool.boat is {}, which is drawbar's boat shim, not the real boat CLI", boat.display()))
+        }
         Some(boat) => Err(format!("pool.boat is {}, which is not an executable file", boat.display())),
         None => {
             found().ok_or_else(|| "no boat CLI on PATH outside ~/.local/bin; set pool.boat in the config".to_owned())
@@ -196,6 +201,23 @@ fn usable(boat: &Path) -> bool {
 
 fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Whether running `boat` runs `slot`, the path of the shim's link, at `boat` itself or at a link
+/// on the way to its file, so putting the shim at `slot` would make `boat` the shim.
+#[must_use]
+pub fn runs_through(boat: &Path, slot: &Path) -> bool {
+    let place = |path: &Path| Some((identity(path.parent()?)?, path.file_name()?.to_owned()));
+    let slot = place(slot);
+    let mut path = boat.to_owned();
+    for _ in 0..MAX_LINKS {
+        if slot.is_some() && place(&path) == slot {
+            return true;
+        }
+        let Ok(target) = fs::read_link(&path) else { return false };
+        path = path.parent().unwrap_or(Path::new("/")).join(target);
+    }
+    false
 }
 
 fn executable(path: &Path) -> bool {
@@ -520,6 +542,7 @@ mod tests {
         assert_eq!(locate(None, Some(env::join_paths([&local]).unwrap()), Some(&root.join("home"))).ok(), None);
         assert_eq!(locate(Some(&real.join("boat")), None, None), Ok(real.join("boat")));
         assert!(locate(Some(&root.join("missing")), Some(path), None).unwrap_err().contains("pool.boat"));
+        assert!(locate(Some(&env::current_exe().unwrap()), None, None).unwrap_err().contains("drawbar's boat shim"));
         let bare = env::join_paths([&local]).unwrap();
         fs::create_dir_all(root.join("home").join(RECORDED).parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(real.join("boat"), root.join("home").join(RECORDED)).unwrap();
@@ -535,6 +558,13 @@ mod tests {
         assert_eq!(locate(None, Some(bare), Some(&root.join("home"))).ok(), None);
         let alias = root.join("alias");
         std::os::unix::fs::symlink(&local, &alias).unwrap();
+        let slot = local.join("boat");
+        let through = root.join("through");
+        std::os::unix::fs::symlink("alias/boat", &through).unwrap();
+        assert!([&slot, &alias.join("boat"), &through].iter().all(|boat| runs_through(boat, &slot)));
+        fs::remove_file(&slot).unwrap();
+        std::os::unix::fs::symlink(real.join("boat"), &slot).unwrap();
+        assert!(runs_through(&through, &slot) && !runs_through(&real.join("boat"), &slot));
         let dotted = root.join("home/.local/share/../bin");
         fs::create_dir_all(root.join("home/.local/share")).unwrap();
         for first in [alias, dotted] {
