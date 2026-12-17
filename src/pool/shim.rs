@@ -76,6 +76,13 @@ const SNAPSHOT_REFUSED: [&str; 4] = ["delete", "rm", "share", "unshare"];
 /// Commands that would start or rename a sandbox, which the pool alone does to its own.
 const POOL_ONLY: [&str; 3] = ["resume", "fork", "rename"];
 
+/// Commands that restart a sandbox, which reach a pooled one only for the agent that leases it.
+const LESSEE_ONLY: [&str; 1] = ["recover"];
+
+/// Options of `boat stop` and `boat delete` that pick another account, server or set of
+/// sandboxes, which a hand back cannot honour.
+const STOP_REFUSED: [&str; 3] = ["--org", "--api-url", "--label"];
+
 /// Commands that work in a sandbox, so their use keeps the caller's lease on it from ending idle.
 const IN_SANDBOX: [&str; 6] = ["exec", "ssh", "scp", "push", "forward", "files"];
 
@@ -83,7 +90,7 @@ const IN_SANDBOX: [&str; 6] = ["exec", "ssh", "scp", "push", "forward", "files"]
 const GLOBAL_VALUE: [&str; 3] = ["--api-url", "--org", "--key-file"];
 
 /// boat's command options that take a value, which are never the sandbox an argument names.
-const VALUE_OPTIONS: [&str; 26] = [
+const VALUE_OPTIONS: [&str; 27] = [
     "--api-url",
     "--org",
     "--key-file",
@@ -110,6 +117,7 @@ const VALUE_OPTIONS: [&str; 26] = [
     "--setup-file",
     "--count",
     "--push",
+    "--label",
 ];
 
 /// `boat run` options that pick the sandbox it runs in.
@@ -125,6 +133,9 @@ pub const DIRECT_CALLERS: [&str; 1] = ["/cargo-lane/bin/"];
 
 /// How many ancestors of the shim are checked for a direct caller.
 const ANCESTORS: usize = 10;
+
+/// Programs that only wrap the command they run, which a direct caller may run `boat` through.
+const WRAPPERS: [&str; 6] = ["timeout", "env", "setsid", "flock", "nice", "stdbuf"];
 
 /// The variables that name the agent session a call comes from, first match wins.
 pub const SESSION_VARS: [&str; 3] = ["T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"];
@@ -178,7 +189,15 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         if rest.iter().any(|a| a == "--status" || a.starts_with("--status=")) {
             return passthrough(&boat, &args);
         }
+        let scoped = words.iter().take_while(|a| *a != "--").find(|a| STOP_REFUSED.contains(&option_name(a)));
+        if let Some(flag) = scoped {
+            return refuse(&format!("{command} {}", option_name(flag)));
+        }
         let Some(target) = first else { return refuse(&format!("{command} without a sandbox id")) };
+        if positionals.len() > 1 {
+            say(&format!("boat {command} takes one sandbox id"));
+            return ExitCode::from(USAGE_ERROR);
+        }
         return with_pool(&cfg, &boat, |pool| stop(pool, &command, target, json_asked(&words)));
     }
     if let Some(flag) = globals.iter().find(|a| ["--org", "--api-url"].contains(&option_name(a))) {
@@ -287,7 +306,9 @@ pub fn owner() -> String {
     Sha256::digest(key.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Whether a process above this one runs a script from one of the [`DIRECT_CALLERS`] directories.
+/// Whether the process that ran this one, through any [`WRAPPERS`], runs a script from one of
+/// the [`DIRECT_CALLERS`] directories. A program such as cargo or a test that a lane script started
+/// is not one, so what it runs goes through the pool.
 fn direct_caller() -> bool {
     let mut pid = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get().unsigned_abs());
     for _ in 0..ANCESTORS {
@@ -295,14 +316,20 @@ fn direct_caller() -> bool {
             return false;
         }
         let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-        let runs_lane = cmdline.split(|b| *b == 0).take(2).any(|arg| {
-            let arg = String::from_utf8_lossy(arg);
-            !arg.starts_with('-')
-                && DIRECT_CALLERS.iter().any(|dir| arg.contains(dir))
-                && Path::new(arg.as_ref()).is_file()
+        let args: Vec<String> =
+            cmdline.split(|b| *b == 0).take(2).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        let runs_lane = args.iter().any(|arg| {
+            !arg.starts_with('-') && DIRECT_CALLERS.iter().any(|dir| arg.contains(dir)) && Path::new(arg).is_file()
         });
         if runs_lane {
             return true;
+        }
+        let wraps = args
+            .first()
+            .and_then(|arg| Path::new(arg).file_name())
+            .is_some_and(|name| WRAPPERS.iter().any(|w| name == *w));
+        if !wraps {
+            return false;
         }
         pid = parent_of(pid);
     }
@@ -338,8 +365,16 @@ fn refuse(what: &str) -> ExitCode {
 /// Runs a command on the real boat, after turning the caller's alias for a pooled sandbox into its
 /// id, refusing to start or rename a pooled sandbox, and recording the use of a pooled sandbox.
 fn in_place(boat: &Cli, args: &[OsString], at: usize, command: &str, positionals: &[(usize, String)]) -> ExitCode {
-    let Ok(store) = open_store() else { return passthrough(boat, args) };
-    let Ok(data) = store.read() else { return passthrough(boat, args) };
+    let guarded = POOL_ONLY.contains(&command) || LESSEE_ONLY.contains(&command);
+    let data = open_store().and_then(|store| Ok((store.read()?, store)));
+    let (data, store) = match data {
+        Ok(found) => found,
+        Err(why) if guarded => {
+            say(&format!("cannot tell whether boat {command} names a pool sandbox: {why}"));
+            return ExitCode::from(TEMPFAIL);
+        }
+        Err(_) => return passthrough(boat, args),
+    };
     let owner = owner();
     let mut args = args.to_vec();
     let target = if command == "files" { positionals.get(1) } else { positionals.first() };
@@ -359,6 +394,11 @@ fn in_place(boat: &Cli, args: &[OsString], at: usize, command: &str, positionals
             if POOL_ONLY.contains(&command) {
                 return refuse(&format!("{command} {reference}, a pool sandbox (`boat new` hands one out)"));
             }
+            let yours =
+                data.members.get(&key).is_some_and(|m| m.status == Status::Leased && m.owner == Some(owner.clone()));
+            if LESSEE_ONLY.contains(&command) && !yours {
+                return refuse(&format!("{command} {reference}, a pool sandbox you hold no lease on"));
+            }
             if alias {
                 args[at + 1 + i] = OsString::from(&key);
             }
@@ -366,9 +406,11 @@ fn in_place(boat: &Cli, args: &[OsString], at: usize, command: &str, positionals
         }
     }
     if let Some(key) = used.filter(|_| IN_SANDBOX.contains(&command)) {
+        let me = Holder::me();
         let _ = store.with(|d| {
             if let Some(m) = d.members.get_mut(&key).filter(|m| m.status == Status::Leased) {
                 m.last_active = Some(now());
+                m.users.extend(me);
             }
         });
     }
@@ -458,16 +500,20 @@ fn stop(pool: &Pool<'_>, command: &str, target: &str, json: bool) -> ExitCode {
             say(&why);
             ExitCode::from(TEMPFAIL)
         }
-        Ok(HandBack::Released { id, .. }) => {
+        Ok(HandBack::Released { id, retire, .. }) => {
             if json {
                 super::print_line(&json!({ "id": id, "event": event, "pooled": true }));
             } else {
                 println!("{id} handed back to the pool");
             }
-            say(&format!(
-                "{id} goes back to the pool for the next agent; it stops after {} min idle. Nothing is deleted.",
-                pool.cfg.hot_idle_secs / 60
-            ));
+            if retire {
+                say(&format!("{id} was made with --no-env, so the pool deletes it rather than hand it out again"));
+            } else {
+                say(&format!(
+                    "{id} goes back to the pool for the next agent; it stops after {} min idle. Nothing is deleted.",
+                    pool.cfg.hot_idle_secs / 60
+                ));
+            }
             ExitCode::SUCCESS
         }
         Ok(HandBack::NotHeld { id, name }) => {

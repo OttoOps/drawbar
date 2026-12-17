@@ -246,12 +246,15 @@ pub struct Lessee {
 /// What a `boat stop` or `boat delete` from the shim did with a pooled sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandBack {
-    /// It ended the caller's lease, and the sandbox is free for the next agent.
+    /// It ended the caller's lease, and the sandbox is free for the next agent, or marked for
+    /// deletion when `retire` says so.
     Released {
         /// Its key.
         id: String,
         /// Its name in boat.
         name: String,
+        /// Whether it is to be deleted rather than handed out again.
+        retire: bool,
     },
     /// The sandbox is in the pool, but the caller holds no lease on it now.
     NotHeld {
@@ -1072,7 +1075,7 @@ impl Pool<'_> {
             let name = m.name.clone();
             if m.status == Status::Leased && m.owner.as_deref() == Some(owner) {
                 m.release();
-                HandBack::Released { id: key, name }
+                HandBack::Released { id: key, name, retire: m.retire }
             } else {
                 HandBack::NotHeld { id: key, name }
             }

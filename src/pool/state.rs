@@ -306,6 +306,9 @@ pub struct Member {
     pub owner: Option<String>,
     /// The `--name` its lessee gave `boat new`, which the shim takes for its id from that lessee.
     pub alias: Option<String>,
+    /// The processes running a boat command in it through the `boat` shim, which keep its lease
+    /// from ending while they run.
+    pub users: Vec<Holder>,
     /// Whether it is to be deleted once nobody holds it.
     pub retire: bool,
     /// The snapshot it was created from, when the pool created it.
@@ -338,6 +341,7 @@ impl Member {
             lease: None,
             owner: None,
             alias: None,
+            users: Vec::new(),
             retire: false,
             from,
         }
@@ -365,13 +369,18 @@ impl Member {
         self.lease = None;
         self.owner = None;
         self.alias = None;
+        self.users.clear();
         self.since = now();
     }
 
-    /// Hands it back: free, and last used now.
+    /// Hands it back: free, and last used now. An agent sandbox made with `--no-env` is marked for
+    /// deletion, since boat clears credential files only when it creates one.
     pub fn release(&mut self) {
         self.free();
         self.released = self.since;
+        if let Class::Agent { options, .. } = &self.class {
+            self.retire |= options.iter().any(|(name, _)| name == "--no-env");
+        }
     }
 
     fn to_json(&self) -> Value {
@@ -419,6 +428,9 @@ impl Member {
         }
         if let Some(alias) = &self.alias {
             map.insert("alias".into(), json!(alias));
+        }
+        if !self.users.is_empty() {
+            map.insert("users".into(), json!(self.users.iter().map(Holder::to_json).collect::<Vec<_>>()));
         }
         out
     }
@@ -469,6 +481,10 @@ impl Member {
             lease: text("lease"),
             owner: text("owner"),
             alias: text("alias"),
+            users: match o.get("users") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => v.as_array()?.iter().map(Holder::from_json).collect::<Option<_>>()?,
+            },
             retire: o.get("retire")?.as_bool()?,
             from: text("from"),
         };
@@ -578,12 +594,16 @@ impl Data {
         self.waiters.retain(|w| w.holder.alive());
         self.members.retain(|_, m| m.id.is_some() || held(m.holder.as_ref(), m.since));
         for m in self.members.values_mut() {
+            m.users.retain(Holder::alive);
+            if m.status == Status::Leased && !m.users.is_empty() {
+                m.last_active = Some(t);
+            }
             let abandoned = match m.status {
                 Status::Free => false,
                 Status::Starting | Status::Stopping => !held(m.holder.as_ref(), m.since),
                 Status::Leased => match &m.holder {
                     Some(holder) => !holder.alive(),
-                    None => m.lease_until.is_some_and(|until| t >= until),
+                    None => m.users.is_empty() && m.lease_until.is_some_and(|until| t >= until),
                 },
             };
             if abandoned && m.status == Status::Leased {
@@ -1007,6 +1027,32 @@ mod tests {
         assert_eq!(d.members["bx_3"].status, Status::Leased);
         assert!(!d.members.contains_key("pending-d"));
         assert!(d.starts.is_empty());
+    }
+
+    #[test]
+    fn a_live_user_keeps_a_lease_past_its_end_and_a_no_env_sandbox_retires_on_release() {
+        let me = Holder::me().unwrap();
+        let dead = Holder { start: me.start + 1, ..me };
+        let t = now();
+        let agent = |options| Class::Agent { shape: "abcd1234".into(), options };
+        let mut d = Data::default();
+        for (key, users) in [("bx_1", vec![me, dead]), ("bx_2", vec![dead])] {
+            let mut m = Member::pending(key.into(), agent(vec![("--no-env".to_owned(), None)]), me, None);
+            m.id = Some(key.into());
+            m.status = Status::Leased;
+            m.holder = None;
+            m.lease_until = Some(t - 1);
+            m.last_active = Some(t - 600);
+            m.users = users;
+            d.members.insert(key.into(), m);
+        }
+        d.settle(t);
+        let kept = &d.members["bx_1"];
+        assert_eq!((kept.status, kept.users.clone(), kept.last_active), (Status::Leased, vec![me], Some(t)));
+        let ended = &d.members["bx_2"];
+        assert_eq!((ended.status, ended.retire, ended.users.is_empty()), (Status::Free, true, true));
+        let back: Data = Data::from_json(&d.to_json()).unwrap();
+        assert_eq!(back.members["bx_1"].users, vec![me]);
     }
 
     #[test]
