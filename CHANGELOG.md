@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.3](https://github.com/OttoOps/drawbar/compare/v0.26.2...v0.26.3) - 2026-12-17
+
+### Fixed
+
+- *(ci)* find left heads from PR commit statuses
+- *(ci)* page through runs to find the left head
+- *(ci)* close smaller ai-review gate gaps
+
+### Other
+
+- qualify narrowed config digest exceptions
+- hedge FETCH_HEAD reuse claim
+- re-measure fetches under narrowed key
+
 ## [0.26.2](https://github.com/OttoOps/drawbar/compare/v0.26.1...v0.26.2) - 2026-12-15
 
 ### Other
