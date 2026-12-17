@@ -16,7 +16,7 @@ use super::{
     remove_units_in, systemctl, unit_is_ours,
 };
 use crate::config;
-use crate::pool::boat::{RECORDED, locate};
+use crate::pool::boat::{RECORDED, discover};
 
 /// What install does about the `boat` shim, decided before anything changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,14 +49,14 @@ pub fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
     let link = layout.bin.join(BOAT);
     let slot = classify(layout, BOAT).map_err(|err| format!("cannot read {}: {err}", link.display()))?;
     if !cfg.enabled {
-        let units = pool_units_installed(layout)?;
-        return Ok(if slot == Slot::Ours || units {
+        let recorded = layout.home.join(RECORDED).symlink_metadata().is_ok();
+        return Ok(if slot == Slot::Ours || recorded || pool_units_installed(layout)? {
             Plan::Remove
         } else {
             Plan::Leave("pool.enabled is false, so the boat shim is not installed".to_owned())
         });
     }
-    let real = match locate(cfg.boat.as_deref(), std::env::var_os("PATH"), Some(&layout.home)) {
+    let real = match discover(cfg.boat.as_deref(), std::env::var_os("PATH"), Some(&layout.home)) {
         Ok(real) => real,
         Err(why) => return Ok(Plan::Leave(format!("left the boat shim off: {why}"))),
     };

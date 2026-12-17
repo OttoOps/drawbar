@@ -222,12 +222,13 @@ entry fails. See
 ## The boat pool
 
 `drawbar pool` runs the boat CLI that `boat` in the `[pool]` table names, by its
-absolute path. With no `boat` key it takes the first executable `boat` on
+absolute path. With no `boat` key it takes the one `drawbar install` recorded as
+the link `~/.local/opt/drawbar/real-boat`, beside the drawbar binary, so a
+caller's `PATH` does not choose the CLI. Install records, and the pool takes when
+there is no record or its CLI is gone, the first executable `boat` on
 `PATH` that is outside `~/.local/bin`, compared by the directory itself so a
 symlink or `..` that leads there is skipped too, and is not the drawbar binary,
-so it never runs a `boat` shim in the real CLI's place. When `PATH` has none, it
-takes the one `drawbar install` recorded in `~/.local/opt/drawbar/real-boat`,
-beside the drawbar binary. It passes boat an argument list,
+so it never runs a `boat` shim in the real CLI's place. It passes boat an argument list,
 never a shell line, and kills a call that outlives its deadline.
 
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`. drawbar creates the
