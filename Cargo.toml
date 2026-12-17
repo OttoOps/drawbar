@@ -3,7 +3,7 @@ name = "drawbar"
 version = "0.28.0"
 edition = "2024"
 rust-version = "1.85"
-description = "System-wide Git shim and maintenance toolkit for concurrent coding agents"
+description = "Contention layer for concurrent coding agents: a Git shim, a capped cargo build lane and maintenance tools"
 license = "Apache-2.0"
 repository = "https://github.com/OttoOps/drawbar"
 publish = false
@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2.191"
-rustix = { version = "1", default-features = false, features = ["std", "event", "fs", "net", "param", "process"] }
+rustix = { version = "1", default-features = false, features = ["std", "event", "fs", "net", "param", "process", "thread"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
 sha2 = { version = "0.11", default-features = false }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }

@@ -552,7 +552,7 @@ run_times() {
 }
 
 doctor() {
-  local rc=0 shim real first missing=() lim timer
+  local rc=0 shim real first first_real missing=() lim timer
   check_ok() { printf 'ok    %s: %s\n' "$1" "$2"; }
   check_warn() { printf 'warn  %s: %s\n' "$1" "$2"; [ -z "${3:-}" ] || printf '      fix: %s\n' "$3"; rc=1; }
   check_fail() { printf 'fail  %s: %s\n' "$1" "$2"; [ -z "${3:-}" ] || printf '      fix: %s\n' "$3"; rc=1; }
@@ -561,6 +561,8 @@ doctor() {
   if cl_check_drift "$(dirname "$here")"; then
     if [ "$CL_DRIFT_STATE" = ok ]; then
       check_ok install.drift "installed copy matches source ($CL_DRIFT_INFO)"
+    elif [ -n "${CARGO_LANE_SHIM:-}" ]; then
+      check_ok install.drift "drawbar runs the lane from the files its binary carries"
     else
       check_ok install.drift "running from source checkout"
     fi
@@ -570,7 +572,9 @@ doctor() {
   shim=$(readlink -f "$here/cargo")
   if real=$(cl_find_real_cargo "$shim"); then
     first=$(type -P cargo || true)
-    if [ -n "$first" ] && [ "$(readlink -f "$first")" = "$shim" ]; then
+    first_real=""
+    [ -z "$first" ] || first_real=$(readlink -f "$first")
+    if [ -n "$first" ] && case ":$shim:${CARGO_LANE_SHIM:-}:" in *":$first_real:"*) true ;; *) false ;; esac; then
       check_ok path.shim "cargo on PATH is $first (real cargo: $real)"
     else
       check_warn path.shim "cargo on PATH is ${first:-not found}, not $shim" "put the cargo-lane bin directory ahead of ~/.cargo/bin on PATH"

@@ -12,7 +12,8 @@ usage: $0 [--version vX.Y.Z] [--target TRIPLE] [--force] [--adopt-legacy] [--tim
        $0 --archive FILE --sums SHA256SUMS [--force] [--adopt-legacy] [--timers] [--drawbard] [--prune-worktrees]
        $0 --uninstall
 
-Installs drawbar as ~/.local/bin/git and ~/.local/bin/drawbar. By default it
+Installs drawbar as ~/.local/bin/git and ~/.local/bin/drawbar, and on Linux
+the cargo lane as ~/.local/bin/cargo. By default it
 downloads the latest release from $REPO and checks it against the release's
 SHA256SUMS, and with gh signed in, its build provenance too. Then it runs
 drawbar install from the unpacked archive, which copies the binary to
@@ -21,8 +22,9 @@ drawbar install from the unpacked archive, which copies the binary to
   --version vX.Y.Z   install that release instead of the latest
   --target TRIPLE    release build to fetch (default: musl on Linux, the Mac's own arch)
   --archive, --sums  install a release archive already on disk, checked against SHA256SUMS
-  --force            passed to drawbar install: replace a ~/.local/bin/git or
-                     ~/.local/bin/drawbar that drawbar did not make
+  --force            passed to drawbar install: replace a ~/.local/bin/git,
+                     ~/.local/bin/drawbar or cargo lane link that drawbar did
+                     not make
   --adopt-legacy     passed to drawbar install: replace the agent-git wrapper's link
   --timers           passed to drawbar install: install and enable the systemd
                      user timers (Linux only)

@@ -22,6 +22,9 @@
 //! Uninstall also removes the shim's [`registry`] of leased repositories, the list `drawbar
 //! maintenance` adds to git's `maintenance.repo`. drawbar never writes `maintenance.repo`, so the
 //! user's own entries there stay.
+//!
+//! On Linux, install also puts the cargo lane in place unless the config switches it off, and
+//! uninstall removes it; see [`lane`].
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -35,12 +38,18 @@ use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 
 use crate::daemon::LOCK_FILE;
 use crate::resolve::Resolver;
-use crate::{protocol, registry};
+use crate::{config, protocol, registry};
+
+mod lane;
+
+pub use lane::{DROP_IN as LANE_DROP_IN, UNITS as LANE_UNITS};
 
 /// Exit status when install or uninstall was refused or failed.
 pub const FAILED: u8 = 1;
 /// Exit status for a bad argument.
 pub const USAGE_ERROR: u8 = 2;
+/// The install directory, relative to the home directory.
+pub const INSTALL_DIR: &str = ".local/opt/drawbar";
 /// The names install links in `~/.local/bin`, in the order uninstall removes them.
 pub const LINKS: [&str; 2] = ["git", "drawbar"];
 /// The agent-git prototype's wrapper, relative to the home directory.
@@ -96,8 +105,15 @@ Copies this drawbar binary to ~/.local/opt/drawbar/drawbar, links
 ~/.local/bin/drawbar and ~/.local/bin/git to it, and sets
 init.defaultRefFormat=files in git's global config when nothing sets it.
 
+On Linux, with the systemd user manager reachable, it also installs the cargo
+lane: it links ~/.local/bin/cargo, cargo-lane, boat-cargo and mutants-remote
+to the copy, and writes cargo-lane.slice with its CPU drop-in, the
+cargo-lane-sccache service and the cargo-lane golden and pool services and
+timers, enabling no timer. Set enabled = false under [lane] in
+~/.config/drawbar/config.toml to leave the lane off, or to remove it.
+
 Options:
-  --force         Replace a ~/.local/bin/git or ~/.local/bin/drawbar that
+  --force         Replace a ~/.local/bin/git, drawbar or cargo lane link that
                   drawbar did not make; uninstall puts it back
   --adopt-legacy  Replace a ~/.local/bin/git symlink to the agent-git wrapper
                   at ~/.local/opt/agent-git/git; uninstall puts it back
@@ -111,7 +127,7 @@ Options:
                   prune --merged --branches --apply
   --refresh-units Rewrite each installed drawbar unit from this binary, reload
                   systemd, and restart drawbard.service if it is running; adds,
-                  enables and disables no unit
+                  enables and disables no unit, and leaves the cargo lane alone
   -h, --help      Print this help message
 
 Without --drawbard, an installed drawbard.service is restarted, so drawbard
@@ -128,9 +144,10 @@ Usage: drawbar uninstall
 Removes the links and the binary copy that drawbar install made, puts back
 anything install replaced, removes the init.defaultRefFormat setting install
 added, stops, disables and removes the systemd user units install --timers,
---drawbard and --prune-worktrees wrote, removes $XDG_RUNTIME_DIR/drawbar once no drawbard
-holds it, and removes the shim's record of the repositories it leased in,
-leaving git's own maintenance.repo entries alone.
+--drawbard and --prune-worktrees wrote, removes the cargo lane, its units and
+its directories once no cargo run holds them, removes $XDG_RUNTIME_DIR/drawbar
+once no drawbard holds it, and removes the shim's record of the repositories it
+leased in, leaving git's own maintenance.repo entries alone.
 
 Options:
   -h, --help  Print this help message
@@ -200,10 +217,14 @@ pub fn parse_uninstall(args: impl IntoIterator<Item = OsString>) -> Result<bool,
 /// Every path install and uninstall touch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
+    /// The home directory.
+    pub home: PathBuf,
     /// `~/.local/bin`.
     pub bin: PathBuf,
     /// `~/.local/opt/drawbar`.
     pub opt: PathBuf,
+    /// `~/.local/opt/drawbar/lane`, which holds the cargo lane's directories.
+    pub lane: PathBuf,
     /// `~/.local/opt/drawbar/drawbar`, the installed copy.
     pub binary: PathBuf,
     /// `~/.local/opt/drawbar/displaced`, where replaced `~/.local/bin` entries wait.
@@ -223,6 +244,8 @@ pub struct Layout {
     pub socket: Option<PathBuf>,
     /// The shim's [`registry`] of leased repositories.
     pub registry: Option<PathBuf>,
+    /// Where drawbar's config file is.
+    pub config: config::Location,
 }
 
 impl Layout {
@@ -233,19 +256,22 @@ impl Layout {
     /// When `HOME` is not an absolute path.
     pub fn from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         let home = env("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("HOME is not an absolute path")?;
-        let opt = home.join(".local/opt/drawbar");
+        let opt = home.join(INSTALL_DIR);
         let config_home = env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
         Ok(Self {
             units: config_home.unwrap_or_else(|| home.join(".config")).join("systemd/user"),
             systemctl: env(SYSTEMCTL_ENV).unwrap_or_else(|| OsString::from("systemctl")),
             socket: protocol::socket_path(&env),
             registry: registry::dir_from_lookup(&env),
+            config: config::Location::from_lookup(&env),
             bin: home.join(".local/bin"),
             binary: opt.join("drawbar"),
             displaced: opt.join("displaced"),
             marker: opt.join(MARKER),
+            lane: opt.join(crate::lane::DIR),
             legacy_git: home.join(LEGACY_GIT),
             global_config: global_config(&env, &home)?,
+            home,
             opt,
         })
     }
@@ -446,6 +472,7 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
         let asked: Vec<(&str, &str)> = requested_units(options);
         check_units(layout, &units, &asked)?;
     }
+    let lane = lane::plan(layout, options)?;
 
     for dir in [&layout.opt, &layout.bin] {
         fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
@@ -454,22 +481,7 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
     println!("drawbar: installed {}", layout.binary.display());
 
     for (name, slot) in slots {
-        let link = layout.bin.join(name);
-        match slot {
-            Slot::Ours => println!("drawbar: {} already links to {}", link.display(), layout.binary.display()),
-            Slot::Missing => {
-                place_link(layout, name).map_err(|err| format!("cannot link {}: {err}", link.display()))?;
-                println!("drawbar: linked {}", link.display());
-            }
-            Slot::Legacy | Slot::Foreign | Slot::Directory => {
-                let aside = layout.displaced.join(name);
-                fs::create_dir_all(&layout.displaced)
-                    .and_then(|()| fs::hard_link(&link, &aside))
-                    .map_err(|err| format!("cannot move {} aside to {}: {err}", link.display(), aside.display()))?;
-                place_link(layout, name).map_err(|err| format!("cannot link {}: {err}", link.display()))?;
-                println!("drawbar: linked {} and moved the old one to {}", link.display(), aside.display());
-            }
-        }
+        link(layout, name, slot)?;
     }
 
     match config {
@@ -497,6 +509,28 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
                 "drawbar: {err}; run `systemctl --user restart {DRAWBARD}` so drawbard runs {}",
                 layout.binary.display()
             ),
+        }
+    }
+    lane::apply(layout, lane)
+}
+
+/// Points the `~/.local/bin` entry `name`, which [`classify`] found as `slot`, at the installed copy,
+/// moving an entry drawbar did not make into the displaced directory first.
+fn link(layout: &Layout, name: &str, slot: Slot) -> Result<(), String> {
+    let link = layout.bin.join(name);
+    match slot {
+        Slot::Ours => println!("drawbar: {} already links to {}", link.display(), layout.binary.display()),
+        Slot::Missing => {
+            place_link(layout, name).map_err(|err| format!("cannot link {}: {err}", link.display()))?;
+            println!("drawbar: linked {}", link.display());
+        }
+        Slot::Legacy | Slot::Foreign | Slot::Directory => {
+            let aside = layout.displaced.join(name);
+            fs::create_dir_all(&layout.displaced)
+                .and_then(|()| fs::hard_link(&link, &aside))
+                .map_err(|err| format!("cannot move {} aside to {}: {err}", link.display(), aside.display()))?;
+            place_link(layout, name).map_err(|err| format!("cannot link {}: {err}", link.display()))?;
+            println!("drawbar: linked {} and moved the old one to {}", link.display(), aside.display());
         }
     }
     Ok(())
@@ -972,22 +1006,24 @@ const ENABLED: [&str; 4] = [TIMERS[0], TIMERS[1], DRAWBARD, PRUNE_TIMER];
 
 /// Removes what [`install`] put in `layout`, putting back what it replaced. Every step runs even
 /// when an earlier one fails, and each step's error is in the result, except that the links and the
-/// binary stay while one of drawbar's timers, drawbard's unit or the worktree prune service is
-/// still installed, because its service runs them.
+/// binary stay while one of drawbar's timers, drawbard's unit, the worktree prune service or a unit
+/// of the cargo lane is still installed, because its service runs them.
 pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
     let _update = match hold_update_lock(layout, "uninstall", None) {
         Ok(lock) => lock,
         Err(message) => return vec![Err(message)],
     };
-    let mut results = vec![remove_units(layout), remove_socket_dir(layout)];
-    let units_left = ENABLED
-        .iter()
-        .chain([&PRUNE_SERVICE])
-        .any(|name| unit_is_ours(&layout.units.join(name)).ok().flatten() == Some(true));
+    let mut results = vec![remove_units(layout), remove_socket_dir(layout), lane::remove_units(layout)];
+    let units_left = lane::units_left(layout)
+        || ENABLED
+            .iter()
+            .chain([&PRUNE_SERVICE])
+            .any(|name| unit_is_ours(&layout.units.join(name)).ok().flatten() == Some(true));
     if units_left {
         println!("drawbar: kept the links and {} while drawbar's units are installed", layout.binary.display());
     } else {
-        results.extend(LINKS.iter().map(|name| remove_link(layout, name)));
+        results.extend(crate::lane::SCRIPTS.iter().chain(&LINKS).map(|name| remove_link(layout, name)));
+        results.push(lane::remove_dirs(layout));
     }
     results.push(remove_ref_format(layout));
     if !units_left {

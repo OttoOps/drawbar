@@ -76,6 +76,7 @@ fn defaults_match_the_documented_values() {
     assert!(!config.drawbard.share_worktrees);
     assert!(config.drawbard.key_ignore_env.is_empty());
     assert!(config.worktree.roots.is_none());
+    assert!(config.lane.enabled);
 }
 
 #[test]
@@ -127,6 +128,9 @@ fn parses_every_key() {
 
         [worktree]
         roots = ["/srv/acme/widgets", "~/src/acme/gadgets"]
+
+        [lane]
+        enabled = false
         "#,
     );
     let (config, lines) = load_warning(&location);
@@ -155,6 +159,7 @@ fn parses_every_key() {
                 roots: Some(vec![PathBuf::from("/srv/acme/widgets"), PathBuf::from("/home/acme/src/acme/gadgets")]),
             },
             pool: pool::Pool::default(),
+            lane: Lane { enabled: false },
         }
     );
 }
@@ -358,6 +363,8 @@ fn rejects_wrong_types() {
         ("worktree.roots = \"/srv/acme\"", "worktree.roots", r#"not "/srv/acme""#),
         ("worktree.roots = [\"relative/repo\"]", "worktree.roots", r#"not "relative/repo""#),
         ("drawbard.share_worktrees = 1", "drawbard.share_worktrees", "must be true or false, not 1"),
+        ("lane = true", "lane", "must be a table, not true"),
+        ("lane.enabled = \"no\"", "lane.enabled", r#"must be true or false, not "no""#),
         ("drawbard.key_ignore_env = \"CLAUDE*\"", "drawbard.key_ignore_env", r#"not "CLAUDE*""#),
         ("drawbard.key_ignore_env = [1]", "drawbard.key_ignore_env", "not 1"),
         ("drawbard.key_ignore_env = [\"\"]", "drawbard.key_ignore_env", r#"not """#),
@@ -388,6 +395,7 @@ fn rejects_unknown_keys() {
         ("pool.reserve = 10", "pool.reserve"),
         ("pool.cargo.max = 10", "pool.cargo.max"),
         ("[pool.lane]\nx = 1", "pool.lane"),
+        ("lane.enable = false", "lane.enable"),
         ("[maintenance]\nenabled = true", "maintenance"),
         ("mode = \"auto\"", "mode"),
     ] {

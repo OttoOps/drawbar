@@ -43,6 +43,8 @@ pub struct Config {
     pub worktree: Worktree,
     /// The `[pool]` table.
     pub pool: pool::Pool,
+    /// The `[lane]` table.
+    pub lane: Lane,
 }
 
 /// When the shim injects `core.fsmonitor` and `core.untrackedCache`.
@@ -120,6 +122,19 @@ pub struct Worktree {
     /// `worktree.roots`: absolute repository paths whose linked worktrees `drawbar worktree`
     /// covers, `~/` already expanded, or `None` when the file does not set it.
     pub roots: Option<Vec<PathBuf>>,
+}
+
+/// The `[lane]` settings for the cargo lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lane {
+    /// `lane.enabled`: whether `drawbar install` installs the cargo lane on Linux, and keeps it.
+    pub enabled: bool,
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// Why a config file was ignored.
@@ -266,6 +281,7 @@ pub fn parse(text: &str, home: Option<&Path>) -> Result<Config, ConfigError> {
             "drawbard" => parse_drawbard(section(name, value)?, &mut config.drawbard)?,
             "worktree" => parse_worktree(section(name, value)?, home, &mut config.worktree)?,
             "pool" => pool::parse_pool(section(name, value)?, home, &mut config.pool)?,
+            "lane" => parse_lane(section(name, value)?, &mut config.lane)?,
             _ => return Err(ConfigError::UnknownKey(name.clone())),
         }
     }
@@ -343,6 +359,17 @@ fn parse_worktree(table: &Table, home: Option<&Path>, out: &mut Worktree) -> Res
         let key = format!("worktree.{name}");
         match name.as_str() {
             "roots" => out.roots = Some(paths(&key, value, home)?),
+            _ => return Err(ConfigError::UnknownKey(key)),
+        }
+    }
+    Ok(())
+}
+
+fn parse_lane(table: &Table, out: &mut Lane) -> Result<(), ConfigError> {
+    for (name, value) in table {
+        let key = format!("lane.{name}");
+        match name.as_str() {
+            "enabled" => out.enabled = value.as_bool().ok_or_else(|| invalid(&key, "true or false", value))?,
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }

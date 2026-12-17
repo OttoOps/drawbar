@@ -14,6 +14,23 @@ const ENABLE: &str = "--user enable --now drawbar-maintenance.timer drawbar-gc-d
 const DISABLE: &str = "--user disable --now drawbar-maintenance.timer drawbar-gc-daemons.timer";
 const PRUNE_ENABLE: &str = "--user enable --now drawbar-worktree-prune.timer";
 const PRUNE_FILES: [&str; 2] = ["drawbar-worktree-prune.service", "drawbar-worktree-prune.timer"];
+const CONFIG: &str = ".config/drawbar/config.toml";
+const LANE_FILES: [&str; 7] = [
+    "cargo-lane-golden.service",
+    "cargo-lane-golden.timer",
+    "cargo-lane-pool.service",
+    "cargo-lane-pool.timer",
+    "cargo-lane-sccache.service",
+    "cargo-lane.slice",
+    "cargo-lane.slice.d",
+];
+#[cfg(target_os = "linux")]
+const LANE_STOP: [&str; 3] = [
+    "--user disable --now cargo-lane-golden.timer cargo-lane-pool.timer",
+    "--user stop cargo-lane-golden.service cargo-lane-pool.service cargo-lane-sccache.service",
+    "--user daemon-reload",
+];
+const LANE_OFF: &str = "[lane]\nenabled = false\n";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Entry {
@@ -27,7 +44,17 @@ struct Sandbox {
 }
 
 impl Sandbox {
+    /// A sandbox whose config switches the cargo lane off, so install and uninstall touch only git's
+    /// part, as they did before the lane.
     fn new() -> Self {
+        let sandbox = Self::with_lane();
+        fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+        fs::write(sandbox.home(CONFIG), LANE_OFF).unwrap();
+        sandbox
+    }
+
+    /// A sandbox with no config file, so install puts the cargo lane in place.
+    fn with_lane() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = format!("drawbar-in-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().canonicalize().unwrap().join(name);
@@ -174,6 +201,37 @@ exit 0
         assert!(String::from_utf8_lossy(&out.stdout).starts_with("drawbar "), "{out:?}");
     }
 
+    fn lane_dir(&self) -> PathBuf {
+        self.home(".local/opt/drawbar/lane").join(drawbar::lane::dir_name())
+    }
+
+    /// Checks that the cargo lane is installed, or that no part of it is.
+    fn assert_lane(&self, on: bool) {
+        let binary = self.home(".local/opt/drawbar/drawbar");
+        for name in drawbar::lane::SCRIPTS {
+            let link = fs::read_link(self.home(&format!(".local/bin/{name}"))).ok();
+            assert_eq!(link, on.then(|| binary.clone()), "{name}");
+        }
+        assert_eq!(self.lane_dir().join("cargo-lane/bin/cargo").is_file(), on);
+        let lane_units: Vec<String> =
+            self.unit_files().into_iter().filter(|name| name.starts_with("cargo-lane")).collect();
+        assert_eq!(lane_units, if on { LANE_FILES.map(str::to_owned).to_vec() } else { Vec::new() });
+        assert_eq!(self.home(UNIT_DIR).join(drawbar::install::LANE_DROP_IN).is_file(), on);
+    }
+
+    /// Writes a `cargo` on `PATH` after `~/.local/bin` that prints its arguments, and returns a
+    /// command that runs `program` with that `PATH`.
+    #[cfg(target_os = "linux")]
+    fn with_real_cargo(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let fake = self.root.join("fake");
+        fs::create_dir_all(&fake).unwrap();
+        fs::write(fake.join("cargo"), "#!/bin/sh\necho \"real cargo $*\"\n").unwrap();
+        fs::set_permissions(fake.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = self.command(program);
+        cmd.env("PATH", format!("{}:{}:/usr/bin:/bin", self.home(".local/bin").display(), fake.display()));
+        cmd
+    }
+
     fn assert_no_dangling_links(&self) {
         for (path, entry) in self.snapshot() {
             if let Entry::Link(_) = entry {
@@ -230,22 +288,27 @@ fn round_trip_restores_the_home_directory_byte_for_byte() {
 
 #[test]
 fn round_trip_in_an_empty_home_leaves_only_empty_directories() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::with_lane();
     sandbox.ok(&["install"]);
     sandbox.assert_installed();
+    sandbox.assert_lane(cfg!(target_os = "linux"));
     assert_eq!(fs::read_to_string(sandbox.home(".gitconfig")).unwrap(), BLOCK);
 
     let out = sandbox.ok(&["uninstall"]);
     assert!(out.contains("which install created"), "{out}");
     let left: Vec<_> = sandbox.snapshot().into_iter().collect();
-    assert_eq!(
-        left,
-        [
-            (PathBuf::from(".local"), Entry::Dir),
-            (PathBuf::from(".local/bin"), Entry::Dir),
-            (PathBuf::from(".local/opt"), Entry::Dir),
-        ]
-    );
+    let mut want = vec![
+        (PathBuf::from(".local"), Entry::Dir),
+        (PathBuf::from(".local/bin"), Entry::Dir),
+        (PathBuf::from(".local/opt"), Entry::Dir),
+    ];
+    if cfg!(target_os = "linux") {
+        want.splice(
+            0..0,
+            [".config", ".config/systemd", ".config/systemd/user"].map(|d| (PathBuf::from(d), Entry::Dir)),
+        );
+    }
+    assert_eq!(left, want);
 }
 
 #[test]
@@ -1171,4 +1234,270 @@ fn install_refuses_while_an_update_runs_unless_that_update_runs_it() {
     drop(lock);
     let out = sandbox.command(DRAWBAR).env("DRAWBAR_UPDATE_HOLDS_LOCK", "1").arg("install").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn one_install_gives_git_and_cargo_shims_and_uninstall_leaves_the_real_cargo() {
+    let sandbox = Sandbox::with_lane();
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains(&format!("wrote the cargo lane to {}", sandbox.lane_dir().display())), "{out}");
+    assert!(out.contains("installed the cargo lane"), "{out}");
+    assert!(out.contains(&format!("set enabled = false under [lane] in {}", sandbox.home(CONFIG).display())), "{out}");
+    sandbox.assert_installed();
+    sandbox.assert_lane(true);
+    assert_eq!(sandbox.systemctl_calls(), ["--user show-environment", "--user daemon-reload"]);
+
+    let out =
+        sandbox.with_real_cargo(sandbox.home(".local/bin/cargo")).args(["metadata", "--offline"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "real cargo metadata --offline\n");
+
+    sandbox.ok(&["uninstall"]);
+    sandbox.assert_lane(false);
+    assert_eq!(sandbox.systemctl_calls()[2..], LANE_STOP);
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+    let out = sandbox.with_real_cargo("/bin/sh").args(["-c", "command -v cargo"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), sandbox.root.join("fake/cargo").display().to_string());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_lane_units_run_the_linked_cargo_lane_under_drawbars_header() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    let units = sandbox.home(UNIT_DIR);
+    for (name, _) in drawbar::install::LANE_UNITS {
+        let unit = fs::read_to_string(units.join(name)).unwrap();
+        assert!(unit.starts_with(drawbar::install::UNIT_HEADER), "{name}");
+        assert!(!unit.contains('@'), "{name}: {unit}");
+        let lines: Vec<&str> = unit.lines().collect();
+        if let Some(path) = lines.iter().find_map(|l| l.strip_prefix("Environment=\"PATH=")) {
+            assert!(path.starts_with("%h/.local/bin:"), "{name}: {path}");
+        }
+    }
+    let exec = |name: &str| {
+        let unit = fs::read_to_string(units.join(name)).unwrap();
+        unit.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap().to_owned()
+    };
+    assert_eq!(exec("cargo-lane-golden.service"), "%h/.local/bin/cargo-lane golden");
+    assert_eq!(exec("cargo-lane-pool.service"), "%h/.local/bin/cargo-lane pool reap");
+    let drop_in = fs::read_to_string(units.join(drawbar::install::LANE_DROP_IN)).unwrap();
+    let cpus = rustix::thread::sched_getaffinity(None).unwrap().count();
+    assert!(drop_in.starts_with(drawbar::install::UNIT_HEADER), "{drop_in}");
+    assert!(drop_in.ends_with(&format!("\n[Slice]\nCPUQuota={}%\n", cpus * 50)), "{drop_in}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn switching_the_lane_off_removes_it_and_keeps_it_off() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    fs::create_dir_all(sandbox.home(".config/drawbar")).unwrap();
+    fs::write(sandbox.home(CONFIG), LANE_OFF).unwrap();
+
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("removing the cargo lane: enabled = false under [lane]"), "{out}");
+    sandbox.assert_installed();
+    sandbox.assert_lane(false);
+    assert!(sandbox.home(".local/opt/drawbar/lane").symlink_metadata().is_err());
+
+    let calls = sandbox.systemctl_calls().len();
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("left the cargo lane off: enabled = false under [lane]"), "{out}");
+    assert_eq!(sandbox.systemctl_calls().len(), calls, "a lane that is off needs no systemctl");
+    sandbox.assert_lane(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cargo_drawbar_did_not_make_leaves_the_lane_off_unless_forced() {
+    let sandbox = Sandbox::with_lane();
+    fs::create_dir_all(sandbox.home(".local/opt")).unwrap();
+    sandbox.write_script(".local/bin/cargo", "#!/bin/sh\nexec /usr/bin/cargo \"$@\"\n");
+    let before = sandbox.snapshot();
+
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("left the cargo lane off"), "{out}");
+    assert!(out.contains("cargo is not drawbar's; pass --force"), "{out}");
+    sandbox.assert_installed();
+    assert_eq!(sandbox.unit_files(), Vec::<String>::new());
+    assert!(sandbox.home(".local/opt/drawbar/lane").symlink_metadata().is_err());
+    assert!(sandbox.home(".local/bin/cargo-lane").symlink_metadata().is_err());
+    assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(sandbox.snapshot(), before);
+
+    let out = sandbox.ok(&["install", "--force"]);
+    assert!(out.contains("cargo and moved the old one"), "{out}");
+    sandbox.assert_lane(true);
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("put back"), "{out}");
+    assert_eq!(
+        fs::read_to_string(sandbox.home(".local/bin/cargo")).unwrap(),
+        "#!/bin/sh\nexec /usr/bin/cargo \"$@\"\n"
+    );
+    sandbox.assert_no_dangling_links();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lane_unit_drawbar_did_not_write_leaves_the_lane_off_and_alone() {
+    let sandbox = Sandbox::with_lane();
+    fs::create_dir_all(sandbox.home(".local/bin")).unwrap();
+    fs::create_dir_all(sandbox.home(".local/opt")).unwrap();
+    fs::create_dir_all(sandbox.home(UNIT_DIR)).unwrap();
+    fs::write(sandbox.home(UNIT_DIR).join("cargo-lane.slice"), "[Slice]\nMemoryMax=50%\n").unwrap();
+    let before = sandbox.snapshot();
+
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("left the cargo lane off"), "{out}");
+    assert!(out.contains("cargo-lane.slice is not drawbar's"), "{out}");
+    assert!(sandbox.home(".local/bin/cargo").symlink_metadata().is_err());
+    assert_eq!(sandbox.unit_files(), ["cargo-lane.slice"]);
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("cargo-lane.slice alone"), "{out}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_lane_stays_off_without_a_user_manager_or_with_a_unit_loaded_from_elsewhere() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.fail_systemctl("show-environment", true);
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("left the cargo lane off: the systemd user manager is not reachable"), "{out}");
+    sandbox.assert_installed();
+    sandbox.assert_lane(false);
+    sandbox.fail_systemctl("show-environment", false);
+
+    sandbox.shadow("cargo-lane-pool.timer", "/etc/systemd/user/cargo-lane-pool.timer");
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains("systemd loads cargo-lane-pool.timer from /etc/systemd/user/cargo-lane-pool.timer"), "{out}");
+    sandbox.assert_lane(false);
+    sandbox.ok(&["uninstall"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn refresh_units_neither_adds_nor_rewrites_the_lane() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install", "--refresh-units"]);
+    sandbox.assert_lane(false);
+    sandbox.ok(&["uninstall"]);
+
+    sandbox.ok(&["install"]);
+    let slice = sandbox.home(UNIT_DIR).join("cargo-lane.slice");
+    fs::write(&slice, "# drawbar unit: an older release wrote this\n[Slice]\n").unwrap();
+    sandbox.ok(&["install", "--refresh-units"]);
+    assert_eq!(fs::read_to_string(&slice).unwrap(), "# drawbar unit: an older release wrote this\n[Slice]\n");
+    sandbox.ok(&["install"]);
+    assert_ne!(fs::read_to_string(&slice).unwrap(), "# drawbar unit: an older release wrote this\n[Slice]\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn install_removes_older_lane_directories_and_keeps_one_a_run_holds() {
+    let sandbox = Sandbox::with_lane();
+    let root = sandbox.home(".local/opt/drawbar/lane");
+    for old in ["0.0.1-0000000000000000", "0.0.2-0000000000000000"] {
+        fs::create_dir_all(root.join(old).join("cargo-lane/bin")).unwrap();
+        fs::write(root.join(old).join(drawbar::lane::MARKER), drawbar::lane::MARKER_TEXT).unwrap();
+    }
+    let held = rustix::fs::open(
+        root.join("0.0.2-0000000000000000"),
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockShared).unwrap();
+
+    let out = sandbox.ok(&["install"]);
+    assert!(out.contains(&format!("removed {}", root.join("0.0.1-0000000000000000").display())), "{out}");
+    assert!(out.contains("0.0.2-0000000000000000: a cargo run still uses it"), "{out}");
+    let mut left: Vec<String> =
+        fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["0.0.2-0000000000000000".to_owned(), drawbar::lane::dir_name()]);
+
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("0.0.2-0000000000000000: a cargo run still uses it"), "{out}");
+    assert!(sandbox.home(".local/bin/cargo").symlink_metadata().is_err());
+    drop(held);
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err(), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uninstall_keeps_the_lane_and_the_binary_until_systemctl_stops_the_lane() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    for verb in ["disable", "stop"] {
+        sandbox.fail_systemctl(verb, true);
+        let err = sandbox.refused(&["uninstall"]);
+        assert!(err.contains("kept the cargo lane's units"), "{verb}: {err}");
+        sandbox.assert_installed();
+        sandbox.assert_lane(true);
+        sandbox.fail_systemctl(verb, false);
+    }
+    sandbox.ok(&["uninstall"]);
+    sandbox.assert_lane(false);
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cargo_run_keeps_its_lane_directory_until_it_ends() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    let mut cmd = sandbox.with_real_cargo(sandbox.home(".local/bin/cargo"));
+    let (started, go) = (sandbox.root.join("started"), sandbox.root.join("go"));
+    let wait =
+        format!("#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n", started.display(), go.display());
+    fs::write(sandbox.root.join("fake/cargo"), wait).unwrap();
+    let mut run = cmd.arg("build").spawn().unwrap();
+    while !started.exists() {
+        assert!(run.try_wait().unwrap().is_none(), "the cargo run ended early");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains(&format!("kept {}: a cargo run still uses it", sandbox.lane_dir().display())), "{out}");
+    assert!(sandbox.home(".local/bin/cargo").symlink_metadata().is_err());
+
+    fs::write(&go, "").unwrap();
+    assert!(run.wait().unwrap().success());
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(sandbox.home(".local/opt/drawbar").symlink_metadata().is_err(), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cargo_that_runs_the_lane_again_stops_after_sixteen_hops() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    let mut cmd = sandbox.with_real_cargo(sandbox.home(".local/bin/cargo"));
+    let fake = sandbox.root.join("fake/cargo");
+    fs::write(&fake, format!("#!/bin/sh\nexec '{}' \"$@\"\n", sandbox.home(".local/bin/cargo").display())).unwrap();
+    let out = cmd.arg("build").output().unwrap();
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("the cargo lane's cargo ran itself 16 times"), "{err}");
+    sandbox.ok(&["uninstall"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_reload_after_uninstall_stops_the_lane_says_what_to_run() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    sandbox.fail_systemctl("daemon-reload", true);
+    let err = sandbox.refused(&["uninstall"]);
+    assert!(
+        err.contains("the cargo lane's units are stopped and removed, so run `systemctl --user daemon-reload`"),
+        "{err}"
+    );
+    assert_eq!(sandbox.systemctl_calls()[2..4], LANE_STOP[..2]);
+    sandbox.assert_lane(false);
 }

@@ -912,6 +912,7 @@ cl_json() {
 cl_is_real_cargo() {
   local c=$1 first
   [ -x "$c" ] && [ ! -d "$c" ] || return 1
+  case ":${CARGO_LANE_SHIM:-}:" in *":$(readlink -f -- "$c"):"*) return 1 ;; esac
   IFS= read -r -n 2 first < "$c" 2>/dev/null
   if [ "$first" = '#!' ] && grep -q '^cargo_lane_shim=1$' "$c" 2>/dev/null; then return 1; fi
   return 0

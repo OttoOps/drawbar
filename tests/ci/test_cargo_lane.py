@@ -417,7 +417,7 @@ class LaneHarness(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_OVERRIDE_REPORTED",
+            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_SHIM", "CARGO_LANE_DEPTH", "CARGO_LANE_OVERRIDE_REPORTED",
                          "CARGO_LANE_RUN_ID", "CARGO_LANE_RUN_PID", "CARGO_LANE_RUN_T0", "CARGO_LANE_RUN_CMD",
                          "CARGO_HOME", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         }
@@ -542,6 +542,31 @@ class CargoLaneTest(LaneHarness):
         r = subprocess.run(["cargo", "fetch"], cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["fetch"])
+
+    def drawbar_on_path(self) -> tuple[Path, dict[str, str]]:
+        bindir = self.tmp / "drawbar-bin"
+        bindir.mkdir()
+        write_exe(bindir / "drawbar", "#!/usr/bin/env bash\necho drawbar ran >&2\nexit 99\n")
+        (bindir / "cargo").symlink_to(bindir / "drawbar")
+        env = self.env(CARGO_LANE_SHIM=f"/elsewhere/drawbar:{(bindir / 'drawbar').resolve()}")
+        env["PATH"] = f"{bindir}:{self.fake}:/usr/bin:/bin"
+        return bindir, env
+
+    def test_the_drawbar_binary_named_in_cargo_lane_shim_is_not_the_real_cargo(self) -> None:
+        bindir, env = self.drawbar_on_path()
+        env["CARGO_LANE_REAL"] = str(bindir / "cargo")
+        r = subprocess.run([str(self.lane / "bin" / "cargo"), "fetch"], cwd=self.repo, env=env, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("drawbar ran", r.stderr)
+        self.assertEqual(self.calls("cargo"), ["fetch"])
+
+    def test_doctor_accepts_drawbars_cargo_link_first_on_path(self) -> None:
+        bindir, env = self.drawbar_on_path()
+        r = subprocess.run([str(self.lane / "bin" / "cargo-lane"), "doctor"], cwd=self.repo, env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn("ok    install.drift: drawbar runs the lane from the files its binary carries", r.stdout)
+        self.assertIn(f"ok    path.shim: cargo on PATH is {bindir}/cargo (real cargo: {self.fake}/cargo)", r.stdout)
 
     def test_cargo_lane_bypass_passes_everything_through(self) -> None:
         cg = self.tmp / "cgroup"

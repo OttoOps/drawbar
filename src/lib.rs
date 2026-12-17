@@ -14,6 +14,7 @@ pub mod fsmonitor;
 #[cfg(target_os = "linux")]
 pub mod gc_daemons;
 pub mod install;
+pub mod lane;
 pub mod lease;
 pub mod maintenance;
 pub mod output;
