@@ -424,10 +424,11 @@ shard has drawn its start the run hands the rest of the batch back. A shard
 deletes its sandbox when it ends, and the pool deletes one whose shard was
 killed while boat started it as soon as boat answers. A run cancelled with
 INT, TERM or HUP stops its shards and waits up to about 12 minutes for them.
-When the pool does not count the batch, or `boat limits` fails, says no sandbox
-can start, shows a full start window or fewer than `pool.min_plan_hours`, it exits
-75 before it starts a sandbox, and cargo-lane grades the run on the local lane,
-as it does whenever boat fails before grading. That leaves the day's last 250
+When the pool does not count the batch, it exits 75 before it starts a sandbox,
+and cargo-lane grades the run on the local lane, as it does whenever boat fails
+before grading. The pool does not count it when `boat limits` fails, says no
+sandbox can start, or shows a full start window or fewer than
+`pool.min_plan_hours` included hours. That leaves the day's last 250
 starts to offloaded test runs, which stop starting sandboxes at
 `pool_start_reserve` (60), and to agents, which stop at 150.
 
@@ -519,12 +520,12 @@ holds. Once golden creates win, few new resumes are recorded, so after
 measures afresh.
 
 Steps 2 and 3 spend a boat start, which the pool counts with every other
-class's ([The boat pool](boat-pool.md#classes-and-the-days-starts)): they run
+class's ([The boat pool](boat-pool.md#classes-and-the-days-starts)). They run
 only while more than `pool_start_reserve` (60, `pool.cargo.start_reserve`)
-starts are left today, after the starts other acquires have begun, and while
-boat says a sandbox can start, its start window is not full, a start is left
-this hour and this minute, and at least `pool.min_plan_hours` included hours are
-left. The pool resumes, creates or extends the slot with an auto-stop of
+starts are left today, after the starts other acquires have begun. Boat must
+also say a sandbox can start, its start window must not be full, a start must
+be left this hour and this minute, and at least `pool.min_plan_hours` included
+hours must be left. The pool resumes, creates or extends the slot with an auto-stop of
 `offload_ttl` (3600) seconds, which the run passes it, so an idle slot stops on
 its own within an hour of its last run. When the run ends it hands the slot
 back, and the slot stays running for the next one.
@@ -562,9 +563,9 @@ When boat fails:
 - `rate_limited`, `limit_reached` and `no_ready_machine` move on to the next
   step;
 - a create that fails after boat reported the new sandbox's id makes the pool
-  delete that sandbox, or mark it for the reaper when the delete fails; one
-  boat allocated without reporting its id is left under the slot's name, no
-  new slot takes that number while boat lists it, and the reaper deletes it
+  delete that sandbox, or mark it for the reaper when the delete fails. One
+  boat allocated without reporting its id is left under the slot's name, and
+  no new slot takes that number while boat lists it. The reaper deletes it
   once it has been stopped for `pool.stopped_retire_secs`;
 - a running slot boat cannot extend is deleted, and the run goes as
   [When boat cannot serve a run](#when-boat-cannot-serve-a-run) says; one that
@@ -572,8 +573,8 @@ When boat fails:
 - any other failure before cargo starts, such as a failed hydrate or sync, a
   slot with no runnable cargo, or a `boat exec` that never started cargo, makes
   the run hand the slot back with `drawbar pool release --retire`, which
-  deletes it, as does an exec that fails without a cargo exit code cargo-lane
-  can read back from the slot, and the run goes as
+  deletes it. An exec that fails without a cargo exit code cargo-lane can read
+  back from the slot does the same, and the run goes as
   [When boat cannot serve a run](#when-boat-cannot-serve-a-run) says;
 - a cargo failure is the run's result, and the slot stays;
 - an interrupted run marks itself cancelled on the slot, so a cargo it

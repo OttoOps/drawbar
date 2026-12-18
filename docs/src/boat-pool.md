@@ -235,7 +235,7 @@ writable by nobody else; otherwise each call that needs the pool exits `75`.
 **cargo-lane.** cargo-lane gets its slots and one-shot sandboxes from the pool
 with `drawbar pool acquire`, so its own `boat` calls, such as `boat exec` and
 `boat ssh` in a slot, go through the shim as any agent's do, in the caller's
-environment, and the boat config agents use must let them run there. The lane
+environment. The boat config agents use must let them run there. The lane
 asks `drawbar pool status` whether a start may happen and `drawbar pool
 snapshots` which snapshot to start from, so both answers come from the pool's
 boat config
