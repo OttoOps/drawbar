@@ -923,7 +923,8 @@ cl_boat_ready() {
   command -v boat >/dev/null 2>&1 || { cl_why "boat CLI not found"; return 1; }
   command -v jq >/dev/null 2>&1 || { cl_why "jq not found"; return 1; }
   drawbar=$(cl_drawbar) || { cl_why "drawbar is not installed, and the pool hands out every sandbox"; return 1; }
-  status=$(timeout -k 10 90 "$drawbar" pool status --json 2>/dev/null)
+  cl_pool_call --limit 90 "$drawbar" status --json 2>/dev/null
+  status=$CL_OUT
   why=$(jq -er --arg c "$class" 'first(.classes[]? | select(.class == $c) | if .mayStart then "" else (.why // "the pool may not start one") end)' <<<"$status" 2>/dev/null) \
     || { cl_why "drawbar pool status gave no answer"; return 1; }
   [ -z "$why" ] || { cl_why "$why"; return 1; }
@@ -953,15 +954,14 @@ cl_local_slot() {
   done
 }
 
+# Sets CL_FROM to the snapshot a sandbox for SLUG starts from: its golden snapshot once the pool's
+# boat lists it, else snapshot_base.
 cl_snapshot_for() {
-  local slug=$1 name drawbar list
-  name=golden-${slug##*/}
-  if drawbar=$(cl_drawbar) && list=$(timeout -k 10 30 "$drawbar" pool snapshots 2>/dev/null) \
-    && jq -e --arg n "$name" '.snapshots | index($n)' >/dev/null 2>&1 <<<"$list"; then
-    printf '%s\n' "$name"
-  else
-    printf '%s\n' "$snapshot_base"
-  fi
+  local name=golden-${1##*/} drawbar
+  CL_FROM=$snapshot_base
+  drawbar=$(cl_drawbar) || return 0
+  cl_pool_call --limit 30 "$drawbar" snapshots 2>/dev/null || return 0
+  if jq -e --arg n "$name" '.snapshots | index($n)' >/dev/null 2>&1 <<<"$CL_OUT"; then CL_FROM=$name; fi
 }
 
 cl_tar_worktree() {
@@ -992,23 +992,28 @@ cl_drawbar() {
   command -v drawbar
 }
 
+# Runs DRAWBAR pool ARGS... in the background and reads its answer with a builtin, so a trapped
+# signal stops the wait at once; drawbar sees its holder gone and gives back what it got. With
+# --limit SECS, drawbar is stopped after SECS. Sets CL_OUT to its answer.
+cl_pool_call() {
+  local -a limit=()
+  if [ "$1" = --limit ]; then
+    limit=(timeout -k 10 "$2")
+    shift 2
+  fi
+  local drawbar=$1 fd pid
+  shift
+  exec {fd}< <(exec ${limit[@]+"${limit[@]}"} "$drawbar" pool "$@")
+  pid=$!
+  IFS= read -r -d '' CL_OUT <&"$fd"
+  exec {fd}<&-
+  CL_OUT=${CL_OUT%$'\n'}
+  wait "$pid"
+}
+
 # Draws a fresh sandbox from the pool for one run, held by this shell until cl_release hands it back
 # (ADR 0045). With BATCH, it takes one of the starts that mutants batch counted. Sets CL_LEASE and
 # CL_ID; on failure CL_WHY, CL_RETRY when another sandbox may serve, and CL_FAILED_ID.
-# Runs DRAWBAR pool ARGS... in the background and waits for it, so a trapped signal stops the
-# wait at once; drawbar sees its holder gone and gives back what it got. Sets CL_OUT to its answer.
-cl_pool_call() {
-  local drawbar=$1 fd pid rc
-  shift
-  exec {fd}< <(exec "$drawbar" pool "$@")
-  pid=$!
-  wait "$pid"
-  rc=$?
-  CL_OUT=$(cat <&"$fd")
-  exec {fd}<&-
-  return "$rc"
-}
-
 cl_oneshot() {
   local name=$1 from=$2 type=$3 ttl=$4 batch=${5:-} drawbar out rc
   local -a args=(acquire oneshot --name "$name" --from "$from" --type "$type" --ttl "$ttl" --holder-pid "$BASHPID")

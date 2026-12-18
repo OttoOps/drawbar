@@ -34,7 +34,10 @@ infra() {
   exit 75
 }
 root=${root:-$top}
-from=${from:-$(cl_snapshot_for "$slug")}
+if [ -z "$from" ]; then
+  cl_snapshot_for "$slug"
+  from=$CL_FROM
+fi
 run=cargo-lane-mutants-$repo-$(date +%s)-$$
 mkdir -p "$CL_STATE"
 
@@ -129,7 +132,8 @@ shard() {
 }
 
 drawbar=$(cl_drawbar) || infra "drawbar is not installed, and the pool hands out every sandbox; not starting sandboxes"
-answer=$("$drawbar" pool acquire mutants --count "$shards" --holder-pid "$$")
+cl_pool_call "$drawbar" acquire mutants --count "$shards" --holder-pid "$$"
+answer=$CL_OUT
 batch=$(jq -r 'select(.class == "mutants") | .token // empty' <<<"$answer" 2>/dev/null)
 if [ -z "$batch" ]; then
   infra "the pool did not count $shards starts for the shards ($(jq -r '.error // "no answer"' <<<"$answer" 2>/dev/null)); not starting sandboxes"

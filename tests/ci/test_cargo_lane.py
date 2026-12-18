@@ -143,6 +143,7 @@ printf '%s\n' "$*" >> "$FAKE_LOG/boat.calls"
 case $1 in
   limits)
     [ -n "${FAKE_BOAT_DOWN:-}" ] && exit 1
+    if [ -n "${FAKE_LIMITS_SLEEP:-}" ]; then sleep "$FAKE_LIMITS_SLEEP" & echo "$!" > "$FAKE_LOG/limits.pid"; wait "$!"; fi
     if [ -n "${FAKE_CALLER_CANNOT_START:-}" ] && [ "${XDG_CONFIG_HOME:-}" != "${FAKE_POOL_BOAT_HOME:-}" ]; then
       echo '{"canStart":false,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":500}}}'
     elif [ -n "${FAKE_BOAT_NO_STARTS:-}" ]; then
@@ -1242,6 +1243,27 @@ class CargoLaneTest(LaneHarness):
         self.assertFalse([c for c in calls if c.split(" ", 1)[0] in ("ssh", "exec")], calls)
         time.sleep(1)
         self.assertEqual(self.calls("boat"), calls)
+
+    def test_a_cancel_while_the_pool_counts_the_batch_stops_at_once(self) -> None:
+        with open(self.tmp / "remote.out", "w") as out:
+            p = subprocess.Popen(
+                ["mutants-remote", "--shards", "2"], cwd=self.repo,
+                env=self.env(FAKE_GH_OK="1", CARGO_LANE_BOAT_READY="1", FAKE_LIMITS_SLEEP="30"),
+                stdout=out, stderr=subprocess.STDOUT,
+            )
+        pid = self.log / "limits.pid"
+        deadline = time.time() + 30
+        while not pid.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pid.exists(), (self.tmp / "remote.out").read_text())
+        began = time.time()
+        p.terminate()
+        try:
+            self.assertEqual(p.wait(timeout=10), 130)
+            self.assertLess(time.time() - began, 5)
+        finally:
+            os.kill(int(pid.read_text()), signal.SIGTERM)
+        self.assertFalse([c for c in self.calls("boat") if c.startswith("new ")])
 
     def test_the_batch_reserve_is_configurable(self) -> None:
         self.set_config(mutants_remote_start_reserve="10")
