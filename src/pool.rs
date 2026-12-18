@@ -2,13 +2,14 @@
 //! machine, with one count of the day's starts, one reaper and one retirement rule (ADR 0033).
 //!
 //! It holds classes of sandbox. Agent sandboxes are pooled by the shape of their `boat new`, and
-//! cargo-lane's slots per repository, which keeps their warm `target/` (ADR 0019). A mutants batch
-//! takes no sandbox from the pool, only a share of the starts. Each class keeps its own reserve
-//! against the one count ([`budget`]).
+//! cargo-lane's slots per repository, which keeps their warm `target/` (ADR 0019). cargo-lane's
+//! one-shot sandboxes, for a run, a mutants shard or a golden build, are created for that use and
+//! deleted after it (ADR 0045). A mutants batch counts its starts before its first shard, and its
+//! shards draw on them. Each class keeps its own reserve against the one count ([`budget`]).
 //!
-//! `drawbar pool acquire` and `drawbar pool release` are the interface for a caller outside this
-//! binary, such as cargo-lane's bash: each prints one JSON object on stdout. `drawbar pool reap`
-//! is the reaper, and `drawbar pool status` reports the pool.
+//! `drawbar pool acquire`, `release` and `note` are the interface for a caller outside this binary,
+//! such as cargo-lane's bash: each prints one JSON object on stdout. `drawbar pool reap` is the
+//! reaper, and `drawbar pool status` reports the pool.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -51,12 +52,20 @@ Commands:
   acquire agent [--ttl SECS] [--wait SECS] [--holder-pid PID] [-- BOAT-NEW-ARGS...]
                             Hand out a sandbox of the shape BOAT-NEW-ARGS give
   acquire cargo --repo OWNER/REPO --from SNAPSHOT [--prefer-create] [--avoid-id ID]
-                [--avoid-slot NAME] [--wait SECS] [--holder-pid PID]
+                [--avoid-slot NAME] [--wait SECS] [--ttl SECS] [--holder-pid PID]
                             Hand out one of the repository's cargo-lane slots
   acquire mutants --count N [--holder-pid PID]
                             Count N one-shot starts for a mutants batch against its reserve
-  release REF [--retire]    End the lease or batch whose token REF is, or, by a sandbox's id or name,
-                            whatever lease it has now; with --retire also delete the sandbox
+  acquire oneshot --name NAME --from SNAPSHOT [--type TYPE] [--ttl SECS] [--batch TOKEN]
+                  [--holder-pid PID]
+                            Create a cargo-lane sandbox for one use, on a start of the cargo
+                            class or one the mutants batch TOKEN counted
+  release REF [--retire | --snapshot NAME]
+                            End the lease or batch whose token REF is, or, by a sandbox's id or name,
+                            whatever lease it has now; with --retire also delete the sandbox, and
+                            with --snapshot save the one-shot sandbox of lease REF as NAME first
+  note LEASE --manifest SHA256
+                            Record the manifest digest cargo-lane synced into the slot LEASE holds
 
 acquire and release print one JSON object on stdout. acquire exits 0 with what it handed out, 75 with
 {\"error\", \"retry\", \"sandbox\", \"slot\"} when the pool cannot serve it now, and 77 when it never will.
@@ -95,6 +104,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         "reap" => output::Options::parse(rest.iter().map(OsString::from)).map(Command::Reap),
         "acquire" => acquire::Request::parse(rest).map(Command::Acquire),
         "release" => parse_release(rest),
+        "note" => parse_note(rest),
         other => Err(format!("unknown pool command '{other}'")),
     };
     let command = match parsed {
@@ -105,7 +115,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Ok(command) => command,
         Err(message) => return usage(&message),
     };
-    let json_answer = matches!(command, Command::Acquire(_) | Command::Release { .. });
+    let json_answer = matches!(command, Command::Acquire(_) | Command::Release { .. } | Command::Note { .. });
     let fail = |why: String, code: u8| {
         say(&why);
         if json_answer {
@@ -131,7 +141,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Command::Status(options) => report::run(&pool, options.json),
         Command::Reap(options) => reap::run(&pool, options.json),
         Command::Acquire(request) => acquire::run(&pool, &request),
-        Command::Release { reference, retire } => acquire::run_release(&pool, &reference, retire),
+        Command::Release { reference, ending } => acquire::run_release(&pool, &reference, &ending),
+        Command::Note { lease, manifest } => acquire::run_note(&pool, &lease, &manifest),
     }
 }
 
@@ -139,7 +150,8 @@ enum Command {
     Status(output::Options),
     Reap(output::Options),
     Acquire(acquire::Request),
-    Release { reference: String, retire: bool },
+    Release { reference: String, ending: acquire::Ending },
+    Note { lease: String, manifest: String },
 }
 
 /// Where the real boat CLI is, as `[pool]`, install's record and `PATH` name it.
@@ -173,17 +185,39 @@ pub fn open_store() -> Result<Store, String> {
 
 fn parse_release(args: &[String]) -> Result<Command, String> {
     let mut reference = None;
-    let mut retire = false;
-    for arg in args {
-        match arg.as_str() {
-            "--retire" => retire = true,
+    let mut ending = acquire::Ending::Release;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let next = match arg.as_str() {
+            "--retire" => acquire::Ending::Retire,
+            "--snapshot" => {
+                let name = args.next().filter(|n| names::plain(n)).ok_or("--snapshot needs a snapshot name")?;
+                acquire::Ending::Snapshot(name.clone())
+            }
             flag if flag.starts_with('-') => return Err(format!("unknown argument '{flag}'")),
-            name if reference.is_none() => reference = Some(name.to_owned()),
+            name if reference.is_none() => {
+                reference = Some(name.to_owned());
+                continue;
+            }
             extra => return Err(format!("unexpected argument '{extra}'")),
+        };
+        if ending != acquire::Ending::Release {
+            return Err("release takes one of --retire and --snapshot".to_owned());
         }
+        ending = next;
     }
     let reference = reference.ok_or("release needs the sandbox id, its pool name, or a batch token")?;
-    Ok(Command::Release { reference, retire })
+    Ok(Command::Release { reference, ending })
+}
+
+fn parse_note(args: &[String]) -> Result<Command, String> {
+    let digest = |d: &str| d.len() == 64 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    match args {
+        [lease, flag, manifest] if flag == "--manifest" && !lease.starts_with('-') && digest(manifest) => {
+            Ok(Command::Note { lease: lease.clone(), manifest: manifest.clone() })
+        }
+        _ => Err("note needs LEASE --manifest SHA256, the manifest's digest in lowercase hex".to_owned()),
+    }
 }
 
 fn usage(message: &str) -> ExitCode {

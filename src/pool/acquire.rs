@@ -25,6 +25,8 @@ use crate::config::pool::valid_slug;
 
 /// How long a start waits for the start lock.
 const START_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// How long a snapshot waits for boat to report its sandbox stopped.
+const SNAPSHOT_STOP_WAIT: Duration = Duration::from_secs(600);
 /// The shortest lease an agent may ask for.
 const MIN_LEASE_SECS: u64 = 300;
 
@@ -51,6 +53,8 @@ pub enum Request {
         /// `--holder-pid`.
         holder: Option<u32>,
     },
+    /// A sandbox for one of cargo-lane's runs.
+    OneShot(OneShot),
 }
 
 /// A cargo-lane slot acquire.
@@ -69,6 +73,27 @@ pub struct Cargo {
     pub avoid_slot: Option<String>,
     /// `--wait`: seconds to wait while every usable slot is held.
     pub wait: Option<u64>,
+    /// `--ttl`: the auto-stop the slot is started or extended with, in place of
+    /// `pool.cargo.ttl_secs`.
+    pub ttl: Option<u64>,
+    /// `--holder-pid`.
+    pub holder: Option<u32>,
+}
+
+/// A one-shot acquire: a new sandbox for one run, one mutants shard or one golden build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneShot {
+    /// `--name`: one of cargo-lane's one-shot names ([`names::ONE_SHOT_PREFIXES`]).
+    pub name: String,
+    /// `--from`: the snapshot it is created from.
+    pub from: String,
+    /// `--type`: the boat machine type, in place of `pool.cargo.type`.
+    pub machine_type: Option<String>,
+    /// `--ttl`: its auto-stop, in place of `pool.cargo.ttl_secs`.
+    pub ttl: Option<u64>,
+    /// `--batch`: the token of the mutants batch whose counted starts this create draws on, in
+    /// place of a start of the cargo class's own.
+    pub batch: Option<String>,
     /// `--holder-pid`.
     pub holder: Option<u32>,
 }
@@ -80,14 +105,15 @@ impl Request {
     ///
     /// A message naming the first problem.
     pub fn parse(args: &[String]) -> Result<Self, String> {
-        let (class, rest) = args.split_first().ok_or("acquire needs a class: agent, cargo or mutants")?;
+        let (class, rest) = args.split_first().ok_or("acquire needs a class: agent, cargo, mutants or oneshot")?;
         let mut flags: BTreeMap<&str, String> = BTreeMap::new();
         let mut switches: BTreeSet<&str> = BTreeSet::new();
         let mut boat_args = Vec::new();
         let valued: &[&str] = match class.as_str() {
             "agent" => &["--ttl", "--wait", "--holder-pid"],
-            "cargo" => &["--repo", "--from", "--avoid-id", "--avoid-slot", "--wait", "--holder-pid"],
+            "cargo" => &["--repo", "--from", "--avoid-id", "--avoid-slot", "--wait", "--ttl", "--holder-pid"],
             "mutants" => &["--count", "--holder-pid"],
+            "oneshot" => &["--name", "--from", "--type", "--ttl", "--batch", "--holder-pid"],
             other => return Err(format!("unknown pool class '{other}'")),
         };
         let mut i = 0;
@@ -125,8 +151,10 @@ impl Request {
                 u32::try_from(pid).ok().filter(|p| *p > 0).ok_or(format!("--holder-pid {pid} is not a process id"))
             })
             .transpose()?;
+        let ttl =
+            number("--ttl")?.map(|t| if t == 0 { Err("--ttl needs 1 or more seconds") } else { Ok(t) }).transpose()?;
         match class.as_str() {
-            "agent" => Ok(Self::Agent { args: boat_args, ttl: number("--ttl")?, wait: number("--wait")?, holder }),
+            "agent" => Ok(Self::Agent { args: boat_args, ttl, wait: number("--wait")?, holder }),
             "cargo" => {
                 let slug = flags
                     .get("--repo")
@@ -147,8 +175,28 @@ impl Request {
                     avoid_id: flags.get("--avoid-id").cloned().filter(|v| !v.is_empty()),
                     avoid_slot: flags.get("--avoid-slot").cloned().filter(|v| !v.is_empty()),
                     wait: number("--wait")?,
+                    ttl,
                     holder,
                 }))
+            }
+            "oneshot" => {
+                let name = flags.get("--name").cloned().ok_or("acquire oneshot needs --name NAME")?;
+                if names::parse(&name) != Some(names::Named::OneShot) {
+                    return Err(format!(
+                        "--name '{name}' is not a cargo-lane one-shot name such as cargo-lane-run-REPO-SECS-PID"
+                    ));
+                }
+                let from = flags
+                    .get("--from")
+                    .cloned()
+                    .filter(|f| names::plain(f))
+                    .ok_or("acquire oneshot needs --from SNAPSHOT")?;
+                let machine_type = flags.get("--type").cloned();
+                if machine_type.as_deref().is_some_and(|t| !names::plain(t)) {
+                    return Err("--type needs a boat machine type such as large".to_owned());
+                }
+                let batch = flags.get("--batch").cloned().filter(|b| !b.is_empty());
+                Ok(Self::OneShot(OneShot { name, from, machine_type, ttl, batch, holder }))
             }
             _ => {
                 let count =
@@ -268,7 +316,7 @@ pub enum HandBack {
         /// Its key.
         id: String,
     },
-    /// A cargo-lane slot, which only cargo-lane hands back.
+    /// A cargo-lane slot or one-shot sandbox, which only cargo-lane hands back.
     Cargo {
         /// Its name in boat.
         name: String,
@@ -579,7 +627,7 @@ impl Pool<'_> {
     fn agent_grant(&self, m: &Member, via: &'static str, started: bool) -> Grant {
         let (shape, options) = match &m.class {
             Class::Agent { shape, options } => (shape.clone(), shape::describe(options)),
-            Class::Cargo { .. } => (String::new(), String::new()),
+            Class::Cargo { .. } | Class::OneShot => (String::new(), String::new()),
         };
         Grant {
             id: m.key(),
@@ -603,7 +651,7 @@ impl Pool<'_> {
             d.members.iter().filter(|(_, m)| matches!(m.class, Class::Agent { .. })).collect();
         let shape_of = |m: &Member| match &m.class {
             Class::Agent { shape, .. } => shape.clone(),
-            Class::Cargo { .. } => String::new(),
+            Class::Cargo { .. } | Class::OneShot => String::new(),
         };
         let pick = |want: Kind, same_shape: bool, newest: bool| {
             let found = agents
@@ -775,7 +823,7 @@ impl Pool<'_> {
                 deleted.borrow_mut().insert(key);
             }
         }
-        let ttl = self.cfg.cargo.ttl_secs;
+        let ttl = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
         if let Some(key) = take {
             let hydrated = list.get(&key).and_then(|s| s.hydrated);
             let claim = Claim::new(self.store, key.clone(), self.me);
@@ -961,7 +1009,8 @@ impl Pool<'_> {
             },
         };
         let name = claim.key().trim_start_matches("pending-").to_owned();
-        let ttl = self.cfg.cargo.ttl_secs.to_string();
+        let ttl_secs = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
+        let ttl = ttl_secs.to_string();
         let args = [
             "new",
             "--from",
@@ -982,7 +1031,7 @@ impl Pool<'_> {
                 return Slot::Failed(Refusal::now(why));
             }
             let grant = claim.finish(|m| {
-                lease(m, holder, self.cfg.cargo.ttl_secs);
+                lease(m, holder, ttl_secs);
                 self.cargo_grant(m, "created", true, Some(false), &req.slug)
             });
             return grant.map_or_else(|why| Slot::Failed(Refusal::now(why)), Slot::Got);
@@ -1004,7 +1053,7 @@ impl Pool<'_> {
     fn cargo_grant(&self, m: &Member, via: &'static str, started: bool, hydrated: Option<bool>, slug: &str) -> Grant {
         let slot = match &m.class {
             Class::Cargo { slot, .. } => *slot,
-            Class::Agent { .. } => 0,
+            Class::Agent { .. } | Class::OneShot => 0,
         };
         Grant {
             id: m.key(),
@@ -1018,7 +1067,7 @@ impl Pool<'_> {
             holder: m.holder.map(|h| h.pid),
             lease: m.lease.clone(),
             from: m.from.clone(),
-            detail: json!({ "repo": slug, "slot": format!("{slot:02}") }),
+            detail: json!({ "repo": slug, "slot": format!("{slot:02}"), "manifest": m.manifest }),
         }
     }
 
@@ -1030,7 +1079,12 @@ impl Pool<'_> {
     ///
     /// When nothing has that name, or another process is starting or stopping it.
     pub fn release(&self, reference: &str, retire: bool) -> Result<Value, String> {
-        if self.store.with(|d| d.end_starts(now_ms(), |s| s.token == reference))? > 0 {
+        let batch = self.store.with(|d| {
+            let found = d.starts.iter().any(|s| s.token == reference);
+            d.end_starts(now_ms(), |s| s.token == reference);
+            found
+        })?;
+        if batch {
             return Ok(json!({ "released": reference, "class": "mutants" }));
         }
         let found = self.store.with(|d| {
@@ -1076,7 +1130,7 @@ impl Pool<'_> {
         self.store.with(|d| {
             let Some(key) = d.find_for(reference, owner).map(Member::key) else { return HandBack::Unknown };
             let Some(m) = d.members.get_mut(&key) else { return HandBack::Unknown };
-            if let Class::Cargo { .. } = m.class {
+            if m.class.lane() {
                 return HandBack::Cargo { name: m.name.clone() };
             }
             let name = m.name.clone();
@@ -1089,6 +1143,144 @@ impl Pool<'_> {
             m.release();
             HandBack::Released { id: key, name, retire: m.retire }
         })
+    }
+
+    /// Creates a sandbox for one of cargo-lane's runs, which is never handed out again. Its start
+    /// counts against the cargo class's reserve, or is one of the starts the mutants batch
+    /// `req.batch` counted, which moves to this create and leaves the count when boat answers it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`] with `retry` when boat failed on the sandbox, and without it when the budget,
+    /// the batch or boat refuses the start now.
+    pub fn oneshot(&self, req: &OneShot, holder: Option<Holder>) -> Result<Grant, Refusal> {
+        let member = Member::pending(req.name.clone(), Class::OneShot, self.me, Some(req.from.clone()));
+        let key = member.key();
+        let added = self
+            .store
+            .with(|d| {
+                let taken = d.find(&req.name).is_some();
+                if !taken {
+                    d.members.insert(key.clone(), member);
+                }
+                !taken
+            })
+            .map_err(Refusal::now)?;
+        if !added {
+            let why = format!("the pool already holds a sandbox named {}", req.name);
+            return Err(Refusal { refused: true, ..Refusal::now(why) });
+        }
+        let mut claim = Claim::new(self.store, key, self.me);
+        let ticket = match &req.batch {
+            Some(batch) => {
+                let drawn = self.store.with(|d| d.draw(batch, self.me)).map_err(Refusal::now)?;
+                Ticket::new(self.store, drawn.map_err(Refusal::now)?)
+            }
+            None => self.begin_start(Policy::Cargo, 1, Some(self.me)).map_err(Refusal::now)?,
+        };
+        let ttl = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
+        let ttl_text = ttl.to_string();
+        let machine_type = req.machine_type.as_deref().unwrap_or(&self.cfg.cargo.machine_type);
+        let args = [
+            "new",
+            "--from",
+            &req.from,
+            "--type",
+            machine_type,
+            "--ttl",
+            &ttl_text,
+            "--no-env",
+            "--name",
+            &req.name,
+            "--json",
+        ];
+        let answer = self.boat.call(&args, limit::START);
+        drop(ticket);
+        if let Some(id) = boat::ready_id(&answer.text).filter(|_| answer.ok) {
+            claim.set_id(&id).map_err(Refusal::now)?;
+            return claim
+                .finish(|m| {
+                    lease(m, holder, ttl);
+                    oneshot_grant(m)
+                })
+                .map_err(Refusal::now);
+        }
+        let id = self.discard(claim, &answer.text);
+        let err = boat::last_error(&answer.text);
+        if boat::soft_error(&answer.text) {
+            return Err(Refusal::now(format!("boat new: {err}")));
+        }
+        Err(Refusal {
+            why: format!("boat new failed: {err}"),
+            retry: true,
+            sandbox: id,
+            slot: Some(req.name.clone()),
+            refused: false,
+        })
+    }
+
+    /// Saves the one-shot sandbox that lease `lease` holds as snapshot `name`, then deletes it,
+    /// saved or not: it stops the sandbox and waits for boat to report it stopped first.
+    ///
+    /// # Errors
+    ///
+    /// When no one-shot sandbox holds that lease, the state cannot be used, or the snapshot was
+    /// not saved.
+    pub fn snapshot(&self, lease: &str, name: &str) -> Result<Value, String> {
+        let found = self.store.with(|d| {
+            let m = d.members.values_mut().find(|m| m.lease.as_deref() == Some(lease) && m.status == Status::Leased)?;
+            if m.class != Class::OneShot {
+                return Some(Err(format!("{} is not a one-shot sandbox", m.name)));
+            }
+            m.retire = true;
+            m.take(Status::Stopping, self.me);
+            Some(Ok(m.key()))
+        })?;
+        let key = found.ok_or_else(|| format!("no one-shot sandbox holds lease {lease} now"))??;
+        let claim = Claim::new(self.store, key.clone(), self.me);
+        let saved = self.stop_and_save(&key, name);
+        let deleted = self.delete(claim, &key, "its golden build ended");
+        saved.map_err(|why| format!("could not save {key} as snapshot {name}: {why}"))?;
+        (self.say)(&format!("saved {key} as snapshot {name}"));
+        Ok(json!({ "released": key, "class": "oneshot", "retired": deleted, "snapshot": name }))
+    }
+
+    fn stop_and_save(&self, id: &str, name: &str) -> Result<(), String> {
+        let stop = self.boat.call(&["stop", id, "--json"], limit::STOP);
+        if !stop.ok {
+            return Err(format!("boat stop failed: {}", boat::last_error(&stop.text)));
+        }
+        let deadline = Instant::now() + SNAPSHOT_STOP_WAIT;
+        while boat::info(self.boat, id).is_none_or(|sb| sb.kind() != Kind::Stopped) {
+            if Instant::now() >= deadline {
+                return Err(format!("boat did not report it stopped in {} s", SNAPSHOT_STOP_WAIT.as_secs()));
+            }
+            thread::sleep(Duration::from_secs(3));
+        }
+        let saved = self.boat.call(&["snapshot", id, name, "--json"], limit::START);
+        if !saved.ok {
+            return Err(format!("boat snapshot failed: {}", boat::last_error(&saved.text)));
+        }
+        Ok(())
+    }
+
+    /// Records `manifest` on the cargo-lane slot that lease `lease` holds: the digest of the
+    /// manifest the lane synced into it, which its next sync trusts.
+    ///
+    /// # Errors
+    ///
+    /// When no slot holds that lease now, or the state cannot be used.
+    pub fn note(&self, lease: &str, manifest: &str) -> Result<Value, String> {
+        let noted = self.store.with(|d| {
+            let m = d.members.values_mut().find(|m| m.lease.as_deref() == Some(lease) && m.status == Status::Leased)?;
+            if !matches!(m.class, Class::Cargo { .. }) {
+                return Some(Err(format!("{} is not a cargo-lane slot", m.name)));
+            }
+            m.manifest = Some(manifest.to_owned());
+            Some(Ok(m.key()))
+        })?;
+        let key = noted.ok_or_else(|| format!("no cargo-lane slot holds lease {lease} now"))??;
+        Ok(json!({ "noted": key, "lease": lease, "manifest": manifest }))
     }
 
     /// Records that the leased sandbox `reference` was used now, which keeps a lease no process
@@ -1108,6 +1300,23 @@ impl Pool<'_> {
     }
 }
 
+fn oneshot_grant(m: &Member) -> Grant {
+    Grant {
+        id: m.key(),
+        name: m.name.clone(),
+        class: "oneshot",
+        via: "created",
+        started: true,
+        waited: 0,
+        hydrated: None,
+        lease_until: if m.holder.is_some() { None } else { m.lease_until },
+        holder: m.holder.map(|h| h.pid),
+        lease: m.lease.clone(),
+        from: m.from.clone(),
+        detail: json!({}),
+    }
+}
+
 /// Runs `drawbar pool acquire`.
 pub fn run(pool: &Pool<'_>, request: &Request) -> ExitCode {
     let answer = match request {
@@ -1120,6 +1329,7 @@ pub fn run(pool: &Pool<'_>, request: &Request) -> ExitCode {
         Request::Mutants { count, holder } => hold_for(*holder)
             .and_then(|h| pool.mutants(*count, h))
             .map(|b| json!({ "class": "mutants", "token": b.token, "count": b.count })),
+        Request::OneShot(req) => hold_for(req.holder).and_then(|h| pool.oneshot(req, h)).map(|g| g.to_json()),
     };
     match answer {
         Ok(value) => {
@@ -1134,9 +1344,34 @@ pub fn run(pool: &Pool<'_>, request: &Request) -> ExitCode {
     }
 }
 
+/// How `drawbar pool release` ends what it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ending {
+    /// Hands it back to the pool.
+    Release,
+    /// Hands it back and deletes it.
+    Retire,
+    /// Saves a one-shot sandbox as this snapshot, then deletes it.
+    Snapshot(String),
+}
+
 /// Runs `drawbar pool release`.
-pub fn run_release(pool: &Pool<'_>, reference: &str, retire: bool) -> ExitCode {
-    match pool.release(reference, retire) {
+pub fn run_release(pool: &Pool<'_>, reference: &str, ending: &Ending) -> ExitCode {
+    let answer = match ending {
+        Ending::Release => pool.release(reference, false),
+        Ending::Retire => pool.release(reference, true),
+        Ending::Snapshot(name) => pool.snapshot(reference, name),
+    };
+    print_answer(pool, answer)
+}
+
+/// Runs `drawbar pool note`.
+pub fn run_note(pool: &Pool<'_>, lease: &str, manifest: &str) -> ExitCode {
+    print_answer(pool, pool.note(lease, manifest))
+}
+
+fn print_answer(pool: &Pool<'_>, answer: Result<Value, String>) -> ExitCode {
+    match answer {
         Ok(value) => {
             print_line(&value);
             ExitCode::SUCCESS
@@ -1188,10 +1423,35 @@ mod tests {
                 avoid_id: None,
                 avoid_slot: Some("pool-cargo-widgets-02".into()),
                 wait: Some(0),
+                ttl: None,
                 holder: None,
             }))
         );
         assert_eq!(parse(&["mutants", "--count", "8"]), Ok(Request::Mutants { count: 8, holder: None }));
+        assert_eq!(
+            parse(&[
+                "oneshot",
+                "--name",
+                "cargo-lane-mutants-widgets-1796378400-42-3",
+                "--from=golden-widgets",
+                "--type",
+                "xlarge",
+                "--ttl",
+                "14400",
+                "--batch",
+                "start-1-2",
+                "--holder-pid",
+                "42"
+            ]),
+            Ok(Request::OneShot(OneShot {
+                name: "cargo-lane-mutants-widgets-1796378400-42-3".into(),
+                from: "golden-widgets".into(),
+                machine_type: Some("xlarge".into()),
+                ttl: Some(14400),
+                batch: Some("start-1-2".into()),
+                holder: Some(42),
+            }))
+        );
     }
 
     #[test]
@@ -1208,6 +1468,14 @@ mod tests {
             (&["agent", "--holder-pid", "0"], "not a process id"),
             (&["agent", "--prefer-create"], "unknown argument"),
             (&["cargo", "--repo"], "needs a value"),
+            (&["cargo", "--repo", "acme/widgets", "--from", "x", "--ttl", "0"], "1 or more seconds"),
+            (&["oneshot", "--from", "x"], "needs --name"),
+            (&["oneshot", "--name", "mine", "--from", "x"], "not a cargo-lane one-shot name"),
+            (&["oneshot", "--name", "pool-cargo-acme--widgets-01", "--from", "x"], "not a cargo-lane one-shot name"),
+            (&["oneshot", "--name", "cargo-lane-run-widgets-1-2"], "needs --from"),
+            (&["oneshot", "--name", "cargo-lane-run-widgets-1-2", "--from", "a b"], "needs --from"),
+            (&["oneshot", "--name", "cargo-lane-run-widgets-1-2", "--from", "x", "--type", "-x;"], "machine type"),
+            (&["oneshot", "--name", "cargo-lane-run-widgets-1-2", "--from", "x", "--count", "2"], "unknown argument"),
         ] {
             let err = parse(args).unwrap_err();
             assert!(err.contains(problem), "{args:?}: {err}");

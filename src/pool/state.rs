@@ -224,16 +224,26 @@ pub enum Class {
         /// The slot's number.
         slot: u32,
     },
+    /// A sandbox cargo-lane creates for one run, one mutants shard or one golden build, which is
+    /// never handed out again.
+    OneShot,
 }
 
 impl Class {
-    /// `agent` or `cargo`.
+    /// `agent`, `cargo` or `oneshot`.
     #[must_use]
     pub fn name(&self) -> &'static str {
         match self {
             Self::Agent { .. } => "agent",
             Self::Cargo { .. } => "cargo",
+            Self::OneShot => "oneshot",
         }
+    }
+
+    /// Whether only cargo-lane takes and hands back sandboxes of this class.
+    #[must_use]
+    pub fn lane(&self) -> bool {
+        matches!(self, Self::Cargo { .. } | Self::OneShot)
     }
 }
 
@@ -313,6 +323,8 @@ pub struct Member {
     pub retire: bool,
     /// The snapshot it was created from, when the pool created it.
     pub from: Option<String>,
+    /// The digest of the manifest cargo-lane last synced into a slot, which the next sync trusts.
+    pub manifest: Option<String>,
 }
 
 impl Member {
@@ -344,6 +356,7 @@ impl Member {
             users: Vec::new(),
             retire: false,
             from,
+            manifest: None,
         }
     }
 
@@ -360,10 +373,14 @@ impl Member {
         self.holder.filter(|_| self.status == Status::Leased && self.owner.is_some())
     }
 
-    /// Whether it serves one lease only: an agent sandbox made with `--no-env`, since boat clears
-    /// credential files only when it creates a sandbox.
+    /// Whether it serves one lease only: a one-shot sandbox, and an agent sandbox made with
+    /// `--no-env`, since boat clears credential files only when it creates a sandbox.
     fn single_use(&self) -> bool {
-        matches!(&self.class, Class::Agent { options, .. } if options.iter().any(|(name, _)| name == "--no-env"))
+        match &self.class {
+            Class::Agent { options, .. } => options.iter().any(|(name, _)| name == "--no-env"),
+            Class::Cargo { .. } => false,
+            Class::OneShot => true,
+        }
     }
 
     /// Marks it as being started or checked, or stopped, by `holder`.
@@ -418,6 +435,7 @@ impl Member {
                 map.insert("slug".into(), json!(slug));
                 map.insert("slot".into(), json!(slot));
             }
+            Class::OneShot => {}
         }
         if let Some(holder) = &self.holder {
             map.insert("holder".into(), holder.to_json());
@@ -430,6 +448,9 @@ impl Member {
         }
         if let Some(from) = &self.from {
             map.insert("from".into(), json!(from));
+        }
+        if let Some(manifest) = &self.manifest {
+            map.insert("manifest".into(), json!(manifest));
         }
         if let Some(lease) = &self.lease {
             map.insert("lease".into(), json!(lease));
@@ -472,6 +493,7 @@ impl Member {
                 Class::Agent { shape: text("shape")?, options }
             }
             "cargo" => Class::Cargo { slug: text("slug")?, slot: u32::try_from(number("slot")?).ok()? },
+            "oneshot" => Class::OneShot,
             _ => return None,
         };
         let member = Self {
@@ -498,6 +520,7 @@ impl Member {
             },
             retire: o.get("retire")?.as_bool()?,
             from: text("from"),
+            manifest: text("manifest"),
         };
         (member.key() == key).then_some(member)
     }
@@ -651,6 +674,31 @@ impl Data {
             self.left.push(Left { at_ms: ms, count });
         }
         count
+    }
+
+    /// Moves one start of the mutants batch `batch` into a start of its own that `holder` makes, so
+    /// it leaves the count once boat answers that start, and returns the new start's token. The
+    /// batch keeps its record, with one start fewer, until it ends.
+    ///
+    /// # Errors
+    ///
+    /// When no mutants batch has that token, or it has no start left.
+    pub fn draw(&mut self, batch: &str, holder: Holder) -> Result<String, String> {
+        let found = self.starts.iter_mut().find(|s| s.token == batch && s.policy == Policy::Mutants);
+        let start = found.ok_or_else(|| format!("no mutants batch {batch} is counted now"))?;
+        if start.count == 0 {
+            return Err(format!("mutants batch {batch} has started every sandbox it counted"));
+        }
+        start.count -= 1;
+        let token = token("start");
+        self.starts.push(Start {
+            token: token.clone(),
+            policy: Policy::Mutants,
+            count: 1,
+            holder: Some(holder),
+            at: now(),
+        });
+        Ok(token)
     }
 
     /// Whether an acquire that an agent is waiting on is waiting.
@@ -1086,6 +1134,21 @@ mod tests {
         d.left.push(Left { at_ms: now_ms() - LEFT_MS, count: 3 });
         d.settle(now());
         assert_eq!(d.in_flight_since(0), 2);
+    }
+
+    #[test]
+    fn a_shard_moves_one_counted_start_of_its_batch_to_its_own() {
+        let me = Holder::me().unwrap();
+        let mut d = Data::default();
+        d.starts.push(Start { token: "batch".into(), policy: Policy::Mutants, count: 2, holder: Some(me), at: now() });
+        d.starts.push(Start { token: "agent".into(), policy: Policy::Agent, count: 1, holder: Some(me), at: now() });
+        let first = d.draw("batch", me).unwrap();
+        assert_eq!(d.in_flight(), 3);
+        assert_eq!(d.end_starts(now_ms(), |s| s.token == first), 1);
+        d.draw("batch", me).unwrap();
+        assert_eq!(d.draw("batch", me).unwrap_err(), "mutants batch batch has started every sandbox it counted");
+        assert!(d.draw("agent", me).unwrap_err().contains("no mutants batch agent"));
+        assert_eq!(d.in_flight(), 2);
     }
 
     #[test]

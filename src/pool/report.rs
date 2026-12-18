@@ -72,6 +72,7 @@ pub fn run(pool: &Pool<'_>, json: bool) -> ExitCode {
                         out["repo"] = json!(slug);
                         out["slot"] = json!(slot);
                     }
+                    Class::OneShot => out["from"] = json!(m.from),
                 }
                 out
             })
@@ -120,6 +121,7 @@ pub fn run(pool: &Pool<'_>, json: bool) -> ExitCode {
             let what = match &m.class {
                 Class::Agent { options, .. } => shape::describe(options),
                 Class::Cargo { slug, .. } => slug.clone(),
+                Class::OneShot => format!("from {}", m.from.as_deref().unwrap_or("?")),
             };
             let retire = if m.retire { "; marked for deletion" } else { "" };
             println!(
