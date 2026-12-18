@@ -360,6 +360,12 @@ fn hold_for(pid: Option<u32>) -> Result<Option<Holder>, Refusal> {
     pid.map(|pid| Holder::of(pid).ok_or_else(|| Refusal::now(format!("process {pid} is not running")))).transpose()
 }
 
+fn still_held(holder: Option<Holder>) -> Result<(), Refusal> {
+    holder.filter(|h| !h.alive()).map_or(Ok(()), |gone| {
+        Err(Refusal::now(format!("process {} exited before the pool gave it a sandbox", gone.pid)))
+    })
+}
+
 fn lease_to(m: &mut Member, holder: Option<Holder>, ttl: u64, lessee: &Lessee) {
     lease(m, holder, ttl);
     m.owner.clone_from(&lessee.owner);
@@ -729,12 +735,13 @@ impl Pool<'_> {
         }
     }
 
-    /// Hands out one of `req.slug`'s cargo-lane slots (ADR 0019, ADR 0028, ADR 0042).
+    /// Hands out one of `req.slug`'s cargo-lane slots (ADR 0019, ADR 0028, ADR 0042). It stops
+    /// waiting, and starts nothing, once `holder` exits.
     ///
     /// # Errors
     ///
     /// [`Refusal`] with `retry` when boat failed on a sandbox, and without it when no slot is
-    /// usable now.
+    /// usable now or `holder` exited.
     pub fn cargo(&self, req: &Cargo, wait: u64, holder: Option<Holder>) -> Result<Grant, Refusal> {
         if self.cfg.cargo.slots_for(&req.slug) == 0 {
             let why = format!("the config gives {} no pool slots", req.slug);
@@ -745,6 +752,7 @@ impl Pool<'_> {
         let mut waiting = None;
         let mut said = false;
         loop {
+            still_held(holder)?;
             let attempt = Instant::now();
             let (why, held) = match self.cargo_attempt(req, holder) {
                 Ok(Ok(grant)) => return Ok(Grant { waited: attempt.duration_since(began).as_secs(), ..grant }),
@@ -898,6 +906,7 @@ impl Pool<'_> {
         }
         for key in &stopped {
             let Some(claim) = self.claim_if_free(key) else { continue };
+            still_held(holder)?;
             let ticket = match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
                 Ok(ticket) => ticket,
                 Err(why) => return Ok(Err((why, held))),
@@ -972,6 +981,9 @@ impl Pool<'_> {
         let max = u32::try_from(self.cfg.cargo.slots_for(&req.slug)).unwrap_or(u32::MAX);
         for key in stopped.iter().rev() {
             let Some(claim) = self.claim_if_free(key) else { continue };
+            if let Err(refusal) = still_held(holder) {
+                return Slot::Failed(refusal);
+            }
             let ticket = match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
                 Ok(ticket) => ticket,
                 Err(why) => return Slot::Nothing(why),
@@ -1028,10 +1040,15 @@ impl Pool<'_> {
         let mut claim = Claim::new(self.store, key, self.me);
         let ticket = match ticket {
             Some(ticket) => ticket,
-            None => match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
-                Ok(ticket) => ticket,
-                Err(why) => return Slot::Nothing(why),
-            },
+            None => {
+                if let Err(refusal) = still_held(holder) {
+                    return Slot::Failed(refusal);
+                }
+                match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
+                    Ok(ticket) => ticket,
+                    Err(why) => return Slot::Nothing(why),
+                }
+            }
         };
         let name = claim.key().trim_start_matches("pending-").to_owned();
         let ttl_secs = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
@@ -1198,6 +1215,7 @@ impl Pool<'_> {
             return Err(Refusal { refused: true, ..Refusal::now(why) });
         }
         let mut claim = Claim::new(self.store, key, self.me);
+        still_held(holder)?;
         let ticket = match &req.batch {
             Some(batch) => {
                 let drawn = self.store.with(|d| d.draw(batch, self.me)).map_err(Refusal::now)?;

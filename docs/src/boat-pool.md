@@ -147,7 +147,9 @@ and `-u`, so two repositories never share a slot name: `acme/foo-bar` gets
 `pool-cargo-acme--foo-dbar-01`, and `acme-foo/bar` gets
 `pool-cargo-acme-dfoo--bar-01`. An acquire deletes only its own
 repository's slots: one numbered above that count, and one marked for
-deletion.
+deletion. While every slot is busy it waits up to `--wait` seconds
+(`pool.cargo.wait_secs`), and once the `--holder-pid` process exits it stops
+waiting and starts nothing.
 
 A one-shot acquire creates a new sandbox named `--name` from `--from`, of
 `--type` (`pool.cargo.type` by default), with `--no-env`. Its start
