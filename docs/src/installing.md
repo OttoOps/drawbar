@@ -94,7 +94,8 @@ leaves the lane out. To keep the lane off, set `enabled = false` under `[lane]`
 in `~/.config/drawbar/config.toml` (see [Configuration](configuration.md));
 `drawbar install` then removes a lane it installed. `drawbar uninstall` stops
 and removes the lane with everything else and leaves the real `cargo` first on
-`PATH`. See [cargo-lane](cargo-lane.md#installing).
+`PATH`. `drawbar doctor` checks an installed lane, and says how to add one that
+is not. See [cargo-lane](cargo-lane.md#installing).
 
 `drawbar install --timers` also installs the systemd user units described in
 [Scheduled maintenance](scheduled-maintenance.md), and `--drawbard` the

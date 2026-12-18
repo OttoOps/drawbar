@@ -229,6 +229,18 @@ unhealthy: 3 failed, 2 warned
 | `daemons.fsmonitor` | warn | A `git fsmonitor--daemon` is orphaned, excluded, or below the tracked-file threshold, so `drawbar gc-daemons` would stop it. The message counts the daemons, their total RSS and their inotify watches. Linux only. |
 | `daemons.inotify` | warn | The user's inotify watches reach 70% of `fs.inotify.max_user_watches`, early enough to act before editors and file watchers start to fail. The message names the three repositories whose fsmonitor daemons hold the most watches, with their counts. Linux only. |
 | `drawbard.daemon` | warn | drawbard speaks another protocol, so it refuses every fetch; a socket is there but nothing answers; something that is not a socket is at the socket path; the shim will not use the socket because another user could reach or replace it; a `drawbard.service`, drawbar's or not, is there but nothing listens, or `XDG_RUNTIME_DIR` is not set; or the unit file cannot be read. Before it suggests `systemctl --user restart drawbard.service`, it checks that systemd loads drawbar's unit file with no drop-ins. When systemd has no file loaded for the unit, or loads another file, the fix says to run `systemctl --user daemon-reload` and doctor again, and to move that other file only if it still wins. With drop-ins, it says to check `systemctl --user cat drawbard.service` first. drawbard is optional, so no daemon and no unit passes. |
+| `lane.install` | warn | `enabled = false` under `[lane]`, but the cargo lane is still installed; or a lane that `contrib/cargo-lane/install.sh` installed is still in place, its links or its units, which no `drawbar update` carries, whether or not `enabled = false` switched drawbar's lane off. A lane that is off or not installed passes, and the message says how to add it. The `lane` checks below run only once the lane is installed. On macOS it passes and says the lane needs systemd. |
+| `lane.dir` | fail | The lane directory the installed binary runs, `~/.local/opt/drawbar/lane/<version>-<digest>`, is missing, or differs from the files the binary carries: its `.drawbar-lane` marker or a script is missing or changed, a script lost its execute bit, or it holds a file drawbar does not carry. Skipped when the drawbar that runs doctor is not the installed copy or a file with the same bytes. |
+| `lane.tools` | fail | `PATH` holds no `bash`, `jq`, `flock` or `systemd-run`, which the lane's scripts run, so cargo calls fail. The fix also names `enabled = false` under `[lane]`, for a machine that does not want the lane. |
+| `lane.links` | fail | `cargo`, `cargo-lane`, `boat-cargo` or `mutants-remote` in `~/.local/bin` is missing, a directory, or not drawbar's link, so cargo calls skip the lane. |
+| `lane.path` | fail | The first `cargo` on `PATH` is not the installed drawbar, so cargo runs outside the slice, or in another drawbar's lane. Checked only while `~/.local/bin/cargo` is drawbar's link. |
+| `lane.real-cargo` | warn | No real cargo follows the lane on `PATH`, and `CARGO_LANE_REAL` names none, so every cargo call fails, as it would without the lane. A drawbar binary and `contrib/cargo-lane`'s old shim script do not count. The fix also names `enabled = false` under `[lane]`, for a machine without Rust. |
+| `lane.units` | fail, or warn | A lane unit or the slice's CPU drop-in is missing or not drawbar's, or systemd loads a lane unit from another file, has it masked, cannot load it, or reports nothing for it. A unit systemd has not loaded, or that changed since it last did, is a warning. Skipped when systemd does not answer. |
+| `lane.slice` | warn | The systemd user manager does not answer, or the lane cannot start a scope: no `systemd-run` on `PATH`, no `bus` socket in `XDG_RUNTIME_DIR`, which defaults to `/run/user/<uid>`, or `systemd-run --user --scope` fails. Cargo then runs unscoped, outside the slice's cap, or, while `scope` is `on` and `systemd-run` is there, every cargo build, check, test and lint fails. Reads `scope` and `scope_slice` as a cargo run does, with any `CARGO_LANE_CONFIG` override and `CARGO_LANE_SYSTEMD`. |
+| `lane.reaper` | warn | `cargo-lane-pool.timer` is not enabled, or not active, while the lane sends runs to pooled sandboxes: `offload` and `pool` are not `off`, and `offload_repos` names a repository. Checked only then. |
+| `lane.config` | warn | Each cargo call prints a `drawbar:` line about its settings: the config file or the `CARGO_LANE_CONFIG` override is ignored, so the lane runs on its defaults or without the override, or an agent session's override sets keys it may only tighten. |
+| `lane.old-config` | warn | `~/.config/cargo-lane/config` is there, and nothing reads it once drawbar runs the lane: its keys have not moved into `config.toml`, or they moved before and the file came back. Checked only while the file exists. |
+| `lane.state` | fail | The lane's state directory, `CARGO_LANE_STATE`, else `$XDG_STATE_HOME/cargo-lane`, else `~/.local/state/cargo-lane`, is not a directory or not writable, or is missing and cannot be made in the nearest directory above it, so the lane records no runs. |
 | `pool.shim` | fail, or warn | The real boat CLI is found (via `pool.boat`, `~/.local/opt/drawbar/real-boat`, `PATH` outside `~/.local/bin`, or `~/.ascii/bin/boat`) and `~/.local/bin/boat` is missing, a directory, or a `boat` drawbar did not make, such as another pool's shim, so agents' sandboxes skip the pool; or `~/.local/bin/boat` holds a foreign, legacy or directory entry and no real boat CLI resolves (telling you to disable the other pool's reaper timer and stop its service first, set an absolute `pool.boat` outside `~/.local/bin` and run `drawbar install --force`, or set `pool.enabled = false` to keep it); or `pool.boat` names an unusable path, drawbar itself, or an alias through `~/.local/bin/boat`; or `~/.local/bin/boat` is drawbar's link but no real boat CLI resolves. A link left in place while `pool.enabled = false` is a warning. No real boat with `~/.local/bin/boat` absent and `pool.boat` unset, or `pool.enabled = false` with no drawbar link, passes. Linux only. |
 | `pool.path` | fail | The first `boat` on `PATH` is not drawbar's boat shim. Checked, like the three below, only while `~/.local/bin/boat` is drawbar's link. |
 | `pool.credential` | fail | `pool.boat_config_home` is not a directory owned by you that nobody else can write, so every call that needs the pool exits `75`. |
@@ -281,6 +293,21 @@ user's processes hold, the same per-user total the kernel holds against
 `fs.inotify.max_user_watches`. The count is an estimate: an inotify instance
 that two descriptors share counts twice. Doctor reads `/proc`, or the tree
 `DRAWBAR_PROC` names, and skips both checks when it cannot.
+
+The `lane` checks replace `cargo-lane doctor`, which now runs `drawbar doctor`
+(see [cargo-lane](cargo-lane.md#cargo-lane-status-and-drawbar-doctor)). They report
+the lane's health as `cargo-lane status` does, in passing lines that never warn:
+`lane.slice` names the slice the lane runs in, its state and its memory against
+`MemoryMax`, and `lane.runs` counts the runs of the last day by outcome, from
+the lane's `runs.jsonl`, and the bypasses, with how many ran outside the slice,
+from its `decisions.jsonl`. A bypass record says only whether it ran inside
+the slice the lane checked then, `CARGO_LANE_SLICE` or else `cargo-lane.slice`,
+so `lane.runs` calls it the lane's slice and names none. `lane.config` names where the lane reads its
+settings, and `lane.real-cargo` the real cargo it runs. The lane directory is
+named for the binary's version and a digest of the files it carries, so
+`lane.dir` checks the one the installed copy runs. A run writes that directory
+again when it is missing, but never rewrites one that is there, so a changed
+one stays until you move it out of the way and run `drawbar install`.
 
 Doctor reads the git config the way git does outside a repository, with the
 real git, and leaves out per-process settings such as `GIT_CONFIG_PARAMETERS`.
