@@ -377,17 +377,26 @@ fn lease(m: &mut Member, holder: Option<Holder>, ttl: u64) {
     m.running = true;
 }
 
+/// The sandbox `boat list` shows for `m`, by its id, unless boat names it something else now.
+#[must_use]
+pub fn listed<'a>(list: &'a BTreeMap<String, Sandbox>, m: &Member) -> Option<&'a Sandbox> {
+    m.id.as_ref().and_then(|id| list.get(id)).filter(|sb| sb.name.is_empty() || sb.name == m.name)
+}
+
 fn kind_of(list: &BTreeMap<String, Sandbox>, m: &Member) -> Option<Kind> {
-    m.id.as_ref().and_then(|id| list.get(id)).map(Sandbox::kind)
+    listed(list, m).map(Sandbox::kind)
 }
 
 /// Brings the state in line with a `boat list` taken at `listed_at`: records which members run,
-/// and forgets free or leased members boat no longer lists. Returns what it forgot.
+/// and forgets free or leased members boat no longer lists under their pool names. Returns what
+/// it forgot.
 pub fn observe(d: &mut Data, list: &BTreeMap<String, Sandbox>, listed_at: u64) -> Vec<Member> {
     let mut gone = Vec::new();
     d.members.retain(|_, m| {
-        let Some(id) = &m.id else { return true };
-        if let Some(sb) = list.get(id) {
+        if m.id.is_none() {
+            return true;
+        }
+        if let Some(sb) = listed(list, m) {
             m.running = sb.kind() == Kind::Running;
             return true;
         }
@@ -781,6 +790,9 @@ impl Pool<'_> {
                 for (key, m) in &mut d.members {
                     let Class::Cargo { slug, slot } = &m.class else { continue };
                     if *slug != req.slug || m.status != Status::Free {
+                        continue;
+                    }
+                    if m.id.as_ref().is_some_and(|id| list.contains_key(id)) && listed(&list, m).is_none() {
                         continue;
                     }
                     let why = if *slot > max {
