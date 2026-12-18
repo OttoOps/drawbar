@@ -736,8 +736,9 @@ impl Pool<'_> {
         let mut waiting = None;
         let mut said = false;
         loop {
+            let attempt = Instant::now();
             let (why, held) = match self.cargo_attempt(req, holder) {
-                Ok(Ok(grant)) => return Ok(Grant { waited: began.elapsed().as_secs(), ..grant }),
+                Ok(Ok(grant)) => return Ok(Grant { waited: attempt.duration_since(began).as_secs(), ..grant }),
                 Ok(Err(nothing)) => nothing,
                 Err(refusal) => return Err(refusal),
             };
