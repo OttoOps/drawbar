@@ -49,6 +49,7 @@ case $1 in
     printf '{"sandbox":'; box_json "$2"; printf '}\n' ;;
   new)
     if [ -s "$D/new_fails" ]; then cat "$D/new_fails"; exit 1; fi
+    [ ! -s "$D/new_sleep" ] || sleep "$(cat "$D/new_sleep")"
     spend
     seq=$(( $(cat "$D/seq" 2>/dev/null || echo 0) + 1 )); echo $seq > "$D/seq"
     id=bx_$seq
@@ -435,6 +436,14 @@ fn a_cargo_slot_is_held_until_its_holder_exits() {
         "{:?}",
         env.calls("extend")
     );
+}
+
+#[test]
+fn a_slow_create_is_not_counted_as_waiting() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/new_sleep"), "2").unwrap();
+    let slot = env.ok(&cargo("acme/widgets"));
+    assert_eq!((slot["via"].as_str(), slot["waited"].as_u64()), (Some("created"), Some(0)), "{slot}");
 }
 
 #[test]
