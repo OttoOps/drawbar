@@ -828,19 +828,31 @@ impl Pool<'_> {
             let hydrated = list.get(&key).and_then(|s| s.hydrated);
             let claim = Claim::new(self.store, key.clone(), self.me);
             if !self.boat.call(&["extend", &key, "--ttl", &ttl.to_string(), "--json"], limit::CHANGE).ok {
+                let name = self
+                    .store
+                    .read()
+                    .ok()
+                    .and_then(|d| d.members.get(&key).map(|m| m.name.clone()))
+                    .unwrap_or_default();
                 match boat::info(self.boat, &key) {
                     None => {
                         let _ = claim.forget();
                     }
-                    Some(sb) if sb.kind() == Kind::Stopped => drop(claim),
+                    Some(sb) if sb.kind() == Kind::Stopped => {
+                        drop(claim);
+                        return Ok(Err((format!("boat extend of {key} failed"), true)));
+                    }
                     Some(_) => {
-                        let _ = claim.finish(|m| {
-                            m.retire = true;
-                            m.free();
-                        });
+                        self.delete(claim, &key, "boat could not extend it");
                     }
                 }
-                return Ok(Err((format!("boat extend of {key} failed"), true)));
+                return Err(Refusal {
+                    why: format!("boat extend of {key} failed"),
+                    retry: true,
+                    sandbox: Some(key),
+                    slot: Some(name),
+                    refused: false,
+                });
             }
             let grant = claim.finish(|m| {
                 lease(m, holder, ttl);

@@ -69,7 +69,7 @@ case $1 in
     echo "$now" > "$D/boxes/$2/touched"; arg_after --ttl "$@" > "$D/boxes/$2/ttl"
     echo '{"event":"resumed"}' ;;
   extend)
-    [ -d "$D/boxes/$2" ] || exit 1
+    [ -d "$D/boxes/$2" ] && [ ! -e "$D/extend_fails" ] || exit 1
     echo "$now" > "$D/boxes/$2/touched"; arg_after --ttl "$@" > "$D/boxes/$2/ttl" ;;
   stop)
     [ -d "$D/boxes/$2" ] || exit 1
@@ -463,6 +463,27 @@ fn a_slot_deleted_for_a_lost_snapshot_is_created_again() {
     assert_eq!((again["name"].as_str(), again["via"].as_str()), (Some("pool-cargo-acme--widgets-01"), Some("created")));
     assert_ne!(again["id"], id.as_str());
     assert!(env.calls("delete").iter().any(|c| c.starts_with(&format!("delete {id} "))));
+}
+
+#[test]
+fn a_running_slot_boat_cannot_extend_is_deleted_and_named_for_the_retry() {
+    let env = Env::new("[pool.cargo]\nwait_secs = 0\nslots = 2\n");
+    let slot = env.ok(&cargo("acme/widgets"));
+    let id = slot["id"].as_str().unwrap().to_owned();
+    env.ok(&["release", &id]);
+    fs::write(env.at("boat/extend_fails"), "").unwrap();
+    let (code, failed) = env.json(&cargo("acme/widgets"));
+    assert_eq!(code, 75, "{failed}");
+    assert_eq!((failed["retry"].as_bool(), failed["sandbox"].as_str()), (Some(true), Some(id.as_str())), "{failed}");
+    assert_eq!(failed["slot"], "pool-cargo-acme--widgets-01");
+    assert!(env.calls("delete").iter().any(|c| c.starts_with(&format!("delete {id} "))));
+    assert!(env.boxes().is_empty());
+
+    fs::remove_file(env.at("boat/extend_fails")).unwrap();
+    let mut retry = cargo("acme/widgets");
+    retry.extend(["--avoid-id", &id, "--avoid-slot", "pool-cargo-acme--widgets-01"]);
+    let again = env.ok(&retry);
+    assert_eq!((again["name"].as_str(), again["via"].as_str()), (Some("pool-cargo-acme--widgets-02"), Some("created")));
 }
 
 #[test]
