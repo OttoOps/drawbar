@@ -79,7 +79,7 @@ const fn library(path: &'static str, contents: &'static str) -> LaneFile {
 }
 
 /// Every file the binary writes into a lane directory, from `contrib/cargo-lane`.
-pub const FILES: [LaneFile; 8] = [
+pub const FILES: [LaneFile; 7] = [
     script("cargo-lane/bin/cargo", include_str!("../contrib/cargo-lane/bin/cargo")),
     script("cargo-lane/bin/cargo-lane", include_str!("../contrib/cargo-lane/bin/cargo-lane")),
     script("cargo-lane/bin/boat-cargo", include_str!("../contrib/cargo-lane/bin/boat-cargo")),
@@ -87,7 +87,6 @@ pub const FILES: [LaneFile; 8] = [
     library("cargo-lane/lib/common.sh", include_str!("../contrib/cargo-lane/lib/common.sh")),
     library("cargo-lane/lib/pool.sh", include_str!("../contrib/cargo-lane/lib/pool.sh")),
     library("cargo-lane/lib/pool-sync.sh", include_str!("../contrib/cargo-lane/lib/pool-sync.sh")),
-    library("cargo-lane/lib/pool-reap.sh", include_str!("../contrib/cargo-lane/lib/pool-reap.sh")),
 ];
 
 /// The first 16 hex digits of a SHA-256 over every file in [`FILES`]: its path, whether it is

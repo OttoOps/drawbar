@@ -72,8 +72,18 @@ fn assert_invalid(text: &str, key: &str, problem: &str) {
     }
 }
 
+const POOLS_OWN: [&str; 7] = [
+    "pool_hot_idle",
+    "pool_retire_age",
+    "pool_stopped_retire",
+    "pool_max",
+    "pool_ttl",
+    "pool_wait",
+    "mutants_remote_start_reserve",
+];
+
 #[test]
-fn every_setting_is_one_the_lane_scripts_read() {
+fn every_setting_but_the_pools_own_is_one_the_lane_scripts_read() {
     let all = settings(&Config::default());
     let start = COMMON.find("cl_known_key() {").unwrap() + "cl_known_key() {\n  case $1 in".len();
     let known = &COMMON[start..start + COMMON[start..].find(") return 0").unwrap()];
@@ -81,7 +91,7 @@ fn every_setting_is_one_the_lane_scripts_read() {
         .split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
         .filter(|word| word.len() > 3 && !word.starts_with("cl_"))
         .collect();
-    let mut ours: Vec<&str> = all.iter().map(|setting| setting.name).collect();
+    let mut ours: Vec<&str> = all.iter().map(|setting| setting.name).filter(|name| !POOLS_OWN.contains(name)).collect();
     ours.sort_unstable();
     let mut theirs = names.clone();
     theirs.sort_unstable();
@@ -103,27 +113,26 @@ fn defaults_offload_nothing_and_keep_the_slice() {
 }
 
 #[test]
-fn defaults_match_cargo_lanes_but_for_remote_mutants_and_pool_slots() {
+fn defaults_match_cargo_lanes_but_for_remote_mutants_and_the_pools_own() {
     let start = COMMON.find("cl_defaults() {").unwrap();
     let body = &COMMON[start..start + COMMON[start..].find("\n}").unwrap()];
     let bash: HashMap<&str, &str> =
         body.lines().filter_map(|line| line.trim().split_once('=')).map(|(k, v)| (k, v.trim_matches('"'))).collect();
     let mut differ = Vec::new();
+    let mut pools = Vec::new();
     for setting in settings(&Config::default()) {
-        let theirs = bash[setting.name];
-        let same = theirs == setting.value
+        let Some(theirs) = bash.get(setting.name) else {
+            pools.push(setting.name);
+            continue;
+        };
+        let same = *theirs == setting.value
             || theirs.parse::<f64>().ok().zip(setting.value.parse::<f64>().ok()).is_some_and(|(a, b)| a == b);
         if !same {
-            differ.push((setting.name, theirs.to_owned(), setting.value));
+            differ.push((setting.name, (*theirs).to_owned(), setting.value));
         }
     }
-    assert_eq!(
-        differ,
-        [
-            ("mutants_remote", "auto".to_owned(), "off".to_owned()),
-            ("pool_max", "OttoOps/inspan:12 OttoOps/drawbar:8".to_owned(), "4".to_owned()),
-        ]
-    );
+    assert_eq!(differ, [("mutants_remote", "auto".to_owned(), "off".to_owned())]);
+    assert_eq!(pools, POOLS_OWN);
 }
 
 #[test]

@@ -18,6 +18,21 @@ import unittest
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2] / "contrib" / "cargo-lane"
+DRAWBAR = Path(os.environ.get("DRAWBAR_BIN") or Path(__file__).resolve().parents[2] / "target" / "debug" / "drawbar")
+POOL_KEYS = {
+    "pool_hot_idle": ("pool", "hot_idle_secs"),
+    "pool_retire_age": ("pool", "retire_age_secs"),
+    "pool_stopped_retire": ("pool", "stopped_retire_secs"),
+    "min_plan_hours": ("pool", "min_plan_hours"),
+    "pool_start_reserve": ("pool.cargo", "start_reserve"),
+    "pool_ttl": ("pool.cargo", "ttl_secs"),
+    "pool_wait": ("pool.cargo", "wait_secs"),
+    "mutants_remote_start_reserve": ("pool.mutants", "start_reserve"),
+}
+
+
+def slot_name(nn: str) -> str:
+    return f"pool-cargo-ottoops--drawbar-{nn}"
 
 FAKE_CARGO = r"""#!/usr/bin/env bash
 if [[ " $* " == *" metadata --format-version 1 --offline --locked "* ]]; then
@@ -136,22 +151,6 @@ case $1 in
   snapshots) echo '{"named":[],"saved":[]}' ;;
   new)
     sleep "${FAKE_NEW_SLEEP:-0}"
-    if [ -n "${FAKE_NEW_KILL_SHARD:-}" ] && [[ "$*" == *"-$FAKE_NEW_KILL_SHARD --json"* ]]; then
-      p=$PPID chain=()
-      while [ "$p" -gt 1 ]; do
-        mapfile -d '' a < "/proc/$p/cmdline"
-        case "${a[1]:-}" in */bin/mutants-remote) chain+=("$p") ;; esac
-        p=$(awk '{print $4}' "/proc/$p/stat")
-      done
-      kill -9 "${chain[-2]}"
-      if [ -n "${FAKE_ORPHAN_SLEEP:-}" ]; then
-        sleep "$FAKE_ORPHAN_SLEEP"
-        { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.orphan"
-        prev=""; for a in "$@"; do [ "$prev" != --name ] || echo "$a" > "$FAKE_LOG/orphan.name"; prev=$a; done
-      fi
-      exit 1
-    fi
-    [ -z "${FAKE_LOCK_PROBE:-}" ] || { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.new"
     [ -n "${FAKE_BOAT_NEW_FAILS:-}" ] && { echo '{"error":"limit_reached"}'; exit 1; }
     if [ -n "${FAKE_BOAT_NEW_FAILS_ONCE:-}" ] && [ ! -e "$FAKE_LOG/new.failed" ]; then
       : > "$FAKE_LOG/new.failed"; echo '{"error":"no_ready_machine"}'; exit 1
@@ -174,22 +173,13 @@ case $1 in
     case " $* " in
       *" --detach "*) echo '{"pid":4242}' ;;
       *" --status "*)
-        [ -z "${FAKE_LOCK_PROBE:-}" ] || { sleep 3; flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.status"
         echo '{"running":false,"exitCode":'"${FAKE_SHARD_EXIT:-2}"'}' ;;
       *)
         [ -z "${FAKE_EXEC_HOLD:-}" ] || { echo started >> "$FAKE_LOG/exec.held"; sleep "$FAKE_EXEC_HOLD" >/dev/null 2>&1; }
         echo '{"type":"stdout","data":"ran on boat\n"}'; exit "${FAKE_REMOTE_EXIT:-0}" ;;
     esac ;;
   usage) echo '{"dollars":0.01}' ;;
-  list)
-    if [ -n "${FAKE_LIST_PROBE:-}" ]; then
-      sleep 1
-      { flock -n "$CARGO_LANE_STATE/pool/starts.lock" true && echo free || echo held; } >> "$FAKE_LOG/lock.list"
-      sleep "$FAKE_LIST_PROBE"
-    fi
-    orphan=""
-    [ ! -f "$FAKE_LOG/orphan.name" ] || orphan=',{"id":"bx_orphan","name":"'"$(cat "$FAKE_LOG/orphan.name")"'"}'
-    echo '{"sandboxes":[{"id":"bx_fake","name":"'"${FAKE_BOAT_NAME:-x}"'"}'"$orphan"']}' ;;
+  list) echo '{"sandboxes":[{"id":"bx_fake","name":"'"${FAKE_BOAT_NAME:-x}"'"}]}' ;;
   delete) ;;
 esac
 """
@@ -246,21 +236,15 @@ case $1 in
     if [ -n "${FAKE_GOLDEN:-}" ]; then mkdir -p "$FAKE_LOG/home-$id"; cp -a "$FAKE_GOLDEN" "$FAKE_LOG/home-$id/drawbar"; fi
     echo "{\"event\":\"ready\",\"id\":\"$id\"}" ;;
   list)
-    [ -z "${FAKE_LIST_BAD:-}" ] || { echo '{"sandboxes":[{"name":"pool-cargo-drawbar-01","id":'; exit 0; }
-    [ -z "${FAKE_LIST_EMPTY:-}" ] || exit 0
+    [ -z "${FAKE_LIST_BAD:-}" ] || { echo '{"sandboxes":[{"name":"pool-cargo-ottoops--drawbar-01","id":'; exit 0; }
     if compgen -G "$boxes/bx_*" >/dev/null; then cat "$boxes"/bx_* | jq -sc '{sandboxes:.}'; else echo '{"sandboxes":[]}'; fi ;;
   info)
     [ -z "${FAKE_INFO_FAILS:-}" ] || exit 1
-    [ -z "${FAKE_INFO_ERRS:-}" ] || { jq -c '{sandbox:.}' "$boxes/$2"; exit 1; }
-    [[ " ${FAKE_INFO_GONE:-} " != *" $2 "* ]] || { echo '{"error":"not_found"}'; exit 1; }
-    [[ " ${FAKE_INFO_STOPPING:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.state = "stopping")}' "$boxes/$2"; exit 0; }
-    [[ " ${FAKE_INFO_RESTOPPED:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.stoppedAt = (now | todate))}' "$boxes/$2"; exit 0; }
-    [[ " ${FAKE_INFO_TOUCHED:-} " != *" $2 "* ]] || { jq -c '{sandbox:(.archiveAfter = (now + .ttlSeconds | todate))}' "$boxes/$2"; exit 0; }
     if [ -n "${FAKE_SLOW_HYDRATE:-}" ] && [ "$(jq -r .hydrated "$boxes/$2")" = false ]; then
       echo >> "$FAKE_LOG/hydrating-$2"
       [ "$(wc -l < "$FAKE_LOG/hydrating-$2")" -le 4 ] || box "$2" '.hydrated = true' >/dev/null
     fi
-    if [[ " ${FAKE_RENAMED:-} " == *" $2 "* ]]; then jq -c '{sandbox:(.name = "renamed")}' "$boxes/$2"; else jq -c '{sandbox:.}' "$boxes/$2"; fi ;;
+    jq -c '{sandbox:.}' "$boxes/$2" ;;
   resume)
     [ -n "${FAKE_RESUME_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_RESUME_ERROR\"}"; exit 1; }
     box "$2" '.state = "running" | .archiveAfter = (now + 7200 | todate) | .ttlSeconds = 7200' ;;
@@ -269,18 +253,12 @@ case $1 in
     [[ " ${FAKE_EXTEND_FAILS_ON:-} " != *" $2 "* ]] || exit 1
     [ ! -f "$boxes/$2" ] || box "$2" ".archiveAfter = (now + $4 | todate) | .ttlSeconds = $4" ;;
   stop)
-    [ -z "${FAKE_STOP_FAILS:-}" ] || exit 1
-    if [ -n "${FAKE_TRUST:-}" ]; then
-      p=$PPID ok=""
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        [ "$p" -gt 1 ] || break
-        mapfile -d '' a < "/proc/$p/cmdline"
-        case "${a[0]:-} ${a[1]:-}" in *"$FAKE_TRUST"*) ok=1; break ;; esac
-        p=$(awk '{print $4}' "/proc/$p/stat")
-      done
-      [ -n "$ok" ] || { echo "refused: untrusted caller" >&2; exit 77; }
-    fi
     box "$2" '.state = "stopped" | .stoppedAt = (now | todate)' ;;
+  snapshot)
+    [ "$(jq -r .state "$boxes/$2")" = stopped ] || { echo '{"error":"sandbox_running"}'; exit 1; }
+    [ -z "${FAKE_SNAPSHOT_FAILS:-}" ] || { echo '{"error":"snapshot_failed"}'; exit 1; }
+    echo "$3" >> "$FAKE_LOG/snapshots.saved"
+    echo "{\"name\":\"$3\"}" ;;
   delete)
     [ -z "${FAKE_DELETE_FAILS:-}" ] || exit 1
     rm -f "$boxes/$2" ;;
@@ -299,7 +277,11 @@ case $1 in
     id=$2
     while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
     shift
-    case "$*" in *setsid*) ;; *) HOME=$FAKE_LOG/home-$id bash -c "$*" >/dev/null 2>&1; exit 0 ;; esac
+    case "$*" in
+      *setsid*) ;;
+      *"git clone"*) printf '%s\n' "$*" >> "$FAKE_LOG/golden.builds"; echo '{"type":"stdout","data":"built\n"}'; exit "${FAKE_GOLDEN_EXIT:-0}" ;;
+      *) HOME=$FAKE_LOG/home-$id bash -c "$*" >/dev/null 2>&1; exit 0 ;;
+    esac
     printf '%s %s\n' "$id" "$*" >> "$FAKE_LOG/boat.exec"
     [ -n "${FAKE_EXEC_REJECT:-}" ] && { echo '{"error":"sandbox_unavailable"}' >&2; exit 1; }
     mkdir "$FAKE_LOG/busy-$id" 2>/dev/null || echo "$id" >> "$FAKE_LOG/shared"
@@ -361,6 +343,8 @@ def write_exe(path: Path, text: str) -> None:
 
 class LaneHarness(unittest.TestCase):
     def setUp(self) -> None:
+        if not DRAWBAR.is_file():
+            self.fail(f"the lane draws sandboxes from drawbar's pool: build {DRAWBAR} first, or set DRAWBAR_BIN")
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.lane = self.tmp / "opt"
@@ -412,6 +396,34 @@ class LaneHarness(unittest.TestCase):
         values.setdefault("pool", "off")
         lines = [f"{k}={v}" for k, v in values.items()]
         self.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tables: dict[str, list[str]] = {"pool": [], "pool.cargo": [], "pool.mutants": [], "pool.cargo.repo_slots": []}
+        for key, value in values.items():
+            if key in POOL_KEYS and value.isdigit():
+                table, name = POOL_KEYS[key]
+                tables[table].append(f"{name} = {int(value, 10)}")
+            elif key == "pool_max":
+                for item in value.split():
+                    repo, _, n = item.rpartition(":")
+                    if repo:
+                        tables["pool.cargo.repo_slots"].append(f'"{repo}" = {int(n, 10)}')
+                    else:
+                        tables["pool.cargo"].append(f"slots = {int(n, 10)}")
+        toml = "".join(f"[{t}]\n" + "".join(f"{line}\n" for line in body) for t, body in tables.items())
+        drawbar_config = self.tmp / ".config" / "drawbar"
+        drawbar_config.mkdir(parents=True, exist_ok=True)
+        (drawbar_config / "config.toml").write_text(toml, encoding="utf-8")
+
+    def pool_state(self) -> dict[str, object]:
+        path = self.tmp / "xdg-state" / "drawbar" / "pool" / "pool.json"
+        if not path.exists():
+            return {"version": 1, "members": {}, "starts": [], "left": [], "waiters": []}
+        return json.loads(path.read_text())
+
+    def write_pool_state(self, data: dict[str, object]) -> None:
+        path = self.tmp / "xdg-state" / "drawbar" / "pool"
+        for d in (path.parent.parent, path.parent, path):
+            d.mkdir(mode=0o700, exist_ok=True)
+        (path / "pool.json").write_text(json.dumps(data))
 
     def env(self, **extra: str) -> dict[str, str]:
         env = {
@@ -425,6 +437,8 @@ class LaneHarness(unittest.TestCase):
             PATH=f"{self.shim_bin}:{self.fake}:/usr/bin:/bin",
             HOME=str(self.tmp),
             XDG_CONFIG_HOME=str(self.tmp / ".config"),
+            XDG_STATE_HOME=str(self.tmp / "xdg-state"),
+            CARGO_LANE_SHIM=str(DRAWBAR),
             CARGO_LANE_STATE=str(self.state),
             CARGO_LANE_SETTINGS=self.config.read_text(encoding="utf-8") if self.config.exists() else "",
             FAKE_LOG=str(self.log),
@@ -570,8 +584,8 @@ class CargoLaneTest(LaneHarness):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual((r.returncode, r.stdout), (7, "drawbar doctor --json\n"), r.stderr)
         self.assertEqual(r.stderr, "cargo-lane: drawbar doctor checks the cargo lane now\n")
-        r = subprocess.run([str(self.lane / "bin" / "cargo-lane"), "doctor"], cwd=self.repo, env=self.env(),
-                           capture_output=True, text=True, timeout=60)
+        r = subprocess.run([str(self.lane / "bin" / "cargo-lane"), "doctor"], cwd=self.repo,
+                           env=self.env(CARGO_LANE_SHIM=""), capture_output=True, text=True, timeout=60)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
         self.assertEqual(r.stderr, "cargo-lane: drawbar doctor checks the cargo lane now\ncargo-lane: run `drawbar doctor`\n")
 
@@ -950,10 +964,10 @@ class CargoLaneTest(LaneHarness):
         self.assertNotEqual(names[0], names[1])
         decisions = self.decisions()
         self.assertEqual([d["decision"] for d in decisions], ["offload", "retry", "offload"])
-        self.assertEqual(decisions[1]["reason"], "could not start a sandbox")
+        self.assertEqual(decisions[1]["reason"], "could not start a sandbox: boat new failed: no_ready_machine")
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["where"], run["path"], run["outcome"], run["exit"]), ("boat", "one-shot", "ok", 0))
-        self.assertEqual(run["boat_failure"], "could not start a sandbox")
+        self.assertEqual(run["boat_failure"], "could not start a sandbox: boat new failed: no_ready_machine")
 
     def test_a_busy_run_boat_cannot_serve_exits_75(self) -> None:
         self.contended()
@@ -965,9 +979,9 @@ class CargoLaneTest(LaneHarness):
         decisions = self.decisions()
         self.assertEqual([d["decision"] for d in decisions], ["offload", "retry", "offload", "busy"])
         self.assertEqual((decisions[-1]["reason"], decisions[-1]["boat_failure"]),
-                         ("10 rustc processes running", "could not start a sandbox"))
+                         ("10 rustc processes running", "could not start a sandbox: boat new failed: limit_reached"))
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["outcome"], run["exit"], run["boat_failure"]), ("busy", 75, "could not start a sandbox"))
+        self.assertEqual((run["outcome"], run["exit"], run["boat_failure"]), ("busy", 75, "could not start a sandbox: boat new failed: limit_reached"))
         self.assertNotIn("where", run)
 
     def test_a_failed_offload_runs_locally_once_the_machine_is_quiet(self) -> None:
@@ -978,9 +992,9 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(self.calls("cargo"), ["test"])
         decisions = self.decisions()
         self.assertEqual([d["decision"] for d in decisions], ["offload", "retry", "offload", "local"])
-        self.assertEqual(decisions[-1]["reason"], "could not start a sandbox; this machine is no longer busy")
+        self.assertEqual(decisions[-1]["reason"], "could not start a sandbox: boat new failed: limit_reached; this machine is no longer busy")
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["where"], run["outcome"], run["boat_failure"]), ("local", "ok", "could not start a sandbox"))
+        self.assertEqual((run["where"], run["outcome"], run["boat_failure"]), ("local", "ok", "could not start a sandbox: boat new failed: limit_reached"))
 
     def test_a_busy_run_boat_cannot_start_is_not_retried(self) -> None:
         self.contended()
@@ -1166,8 +1180,8 @@ class CargoLaneTest(LaneHarness):
         r = self.remote("--shards", "1", FAKE_STARTS_LEFT="250", TMPDIR=str(tmp))
         self.assertEqual(r.returncode, 75, r.stderr)
         self.assertEqual(self.starts_spent(), 0)
-        self.assertIn("250 boat starts left today", r.stderr)
-        self.assertIn("more than mutants_remote_start_reserve=250", r.stderr)
+        self.assertIn("the pool did not count 1 starts for the shards (250 boat starts are left today; the mutants class "
+                      "starts a sandbox only while more than 250 remain)", r.stderr)
         self.assertFalse((self.repo / "mutants.out").exists())
         self.assertEqual(list(tmp.iterdir()), [])
         r = self.remote("--shards", "1", FAKE_STARTS_LEFT="251")
@@ -1195,40 +1209,6 @@ class CargoLaneTest(LaneHarness):
                 self.assertEqual(r.returncode, 75, r.stderr)
                 self.assertEqual(self.starts_spent(), 0)
 
-    def test_a_shard_that_dies_while_creating_does_not_hold_the_start_lock(self) -> None:
-        r = self.remote("--shards", "2", FAKE_LOCK_PROBE="1", FAKE_NEW_KILL_SHARD="1")
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertEqual((self.log / "lock.status").read_text().split(), ["free"])
-
-    def test_an_orphaned_create_keeps_the_start_lock_until_it_ends(self) -> None:
-        r = self.remote("--shards", "2", FAKE_NEW_KILL_SHARD="1", FAKE_ORPHAN_SLEEP="4")
-        self.assertEqual(r.returncode, 2, r.stderr)
-        orphan = self.log / "lock.orphan"
-        deadline = time.time() + 30
-        while not orphan.exists() and time.time() < deadline:
-            time.sleep(0.2)
-        self.assertEqual(orphan.read_text().split(), ["held"])
-        self.assertIn("delete bx_orphan --yes --json", self.calls("boat"))
-        time.sleep(0.5)
-        fd = os.open(self.state / "pool" / "starts.lock", os.O_WRONLY)
-        self.addCleanup(os.close, fd)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    def test_a_cancelled_run_frees_the_start_lock_before_its_cleanup(self) -> None:
-        p = subprocess.Popen(
-            ["mutants-remote", "--shards", "3"], cwd=self.repo,
-            env=self.env(FAKE_GH_OK="1", FAKE_LIST_PROBE="2"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        deadline = time.time() + 30
-        while not any(c.startswith("new ") for c in self.calls("boat")) and time.time() < deadline:
-            time.sleep(0.05)
-        p.terminate()
-        _, err = p.communicate(timeout=60)
-        self.assertEqual(p.returncode, 130, err)
-        self.assertEqual(self.starts_spent(), 1)
-        self.assertEqual((self.log / "lock.list").read_text().split(), ["free"])
-        time.sleep(1)
-
     def test_a_cancelled_run_deletes_a_sandbox_created_after_the_cancel(self) -> None:
         p = subprocess.Popen(
             ["mutants-remote", "--shards", "2"], cwd=self.repo,
@@ -1250,24 +1230,22 @@ class CargoLaneTest(LaneHarness):
         self.set_config(mutants_remote_start_reserve="10")
         r = self.remote(FAKE_STARTS_LEFT="12")
         self.assertEqual(r.returncode, 2, r.stderr)
+        spent = self.starts_spent()
         r = self.remote(FAKE_STARTS_LEFT="11")
         self.assertEqual(r.returncode, 75, r.stderr)
-        spent = self.starts_spent()
-        self.set_config(mutants_remote_start_reserve="lots")
-        r = self.remote()
-        self.assertEqual(r.returncode, 75, r.stderr)
-        self.assertIn("needs a whole number", r.stderr)
-        self.assertEqual(self.starts_spent(), spent)
-        self.set_config(mutants_remote_start_reserve="9999999999999999999")
-        r = self.remote()
-        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("only while more than 10 remain, and needs 2", r.stderr)
         self.assertEqual(self.starts_spent(), spent)
 
-    def test_shards_start_under_the_boat_start_lock_and_release_it_to_grade(self) -> None:
-        r = self.remote(FAKE_LOCK_PROBE="1", FAKE_NEW_SLEEP="2")
+    def test_shards_draw_on_one_batch_the_pool_counts_and_hand_it_back(self) -> None:
+        r = self.remote("--shards", "2", FAKE_NEW_SLEEP="1")
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertEqual((self.log / "lock.new").read_text().split(), ["held", "held"])
-        self.assertEqual((self.log / "lock.status").read_text().split(), ["free", "free"])
+        new = [c for c in self.calls("boat") if c.startswith("new ")]
+        self.assertEqual(len(new), 2)
+        for call in new:
+            self.assertIn("--type large --ttl 14400 --no-env --name cargo-lane-mutants-drawbar-", call)
+        self.assertEqual(sorted(c.split("--name ")[1].split()[0].rsplit("-", 1)[1] for c in new), ["0", "1"])
+        state = self.pool_state()
+        self.assertEqual((state["starts"], state["members"]), ([], {}))
 
     def test_the_batch_reserve_holds_after_the_routers_boat_check(self) -> None:
         r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_STARTS_LEFT="100")
@@ -1321,8 +1299,8 @@ class CargoLaneTest(LaneHarness):
 
     def test_empty_settings_from_drawbar_mean_the_defaults(self) -> None:
         self.set_config(offload="off")
-        r = self.loaded("offload pool_stopped_retire", CARGO_LANE_SETTINGS="")
-        self.assertEqual(r.stdout.split(), ["auto", "600"])
+        r = self.loaded("offload pool_disk_wipe_pct", CARGO_LANE_SETTINGS="")
+        self.assertEqual(r.stdout.split(), ["auto", "70"])
 
     def test_settings_set_only_the_lanes_own_names(self) -> None:
         settings = "PATH=/nowhere\nrm_rf=/\nnot a setting\n=x\noffload=always\n"
@@ -1332,7 +1310,8 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(r.stderr, "")
 
     def test_drawbar_values_skip_the_old_number_checks(self) -> None:
-        r = self.loaded("pool_stopped_retire pool_hot_idle", CARGO_LANE_SETTINGS="pool_stopped_retire=0\npool_hot_idle=12345678901\n")
+        r = self.loaded("pool_resume_window_hours pool_resume_min_runs",
+                        CARGO_LANE_SETTINGS="pool_resume_window_hours=0\npool_resume_min_runs=12345678901\n")
         self.assertEqual(r.stdout.split(), ["0", "12345678901"])
         self.assertEqual(r.stderr, "")
 
@@ -1362,15 +1341,6 @@ class CargoLaneTest(LaneHarness):
         r = subprocess.run(["cargo-lane", "status"], cwd=self.repo, env=self.env(CARGO_LANE_RELEASE="0.30.0"),
                            capture_output=True, text=True, timeout=60)
         self.assertTrue(r.stdout.startswith(f"release: drawbar 0.30.0 ({self.lane})\n"), r.stdout)
-
-    def test_pool_slot_counts_match_repositories_in_any_case(self) -> None:
-        script = (f'. "{self.lane}/lib/common.sh"; . "{self.lane}/lib/pool.sh"; cl_load_config; '
-                  'pool_slots_for OttoOps/Drawbar; pool_slots_for acme/gears')
-        r = subprocess.run(
-            ["bash", "-c", script], env=self.env(CARGO_LANE_SETTINGS="pool_max=ottoops/drawbar:6 acme/WIDGETS:2 3\n"),
-            capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(r.stdout.split(), ["6", "3"], r.stderr)
 
     def test_worktree_tarball_skips_deleted_tracked_files(self) -> None:
         (self.repo / "src" / "lib.rs").unlink()
@@ -2457,6 +2427,7 @@ class CargoLanePoolTest(LaneHarness):
     def setUp(self) -> None:
         super().setUp()
         write_exe(self.fake / "boat", POOL_BOAT)
+        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0")
 
     def boxes(self) -> dict[str, dict[str, object]]:
@@ -2473,7 +2444,7 @@ class CargoLanePoolTest(LaneHarness):
             return time.strftime("%Y-%m-%dT%H:%M:%S.123Z", time.gmtime(t))
 
         (d / box).write_text(json.dumps({
-            "id": box, "name": name or f"pool-cargo-drawbar-{nn}", "state": state, "hydrated": True,
+            "id": box, "name": name or slot_name(nn), "state": state, "hydrated": True,
             "createdAt": stamp(created) if created is not None else "2026-12-04T09:00:00Z",
             "stoppedAt": stamp(stopped) if stopped is not None else None,
             **({"archiveAfter": stamp(min(t for t in (created, last_use, time.time() - 7200) if t is not None) + 3600),
@@ -2481,13 +2452,28 @@ class CargoLanePoolTest(LaneHarness):
             **(raw or {}),
         }))
         if name is None:
-            slot = self.state / "pool" / "drawbar"
-            slot.mkdir(parents=True, exist_ok=True)
-            record: dict[str, object] = {"id": box, "slug": "OttoOps/drawbar"}
-            if last_use is not None:
-                record["lastUse"] = int(last_use)
-            (slot / f"{nn}.json").write_text(json.dumps(record))
+            data = self.pool_state()
+            members = data["members"]
+            assert isinstance(members, dict)
+            members[box] = {
+                "id": box, "name": slot_name(nn), "class": "cargo", "slug": "ottoops/drawbar", "slot": int(nn, 10),
+                "status": "free", "running": state in ("running", "idle", "ready"),
+                "created": int(created if created is not None else time.time() - 3600),
+                "released": int(last_use if last_use is not None else 0), "since": int(time.time()) - 10,
+                "retire": False,
+            }
+            self.write_pool_state(data)
         return box
+
+    def hold(self, nn: str) -> None:
+        r = subprocess.run([str(DRAWBAR), "pool", "acquire", "cargo", "--repo", "OttoOps/drawbar", "--from", "golden-drawbar",
+                            "--holder-pid", str(os.getpid())], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, json.loads(r.stdout)["name"]), (0, slot_name(nn)), r.stderr)
+
+    def member(self, name: str) -> dict[str, object]:
+        members = self.pool_state()["members"]
+        assert isinstance(members, dict)
+        return next(m for m in members.values() if m["name"] == name)
 
     def sandbox_tree(self, box: str) -> Path:
         return self.log / f"home-{box}" / "drawbar"
@@ -2504,20 +2490,20 @@ class CargoLanePoolTest(LaneHarness):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("ran on boat", r.stdout)
         first, second = self.offloads()
-        self.assertEqual((first["sandbox"], first["via"], first["start"]), ("pool-cargo-drawbar-01", "created", True))
-        self.assertEqual((second["sandbox"], second["via"], second["start"], second["waited"]), ("pool-cargo-drawbar-01", "running", False, 0))
+        self.assertEqual((first["sandbox"], first["via"], first["start"]), ("pool-cargo-ottoops--drawbar-01", "created", True))
+        self.assertEqual((second["sandbox"], second["via"], second["start"], second["waited"]), ("pool-cargo-ottoops--drawbar-01", "running", False, 0))
         new = self.boat_calls("new")
         self.assertEqual(len(new), 1)
-        for flag in ("--no-env", "--ttl 7200", "--name pool-cargo-drawbar-01", "--from golden-drawbar", "--type large"):
+        for flag in ("--no-env", "--ttl 3600", "--name pool-cargo-ottoops--drawbar-01", "--from golden-drawbar", "--type large"):
             self.assertIn(flag, new[0])
-        self.assertEqual(len([c for c in self.boat_calls("extend") if "--ttl 3600" in c]), 2)
+        self.assertEqual([c.split()[2:] for c in self.boat_calls("extend")], [["--ttl", "3600", "--json"]])
         self.assertEqual(self.boat_calls("delete"), [])
         self.assertEqual(self.calls("cargo"), [])
-        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
-        state = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
-        self.assertEqual(state["id"], self.boxes()["pool-cargo-drawbar-01"]["id"])
-        self.assertRegex(state["digest"], r"^[0-9a-f]{64}$")
-        self.assertGreater(state["lastUse"], 0)
+        self.assertEqual(self.boxes()["pool-cargo-ottoops--drawbar-01"]["state"], "running")
+        state = self.member("pool-cargo-ottoops--drawbar-01")
+        self.assertEqual((state["id"], state["status"]), (self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"], "free"))
+        self.assertRegex(state["manifest"], r"^[0-9a-f]{64}$")
+        self.assertGreater(state["released"], 0)
 
     def run_concurrently(self, n: int, **extra: str) -> list[subprocess.CompletedProcess[str]]:
         runs = [
@@ -2537,7 +2523,7 @@ class CargoLanePoolTest(LaneHarness):
             self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.log / "shared").exists())
         self.assertEqual(sorted(d["sandbox"] for d in self.offloads()),
-                         [f"pool-cargo-drawbar-0{i}" for i in (1, 2, 3)])
+                         [f"pool-cargo-ottoops--drawbar-0{i}" for i in (1, 2, 3)])
 
     def test_a_full_pool_waits_for_a_slot_instead_of_sharing(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="60", pool_max="OttoOps/drawbar:1")
@@ -2546,7 +2532,7 @@ class CargoLanePoolTest(LaneHarness):
             self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.log / "shared").exists())
         offloads = self.offloads()
-        self.assertEqual([d["sandbox"] for d in offloads], ["pool-cargo-drawbar-01"] * 2)
+        self.assertEqual([d["sandbox"] for d in offloads], ["pool-cargo-ottoops--drawbar-01"] * 2)
         self.assertEqual(sorted(d["waited"] > 0 for d in offloads), [False, True])
         self.assertEqual(self.boat_calls("new"), [])
         self.assertEqual(self.calls("cargo"), [])
@@ -2559,7 +2545,7 @@ class CargoLanePoolTest(LaneHarness):
         self.git("commit", "-q", "-m", "gen")
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        box = self.boxes()["pool-cargo-drawbar-01"]["id"]
+        box = self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"]
         tree = self.sandbox_tree(box)
         (tree / "target" / "debug").mkdir(parents=True)
         (tree / "target" / "debug" / "keep").write_text("build\n")
@@ -2590,7 +2576,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_sync_restores_files_changed_on_the_sandbox(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         (tree / "src" / "lib.rs").write_text("rewritten by a build script\n")
         (tree / "stray.txt").write_text("left by a test\n")
         r = self.cargo("test", CLAUDECODE="1")
@@ -2611,7 +2597,7 @@ class CargoLanePoolTest(LaneHarness):
         built = time.time()
         r = self.cargo("test", CLAUDECODE="1", FAKE_GOLDEN=str(golden))
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         self.assertEqual((tree / "src" / "lib.rs").stat().st_mtime, 1_000_000_000)
         self.assertEqual((tree / ".gitignore").read_text(), "/target\n")
         self.assertGreaterEqual((tree / ".gitignore").stat().st_mtime, built)
@@ -2624,21 +2610,18 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertEqual(self.boat_calls("resume") + self.boat_calls("new"), [])
-        self.assertIn("no free boat start (60 left today, pool_start_reserve=60)", self.decisions()[-1]["reason"])
+        self.assertIn("60 boat starts are left today; the cargo class starts a sandbox only while more than 60 remain", self.decisions()[-1]["reason"])
         r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="61")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.boat_calls("resume")), 1)
-        self.assertIn("--ttl 7200", self.boat_calls("resume")[0])
+        self.assertIn("--ttl 3600", self.boat_calls("resume")[0])
         self.assertEqual((self.offloads()[-1]["via"], self.offloads()[-1]["start"]), ("resumed", True))
 
     def test_the_start_reserve_waits_on_a_busy_slot_then_falls_back(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="5")
         self.seed("01", "running")
-        lock = self.state / "pool" / "drawbar" / "01.lock"
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock, "w") as held:
-            fcntl.flock(held, fcntl.LOCK_EX)
-            r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="10")
+        self.hold("01")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="10")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("waiting up to 5 s", r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
@@ -2651,7 +2634,7 @@ class CargoLanePoolTest(LaneHarness):
         r = self.cargo("test", CLAUDECODE="1", FAKE_RESUME_ERROR="snapshot_data_expired")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
-        self.assertEqual((self.offloads()[-1]["via"], self.offloads()[-1]["sandbox"]), ("created", "pool-cargo-drawbar-01"))
+        self.assertEqual((self.offloads()[-1]["via"], self.offloads()[-1]["sandbox"]), ("created", "pool-cargo-ottoops--drawbar-01"))
 
     def test_a_rate_limit_moves_on_to_the_local_queue(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_NEW_ERROR="rate_limited")
@@ -2666,8 +2649,8 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertIn(f"delete {seeded} --yes --json", self.calls("boat"))
-        self.assertFalse((self.state / "pool" / "drawbar" / "01.json").exists())
-        self.assertIn("could not extend", self.decisions()[-1]["reason"])
+        self.assertNotIn(seeded, self.pool_state()["members"])
+        self.assertIn(f"boat extend of {seeded} failed", self.decisions()[-1]["reason"])
 
     def test_a_busy_run_retries_on_another_slot(self) -> None:
         self.contended(pool="auto", pool_wait="0")
@@ -2682,33 +2665,33 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual([line.split()[0] for line in (self.log / "boat.exec").read_text().splitlines()], [other])
         retry, offload = self.decisions()
         self.assertEqual((retry["decision"], retry["sandbox_id"]), ("retry", failed))
-        self.assertIn("could not extend", retry["reason"])
-        self.assertEqual((offload["decision"], offload["sandbox"]), ("offload", "pool-cargo-drawbar-02"))
+        self.assertIn(f"boat extend of {failed} failed", retry["reason"])
+        self.assertEqual((offload["decision"], offload["sandbox"]), ("offload", "pool-cargo-ottoops--drawbar-02"))
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["where"], run["sandbox"], run["outcome"]), ("boat", "pool-cargo-drawbar-02", "ok"))
-        self.assertIn("could not extend", run["boat_failure"])
+        self.assertEqual((run["where"], run["sandbox"], run["outcome"]), ("boat", "pool-cargo-ottoops--drawbar-02", "ok"))
+        self.assertIn(f"boat extend of {failed} failed", run["boat_failure"])
 
     def test_a_retry_never_takes_the_sandbox_that_failed(self) -> None:
         avoided = self.seed("01", "running")
         r = subprocess.run(["boat-cargo", "--", "test"], cwd=self.repo,
                            env=self.env(CARGO_LANE_AVOID_SANDBOX=avoided), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-ottoops--drawbar-02")
         self.assertFalse([c for c in self.calls("boat") if avoided in c and c.split()[0] in ("extend", "exec", "ssh")])
-        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
+        self.assertEqual(self.boxes()["pool-cargo-ottoops--drawbar-01"]["state"], "running")
 
     def test_a_retry_never_takes_a_sandbox_whose_create_failed_without_an_id(self) -> None:
         self.contended(pool="auto", pool_wait="0")
         r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_NEW_BAD_ONCE="orphan")
         self.assertEqual(r.returncode, 0, r.stderr)
-        orphan = self.boxes()["pool-cargo-drawbar-01"]["id"]
-        used = self.boxes()["pool-cargo-drawbar-02"]["id"]
+        orphan = self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"]
+        used = self.boxes()["pool-cargo-ottoops--drawbar-02"]["id"]
         self.assertEqual([line.split()[0] for line in (self.log / "boat.exec").read_text().splitlines()], [used])
         self.assertFalse([c for c in self.calls("boat") if orphan in c and c.split()[0] in ("extend", "exec", "ssh")])
         retry, offload = self.decisions()
-        self.assertEqual((retry["decision"], retry["sandbox"]), ("retry", "pool-cargo-drawbar-01"))
+        self.assertEqual((retry["decision"], retry["sandbox"]), ("retry", "pool-cargo-ottoops--drawbar-01"))
         self.assertNotIn("sandbox_id", retry)
-        self.assertEqual(offload["sandbox"], "pool-cargo-drawbar-02")
+        self.assertEqual(offload["sandbox"], "pool-cargo-ottoops--drawbar-02")
 
     def test_a_retry_after_a_failed_create_names_the_sandbox(self) -> None:
         self.contended(pool="auto", pool_wait="0")
@@ -2716,10 +2699,10 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         retry, offload = self.decisions()
         failed = retry["sandbox_id"]
-        self.assertEqual((retry["decision"], retry["sandbox"]), ("retry", "pool-cargo-drawbar-01"))
+        self.assertEqual((retry["decision"], retry["sandbox"]), ("retry", "pool-cargo-ottoops--drawbar-01"))
         self.assertIn(f"delete {failed} --yes --json", self.calls("boat"))
-        self.assertNotEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], failed)
-        self.assertEqual(offload["decision"], "offload")
+        self.assertNotIn(failed, [b["id"] for b in self.boxes().values()])
+        self.assertEqual((offload["decision"], offload["sandbox"]), ("offload", "pool-cargo-ottoops--drawbar-02"))
 
     def test_a_retry_after_a_failed_resume_names_the_sandbox(self) -> None:
         self.contended(pool="auto", pool_wait="0")
@@ -2727,13 +2710,12 @@ class CargoLanePoolTest(LaneHarness):
         r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_RESUME_ERROR="internal")
         self.assertEqual(r.returncode, 0, r.stderr)
         retry, offload = self.decisions()
-        self.assertEqual((retry["decision"], retry["sandbox"], retry["sandbox_id"]), ("retry", "pool-cargo-drawbar-01", stopped))
+        self.assertEqual((retry["decision"], retry["sandbox"], retry["sandbox_id"]), ("retry", "pool-cargo-ottoops--drawbar-01", stopped))
         self.assertIn(f"delete {stopped} --yes --json", self.calls("boat"))
         self.assertEqual(offload["decision"], "offload")
 
     def test_a_busy_run_whose_retry_fails_exits_75_with_its_slot_facts(self) -> None:
         self.contended(pool="auto", pool_wait="0")
-        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
         write_exe(self.fake / "sha256sum", '#!/usr/bin/env bash\necho "sha256sum: write error: No space left on device" >&2\nexit 1\n')
         r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10", FAKE_DF="95")
         self.assertEqual(r.returncode, 75, r.stderr)
@@ -2754,7 +2736,6 @@ class CargoLanePoolTest(LaneHarness):
         self.assertNotIn("infra_reason", run)
 
     def sync_fails_once(self) -> None:
-        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
         write_exe(self.fake / "sha256sum", '#!/usr/bin/env bash\n'
                   'case $HOME in "$FAKE_LOG"/home-*) [ -e "$FAKE_LOG/sha.failed" ] || { : > "$FAKE_LOG/sha.failed"; '
                   'echo "sha256sum: write error: No space left on device" >&2; exit 1; } ;; esac\n'
@@ -2770,9 +2751,9 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 75, r.stderr)
         retry, busy = self.decisions()
         self.assertIn("could not sync", retry["reason"])
-        self.assertIn("could not extend", busy["boat_failure"])
+        self.assertIn(f"boat extend of {second} failed", busy["boat_failure"])
         (run,) = self.assert_runs_complete()
-        self.assertIn("could not extend", run["boat_failure"])
+        self.assertIn(f"boat extend of {second} failed", run["boat_failure"])
         for field in ("stderr_tail", "slot_start", "slot_end"):
             self.assertNotIn(field, run)
 
@@ -2786,18 +2767,18 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("ran on boat", r.stdout)
         (run,) = self.assert_runs_complete()
-        self.assertEqual((run["outcome"], run["sandbox"]), ("ok", "pool-cargo-drawbar-02"))
+        self.assertEqual((run["outcome"], run["sandbox"]), ("ok", "pool-cargo-ottoops--drawbar-02"))
         self.assertIn("could not sync", run["boat_failure"])
         self.assertIn("No space left on device", run["stderr_tail"])
         self.assertEqual(run["slot_start"]["disk_pct"], 95)
 
     def test_a_slot_failure_runs_locally_once_the_machine_is_quiet(self) -> None:
         self.contended(pool="auto", pool_wait="0")
-        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10 0", FAKE_EXTEND_FAILS="1")
+        r = self.cargo("test", CLAUDECODE="1", FAKE_RUSTC="10 0", FAKE_EXEC_REJECT="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertEqual(len(self.boat_calls("new")), 2)
-        self.assertEqual([d["decision"] for d in self.decisions()], ["retry", "local"])
+        self.assertEqual([d["decision"] for d in self.decisions()], ["offload", "retry", "offload", "local"])
         self.assertIn("no longer busy", self.decisions()[-1]["reason"])
 
     def test_a_busy_run_with_no_slot_to_take_is_not_retried(self) -> None:
@@ -2820,13 +2801,10 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_short_pool_wait_is_an_upper_bound(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="1")
         self.seed("01", "running")
-        lock = self.state / "pool" / "drawbar" / "01.lock"
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock, "w") as held:
-            fcntl.flock(held, fcntl.LOCK_EX)
-            began = time.monotonic()
-            r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="10")
-            took = time.monotonic() - began
+        self.hold("01")
+        began = time.monotonic()
+        r = self.cargo("test", CLAUDECODE="1", FAKE_STARTS_LEFT="10")
+        took = time.monotonic() - began
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertLess(took, 4)
 
@@ -2854,17 +2832,6 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([n for n in self.boxes() if n.startswith("pool-cargo-")], [])
 
-    def test_a_stale_retire_mark_spares_the_replacement(self) -> None:
-        current = self.seed("01", "running")
-        slot = self.state / "pool" / "drawbar"
-        slot.mkdir(parents=True, exist_ok=True)
-        (slot / "01.json").write_text(json.dumps({"id": "bx_gone", "retire": True, "slug": "OttoOps/drawbar"}))
-        r = self.cargo("test", CLAUDECODE="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("delete"), [])
-        self.assertEqual(self.offloads()[-1]["via"], "running")
-        self.assertEqual(json.loads((slot / "01.json").read_text())["id"], current)
-
     def test_a_create_that_never_gets_ready_is_deleted(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_NEW_NOT_READY="1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2883,7 +2850,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_failed_hash_leaves_the_tree_and_falls_back(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         (self.repo / "src" / "lib.rs").write_text("pub fn f() -> bool { true }\n")
         r = self.cargo("test", CLAUDECODE="1", FAKE_SHA_FAILS="1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2891,10 +2858,9 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual((tree / "src" / "lib.rs").read_text(), "pub fn f() -> bool { false }\n")
 
     def test_a_full_slot_disk_removes_target_before_the_sync(self) -> None:
-        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         stale = tree / "target" / "debug" / "stale"
         stale.parent.mkdir(parents=True, exist_ok=True)
         stale.write_text("old build\n")
@@ -2918,7 +2884,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_sync_stops_a_leftover_run_first(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        home = self.log / f"home-{self.boxes()['pool-cargo-ottoops--drawbar-01']['id']}"
         left = subprocess.Popen(["setsid", "sleep", "60"], env={**os.environ, "CARGO_LANE_RUN": "1-2"})
         try:
             (home / ".cargo-lane" / "runs" / "1-2").write_text(f"{left.pid}\n")
@@ -2934,7 +2900,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_record_whose_group_id_was_reused_is_dropped(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        home = self.log / f"home-{self.boxes()['pool-cargo-ottoops--drawbar-01']['id']}"
         stranger = subprocess.Popen(["setsid", "sleep", "60"])
         try:
             record = home / ".cargo-lane" / "runs" / "3-4"
@@ -2953,7 +2919,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_record_whose_group_id_another_user_took_is_dropped(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        home = self.log / f"home-{self.boxes()['pool-cargo-ottoops--drawbar-01']['id']}"
         record = home / ".cargo-lane" / "runs" / "5-7"
         record.write_text("1\n")
         r = self.cargo("test", CLAUDECODE="1")
@@ -2984,7 +2950,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_rewrite_that_keeps_size_and_mtime_is_restored(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        lib = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"]) / "src" / "lib.rs"
+        lib = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"]) / "src" / "lib.rs"
         before = lib.stat()
         lib.write_text("pub fn f() -> bool { fals_ }\n")
         os.utime(lib, ns=(before.st_atime_ns, before.st_mtime_ns))
@@ -2998,7 +2964,7 @@ class CargoLanePoolTest(LaneHarness):
         (self.repo / "src" / "m.rs").symlink_to("a.rs")
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         os.utime(tree / "src" / "b.rs", (1_000_000_000, 1_000_000_000))
         (self.repo / "src" / "m.rs").unlink()
         (self.repo / "src" / "m.rs").symlink_to("b.rs")
@@ -3011,24 +2977,27 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_slot_of_another_owner_is_never_reused(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        first = self.boxes()["pool-cargo-drawbar-01"]["id"]
-        (self.log / f"home-{first}" / ".cargo-lane" / "drawbar.owner").unlink()
+        first = self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"]
         self.git("remote", "set-url", "origin", "https://github.com/acme/drawbar.git")
         self.set_config(offload="always", offload_repos="acme/drawbar", pool="auto", pool_wait="0")
+        (self.log / "boat.calls").unlink()
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"delete {first} --yes --json", self.calls("boat"))
-        self.assertIn("is not recorded as acme/drawbar's", r.stderr)
-        self.assertEqual(len(self.boat_calls("new")), 2)
-        self.assertNotEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], first)
+        self.assertFalse([c for c in self.calls("boat") if first in c])
+        (new,) = self.boat_calls("new")
+        self.assertIn("--name pool-cargo-acme--drawbar-01 --json", new)
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-acme--drawbar-01")
+        self.assertEqual(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"], first)
 
-    def test_the_sandbox_refuses_a_slot_marked_for_another_owner(self) -> None:
+    def test_the_sandbox_refuses_a_slot_the_pool_hands_another_owner(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        first = self.boxes()["pool-cargo-drawbar-01"]["id"]
+        first = self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"]
         self.git("remote", "set-url", "origin", "https://github.com/acme/drawbar.git")
         self.set_config(offload="always", offload_repos="acme/drawbar", pool="auto", pool_wait="0")
-        (self.state / "pool" / "drawbar" / "01.json").write_text(json.dumps({"id": first, "slug": "acme/drawbar"}))
+        data = self.pool_state()
+        data["members"][first]["slug"] = "acme/drawbar"
+        self.write_pool_state(data)
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"delete {first} --yes --json", self.calls("boat"))
@@ -3076,6 +3045,37 @@ class CargoLanePoolTest(LaneHarness):
             except ProcessLookupError:
                 pass
 
+    def test_a_lane_slot_and_an_agents_sandbox_share_one_pool_and_one_start_count(self) -> None:
+        shim = self.tmp / "boat-shim"
+        shim.mkdir()
+        (shim / "boat").symlink_to(DRAWBAR)
+        config = self.tmp / ".config" / "drawbar" / "config.toml"
+        config.write_text(config.read_text().replace("[pool]\n", f'[pool]\nboat = "{self.fake / "boat"}"\n', 1))
+        path = f"{shim}:{self.env()['PATH']}"
+        r = self.cargo("test", CLAUDECODE="1", PATH=path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        agent = subprocess.run(["boat", "new", "--type", "large", "--json"], cwd=self.tmp, env=self.env(PATH=path),
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(agent.returncode, 0, agent.stderr)
+        members = self.pool_state()["members"]
+        self.assertEqual(sorted((m["class"], m["status"]) for m in members.values()), [("agent", "leased"), ("cargo", "free")])
+        self.assertEqual((self.log / "starts.used").read_text().strip(), "2")
+        (slot,) = [m for m in members.values() if m["class"] == "cargo"]
+        self.assertTrue([c for c in self.boat_calls("exec") if c.startswith(f"exec {slot['id']} ")])
+
+    def test_without_drawbar_the_lane_starts_no_sandbox_and_runs_locally(self) -> None:
+        for pool in ("auto", "off"):
+            with self.subTest(pool=pool):
+                self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool=pool, pool_wait="0")
+                (self.log / "cargo.calls").unlink(missing_ok=True)
+                r = self.cargo("test", CLAUDECODE="1", CARGO_LANE_SHIM="")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.calls("cargo"), ["test"])
+                self.assertEqual(self.boat_calls("new"), [])
+                self.assertIn("drawbar is not installed, and the pool hands out every sandbox", r.stderr)
+                self.assertEqual(self.decisions()[-1]["decision"], "local")
+
     def test_terminating_boat_cargo_stops_the_remote_run(self) -> None:
         run = subprocess.Popen(["boat-cargo", "--", "test"], cwd=self.repo, env=self.env(FAKE_HOLD="30"),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -3101,6 +3101,9 @@ class CargoLanePoolTest(LaneHarness):
         finally:
             run.kill()
             run.communicate()
+        slot = self.member("pool-cargo-ottoops--drawbar-01")
+        self.assertEqual((slot["status"], slot["retire"]), ("free", False))
+        self.assertEqual(self.boat_calls("delete"), [])
 
     def test_a_rejected_exec_falls_back_even_when_the_probe_fails(self) -> None:
         seeded = self.seed("01", "running")
@@ -3126,7 +3129,7 @@ class CargoLanePoolTest(LaneHarness):
         (self.repo / "src" / "m.rs").symlink_to("b")
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         for name in ("b", "b\n"):
             os.utime(tree / "src" / name, (1_000_000_000, 1_000_000_000))
         (self.repo / "src" / "m.rs").unlink()
@@ -3155,7 +3158,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_member_whose_environment_cannot_be_read_stops_the_cleanup(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        home = self.log / f"home-{self.boxes()['pool-cargo-ottoops--drawbar-01']['id']}"
         hidden = subprocess.Popen(
             ["setsid", sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(60)"],
             env={**os.environ, "CARGO_LANE_RUN": "9-10"},
@@ -3182,7 +3185,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_process_joining_the_group_without_the_token_is_left_running(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        home = self.log / f"home-{self.boxes()['pool-cargo-ottoops--drawbar-01']['id']}"
         ours = subprocess.Popen(
             ["setsid", "bash", "-c", "trap '' TERM; sleep 0.7; env -i sleep 60 & wait"],
             env={**os.environ, "CARGO_LANE_RUN": "5-6"},
@@ -3229,19 +3232,12 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("holds an unknown repository", r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
 
-    def test_an_unwritable_start_lock_falls_back_on_the_one_shot_path(self) -> None:
-        self.set_config(offload="always", offload_repos="OttoOps/drawbar acme/drawbar", pool="auto", pool_wait="0")
-        self.state.mkdir(parents=True, exist_ok=True)
-        (self.state / "pool").write_text("not a directory\n")
-        r = self.cargo("test", CLAUDECODE="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls("cargo"), ["test"])
-        self.assertEqual(self.boat_calls("new"), [])
-
-    def test_an_unusable_pool_directory_falls_back_without_waiting(self) -> None:
+    def test_an_unusable_pool_state_falls_back_without_waiting(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="600")
-        (self.state / "pool").mkdir(parents=True)
-        (self.state / "pool" / "drawbar").write_text("not a directory\n")
+        pool = self.tmp / "xdg-state" / "drawbar" / "pool"
+        shutil.rmtree(pool, ignore_errors=True)
+        pool.parent.mkdir(parents=True, exist_ok=True)
+        pool.write_text("not a directory\n")
         began = time.monotonic()
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -3260,19 +3256,10 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("holds an unknown repository", r.stderr)
         self.assertNotIn("s3cret", r.stdout + r.stderr)
 
-    def test_a_slot_numbered_above_99_is_reused(self) -> None:
-        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
-                        pool_max="OttoOps/drawbar:100")
-        self.seed("100", "running")
-        r = self.cargo("test", CLAUDECODE="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("new"), [])
-        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-100")
-
     def test_a_tracked_file_named_target_is_synced(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         (tree / "target").mkdir(exist_ok=True)
         (tree / "target" / "old").write_text("build output\n")
         (self.repo / ".gitignore").write_text("")
@@ -3285,7 +3272,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_leftover_special_file_is_removed(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         (tree / "src" / "sock").mkdir()
         os.mkfifo(tree / "src" / "sock" / "fifo")
         (tree / "target").mkdir(exist_ok=True)
@@ -3298,7 +3285,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_permission_change_on_the_slot_is_restored(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        tree = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"])
+        tree = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"])
         (tree / "src" / "lib.rs").chmod(0o444)
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -3330,17 +3317,6 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("waiting up to 2 s", r.stderr)
         self.assertEqual(self.boat_calls("new"), [])
 
-    def test_a_cached_id_renamed_away_is_not_a_slot(self) -> None:
-        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
-                        pool_max="OttoOps/drawbar:1")
-        moved = self.seed("01", "running")
-        box = self.log / "boxes" / moved
-        box.write_text(json.dumps({**json.loads(box.read_text()), "name": "renamed"}))
-        r = self.cargo("test", CLAUDECODE="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self.boat_calls("new")), 1)
-        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-01")
-
     def test_a_copy_without_git_never_enters_a_slot(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -3358,13 +3334,13 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("cannot use the sandbox pool here", r.stderr)
         self.assertEqual([o["via"] for o in self.offloads()], ["created", "one-shot"])
-        self.assertEqual(len(self.boat_calls("extend")), 1)
+        self.assertEqual(self.boat_calls("extend"), [])
         self.assertEqual(self.calls("cargo"), ["test"])
 
     def test_a_member_that_cleared_its_token_is_left_running(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        home = self.log / f"home-{self.boxes()['pool-cargo-ottoops--drawbar-01']['id']}"
         ours = subprocess.Popen(
             ["setsid", "bash", "-c", "env -i sleep 60 & wait"],
             env={**os.environ, "CARGO_LANE_RUN": "7-8"},
@@ -3409,7 +3385,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_forged_manifest_is_not_trusted(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        home = self.log / f"home-{self.boxes()['pool-cargo-ottoops--drawbar-01']['id']}"
         tree = home / "drawbar"
         lib = tree / "src" / "lib.rs"
         lib.write_text("pub fn f() -> bool { true }\n")
@@ -3441,7 +3417,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_manifest_tmp_symlink_is_not_followed(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        home = self.log / f"home-{self.boxes()['pool-cargo-drawbar-01']['id']}"
+        home = self.log / f"home-{self.boxes()['pool-cargo-ottoops--drawbar-01']['id']}"
         lib = home / "drawbar" / "src" / "lib.rs"
         (home / ".cargo-lane" / "drawbar.manifest.tmp").symlink_to(lib)
         (home / ".cargo-lane" / "current").unlink()
@@ -3454,7 +3430,7 @@ class CargoLanePoolTest(LaneHarness):
     def test_a_locked_source_directory_is_reopened(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        src = self.sandbox_tree(self.boxes()["pool-cargo-drawbar-01"]["id"]) / "src"
+        src = self.sandbox_tree(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"]) / "src"
         src.chmod(0o555)
         try:
             r = self.cargo("test", CLAUDECODE="1")
@@ -3497,7 +3473,7 @@ class CargoLanePoolTest(LaneHarness):
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.boat_calls("delete"), [f"delete {extra} --yes --json"])
-        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-01")
+        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-ottoops--drawbar-01")
 
     def test_a_repository_named_like_the_state_directory_skips_the_pool(self) -> None:
         self.git("remote", "set-url", "origin", "https://github.com/OttoOps/.cargo-lane.git")
@@ -3511,324 +3487,13 @@ class CargoLanePoolTest(LaneHarness):
         r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101")
         self.assertEqual(r.returncode, 101, r.stderr)
         self.assertEqual(self.boat_calls("delete"), [])
-        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "running")
+        self.assertEqual(self.boxes()["pool-cargo-ottoops--drawbar-01"]["state"], "running")
 
     def cargo_lane(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["cargo-lane", *args], cwd=self.tmp, env=self.env(**extra), capture_output=True, text=True, timeout=60
         )
 
-    def hold(self, nn: str) -> None:
-        slot = self.state / "pool" / "drawbar"
-        slot.mkdir(parents=True, exist_ok=True)
-        fd = os.open(slot / f"{nn}.lock", os.O_WRONLY | os.O_CREAT)
-        self.addCleanup(os.close, fd)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-
-    def test_the_reaper_stops_free_idle_slots_only(self) -> None:
-        now = time.time()
-        idle = self.seed("01", "idle", created=now - 3600, last_use=now - 200)
-        self.seed("02", "running", created=now - 3600, last_use=now - 200)
-        self.hold("02")
-        self.seed("03", "running", created=now - 3600, last_use=now - 60)
-        self.seed("04", "running", created=now - 60)
-        self.seed("", "running", created=now - 86400, name="pool-any-c900edac-01")
-        self.seed("", "running", created=now - 86400, name="cargo-lane-run-drawbar-1-2")
-        self.seed("", "running", created=now - 86400, name="pool-cargo-drawbar-x1")
-        self.seed("", "running", created=now - 86400, name="pool-cargo-drawbar-07")
-        r = self.cargo_lane("pool", "reap", FAKE_TRUST="/opt/bin/cargo-lane")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("stop"), [f"stop {idle} --json"])
-        self.assertEqual(self.boat_calls("delete"), [])
-        boxes = self.boxes()
-        self.assertEqual(boxes["pool-cargo-drawbar-01"]["state"], "stopped")
-        for name in ("pool-cargo-drawbar-02", "pool-cargo-drawbar-03", "pool-cargo-drawbar-04",
-                     "pool-any-c900edac-01", "cargo-lane-run-drawbar-1-2", "pool-cargo-drawbar-x1",
-                     "pool-cargo-drawbar-07"):
-            self.assertEqual(boxes[name]["state"], "running", name)
-        record = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
-        self.assertGreaterEqual(record["reaped"], int(now))
-        self.assertEqual([(d["decision"], d["sandbox"]) for d in self.decisions()], [("stop", "pool-cargo-drawbar-01")])
-
-    def test_the_reaper_retires_slots_by_age_and_by_stopped_time(self) -> None:
-        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
-                        pool_retire_age=str(20 * 86400))
-        now = time.time()
-        day = 86400.0
-        old = self.seed("01", "stopped", created=now - 21 * day, stopped=now - 60)
-        long_stopped = self.seed("02", "stopped", created=now - 15 * day, stopped=now - 660)
-        self.seed("03", "stopped", created=now - 19 * day, stopped=now - 540)
-        self.seed("04", "running", created=now - 30 * day, last_use=now - 10)
-        self.seed("05", "stopped", created=now - 30 * day, stopped=now - 20 * day)
-        self.hold("05")
-        orphan = self.seed("", "stopped", created=now - 25 * day, stopped=now - day, name="pool-cargo-drawbar-06")
-        self.seed("", "stopped", created=now - 30 * day, stopped=now - 20 * day, name="pool-any-98e2d014-01")
-        r = self.cargo_lane("pool", "reap")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sorted(self.boat_calls("delete")),
-                         sorted(f"delete {b} --yes --json" for b in (old, long_stopped, orphan)))
-        self.assertEqual(sorted(self.boxes()), ["pool-any-98e2d014-01", "pool-cargo-drawbar-03",
-                                                "pool-cargo-drawbar-04", "pool-cargo-drawbar-05"])
-        slot = self.state / "pool" / "drawbar"
-        self.assertFalse((slot / "01.json").exists())
-        self.assertFalse((slot / "02.json").exists())
-        self.assertTrue((slot / "03.json").exists())
-
-    def test_the_stopped_retirement_period_is_configurable(self) -> None:
-        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
-                        pool_stopped_retire="3600")
-        now = time.time()
-        stale = self.seed("01", "stopped", created=now - 5 * 3600, stopped=now - 2 * 3600)
-        self.seed("02", "stopped", created=now - 5 * 3600, stopped=now - 1800)
-        r = self.cargo_lane("pool", "status")
-        self.assertIn("retire after 1d00h, or 1h00m stopped", r.stdout)
-        r = self.cargo_lane("pool", "reap")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("delete"), [f"delete {stale} --yes --json"])
-        self.assertEqual(sorted(self.boxes()), ["pool-cargo-drawbar-02"])
-
-    def test_a_stopped_slot_retires_when_the_free_resume_window_closes(self) -> None:
-        now = time.time()
-        warm = self.seed("01", "stopped", created=now - 3600, stopped=now - 9 * 60)
-        cold = self.seed("02", "stopped", created=now - 3600, stopped=now - 11 * 60)
-        r = self.cargo_lane("pool", "status")
-        self.assertIn("retire after 1d00h, or 10m00s stopped", r.stdout)
-        r = self.cargo_lane("pool", "reap")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("delete"), [f"delete {cold} --yes --json"])
-        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], warm)
-        self.assertNotIn("pool-cargo-drawbar-02", self.boxes())
-        self.assertIn("stopped 11m", [d["reason"] for d in self.decisions() if d["decision"] == "delete"][0])
-
-    def test_the_reaper_deletes_orphaned_one_shot_sandboxes(self) -> None:
-        now = time.time()
-        old = self.seed("", "stopped", created=now - 7200, stopped=now - 3600, name="cargo-lane-run-inspan-1796703797-1167207")
-        self.seed("", "stopped", created=now - 900, stopped=now - 300, name="cargo-lane-run-inspan-1796703798-1167208")
-        self.seed("", "running", created=now - 7200, name="cargo-lane-run-inspan-1796703799-1167209")
-        self.seed("", "stopped", created=now - 7200, stopped=now - 3600, name="cargo-lane-run-notes")
-        r = self.cargo_lane("pool", "reap")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("delete"), [f"delete {old} --yes --json"])
-        self.assertIn("deleted one-shot sandbox cargo-lane-run-inspan-1796703797-1167207", r.stderr)
-        self.assertEqual(sorted(self.boxes()), ["cargo-lane-run-inspan-1796703798-1167208",
-                                                "cargo-lane-run-inspan-1796703799-1167209", "cargo-lane-run-notes"])
-
-    def test_the_reaper_rechecks_a_one_shot_sandbox_before_deleting_it(self) -> None:
-        now = time.time()
-        boxes = [self.seed("", "stopped", created=now - 7200, stopped=now - 3600,
-                           name=f"cargo-lane-run-inspan-179670380{n}-116721{n}") for n in range(4)]
-        renamed, resumed, gone, restopped = boxes
-        r = self.cargo_lane("pool", "reap", FAKE_RENAMED=renamed, FAKE_INFO_STOPPING=resumed,
-                            FAKE_INFO_GONE=gone, FAKE_INFO_RESTOPPED=restopped)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("delete"), [])
-        self.assertEqual(r.stderr.count("changed since the list"), 4)
-
-    def test_the_reaper_drops_state_boat_no_longer_lists(self) -> None:
-        now = time.time()
-        self.seed("01", "running", created=now - 60)
-        slot = self.state / "pool" / "drawbar"
-        (slot / "02.json").write_text(json.dumps({"id": "bx_gone", "slug": "OttoOps/drawbar"}))
-        (slot / "03.json").write_text(json.dumps({"id": "bx_held", "slug": "OttoOps/drawbar"}))
-        self.hold("03")
-        (slot / "04.json").write_text(json.dumps({"name": "pool-cargo-drawbar-04", "slug": "OttoOps/drawbar"}))
-        (slot / "05.json").write_text(json.dumps({"id": "bx_new", "lastUse": int(now) + 600}))
-        other = self.state / "pool" / "inspan"
-        other.mkdir()
-        (other / "01.json").write_text(json.dumps({"id": "bx_inspan_gone"}))
-        r = self.cargo_lane("pool", "reap")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sorted(f.name for f in slot.glob("*.json")), ["01.json", "03.json", "05.json"])
-        self.assertEqual(list(other.glob("*.json")), [])
-        self.assertEqual(self.boat_calls("stop") + self.boat_calls("delete"), [])
-
-    def test_the_reaper_touches_nothing_when_the_list_is_unreadable(self) -> None:
-        now = time.time()
-        self.seed("01", "running", created=now - 3600, last_use=now - 3600)
-        (self.state / "pool" / "drawbar" / "02.json").write_text(json.dumps({"id": "bx_gone"}))
-        r = self.cargo_lane("pool", "reap", FAKE_LIST_BAD="1")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("leaving every slot alone", r.stderr)
-        self.assertEqual(self.boat_calls("stop"), [])
-        self.assertTrue((self.state / "pool" / "drawbar" / "02.json").exists())
-
-    def test_a_failed_stop_fails_the_reap(self) -> None:
-        now = time.time()
-        self.seed("01", "running", created=now - 3600, last_use=now - 3600)
-        r = self.cargo_lane("pool", "reap", FAKE_STOP_FAILS="1")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("could not stop", r.stderr)
-        record = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
-        self.assertGreaterEqual(record["reaped"], int(now))
-
-    def test_a_slot_the_reaper_stopped_after_the_list_is_not_used_as_running(self) -> None:
-        box = self.seed("01", "running", created=time.time() - 3600)
-        record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) + 600}))
-        r = self.cargo("test", CLAUDECODE="1", FAKE_INFO_STOPPING=box)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.offloads()[-1]["sandbox"], self.offloads()[-1]["via"]), ("pool-cargo-drawbar-02", "created"))
-        self.assertFalse(any(line.startswith(box) for line in (self.log / "boat.exec").read_text().splitlines()))
-        self.assertEqual(self.boat_calls("resume"), [])
-        self.assertIn("reaped", json.loads(record.read_text()))
-
-    def test_a_reaped_slot_boat_reports_stopping_is_busy(self) -> None:
-        box = self.seed("01", "idle", created=time.time() - 3600)
-        record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 600}))
-        r = self.cargo("test", CLAUDECODE="1", FAKE_INFO_STOPPING=box)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
-        self.assertFalse(any(line.startswith(box) for line in (self.log / "boat.exec").read_text().splitlines()))
-
-    def test_a_reaped_slot_boat_still_runs_is_reused(self) -> None:
-        self.seed("01", "idle", created=time.time() - 3600)
-        record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 5}))
-        r = self.cargo("test", CLAUDECODE="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.offloads()[-1]["sandbox"], self.offloads()[-1]["via"]), ("pool-cargo-drawbar-01", "running"))
-        self.assertNotIn("reaped", json.loads(record.read_text()))
-
-    def test_a_reaped_slot_renamed_since_the_list_is_not_used(self) -> None:
-        box = self.seed("01", "idle", created=time.time() - 3600)
-        record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 5}))
-        r = self.cargo("test", CLAUDECODE="1", FAKE_RENAMED=box)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
-        self.assertFalse(any(line.startswith(box) for line in (self.log / "boat.exec").read_text().splitlines()))
-
-    def test_the_reaper_rechecks_the_auto_stop_time_before_it_acts(self) -> None:
-        now = time.time()
-        idle = self.seed("01", "idle", created=now - 7200, last_use=now - 3600)
-        marked = self.seed("02", "idle", created=now - 7200, last_use=now - 3600)
-        record = self.state / "pool" / "drawbar" / "02.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "retire": True}))
-        r = self.cargo_lane("pool", "reap", FAKE_INFO_TOUCHED=f"{idle} {marked}")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("stop") + self.boat_calls("delete"), [])
-        self.assertIn("extended after its last use", r.stderr)
-
-    def test_a_replacement_without_a_last_use_is_left_alone(self) -> None:
-        old = self.seed("01", "stopped", created=time.time() - 3600)
-        record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({"id": "bx_replacement", "slug": "OttoOps/drawbar", "retire": True}))
-        r = self.cargo("test", CLAUDECODE="1", FAKE_INFO_GONE=old)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("resume"), [])
-        self.assertEqual(json.loads(record.read_text()), {"id": "bx_replacement", "slug": "OttoOps/drawbar", "retire": True})
-
-    def test_the_reaper_leaves_a_slot_extended_after_its_recorded_use(self) -> None:
-        now = time.time()
-        extended = self.seed("01", "idle", created=now - 7200, last_use=now - 3600,
-                             raw={"archiveAfter": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 30 + 3600))})
-        unknown = self.seed("02", "idle", created=now - 7200, last_use=now - 3600, raw={"archiveAfter": None})
-        r = self.cargo_lane("pool", "reap")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("stop"), [])
-        self.assertIn("extended after its last use", r.stderr)
-        self.assertIn("no auto-stop time", r.stderr)
-        self.assertTrue(extended and unknown)
-
-    def test_a_failed_recheck_never_authorizes_a_delete(self) -> None:
-        now = time.time()
-        self.seed("01", "stopped", created=now - 30 * 86400, stopped=now - 86400)
-        r = self.cargo_lane("pool", "reap", FAKE_INFO_ERRS="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("delete"), [])
-
-    def test_taking_a_slot_clears_the_reaper_mark(self) -> None:
-        self.seed("01", "stopped", created=time.time() - 3600)
-        record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "reaped": int(time.time()) - 60}))
-        r = self.cargo("test", CLAUDECODE="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.offloads()[-1]["via"], "resumed")
-        self.assertNotIn("reaped", json.loads(record.read_text()))
-
-    def test_the_reaper_acts_only_on_known_timestamps(self) -> None:
-        now = time.time()
-        day = 86400.0
-        self.seed("01", "stopped", stopped=now - 60, raw={"createdAt": None})
-        offset = self.seed("02", "stopped", stopped=now - 60, raw={
-            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 8 * day))})
-        self.seed("03", "running", raw={"createdAt": None})
-        r = self.cargo_lane("pool", "reap")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("delete"), [f"delete {offset} --yes --json"])
-        self.assertEqual(self.boat_calls("stop"), [])
-
-    def test_the_reaper_treats_a_blank_list_as_unreadable(self) -> None:
-        self.seed("01", "running", created=time.time() - 60)
-        r = self.cargo_lane("pool", "reap", FAKE_LIST_EMPTY="1")
-        self.assertEqual(r.returncode, 1)
-        self.assertTrue((self.state / "pool" / "drawbar" / "01.json").exists())
-
-    def test_the_reaper_rechecks_a_slot_before_it_acts(self) -> None:
-        now = time.time()
-        idle = self.seed("01", "running", created=now - 3600, last_use=now - 3600)
-        old = self.seed("02", "stopped", created=now - 30 * 86400, stopped=now - 86400)
-        r = self.cargo_lane("pool", "reap", FAKE_RENAMED=f"{idle} {old}")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("stop") + self.boat_calls("delete"), [])
-        self.assertIn("changed since the list", r.stderr)
-
-    def test_a_slot_replaced_after_the_list_is_left_to_its_new_owner(self) -> None:
-        old = self.seed("01", "stopped", created=time.time() - 3600)
-        record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({"id": "bx_replacement", "slug": "OttoOps/drawbar", "retire": True,
-                                      "lastUse": int(time.time()) + 600}))
-        r = self.cargo("test", CLAUDECODE="1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn(f"resume {old} --ttl 7200 --json", self.boat_calls("resume"))
-        self.assertEqual(json.loads(record.read_text())["id"], "bx_replacement")
-        self.assertTrue(json.loads(record.read_text())["retire"])
-        self.assertEqual(self.offloads()[-1]["sandbox"], "pool-cargo-drawbar-02")
-
-    def test_pool_status_lists_slots_and_todays_starts(self) -> None:
-        now = time.time()
-        self.seed("01", "idle", created=now - 3600, last_use=now - 125)
-        self.seed("02", "stopped", created=now - 7200, stopped=now - 600)
-        self.hold("02")
-        self.seed("", "running", name="pool-any-c900edac-01")
-        (self.state / "pool" / "drawbar" / "03.json").write_text(json.dumps({"id": "bx_gone"}))
-        (self.log / "starts.used").write_text("7\n")
-        r = self.cargo_lane("pool", "status")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("boat starts today: 7 used, 493 left (pool_start_reserve=60)", r.stdout)
-        lines = {line.split()[0]: line for line in r.stdout.splitlines() if line.startswith("pool-")}
-        self.assertEqual(sorted(lines), ["pool-cargo-drawbar-01", "pool-cargo-drawbar-02", "pool-cargo-drawbar-03"])
-        self.assertRegex(lines["pool-cargo-drawbar-01"], r"bx_seed01 +idle +free +idle 2m0[5-9]s +last use \d{4}-")
-        self.assertRegex(lines["pool-cargo-drawbar-02"], r"stopped +held +idle - +last use -")
-        self.assertIn("not in boat list", lines["pool-cargo-drawbar-03"])
-
-    def test_a_retirement_period_with_a_leading_zero_is_decimal(self) -> None:
-        self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_retire_age="0900")
-        now = time.time()
-        self.seed("01", "stopped", created=now - 800, stopped=now - 60)
-        r = self.cargo_lane("pool", "reap")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("delete"), [])
-        self.assertIn("pool-cargo-drawbar-01", self.boxes())
-
-    def test_a_bad_pool_max_entry_keeps_the_default_size(self) -> None:
-        for value in ("OttoOps/drawbar:", "OttoOps/drawbar:-1", "OttoOps/drawbar:x 1"):
-            with self.subTest(pool_max=value):
-                self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
-                                pool_max=value)
-                (self.log / "boxes").mkdir(exist_ok=True)
-                for f in (self.log / "boxes").glob("bx_*"):
-                    f.unlink()
-                shutil.rmtree(self.state / "pool", ignore_errors=True)
-                for nn in range(1, 9):
-                    self.seed(f"{nn:02d}", "running")
-                r = self.cargo("test", CLAUDECODE="1")
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertIn("ignoring pool_max entry", r.stderr)
-                self.assertEqual(self.boat_calls("delete"), [])
-                self.assertEqual(len(self.boxes()), 8)
-                self.assertEqual(self.offloads()[-1]["via"], "running")
 
     def test_each_pool_run_logs_its_slot_path_and_timings(self) -> None:
         for _ in range(2):
@@ -3836,7 +3501,7 @@ class CargoLanePoolTest(LaneHarness):
             self.assertEqual(r.returncode, 101, r.stderr)
         first, second = self.assert_runs_complete()
         self.assertEqual((first["where"], first["path"], first["snapshot"], first["sandbox"]),
-                         ("boat", "golden", "golden-drawbar", "pool-cargo-drawbar-01"))
+                         ("boat", "golden", "golden-drawbar", "pool-cargo-ottoops--drawbar-01"))
         self.assertEqual((second["where"], second["path"]), ("boat", "running"))
         for run in (first, second):
             self.assertEqual((run["cmd"], run["outcome"], run["exit"]), ("test", "test-failure", 101))
@@ -3856,7 +3521,7 @@ class CargoLanePoolTest(LaneHarness):
         self.assertNotIn("snapshot", run)
 
     def record_starts(self, resumed: int, golden: int, *, resumed_ms: int = 120_000, golden_ms: int = 40_000,
-                      age: float = 3600, repo: str = "drawbar") -> None:
+                      age: float = 3600, repo: str = "ottoops--drawbar") -> None:
         self.state.mkdir(parents=True, exist_ok=True)
         t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
         with open(self.state / "runs.jsonl", "a") as f:
@@ -3865,6 +3530,40 @@ class CargoLanePoolTest(LaneHarness):
                                     "exit": 0, "where": "boat", "path": path,
                                     "sandbox": f"pool-cargo-{repo}-0{i % 9 + 1}", "ready_ms": ms + i,
                                     "cargo_ms": 1000}) + "\n")
+
+    def golden_build(self, **extra: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        r = self.cargo_lane("golden", "OttoOps/drawbar", **extra)
+        (new,) = self.boat_calls("new")
+        self.assertIn("--from rust-base --type large --ttl 7200 --no-env --name cargo-lane-golden-drawbar-", new)
+        (built,) = (self.log / "golden.builds").read_text().splitlines()
+        self.assertIn("git clone -q --depth 50 --branch main https://github.com/OttoOps/drawbar", built)
+        return r, self.boat_calls("info")[0].split()[1]
+
+    def test_a_golden_build_is_saved_from_a_one_shot_sandbox_and_deleted(self) -> None:
+        r, box = self.golden_build()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("saved snapshot golden-drawbar", r.stderr)
+        self.assertEqual(self.boat_calls("stop"), [f"stop {box} --json"])
+        self.assertEqual(self.boat_calls("snapshot"), [f"snapshot {box} golden-drawbar --json"])
+        self.assertEqual(self.boat_calls("delete"), [f"delete {box} --yes --json"])
+        self.assertEqual((self.log / "snapshots.saved").read_text(), "golden-drawbar\n")
+        self.assertEqual((self.boxes(), self.pool_state()["members"]), ({}, {}))
+
+    def test_a_golden_build_that_cannot_be_saved_still_deletes_its_sandbox(self) -> None:
+        r, box = self.golden_build(FAKE_SNAPSHOT_FAILS="1")
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"could not save {box} as snapshot golden-drawbar: boat snapshot failed: snapshot_failed", r.stderr)
+        self.assertNotIn("saved snapshot", r.stderr)
+        self.assertEqual(self.boat_calls("delete"), [f"delete {box} --yes --json"])
+        self.assertEqual((self.boxes(), self.pool_state()["members"]), ({}, {}))
+
+    def test_a_failed_golden_build_deletes_its_sandbox_unsaved(self) -> None:
+        r, box = self.golden_build(FAKE_GOLDEN_EXIT="101")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("golden build for OttoOps/drawbar failed with exit 101", r.stderr)
+        self.assertEqual(self.boat_calls("snapshot"), [])
+        self.assertEqual(self.boat_calls("delete"), [f"delete {box} --yes --json"])
+        self.assertEqual((self.boxes(), self.pool_state()["members"]), ({}, {}))
 
     def test_a_slower_resume_creates_from_golden_in_a_free_slot(self) -> None:
         seeded = self.seed("01", "stopped")
@@ -3875,11 +3574,11 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(self.boat_calls("resume"), [])
         (new,) = self.boat_calls("new")
         self.assertIn("--from golden-drawbar", new)
-        self.assertIn("--name pool-cargo-drawbar-02", new)
-        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], seeded)
-        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["state"], "stopped")
+        self.assertIn("--name pool-cargo-ottoops--drawbar-02", new)
+        self.assertEqual(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"], seeded)
+        self.assertEqual(self.boxes()["pool-cargo-ottoops--drawbar-01"]["state"], "stopped")
         offload = self.offloads()[-1]
-        self.assertEqual((offload["sandbox"], offload["via"], offload["start"]), ("pool-cargo-drawbar-02", "created", True))
+        self.assertEqual((offload["sandbox"], offload["via"], offload["start"]), ("pool-cargo-ottoops--drawbar-02", "created", True))
         check = offload["resume_check"]
         self.assertEqual((check["choice"], check["reason"], check["resumed_runs"], check["golden_runs"]),
                          ("golden", "resumes slower", 5, 5))
@@ -3899,38 +3598,33 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(self.boat_calls("resume"), [])
         self.assertEqual(self.boat_calls("delete"), [f"delete {oldest} --yes --json"])
         (new,) = self.boat_calls("new")
-        self.assertIn("--name pool-cargo-drawbar-02 --json", new)
+        self.assertIn("--name pool-cargo-ottoops--drawbar-02 --json", new)
         self.assertIn("--from golden-drawbar", new)
-        self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], recent)
-        self.assertNotEqual(self.boxes()["pool-cargo-drawbar-02"]["id"], oldest)
+        self.assertEqual(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"], recent)
+        self.assertNotEqual(self.boxes()["pool-cargo-ottoops--drawbar-02"]["id"], oldest)
         self.assertEqual((self.log / "starts.used").read_text().strip(), "1")
         offload = self.offloads()[-1]
         self.assertEqual((offload["sandbox"], offload["via"], offload["resume_check"]["choice"]),
-                         ("pool-cargo-drawbar-02", "created", "golden"))
-        record = json.loads((self.state / "pool" / "drawbar" / "02.json").read_text())
-        self.assertEqual(record["id"], self.boxes()["pool-cargo-drawbar-02"]["id"])
-        self.assertNotIn("retire", record)
+                         ("pool-cargo-ottoops--drawbar-02", "created", "golden"))
+        record = self.member("pool-cargo-ottoops--drawbar-02")
+        self.assertEqual((record["id"], record["retire"]), (self.boxes()["pool-cargo-ottoops--drawbar-02"]["id"], False))
 
-    def test_a_full_pool_of_slots_marked_for_deletion_creates_in_a_freed_number(self) -> None:
+    def test_a_slot_marked_for_deletion_is_deleted_and_its_number_created_again(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
-                        pool_max="OttoOps/drawbar:2")
+                        pool_max="OttoOps/drawbar:1")
         retired = self.seed("01", "stopped")
-        record = self.state / "pool" / "drawbar" / "01.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "retire": True}))
-        foreign = self.seed("02", "stopped")
-        record = self.state / "pool" / "drawbar" / "02.json"
-        record.write_text(json.dumps({**json.loads(record.read_text()), "slug": "acme/widgets"}))
-        self.record_starts(5, 5)
+        data = self.pool_state()
+        data["members"][retired]["retire"] = True
+        self.write_pool_state(data)
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("ran on boat", r.stdout)
         self.assertEqual(self.calls("cargo"), [])
         self.assertEqual(self.boat_calls("resume"), [])
-        self.assertEqual(sorted(self.boat_calls("delete")), sorted([f"delete {retired} --yes --json", f"delete {foreign} --yes --json"]))
+        self.assertEqual(self.boat_calls("delete"), [f"delete {retired} --yes --json"])
         (new,) = self.boat_calls("new")
-        self.assertIn("--from golden-drawbar", new)
-        offload = self.offloads()[-1]
-        self.assertEqual((offload["via"], offload["resume_check"]["choice"]), ("created", "golden"))
+        self.assertIn("--name pool-cargo-ottoops--drawbar-01 --json", new)
+        self.assertEqual(self.offloads()[-1]["via"], "created")
 
     def test_a_failed_replacement_delete_resumes_the_slot(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", pool="auto", pool_wait="0",
@@ -3942,14 +3636,13 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("resuming it instead", r.stderr)
         self.assertEqual(self.calls("cargo"), [])
         self.assertEqual(self.boat_calls("delete"), [f"delete {seeded} --yes --json"])
-        self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 7200 --json"])
+        self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 3600 --json"])
         self.assertEqual(self.boat_calls("new"), [])
         offload = self.offloads()[-1]
         self.assertEqual((offload["sandbox"], offload["via"], offload["resume_check"]["choice"]),
-                         ("pool-cargo-drawbar-01", "resumed", "golden"))
-        record = json.loads((self.state / "pool" / "drawbar" / "01.json").read_text())
-        self.assertEqual(record["id"], seeded)
-        self.assertNotIn("retire", record)
+                         ("pool-cargo-ottoops--drawbar-01", "resumed", "golden"))
+        record = self.member("pool-cargo-ottoops--drawbar-01")
+        self.assertEqual((record["id"], record["retire"]), (seeded, False))
 
     def test_too_few_or_faster_resumes_keep_resuming(self) -> None:
         cases = {
@@ -3958,19 +3651,20 @@ class CargoLanePoolTest(LaneHarness):
             "resumes faster": (dict(resumed=5, golden=5, resumed_ms=30_000), {}, "resumes not slower"),
             "resumes as fast": (dict(resumed=5, golden=5, resumed_ms=40_000), {}, "resumes not slower"),
             "outside the window": (dict(resumed=5, golden=5, age=169 * 3600), {}, "fewer than 5 runs of each"),
-            "another repository": (dict(resumed=5, golden=5, repo="inspan"), {}, "fewer than 5 runs of each"),
+            "another repository": (dict(resumed=5, golden=5, repo="ottoops--inspan"), {}, "fewer than 5 runs of each"),
             "no golden snapshot": (dict(resumed=5, golden=5), {"FAKE_NO_GOLDEN": "1"}, "no golden snapshot"),
         }
         for name, (records, env, reason) in cases.items():
             with self.subTest(name):
                 shutil.rmtree(self.log / "boxes", ignore_errors=True)
                 shutil.rmtree(self.state, ignore_errors=True)
+                shutil.rmtree(self.tmp / "xdg-state", ignore_errors=True)
                 (self.log / "boat.calls").unlink(missing_ok=True)
                 seeded = self.seed("01", "stopped")
                 self.record_starts(**records)
                 r = self.cargo("test", CLAUDECODE="1", **env)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 7200 --json"])
+                self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 3600 --json"])
                 self.assertEqual(self.boat_calls("new") + self.boat_calls("delete"), [])
                 offload = self.offloads()[-1]
                 self.assertEqual((offload["via"], offload["resume_check"]["choice"], offload["resume_check"]["reason"]),
@@ -3984,7 +3678,7 @@ class CargoLanePoolTest(LaneHarness):
         self.record_starts(5, 5)
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 7200 --json"])
+        self.assertEqual(self.boat_calls("resume"), [f"resume {seeded} --ttl 3600 --json"])
         self.assertNotIn("resume_check", self.offloads()[-1])
         self.assertNotIn("resume_check", self.runs()[-1])
 
@@ -3995,6 +3689,7 @@ class CargoLanePoolTest(LaneHarness):
                                 pool_max=f"OttoOps/drawbar:{size}")
                 shutil.rmtree(self.log / "boxes", ignore_errors=True)
                 shutil.rmtree(self.state, ignore_errors=True)
+                shutil.rmtree(self.tmp / "xdg-state", ignore_errors=True)
                 (self.log / "boat.calls").unlink(missing_ok=True)
                 (self.log / "cargo.calls").unlink(missing_ok=True)
                 seeded = self.seed("01", "stopped")
@@ -4003,8 +3698,8 @@ class CargoLanePoolTest(LaneHarness):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(self.calls("cargo"), ["test"])
                 self.assertEqual(self.boat_calls("resume") + self.boat_calls("new") + self.boat_calls("delete"), [])
-                self.assertEqual(self.boxes()["pool-cargo-drawbar-01"]["id"], seeded)
-                self.assertIn("no free boat start (60 left today, pool_start_reserve=60)", self.decisions()[-1]["reason"])
+                self.assertEqual(self.boxes()["pool-cargo-ottoops--drawbar-01"]["id"], seeded)
+                self.assertIn("60 boat starts are left today; the cargo class starts a sandbox only while more than 60 remain", self.decisions()[-1]["reason"])
 
     def test_an_unreadable_result_is_logged_with_the_local_fallback(self) -> None:
         self.seed("01", "running")
@@ -4057,13 +3752,7 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("boat starts left: 493 today, 40 this hour, 10 this minute; 433 before pool_start_reserve=60",
                       r.stdout)
 
-    def test_pool_status_reports_an_unreadable_list(self) -> None:
-        r = self.cargo_lane("pool", "status", FAKE_LIST_BAD="1")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("slots: unknown", r.stdout)
-
     def test_enospc_inside_a_slot_records_infra_stderr_and_disk_pct(self) -> None:
-        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
         fake_gh = "gh" + "p_" + "1234567890abcdefghij1234567890abcd"
         err = (
             "compiling drawbar v0.1.0\n"
@@ -4077,7 +3766,7 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 101, r.stderr)
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["where"], run["sandbox"], run["outcome"], run["infra_reason"], run["exit"]),
-                         ("boat", "pool-cargo-drawbar-01", "infra", "enospc", 101))
+                         ("boat", "pool-cargo-ottoops--drawbar-01", "infra", "enospc", 101))
         self.assertIn("No space left on device", run["stderr_tail"])
         self.assertNotIn("supersecretvalue123456", run["stderr_tail"])
         self.assertNotIn(fake_gh[:14], run["stderr_tail"])
@@ -4106,7 +3795,6 @@ class CargoLanePoolTest(LaneHarness):
         self.assert_runs_complete()
 
     def test_sync_enospc_on_direct_boat_cargo_records_infra_and_disk_pct(self) -> None:
-        write_exe(self.fake / "df", '#!/usr/bin/env bash\nprintf "Use%%\\n %s%%\\n" "${FAKE_DF:-10}"\n')
         r = self.cargo("test", CLAUDECODE="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         write_exe(self.fake / "sha256sum", '#!/usr/bin/env bash\necho "sha256sum: write error: No space left on device" >&2\nexit 1\n')
@@ -4115,7 +3803,7 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 75, r.stderr)
         run = self.runs()[-1]
         self.assertEqual((run["outcome"], run["infra_reason"], run["where"], run["sandbox"]),
-                         ("infra", "enospc", "boat", "pool-cargo-drawbar-01"))
+                         ("infra", "enospc", "boat", "pool-cargo-ottoops--drawbar-01"))
         self.assertIn("No space left on device", run["stderr_tail"])
         self.assertEqual(run["slot_start"]["disk_pct"], 95)
         self.assertEqual(run["slot_end"]["disk_pct"], 95)
@@ -4266,7 +3954,7 @@ class CargoLaneRunLogTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["where"], run["path"]), ("local", "local"))
-        self.assertEqual(run["boat_failure"], "could not start a sandbox")
+        self.assertEqual(run["boat_failure"], "could not start a sandbox: boat new failed: limit_reached")
         self.assertNotIn("snapshot", run)
 
     def test_a_run_that_finds_no_slot_is_logged_as_busy(self) -> None:
@@ -4363,7 +4051,7 @@ class CargoLaneRunLogTest(LaneHarness):
             run.communicate()
         (done,) = self.assert_runs_complete()
         self.assertEqual((done["outcome"], done["signal"], done["path"]), ("cancelled", "TERM", "one-shot"))
-        self.assertIn("list --all --json", self.calls("boat"))
+        self.assertIn("delete bx_fake --yes --json", self.calls("boat"))
 
     def test_a_scope_that_cannot_start_cargo_is_an_error(self) -> None:
         r = self.cargo("test", FAKE_SYSTEMD_DOWN="1")
@@ -4534,16 +4222,16 @@ class CargoLaneRunsCommandTest(LaneHarness):
         rows = [
             {"t": fmt(5 * 3600), "pid": 100, "cwd": "/w/old", "run": "100-1", "cmd": "test",
              "outcome": "infra", "infra_reason": "enospc", "exit": 101, "where": "boat", "path": "running",
-             "sandbox": "pool-cargo-drawbar-09", "ready_ms": 1000, "cargo_ms": 5000,
+             "sandbox": "pool-cargo-ottoops--drawbar-09", "ready_ms": 1000, "cargo_ms": 5000,
              "stderr_tail": "old enospc"},
             {"t": fmt(30 * 60), "pid": 101, "cwd": "/w/ok", "run": "101-1", "cmd": "clippy",
              "outcome": "ok", "exit": 0, "where": "local", "path": "local", "ready_ms": 200, "cargo_ms": 1200},
             {"t": fmt(20 * 60), "pid": 102, "cwd": "/w/fail", "run": "102-1", "cmd": "test",
              "outcome": "test-failure", "exit": 101, "where": "boat", "path": "resumed",
-             "sandbox": "pool-cargo-drawbar-02", "ready_ms": 3400, "cargo_ms": 42000},
+             "sandbox": "pool-cargo-ottoops--drawbar-02", "ready_ms": 3400, "cargo_ms": 42000},
             {"t": fmt(10 * 60), "pid": 103, "cwd": "/w/infra", "run": "103-1", "cmd": "test",
              "outcome": "infra", "infra_reason": "enospc", "exit": 101, "where": "boat", "path": "running",
-             "sandbox": "pool-cargo-drawbar-06", "ready_ms": 1500, "cargo_ms": 80000,
+             "sandbox": "pool-cargo-ottoops--drawbar-06", "ready_ms": 1500, "cargo_ms": 80000,
              "slot_start": {"disk_pct": 88, "disk_used_mib": 140000, "disk_total_mib": 160000, "mem_pct": 25},
              "slot_end": {"disk_pct": 100, "disk_used_mib": 160000, "disk_total_mib": 160000, "mem_pct": 60},
              "stderr_tail": "error: No space left on device (os error 28)"},
@@ -4556,10 +4244,10 @@ class CargoLaneRunsCommandTest(LaneHarness):
         all_recent = subprocess.run(["cargo-lane", "runs", "--since", "2h"], cwd=self.tmp, env=self.env(),
                                     capture_output=True, text=True, timeout=60)
         self.assertEqual(all_recent.returncode, 0, all_recent.stderr)
-        self.assertNotIn("pool-cargo-drawbar-09", all_recent.stdout)
+        self.assertNotIn("pool-cargo-ottoops--drawbar-09", all_recent.stdout)
         self.assertIn("clippy", all_recent.stdout)
         self.assertIn("test-failure", all_recent.stdout)
-        self.assertIn("pool-cargo-drawbar-06", all_recent.stdout)
+        self.assertIn("pool-cargo-ottoops--drawbar-06", all_recent.stdout)
         self.assertIn("[enospc]", all_recent.stdout)
         self.assertIn("disk 88% (140000/160000 MiB) -> 100% (160000/160000 MiB)", all_recent.stdout)
         self.assertIn("No space left on device", all_recent.stdout)
@@ -4570,7 +4258,7 @@ class CargoLaneRunsCommandTest(LaneHarness):
         self.assertEqual(failed.returncode, 0, failed.stderr)
         self.assertNotIn("clippy", failed.stdout)
         self.assertIn("test-failure", failed.stdout)
-        self.assertIn("pool-cargo-drawbar-06", failed.stdout)
+        self.assertIn("pool-cargo-ottoops--drawbar-06", failed.stdout)
 
         as_json = subprocess.run(["cargo-lane", "runs", "--since", "2h", "--failed", "--json"], cwd=self.tmp,
                                  env=self.env(), capture_output=True, text=True, timeout=60)
