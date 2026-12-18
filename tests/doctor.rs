@@ -1309,7 +1309,7 @@ fn an_installed_lane_passes_every_lane_check_and_reports_its_runs() {
     for id in LANE_CHECKS {
         assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
     }
-    assert!(checks(&report, "lane.reaper").is_empty(), "{text}");
+    assert!(checks(&report, "lane.retired").is_empty(), "{text}");
     assert!(checks(&report, "lane.old-config").is_empty(), "{text}");
     let version = env!("CARGO_PKG_VERSION");
     assert_eq!(
@@ -1479,12 +1479,13 @@ fn lane_units_that_are_not_drawbars_or_not_loaded_from_drawbars_file_fail() {
     let slice = sb.units().join("cargo-lane.slice");
     let ours = fs::read_to_string(&slice).unwrap();
 
-    sb.lane_unit("cargo-lane-pool.timer", "LoadState=loaded\nNeedDaemonReload=yes");
+    sb.lane_unit("cargo-lane-sccache.service", "LoadState=loaded\nNeedDaemonReload=yes");
     sb.lane_unit("cargo-lane-golden.timer", "LoadState=not-found");
     let stale = assert_problem(&sb, &env, "lane.units", "warn", "run `systemctl --user daemon-reload`");
     assert_eq!(
         stale["message"],
-        "systemd has not loaded cargo-lane-golden.timer; cargo-lane-pool.timer changed since systemd last loaded it"
+        "cargo-lane-sccache.service changed since systemd last loaded it; systemd has not loaded \
+         cargo-lane-golden.timer"
     );
 
     let elsewhere = sb.at("elsewhere/cargo-lane-golden.timer");
@@ -1624,28 +1625,32 @@ fn the_lane_config_and_cargo_lanes_old_config_are_reported() {
 }
 
 #[test]
-fn the_pool_reaper_is_checked_once_the_lane_offloads_runs() {
+fn a_pool_reaper_left_from_an_earlier_lane_is_named_with_how_to_take_it_away() {
     let sb = Sandbox::healthy();
     let path = sb.install_lane();
     let bus = sb.bus();
     let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str())];
-    fs::create_dir_all(sb.home(".config/drawbar")).unwrap();
-    fs::write(sb.home(".config/drawbar/config.toml"), "[lane.cargo]\noffload_repos = [\"acme/widgets\"]\n").unwrap();
-    let off = assert_problem(&sb, &env, "lane.reaper", "warn", "systemctl --user enable --now cargo-lane-pool.timer");
-    assert!(off["message"].as_str().unwrap().contains("is not enabled"), "{off}");
-    fs::write(sb.at("systemd/is-enabled-cargo-lane-pool.timer"), "").unwrap();
-    fs::write(sb.at("systemd/is-active-cargo-lane-pool.timer"), "").unwrap();
-    let (code, report, text) = sb.report(&env);
-    assert_eq!(code, Some(0), "{text}");
-    assert_eq!(check(&report, "lane.reaper")["message"], "cargo-lane-pool.timer is enabled and active");
-
-    fs::write(
-        sb.home(".config/drawbar/config.toml"),
-        "[lane.cargo]\noffload_repos = [\"acme/widgets\"]\npool = \"off\"\n",
-    )
-    .unwrap();
     let (_, report, _) = sb.report(&env);
-    assert!(checks(&report, "lane.reaper").is_empty());
+    assert!(checks(&report, "lane.retired").is_empty());
+
+    let timer = sb.units().join("cargo-lane-pool.timer");
+    fs::write(&timer, format!("{}[Timer]\nOnCalendar=minutely\n", drawbar::install::UNIT_HEADER)).unwrap();
+    let left = assert_problem(&sb, &env, "lane.retired", "warn", "run `drawbar install`, which stops and removes them");
+    assert_eq!(
+        left["message"],
+        "cargo-lane-pool.timer from an earlier cargo lane is still installed; drawbar-pool-reap.timer reaps the lane's \
+         sandboxes now"
+    );
+
+    fs::write(sb.units().join("cargo-lane-pool.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
+    let theirs = assert_problem(
+        &sb,
+        &env,
+        "lane.retired",
+        "warn",
+        "run `systemctl --user disable --now cargo-lane-pool.service cargo-lane-pool.timer`",
+    );
+    assert!(theirs["message"].as_str().unwrap().contains("are still installed"), "{theirs}");
 }
 
 #[test]

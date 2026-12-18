@@ -43,8 +43,8 @@ use crate::{config, protocol, registry};
 mod lane;
 
 pub use lane::{
-    DISPLACED_UNITS, DROP_IN as LANE_DROP_IN, LEGACY_DIR, LEGACY_MARKER, UNITS as LANE_UNITS, lane_installed,
-    legacy_install, took_over,
+    DISPLACED_UNITS, DROP_IN as LANE_DROP_IN, LEGACY_DIR, LEGACY_MARKER, RETIRED as LANE_RETIRED, UNITS as LANE_UNITS,
+    lane_installed, legacy_install, took_over,
 };
 
 /// Exit status when install or uninstall was refused or failed.
@@ -133,8 +133,9 @@ init.defaultRefFormat=files in git's global config when nothing sets it.
 On Linux, with the systemd user manager reachable, it also installs the cargo
 lane: it links ~/.local/bin/cargo, cargo-lane, boat-cargo and mutants-remote
 to the copy, and writes cargo-lane.slice with its CPU drop-in, the
-cargo-lane-sccache service and the cargo-lane golden and pool services and
-timers, enabling no timer. Set enabled = false under [lane] in
+cargo-lane-sccache service and the cargo-lane golden service and timer,
+enabling no timer, and stops and removes the cargo-lane pool reaper an earlier
+lane had. Set enabled = false under [lane] in
 ~/.config/drawbar/config.toml to leave the lane off, or to remove it. It takes
 over a lane that contrib/cargo-lane/install.sh installed, keeping the links and
 units it replaces for uninstall to put back, and moves the keys of

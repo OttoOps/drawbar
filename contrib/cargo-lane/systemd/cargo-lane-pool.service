@@ -1,9 +1,0 @@
-[Unit]
-Description=Stop idle cargo-lane pool sandboxes and retire old ones
-After=network-online.target
-
-[Service]
-Type=oneshot
-Environment="PATH=@PATH@"
-ExecStart="@PREFIX@/bin/cargo-lane" pool reap
-TimeoutStartSec=15min

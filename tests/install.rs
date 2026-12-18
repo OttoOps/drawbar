@@ -15,22 +15,35 @@ const DISABLE: &str = "--user disable --now drawbar-maintenance.timer drawbar-gc
 const PRUNE_ENABLE: &str = "--user enable --now drawbar-worktree-prune.timer";
 const PRUNE_FILES: [&str; 2] = ["drawbar-worktree-prune.service", "drawbar-worktree-prune.timer"];
 const CONFIG: &str = ".config/drawbar/config.toml";
-const LANE_FILES: [&str; 7] = [
+const LANE_FILES: [&str; 5] = [
     "cargo-lane-golden.service",
     "cargo-lane-golden.timer",
-    "cargo-lane-pool.service",
-    "cargo-lane-pool.timer",
     "cargo-lane-sccache.service",
     "cargo-lane.slice",
     "cargo-lane.slice.d",
 ];
 #[cfg(target_os = "linux")]
 const LANE_STOP: [&str; 3] = [
-    "--user disable --now cargo-lane-golden.timer cargo-lane-pool.timer",
-    "--user stop cargo-lane-golden.service cargo-lane-pool.service cargo-lane-sccache.service",
+    "--user disable --now cargo-lane-golden.timer",
+    "--user stop cargo-lane-golden.service cargo-lane-sccache.service",
     "--user daemon-reload",
 ];
 const LANE_OFF: &str = "[lane]\nenabled = false\n";
+/// The cargo-lane pool reaper's units as earlier releases shipped them, which install now retires.
+#[cfg(target_os = "linux")]
+const OLD_POOL_UNITS: [(&str, &str); 2] = [
+    (
+        "cargo-lane-pool.service",
+        "[Unit]\nDescription=Stop idle cargo-lane pool sandboxes and retire old ones\nAfter=network-online.target\n\n\
+         [Service]\nType=oneshot\nEnvironment=\"PATH=@PATH@\"\nExecStart=\"@PREFIX@/bin/cargo-lane\" pool reap\n\
+         TimeoutStartSec=15min\n",
+    ),
+    (
+        "cargo-lane-pool.timer",
+        "[Unit]\nDescription=Run the cargo-lane pool reaper every minute\n\n[Timer]\nOnCalendar=minutely\n\
+         AccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n",
+    ),
+];
 
 #[derive(Debug, PartialEq, Eq)]
 enum Entry {
@@ -1282,7 +1295,6 @@ fn the_lane_units_run_the_linked_cargo_lane_under_drawbars_header() {
         unit.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap().to_owned()
     };
     assert_eq!(exec("cargo-lane-golden.service"), "%h/.local/bin/cargo-lane golden");
-    assert_eq!(exec("cargo-lane-pool.service"), "%h/.local/bin/cargo-lane pool reap");
     let drop_in = fs::read_to_string(units.join(drawbar::install::LANE_DROP_IN)).unwrap();
     let cpus = rustix::thread::sched_getaffinity(None).unwrap().count();
     assert!(drop_in.starts_with(drawbar::install::UNIT_HEADER), "{drop_in}");
@@ -1373,9 +1385,12 @@ fn the_lane_stays_off_without_a_user_manager_or_with_a_unit_loaded_from_elsewher
     sandbox.assert_lane(false);
     sandbox.fail_systemctl("show-environment", false);
 
-    sandbox.shadow("cargo-lane-pool.timer", "/etc/systemd/user/cargo-lane-pool.timer");
+    sandbox.shadow("cargo-lane-golden.timer", "/etc/systemd/user/cargo-lane-golden.timer");
     let out = sandbox.ok(&["install"]);
-    assert!(out.contains("systemd loads cargo-lane-pool.timer from /etc/systemd/user/cargo-lane-pool.timer"), "{out}");
+    assert!(
+        out.contains("systemd loads cargo-lane-golden.timer from /etc/systemd/user/cargo-lane-golden.timer"),
+        "{out}"
+    );
     sandbox.assert_lane(false);
     sandbox.ok(&["uninstall"]);
 }
@@ -1435,7 +1450,7 @@ fn legacy_lane(sandbox: &Sandbox) -> PathBuf {
     let units = sandbox.home(UNIT_DIR);
     fs::create_dir_all(units.join("cargo-lane.slice.d")).unwrap();
     fs::create_dir_all(dir.join("systemd")).unwrap();
-    for (name, template) in drawbar::install::LANE_UNITS {
+    for (name, template) in drawbar::install::LANE_UNITS.into_iter().chain(OLD_POOL_UNITS) {
         fs::write(dir.join("systemd").join(name), template).unwrap();
         fs::write(units.join(name), legacy_unit(&dir, name)).unwrap();
     }
@@ -1450,7 +1465,8 @@ fn legacy_lane(sandbox: &Sandbox) -> PathBuf {
 /// The unit `name` as `contrib/cargo-lane/install.sh` wrote it, installing to `dir`.
 #[cfg(target_os = "linux")]
 fn legacy_unit(dir: &Path, name: &str) -> String {
-    let (_, template) = drawbar::install::LANE_UNITS.into_iter().find(|(unit, _)| *unit == name).unwrap();
+    let (_, template) =
+        drawbar::install::LANE_UNITS.into_iter().chain(OLD_POOL_UNITS).find(|(unit, _)| *unit == name).unwrap();
     if !name.ends_with(".service") {
         return template.to_owned();
     }
@@ -1471,7 +1487,7 @@ fn assert_legacy_lane(sandbox: &Sandbox, legacy: &Path) {
         assert_eq!(fs::read_link(sandbox.home(&format!(".local/bin/{name}"))).unwrap(), legacy.join("bin").join(name));
     }
     let units = sandbox.home(UNIT_DIR);
-    for (name, _) in drawbar::install::LANE_UNITS {
+    for (name, _) in drawbar::install::LANE_UNITS.into_iter().chain(OLD_POOL_UNITS) {
         assert_eq!(fs::read_to_string(units.join(name)).unwrap(), legacy_unit(legacy, name), "{name}");
     }
     assert_eq!(fs::read_to_string(units.join(drawbar::install::LANE_DROP_IN)).unwrap(), "[Slice]\nCPUQuota=800%\n");
@@ -1504,9 +1520,16 @@ fn install_takes_over_an_install_sh_lane_and_uninstall_puts_it_back() {
         assert_eq!(fs::read_link(displaced.join(name)).unwrap(), legacy.join("bin").join(name), "{name}");
     }
     let aside = displaced.join(drawbar::install::DISPLACED_UNITS);
-    for (name, _) in drawbar::install::LANE_UNITS {
+    for (name, _) in drawbar::install::LANE_UNITS.into_iter().chain(OLD_POOL_UNITS) {
         assert_eq!(fs::read_to_string(aside.join(name)).unwrap(), legacy_unit(&legacy, name), "{name}");
     }
+    for name in drawbar::install::LANE_RETIRED {
+        assert!(sandbox.home(UNIT_DIR).join(name).symlink_metadata().is_err(), "{name}");
+    }
+    assert!(out.contains("took away the cargo lane's own pool reaper"), "{out}");
+    let calls = sandbox.systemctl_calls();
+    assert!(calls.contains(&"--user stop cargo-lane-pool.service cargo-lane-pool.timer".to_owned()), "{calls:?}");
+    assert!(!calls.iter().any(|call| call.contains("disable")), "{calls:?}");
     assert_eq!(fs::read_to_string(aside.join(drawbar::install::LANE_DROP_IN)).unwrap(), "[Slice]\nCPUQuota=800%\n");
     assert_eq!(fs::read_to_string(&mine).unwrap(), "[Slice]\nMemoryMax=10G\n");
     assert!(legacy.join(drawbar::install::LEGACY_MARKER).is_file());
@@ -1545,6 +1568,67 @@ fn install_takes_over_an_install_sh_lane_and_uninstall_puts_it_back() {
     after.remove(Path::new(CONFIG));
     after.remove(Path::new(".config/drawbar"));
     assert_eq!(after, before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn install_and_update_stop_and_remove_the_pool_reaper_an_earlier_drawbar_wrote() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    let units = sandbox.home(UNIT_DIR);
+    let write_old = || {
+        for (name, template) in OLD_POOL_UNITS {
+            let body = template.replace("\"@PREFIX@/bin/cargo-lane\"", "%h/.local/bin/cargo-lane");
+            fs::write(units.join(name), format!("{}{body}", drawbar::install::UNIT_HEADER)).unwrap();
+        }
+    };
+    for args in [&["install", "--refresh-units"][..], &["install"]] {
+        write_old();
+        let calls = sandbox.systemctl_calls().len();
+        let out = sandbox.ok(args);
+        for name in drawbar::install::LANE_RETIRED {
+            assert!(out.contains(&format!("drawbar: removed {}", units.join(name).display())), "{args:?}: {out}");
+            assert!(units.join(name).symlink_metadata().is_err(), "{args:?}: {name}");
+        }
+        assert!(out.contains("drawbar-pool-reap.timer reaps its sandboxes now"), "{out}");
+        assert_eq!(
+            sandbox.systemctl_calls()[calls..]
+                .iter()
+                .filter(|call| !call.contains("show-environment"))
+                .collect::<Vec<_>>(),
+            [
+                "--user disable --now cargo-lane-pool.timer",
+                "--user stop cargo-lane-pool.service",
+                "--user daemon-reload"
+            ],
+            "{args:?}"
+        );
+        sandbox.assert_lane(true);
+    }
+
+    fs::write(units.join("cargo-lane-pool.timer"), OLD_POOL_UNITS[1].1).unwrap();
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(out.contains("cargo-lane-pool.timer where it is: drawbar did not write it"), "{out}");
+    assert!(units.join("cargo-lane-pool.timer").is_file());
+    sandbox.ok(&["uninstall"]);
+    assert_eq!(fs::read_to_string(units.join("cargo-lane-pool.timer")).unwrap(), OLD_POOL_UNITS[1].1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pool_reaper_that_will_not_stop_stays_for_the_next_install() {
+    let sandbox = Sandbox::with_lane();
+    sandbox.ok(&["install"]);
+    let timer = sandbox.home(UNIT_DIR).join("cargo-lane-pool.timer");
+    fs::write(&timer, format!("{}{}", drawbar::install::UNIT_HEADER, OLD_POOL_UNITS[1].1)).unwrap();
+    sandbox.fail_systemctl("disable", true);
+    let err = sandbox.refused(&["install", "--refresh-units"]);
+    assert!(err.contains("left the cargo lane's retired units in place, so run drawbar install again"), "{err}");
+    assert!(timer.is_file());
+    sandbox.fail_systemctl("disable", false);
+    sandbox.ok(&["uninstall"]);
+    assert!(timer.symlink_metadata().is_err());
+    sandbox.assert_lane(false);
 }
 
 #[cfg(target_os = "linux")]
@@ -1607,7 +1691,7 @@ fn only_what_resolves_into_a_marked_install_sh_lane_is_taken_over() {
     fs::write(&slice, legacy_unit(&legacy, "cargo-lane.slice")).unwrap();
 
     let units = sandbox.home(UNIT_DIR);
-    let pool = legacy_unit(&legacy, "cargo-lane-pool.service");
+    let pool = legacy_unit(&legacy, "cargo-lane-golden.service");
     let path = pool.lines().find(|line| line.starts_with("Environment=\"PATH=")).unwrap();
     let standard = "%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin";
     let paths = [
@@ -1625,7 +1709,9 @@ fn only_what_resolves_into_a_marked_install_sh_lane_is_taken_over() {
         (drawbar::install::LANE_DROP_IN, "[Slice]\nCPUQuota=0%\n".to_owned()),
     ]
     .into_iter()
-    .chain(paths.map(|dirs| ("cargo-lane-pool.service", pool.replace(path, &format!("Environment=\"PATH={dirs}\"")))));
+    .chain(
+        paths.map(|dirs| ("cargo-lane-golden.service", pool.replace(path, &format!("Environment=\"PATH={dirs}\"")))),
+    );
     for (name, contents) in changed {
         let file = units.join(name);
         let kept = fs::read_to_string(&file).unwrap();
