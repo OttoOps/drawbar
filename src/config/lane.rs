@@ -530,6 +530,8 @@ pub struct Run {
     pub refused: Vec<String>,
     /// Where the settings came from.
     pub source: String,
+    /// The `[lane.cargo]` settings that [`Self::settings`] renders.
+    pub cargo: CargoLane,
 }
 
 /// The settings a lane run uses: the config file at `location`, with the file the environment's
@@ -605,8 +607,8 @@ pub fn for_run(location: &Location, env: impl Fn(&str) -> Option<OsString>, mut 
     }
     let mut rendered = render(&settings(&config));
     if rendered.len() > MAX_SETTINGS_BYTES && source != kept {
-        let base = render(&settings(&base));
-        if base.len() <= MAX_SETTINGS_BYTES {
+        let fallback = render(&settings(&base));
+        if fallback.len() <= MAX_SETTINGS_BYTES {
             warn(
                 &format!(
                     "drawbar: ignoring {} from {OVERRIDE_ENV}: with it the cargo lane's settings come to more than \
@@ -616,7 +618,8 @@ pub fn for_run(location: &Location, env: impl Fn(&str) -> Option<OsString>, mut 
                 .replace('\n', "\\n")
                 .replace('\r', "\\r"),
             );
-            rendered = base;
+            rendered = fallback;
+            config = base;
             refused.clear();
             source = kept;
         }
@@ -628,11 +631,12 @@ pub fn for_run(location: &Location, env: impl Fn(&str) -> Option<OsString>, mut 
         )
         .replace('\n', "\\n")
         .replace('\r', "\\r"));
-        rendered = render(&settings(&Config::default()));
+        config = Config::default();
+        rendered = render(&settings(&config));
         refused.clear();
         source = format!("{shown} (ignored; defaults)");
     }
-    Run { settings: rendered, refused, source: source.replace(['\n', '\r'], " ") }
+    Run { settings: rendered, refused, source: source.replace(['\n', '\r'], " "), cargo: config.lane.cargo }
 }
 
 fn same_file(path: &Path, file: Option<&Path>) -> bool {

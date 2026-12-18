@@ -39,7 +39,7 @@ pub const DIR: &str = "lane";
 /// which the script skips when it looks for the real cargo.
 pub const SHIM_ENV: &str = "CARGO_LANE_SHIM";
 /// The environment variable holding the version of the drawbar that ran a lane script, which
-/// `cargo-lane status` and `cargo-lane doctor` report.
+/// `cargo-lane status` reports.
 pub const RELEASE_ENV: &str = "CARGO_LANE_RELEASE";
 /// The environment variable counting how many lane runs started this one, as `DRAWBAR_DEPTH` counts
 /// git shims.
@@ -377,6 +377,55 @@ fn is_lane_dir(dir: &Path) -> bool {
             (name == MARKER && kind.is_file())
                 || (kind.is_dir() && name == "cargo-lane" && only(&dir.join("cargo-lane"), &parts))
         })
+}
+
+/// How the lane directory `dir` differs from what [`ensure`] writes: one line per difference, each
+/// naming its path below `dir`, and none when `dir` holds [`MARKER`] and every file of [`FILES`] as
+/// this binary carries it, a script with its owner's execute bit, and nothing else.
+///
+/// # Errors
+///
+/// The error from reading `dir` itself, `NotFound` when nothing is there.
+pub fn differences(dir: &Path) -> io::Result<Vec<String>> {
+    if !dir.symlink_metadata()?.is_dir() {
+        return Ok(vec!["it is not a directory".to_owned()]);
+    }
+    let mut out = Vec::new();
+    let mut compare = |rel: &str, want: &[u8], executable: bool| {
+        let path = dir.join(rel);
+        match path.symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => out.push(format!("{rel} is missing")),
+            Err(err) => out.push(format!("cannot read {rel}: {err}")),
+            Ok(meta) if !meta.is_file() => out.push(format!("{rel} is not a regular file")),
+            Ok(meta) => match fs::read(&path) {
+                Err(err) => out.push(format!("cannot read {rel}: {err}")),
+                Ok(got) if got != want => out.push(format!("{rel} differs")),
+                Ok(_) if executable && meta.mode() & 0o100 == 0 => out.push(format!("{rel} is not executable")),
+                Ok(_) => {}
+            },
+        }
+    };
+    compare(MARKER, MARKER_TEXT.as_bytes(), false);
+    for file in FILES {
+        compare(file.path, file.contents.as_bytes(), file.executable);
+    }
+    let mut known: Vec<&str> = vec![MARKER, "cargo-lane", "cargo-lane/bin", "cargo-lane/lib"];
+    known.extend(FILES.iter().map(|file| file.path));
+    for parent in ["", "cargo-lane", "cargo-lane/bin", "cargo-lane/lib"] {
+        let Ok(entries) = fs::read_dir(dir.join(parent)) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let rel = if parent.is_empty() {
+                name.to_string_lossy().into_owned()
+            } else {
+                format!("{parent}/{}", name.to_string_lossy())
+            };
+            if !known.contains(&rel.as_str()) {
+                out.push(format!("{rel} is not a file drawbar carries"));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `name` is one drawbar gives an entry of the lane root: a lane directory

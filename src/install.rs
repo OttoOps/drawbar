@@ -43,7 +43,8 @@ use crate::{config, protocol, registry};
 mod lane;
 
 pub use lane::{
-    DISPLACED_UNITS, DROP_IN as LANE_DROP_IN, LEGACY_DIR, LEGACY_MARKER, UNITS as LANE_UNITS, lane_installed, took_over,
+    DISPLACED_UNITS, DROP_IN as LANE_DROP_IN, LEGACY_DIR, LEGACY_MARKER, UNITS as LANE_UNITS, lane_installed,
+    legacy_install, took_over,
 };
 
 /// Exit status when install or uninstall was refused or failed.

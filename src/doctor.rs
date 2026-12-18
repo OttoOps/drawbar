@@ -19,6 +19,8 @@
 //! - `daemons::checks` (Linux): the `git fsmonitor--daemon` processes, their RSS and verdicts, and
 //!   inotify watches against `fs.inotify.max_user_watches`.
 //! - [`drawbard_checks`]: whether `drawbard` answers on its socket in this drawbar's protocol.
+//! - `lane::checks` (Linux): the cargo lane, installed or not, and once installed its directory,
+//!   the tools it runs, its links, `cargo` on `PATH`, its units, slice, reaper, config and state.
 //! - `pool::checks` (Linux): the `boat` shim, that it comes first on `PATH`, the pool's boat config,
 //!   its reaper timer and its state.
 
@@ -41,6 +43,8 @@ use crate::status::{ConfigState, DaemonState, Status, UnitState};
 #[cfg(target_os = "linux")]
 pub mod daemons;
 pub mod gitconfig;
+#[cfg(target_os = "linux")]
+pub mod lane;
 #[cfg(target_os = "linux")]
 pub mod pool;
 pub mod repos;
@@ -82,6 +86,12 @@ per check, with a one-line fix under each problem:
              fs.inotify.max_user_watches (Linux)
   drawbard   drawbard answers on $XDG_RUNTIME_DIR/drawbar/drawbard.sock in this
              drawbar's protocol, and runs when drawbard.service is installed
+  lane       the cargo lane is installed, or says how to add it; once installed,
+             its directory holds the files this drawbar carries, PATH holds
+             bash, jq, flock and systemd-run, its links in ~/.local/bin are
+             drawbar's, cargo on PATH is the lane and a real cargo follows it,
+             its units are drawbar's and loaded, and its slice, pool reaper,
+             config, state and last day of runs (Linux)
   pool       ~/.local/bin/boat is the boat shim when the real boat CLI is
              installed, and comes first on PATH; the pool's boat config is
              private, its reaper timer is enabled, and its state reads (Linux)
@@ -254,7 +264,7 @@ impl Report {
     /// working directory.
     pub fn gather(var: &dyn Fn(&str) -> Option<OsString>, cwd: Option<&Path>) -> Self {
         let ctx = Context { var, cwd, status: Status::gather(var, cwd) };
-        let groups: [fn(&Context<'_>) -> Vec<Check>; 8] = [
+        let groups: [fn(&Context<'_>) -> Vec<Check>; 9] = [
             install_checks,
             path_checks,
             gitconfig::checks,
@@ -262,6 +272,7 @@ impl Report {
             systemd_checks,
             daemon_checks,
             drawbard_checks,
+            lane_checks,
             pool_checks,
         ];
         Self { version: crate::version(), checks: groups.iter().flat_map(|group| group(&ctx)).collect() }
@@ -576,6 +587,16 @@ fn systemd_checks(ctx: &Context<'_>) -> Vec<Check> {
 #[cfg(target_os = "linux")]
 fn daemon_checks(ctx: &Context<'_>) -> Vec<Check> {
     daemons::checks(ctx)
+}
+
+#[cfg(target_os = "linux")]
+fn lane_checks(ctx: &Context<'_>) -> Vec<Check> {
+    lane::checks(ctx)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lane_checks(_ctx: &Context<'_>) -> Vec<Check> {
+    vec![Check::ok("lane.install", "the cargo lane needs systemd, so drawbar installs it on Linux only")]
 }
 
 #[cfg(target_os = "linux")]
