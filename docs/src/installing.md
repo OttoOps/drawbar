@@ -84,8 +84,10 @@ cargo builds, tests and lints in one capped systemd slice. It writes the lane's
 scripts under `~/.local/opt/drawbar/lane`, links `~/.local/bin/cargo`,
 `cargo-lane`, `mutants-remote` and `boat-cargo` to the copy, and writes
 `cargo-lane.slice` and the lane's services and timers in
-`~/.config/systemd/user` without enabling a timer. It needs the systemd user
-manager. When the manager does not answer, or an entry in the lane's way is not
+`~/.config/systemd/user` without enabling a timer. It stops and removes
+`cargo-lane-pool.service` and `.timer`, an earlier lane's own pool reaper,
+since `drawbar-pool-reap.timer` reaps the lane's sandboxes now. It needs the
+systemd user manager. When the manager does not answer, or an entry in the lane's way is not
 drawbar's, install leaves the lane off, says why, and installs the rest; a
 `cargo` it replaces with `--force` comes back at uninstall. A lane that
 `contrib/cargo-lane/install.sh` installed is taken over, and uninstall puts it
@@ -141,7 +143,8 @@ running `drawbard.service` only when systemd loads drawbar's own unit file with
 no drop-ins; otherwise it prints what to check and leaves the daemon running.
 Unlike `--timers`, `--drawbard` and `--prune-worktrees`, it rewrites drawbar's file even when systemd
 loads that unit from another file. It carries an installed cargo lane over to
-the new binary and rewrites the lane's units the same way, but adds no lane, and
+the new binary, rewrites the lane's units the same way, and stops and removes
+the lane's old pool reaper units drawbar wrote, but adds no lane, and
 never adds the boat shim or its timer, so a machine gets them from a plain
 `drawbar install`. `drawbar update` runs it for you.
 

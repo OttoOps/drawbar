@@ -84,8 +84,8 @@ In scope, for example:
   anywhere but to `boat new`.
 - The `boat` shim running a `boat` other than the real CLI, letting a command it
   refuses reach boat, handing back, stopping or deleting a sandbox another
-  agent's lease holds, or running an agent's command with the pool's boat
-  config outside the cargo-lane path ADR 0044 names.
+  agent's lease holds, or running any caller's command, cargo-lane's
+  included, with the pool's boat config.
 
 Out of scope here:
 

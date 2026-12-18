@@ -45,12 +45,14 @@ lease_idle_secs = 1800     # a lease no process holds ends after this long unuse
 wait_secs = 900            # how long an acquire waits for a sandbox to come free
 
 [pool.cargo]
-start_reserve = 60         # boat starts left today below which cargo-lane slots stop starting
+start_reserve = 60         # boat starts left today below which cargo-lane slots and one-shot
+                           # sandboxes stop starting
 slots = 4                  # slots per repository, 0 to 99; 0 refuses its acquires
 repo_slots = {}            # per-repository slot counts, as "OWNER/REPO" = N, in any case
-ttl_secs = 7200            # boat TTL of a slot, and the lease of one no process holds
+ttl_secs = 7200            # boat TTL of a slot or one-shot sandbox when the acquire sets no --ttl,
+                           # and the lease of one no process holds
 wait_secs = 600            # how long an acquire waits for a slot
-type = "large"             # boat machine type of a new slot
+type = "large"             # boat machine type of a new slot, and of a one-shot sandbox without --type
 
 [pool.mutants]
 start_reserve = 250        # boat starts a mutants batch leaves after all of its starts
@@ -150,12 +152,13 @@ followed by `*`. See
 `drawbar install` again to remove the cargo lane; the git shim stays.
 
 `[lane.cargo]` holds the cargo lane's settings, under the names cargo-lane's old
-config gave them; [cargo-lane](cargo-lane.md) says what each one does. The lane
-reads its pool settings from `[pool]`, which took them over as
+config gave them; [cargo-lane](cargo-lane.md) says what each one does. The
+pool's settings moved to `[pool]`, as
 [ADR 0041](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0041-make-drawbar-the-contention-layer-under-one-install.md)
-decided:
+decided, and the pool applies them to the lane's slots and one-shot sandboxes
+([ADR 0045](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md)):
 
-| cargo-lane's old key | Key it reads now |
+| cargo-lane's old key | Key now |
 | --- | --- |
 | `pool_hot_idle` | `pool.hot_idle_secs` |
 | `pool_retire_age` | `pool.retire_age_secs` |
@@ -172,8 +175,10 @@ about its own runs, not the pool's: `pool` picks a pool slot or a one-shot
 sandbox, `pool_disk_wipe_pct` acts on the run's sync, and
 `pool_resume_window_hours` and `pool_resume_min_runs` decide whether the lane
 asks for a golden create. `offload_type` and `offload_ttl` stay too: they set a
-one-shot sandbox's type and every run's TTL, while the lane creates its slots
-as `large` with `pool.cargo.ttl_secs`; it does not read `pool.cargo.type`.
+one-shot sandbox's type and every run's TTL, which the lane passes to the pool,
+so a slot resumed, created or extended for a run gets `offload_ttl`. The pool
+creates slots as `pool.cargo.type`, and uses `pool.cargo.ttl_secs` only for a
+caller that passes no TTL.
 
 The defaults run every build, test and lint the lane routes in
 `cargo-lane.slice` and send nothing to boat: `offload_repos` and

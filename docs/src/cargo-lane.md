@@ -19,7 +19,7 @@ with the git shim, as [Installing](#installing) says
 | The same, from an agent session, while the machine is busy | a warm boat sandbox from the repository's pool | Moves the load off the desktop for about a cent a run. |
 | The same, when boat fails before cargo starts | one more sandbox; then local once the machine is no longer busy, or exit 75 | The run left because the machine was busy (see [When boat cannot serve a run](#when-boat-cannot-serve-a-run)). |
 | `cargo mutants` with up to `mutants_local_max` (40) mutants | the local lane | One run at a time, in a cgroup with no swap. |
-| `cargo mutants` with more, under `mutants_remote_max_dollars` ($0.50) | boat, sharded, when `mutants_remote` is `auto` and more than `mutants_remote_start_reserve` (250) starts remain today; otherwise the local lane | A whole-crate drawbar run takes 17 minutes for about $0.11. |
+| `cargo mutants` with more, under `mutants_remote_max_dollars` ($0.50) | boat, sharded, when `mutants_remote` is `auto` and more than `pool.mutants.start_reserve` (250) starts remain today; otherwise the local lane | A whole-crate drawbar run takes 17 minutes for about $0.11. |
 | `cargo mutants` over the cap and over `mutants_local_hard_max` (200) | refused, exit 75 | Grade it on GitHub Actions, which is free for public repositories. |
 | Nightly whole-crate grading | GitHub Actions | `mutants-nightly.yml`, skipped when the commit is already graded. |
 | Any of the above with `CARGO_LANE=local` (or `off`) | local: tests in the slice after a local slot, mutants on the local lane, builds in the slice | A test that needs this machine. See [Keeping a run here](#keeping-a-run-here-and-the-bypass). |
@@ -118,10 +118,11 @@ while it stays busy ([ADR 0042](https://github.com/OttoOps/drawbar/blob/main/doc
    skips any sandbox with that id or listed under that slot's name, so the
    retry cannot take it even when its delete failed or boat never reported its
    id; a one-shot retry always starts a new sandbox. A failure before boat had
-   a sandbox to give is not retried: every slot busy for `pool_wait`, no start
-   left above the reserve, one of those three errors from a pool resume or
-   create, `boat limits` failing or refusing a start, the start lock held, a
-   missing `boat` or `jq`, or a tree that cannot be packed.
+   a sandbox to give is not retried: every slot busy for
+   `pool.cargo.wait_secs`, no start left above the reserve, one of those three
+   errors from a pool resume or create, `boat limits` failing or refusing a
+   start, a missing `boat`, `jq` or drawbar binary, or a tree that cannot be
+   packed.
 2. When boat still cannot serve the run, cargo-lane checks the machine again
    with the repository's thresholds. If it is no longer busy, the run takes a
    local slot. Otherwise it exits 75 without starting cargo, naming both
@@ -410,36 +411,33 @@ finished grading (exit 0, 2, 3 or 4, with an `outcomes.json`) are cached.
 ## Boat
 
 `mutants-remote` packs the worktree, uncommitted changes included, starts one
-sandbox per shard with `--no-env`, and merges the shards into
-`mutants.out/` as if cargo-mutants had run locally. It starts them only while
-more than `mutants_remote_start_reserve` (250) boat starts remain today,
-counting every shard, so 8 shards need at least 258 left. It reads
-`boat limits` and creates the shard sandboxes under the pool's start lock,
-which it waits up to 60 s for, so a concurrent start cannot spend the reserve
-in between. Each shard's create holds the lock until its `boat new` returns,
-even when the shard's shell is killed mid-create, so the lock is not free
-before every create has ended, at most about 10 minutes. A run cancelled with
-INT, TERM or HUP lets go of its own hold on the lock, then stops its shards
-and waits up to about 12 minutes for them. A shard whose create is still
-running deletes the sandbox once `boat new` returns. Before its final cleanup,
-every run, finished or cancelled, waits up to about 10 minutes until the start
-lock is free, so a create left running by a killed shard has ended and its
-sandbox is deleted too. The cleanup then gives `boat list` and each
-`boat delete` 60 s. With fewer starts left, or when `boat limits` fails, says no
-sandbox can start, shows a full start window or fewer than `min_plan_hours`,
-or the lock stays held, it exits 75 before it starts a sandbox, and cargo-lane
-grades the run on the local lane, as it does whenever boat fails before
-grading. That leaves the day's last 250 starts to offloaded test runs, whose
-pool stops starting sandboxes at `pool_start_reserve` (60).
+sandbox per shard, and merges the shards into `mutants.out/` as if
+cargo-mutants had run locally. Before it starts any, it asks the pool to count
+every shard's start as one mutants batch, with
+`drawbar pool acquire mutants --count N`. The pool counts them only while more
+than `pool.mutants.start_reserve` (250, `mutants_remote_start_reserve` in the
+old config) boat starts remain today after all of them, so 8 shards need at
+least 258 left, and while no agent waits for a sandbox, as
+[The boat pool](boat-pool.md#classes-and-the-days-starts) says. Each shard
+then starts a one-shot sandbox on one of those counted starts, and once every
+shard has drawn its start the run hands the rest of the batch back. A shard
+deletes its sandbox when it ends, and the pool deletes one whose shard was
+killed while boat started it as soon as boat answers. A run cancelled with
+INT, TERM or HUP stops its shards and waits up to about 12 minutes for them.
+When the pool does not count the batch, or `boat limits` fails, says no sandbox
+can start, shows a full start window or fewer than `min_plan_hours`, it exits
+75 before it starts a sandbox, and cargo-lane grades the run on the local lane,
+as it does whenever boat fails before grading. That leaves the day's last 250
+starts to offloaded test runs, which stop starting sandboxes at
+`pool_start_reserve` (60), and to agents, which stop at 150.
 
 `boat-cargo` runs one `cargo test`, `nextest` or `clippy` on a warm sandbox
 from the repository's pool and streams its output (see
 [The sandbox pool](#the-sandbox-pool)). A run for a repository the pool does
 not cover, as the next section lists, and every run with `pool=off`, gets a
-fresh sandbox instead, as `mutants-remote` does. With the pool on, that
-one-shot run waits up to 60 s for the pool's start lock and keeps
-`pool_start_reserve` as a pool start does. With `pool=off`, cargo-lane only
-checks that boat can start a sandbox at all.
+one-shot sandbox instead, which the pool creates with
+`drawbar pool acquire oneshot`, counts against `pool_start_reserve` as it does
+a slot's start, and deletes when the run ends.
 
 Both tools:
 
@@ -455,45 +453,47 @@ Both tools:
 - refuse to start a sandbox when fewer than `min_plan_hours` (40) of the plan's
   included hours are left.
 
-Each tool deletes a fresh sandbox when its run ends, on success, failure or
-interrupt. A pool slot stays for the next run.
+Each tool gives a fresh sandbox back to the pool when its run ends, on
+success, failure or interrupt, and the pool deletes it. A pool slot stays for
+the next run. Without the drawbar binary, neither tool starts a sandbox.
 
 ### The sandbox pool
 
-Each repository in `offload_repos` has up to `pool_max` slots: the count
-`pool.cargo.repo_slots` gives it in `~/.config/drawbar/config.toml`, else
-`pool.cargo.slots` (4). A run deletes any slot numbered above a lowered
-count. Two entries with the same repository name
-under different owners would share sandbox names, so those repositories, and
-any `boat-cargo` call for a repository not in `offload_repos` or from a tree
-without git, whose repository comes from an unverified `Cargo.toml`, or for a
-repository named `.cargo-lane`, which would collide with the slot's state, keep the
-one-sandbox-per-run path. The desktop records which `OWNER/REPO` each slot
-was created for, and a run for any other repository, or for a slot with no
-record, deletes the slot instead of reusing it. The sandbox keeps a second
-record, as does a golden snapshot `cargo-lane golden` builds (an older
-snapshot is checked by its clone's `origin`), and the sync refuses a slot
-whose record names another repository. A slot is one `large` sandbox named
-`pool-cargo-<repo>-NN`, created on demand from `golden-<repo>` with
-`--no-env` and an auto-stop of `pool_ttl` (7200) seconds. `offload_type`
-applies only to one-shot runs; a slot is always `large`. Each slot has a lock
-and a small JSON file under `~/.local/state/cargo-lane/pool/<repo>/`; the lock
-is held for the whole run, so two runs never share a slot. `boat list` is the
-truth for whether a slot exists and whether it is running; the JSON caches its
-id, creation time, last use, the digest of the tree it last received, and
-the sha256 of the manifest that sync left on the slot. The next sync trusts
-that manifest only when it still matches, so a build that rewrites it on the
-sandbox just makes the next sync hash every file again.
+The lane's slots are the `cargo` class of [the boat pool](boat-pool.md), which
+hands them out, starts, stops and deletes them, and counts their starts with
+every other agent's
+([ADR 0045](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md)).
+Each repository in `offload_repos` has up to `pool.cargo.slots` (4) slots in
+`~/.config/drawbar/config.toml`, or the count `pool.cargo.repo_slots` gives it
+(`pool_max` in the old config), and the pool deletes any slot numbered above a
+lowered count. Two entries with the same repository name under different
+owners keep the one-sandbox-per-run path, as does any `boat-cargo` call for a
+repository not in `offload_repos` or from a tree without git, whose repository
+comes from an unverified `Cargo.toml`, or for a repository named `.cargo-lane`,
+which would collide with the slot's state. The pool records which
+`OWNER/REPO` each slot was created for and hands it only to runs for that
+repository. The sandbox keeps a second record, as does a golden snapshot
+`cargo-lane golden` builds (an older snapshot is checked by its clone's
+`origin`), and the sync refuses a slot whose record names another repository.
+A slot is one sandbox of `pool.cargo.type` (`large`) named
+`pool-cargo-<owner>--<repo>-NN`, created on demand from `golden-<repo>` with
+`--no-env`; `offload_type` applies only to one-shot runs. A run holds its
+slot's lease with its own process as the holder, so two runs never share a
+slot, and the lease ends when that process exits. After its sync the run
+records the sha256 of the manifest sync left on the slot with
+`drawbar pool note`, and the pool returns it with the slot's next grant. The
+next sync trusts that manifest only when it still matches, so a build that
+rewrites it on the sandbox just makes the next sync hash every file again.
 
-An offloaded run takes a slot in this order, the most recently used first
-within each step:
+An offloaded run asks the pool for a slot with `drawbar pool acquire cargo`,
+which takes one in this order:
 
 1. a running slot nobody holds, which spends no start;
-2. a stopped slot, resumed with `boat resume --ttl 7200`;
-3. a new slot, while the repository has fewer than `pool_max`;
+2. the stopped slot used last, resumed;
+3. a new slot, in the first free number;
 4. if every usable slot is busy, including one another run is still starting,
-   it waits up to `pool_wait` (600) seconds for one to free up, checking every
-   5 seconds, or every second while another run holds the start lock;
+   it waits up to `pool.cargo.wait_secs` (600, `pool_wait` in the old config)
+   seconds for one to free up;
 5. otherwise boat cannot serve the run (see
    [When boat cannot serve a run](#when-boat-cannot-serve-a-run)).
 
@@ -503,14 +503,14 @@ completion records from the last `pool_resume_window_hours` (168) hours of
 [the run log](#the-run-log): those whose `sandbox` is one of this repository's
 slots and that have a `ready_ms`. With at least `pool_resume_min_runs` (5)
 records of each `path`, `resumed` and `golden`, and a median `ready_ms` for
-`resumed` above the median for `golden`, it creates from `golden-<repo>`
-instead of resuming:
+`resumed` above the median for `golden`, it asks the pool to create from
+`golden-<repo>` instead of resuming (`--prefer-create`):
 
-- in a free slot number, while the repository has fewer than `pool_max`;
-- otherwise in the number of the least recently used stopped slot. It deletes
-  that slot first, after the start check below has passed, so a run that may
-  not start a sandbox never deletes one. When that delete fails, the run
-  clears the slot's deletion mark and resumes it instead.
+- in a free slot number, while the repository has fewer slots than its count;
+- otherwise in the number of the least recently used stopped slot. The pool
+  deletes that slot first, after the start check below has passed, so a run
+  that may not start a sandbox never deletes one. When that delete fails, it
+  resumes a slot instead.
 
 With fewer records, resumes as fast as golden creates or faster, no
 `golden-<repo>` snapshot, or `pool_resume_window_hours=0`, the order above
@@ -518,16 +518,16 @@ holds. Once golden creates win, few new resumes are recorded, so after
 `pool_resume_window_hours` without enough of them the run resumes again and
 measures afresh.
 
-Steps 2 and 3 are budgeted as a boat start, so they run only while
-`boat limits` reports `canStart`, no full start window, more than
-`pool_start_reserve` (60) starts left today, a free start this hour and this
-minute, and at least `min_plan_hours` included hours. A count that
-`boat limits` leaves out counts as none left. One lock under `~/.local/state/cargo-lane/pool/` covers that check and
-the start that follows, for every repository and for `mutants-remote`, so
-concurrent runs cannot spend the reserve between them. Before
-each run cargo-lane resets the slot's auto-stop to `offload_ttl` (3600)
-seconds, so an idle slot stops on its own within an hour of its last run.
-When the run ends the slot stays running for the next one.
+Steps 2 and 3 spend a boat start, which the pool counts with every other
+class's ([The boat pool](boat-pool.md#classes-and-the-days-starts)): they run
+only while more than `pool_start_reserve` (60, `pool.cargo.start_reserve`)
+starts are left today, after the starts other acquires have begun, and while
+boat says a sandbox can start, its start window is not full, a start is left
+this hour and this minute, and at least `min_plan_hours` included hours are
+left. The pool resumes, creates or extends the slot with an auto-stop of
+`offload_ttl` (3600) seconds, which the run passes it, so an idle slot stops on
+its own within an hour of its last run. When the run ends it hands the slot
+back, and the slot stays running for the next one.
 
 A reused slot must never build stale code, whichever worktree or branch the
 run comes from, so the upload is synced, not touched. On the sandbox,
@@ -557,32 +557,35 @@ last build.
 
 When boat fails:
 
-- a resume that fails with `snapshot_data_expired` deletes that slot and tries
-  the next;
+- a resume that fails with `snapshot_data_expired` makes the pool delete that
+  slot and try the next;
 - `rate_limited`, `limit_reached` and `no_ready_machine` move on to the next
   step;
-- a create that fails after boat reported the new sandbox's id deletes that
-  sandbox; if boat allocated one without reporting its id, it is left under
-  the slot's name. A later run that finds it in `boat list` before the next
-  reap uses it as that slot. The reaper forgets the slot's file, which has no
-  sandbox id, and after that the next run finds no record and deletes the
-  sandbox;
-- any other failure before cargo starts, such as a failed hydrate, extend or
-  sync, a slot with no runnable cargo, or a `boat exec` that never started
-  cargo, deletes the slot, as does an exec that fails without a cargo exit
-  code cargo-lane can read back from the slot, and the run goes as
+- a create that fails after boat reported the new sandbox's id makes the pool
+  delete that sandbox, or mark it for the reaper when the delete fails; one
+  boat allocated without reporting its id is left under the slot's name, no
+  new slot takes that number while boat lists it, and the reaper deletes it
+  once it has been stopped for `pool.stopped_retire_secs`;
+- a running slot boat cannot extend is deleted, and the run goes as
+  [When boat cannot serve a run](#when-boat-cannot-serve-a-run) says; one that
+  stopped meanwhile stays, and the pool may resume it;
+- any other failure before cargo starts, such as a failed hydrate or sync, a
+  slot with no runnable cargo, or a `boat exec` that never started cargo, makes
+  the run hand the slot back with `drawbar pool release --retire`, which
+  deletes it, as does an exec that fails without a cargo exit code cargo-lane
+  can read back from the slot, and the run goes as
   [When boat cannot serve a run](#when-boat-cannot-serve-a-run) says;
 - a cargo failure is the run's result, and the slot stays;
 - an interrupted run marks itself cancelled on the slot, so a cargo it
-  already dispatched never starts, and stops its process group; the next sync
-  stops each process still left in that run's group that carries its token,
-  such as one a test started in the background, before it changes a file. It
-  leaves any other process in the group running, such as one that cleared its
-  environment or an unrelated process that took the group's ID after the run
-  ended, and once no process in the group carries the token it drops the
-  run's record and goes on. It deletes the slot instead when a process in the
-  group runs as the same user but hides its environment, so its token cannot
-  be read.
+  already dispatched never starts, stops its process group, and hands the
+  slot back; the next sync stops each process still left in that run's group
+  that carries its token, such as one a test started in the background, before
+  it changes a file. It leaves any other process in the group running, such as
+  one that cleared its environment or an unrelated process that took the
+  group's ID after the run ended, and once no process in the group carries the
+  token it drops the run's record and goes on. It deletes the slot instead when
+  a process in the group runs as the same user but hides its environment, so
+  its token cannot be read.
 
 Each pool offload in `decisions.jsonl` has `"decision":"offload"` with its
 `run`, `cmd`, `reason` and `repo`, and names its `sandbox`, how it got it (`via`:
@@ -599,79 +602,27 @@ boat, so a `local`, `retry` or `busy` entry follows when boat cannot start
 the sandbox. The
 entry for a run with `pool=off` has no `via`. `pool=off` turns the pool off.
 
-#### The reaper and pool status
+#### Reaping and status
 
-`cargo-lane pool reap` runs every minute from `cargo-lane-pool.timer`. It
-reads `boat list` once and acts only on sandboxes named
-`pool-cargo-<repo>-NN`; every other sandbox on the account is left alone. It
-skips a slot whose lock a run holds, and one a run took after the list was
-read. Otherwise:
+`drawbar-pool-reap.timer` reaps the lane's slots and one-shot sandboxes with
+every other pooled sandbox, as [Reaping](boat-pool.md#reaping) says. It stops
+a running slot nobody holds once it has been idle for `pool.hot_idle_secs`
+(180) seconds, and deletes a stopped slot created more than
+`pool.retire_age_secs` (86400) seconds ago or stopped for more than
+`pool.stopped_retire_secs` (600) seconds (ADR 0033: boat keeps a stopped
+sandbox's machine for 10 minutes, and a later resume costs a start and
+rehydrates the disk on a new machine, no faster than a golden create), as it
+does a slot marked for deletion. It deletes a stopped one-shot sandbox whose
+run died before it was deleted once it has been stopped for
+`pool.stopped_retire_secs`. It never stops a slot a run holds, since the run's
+lease lasts while its process runs. If the timer is off or the reaper dies,
+each slot still stops on its auto-stop, at most `offload_ttl` (3600) seconds
+after its last run. cargo-lane's own reaper, `cargo-lane pool reap` on
+`cargo-lane-pool.timer`, is gone, and `drawbar install` removes its units
+(see [Installing](#installing)).
 
-- a running slot the desktop has a record of, idle for more than
-  `pool_hot_idle` (180) seconds since its last use or its creation,
-  whichever is later, is stopped with
-  `boat stop`. Each run resets the slot's auto-stop, so boat's auto-stop
-  time shows when a run last touched it; when that is more than a minute
-  after the recorded last use, or boat reports no auto-stop time, a run the
-  reaper cannot see may hold the slot, and it is left to its auto-stop. So is
-  a running slot with no record, such as one boat created without reporting
-  its id;
-- a stopped slot created more than `pool_retire_age` (86400) seconds ago, or
-  stopped for more than `pool_stopped_retire` (600) seconds, is deleted
-  (ADR 0033: boat keeps a stopped sandbox's machine for 10 minutes, and a
-  later resume costs a start and rehydrates the disk on a new machine, no
-  faster than a golden create), as is any slot an earlier run marked for deletion but could not
-  delete. When boat does not report a slot's creation or stop time, the rule
-  that needs that time does not apply to it;
-- a stopped one-shot sandbox (`cargo-lane-run-<repo>-<time>-<pid>`) whose
-  run died before it could delete it is deleted once it has been stopped for
-  `pool_stopped_retire` seconds;
-- a slot file under `~/.local/state/cargo-lane/pool/<repo>/` whose sandbox
-  `boat list` no longer shows is removed.
-
-Before each stop or delete the reaper reads the sandbox again with
-`boat info`, and leaves it for the next pass if its name or state changed
-since the list. Before it stops or deletes a running slot it also checks the
-auto-stop time in that fresh reply, so a run that extended the slot after the
-list still keeps it; a slot whose `boat info` fails is skipped too. A reaper
-that cannot read `boat list`, including one that gets no output at all,
-changes nothing and exits 1, as it does when a stop or delete fails, or when
-it cannot open its lock, create a slot directory or write a slot's mark, so
-`systemctl --user status cargo-lane-pool` shows the failure. A reap that
-finds another one running exits 0 at once. Each stop, delete and forgotten
-slot is logged to `decisions.jsonl` with `"cmd":"pool-reap"`, a `decision`
-of `stop`, `delete` or `forget`, the slot's `sandbox` name, its `id` and a
-`reason`. A slot a run deletes, such as one whose snapshot expired, is not
-logged there.
-
-`boat stop` returns while the sandbox is still `stopping`. A run treats a
-slot in that state as busy, as it does one a run holds: it takes another
-slot or waits, and can resume this one once boat lists it as stopped. The
-reaper marks a slot in its JSON before and after it calls `boat stop`. A run
-that finds the mark on a slot listed as running asks `boat info` again, and
-uses the slot only if boat still reports it running under the slot's name, so a stop that boat
-accepted is never raced, whether the stop call failed or the reaper died. A
-run whose slot record names another sandbox than its list, and that cannot
-confirm the listed one with `boat info`, leaves the slot alone too. If the
-timer is off or the reaper dies, each slot still stops on its auto-stop, at
-most `offload_ttl` (3600) seconds after its last run.
-
-The reaper sees which slots runs hold through the locks under
-`~/.local/state/cargo-lane/pool/`. When you move cargo-lane's state with
-`XDG_STATE_HOME` or `CARGO_LANE_STATE`, set the same value for the systemd
-user manager (`systemctl --user set-environment` or `environment.d`).
-Otherwise the reaper reads another directory and stops only slots that
-directory still has a record of, and only when boat shows no run has touched
-them since.
-
-`cargo-lane pool status` prints the pool settings (`pool`, `pool_max`,
-`pool_hot_idle`, `pool_retire_age`, `pool_stopped_retire`,
-`pool_resume_window_hours`, `pool_resume_min_runs`), today's boat starts, used and left, with
-`pool_start_reserve`, and one line per slot, or `slots: none`: its sandbox id,
-boat state, whether a run holds it, how long it has been idle (`-` while a run
-holds it), and its last use. A slot file whose sandbox boat no longer lists is
-shown too, until the next reap removes it. It exits 1 when `boat limits` or
-`boat list` fails.
+`drawbar pool status` shows today's starts, the cargo class's reserve, and
+every slot and one-shot sandbox with its state.
 
 A slot trusts every branch of its repository, as the desktop does. It keeps
 `~/.cargo`, `target/` and anything else a build leaves in its home between
@@ -686,7 +637,10 @@ shares `~/.cargo/bin`. For a repository whose branches you do not trust, such
 as one that builds outside contributors' pull requests, set `pool=off`, which
 gives every offloaded run a fresh sandbox.
 
-`cargo-lane golden OWNER/REPO...` rebuilds the golden snapshots. The installer
+`cargo-lane golden OWNER/REPO...` rebuilds the golden snapshots, each in a
+one-shot sandbox from the pool, which saves it as `golden-<repo>` with
+`drawbar pool release --snapshot` and deletes it whether or not the save
+worked. The installer
 adds a daily `cargo-lane-golden.timer` for the repositories in
 `golden_repos`; enable it with
 `systemctl --user enable --now cargo-lane-golden.timer`.
@@ -728,9 +682,12 @@ It writes the scripts the binary carries to
 for the release and a digest of those files, which nothing changes once it is
 written. It links `cargo`, `cargo-lane`, `mutants-remote` and `boat-cargo` in
 `~/.local/bin` to the drawbar binary, as it links `git`, and installs
-`cargo-lane.slice` with its CPU drop-in, the golden and pool reaper services
-and timers, and the sccache server's service in `~/.config/systemd/user`, each
-with drawbar's `# drawbar unit:` header first. It enables no timer.
+`cargo-lane.slice` with its CPU drop-in, the golden refresh's service and
+timer, and the sccache server's service in `~/.config/systemd/user`, each
+with drawbar's `# drawbar unit:` header first. It enables no timer. It stops
+and removes `cargo-lane-pool.service` and `.timer`, an earlier lane's own
+reaper, which `drawbar-pool-reap.timer` replaced, and names any of them
+drawbar did not write, which it leaves for you to disable and remove.
 `~/.local/bin` has to come before `~/.cargo/bin` on `PATH`.
 
 Called as `cargo`, the binary runs the lane's `cargo` script by its absolute
@@ -795,19 +752,17 @@ install fails and leaves the old file for the next install; when `config.toml`
 is broken, a file cannot be read, or the moved keys would take `config.toml`
 past 64 KiB, it fails before it changes anything.
 
-The reaper, golden and sccache services run `~/.local/bin/cargo-lane` with
-`PATH` set to `~/.local/bin`, the directory `boat` was found in when you
-installed, `~/.cargo/bin`, `/usr/local/bin`, `/usr/bin`, `/bin` and the
-directory `sccache` was found in; run `drawbar install` again if you move
-`boat` or `sccache`. When `boat` on `PATH` is a wrapper that lets only trusted
-callers stop or delete `pool-cargo-` sandboxes, it has to trust the lane's
-`bin/cargo-lane`, which runs the reaper, and `bin/boat-cargo`, which deletes a
-slot that failed; both paths contain `/cargo-lane/bin/`. Enable the reaper with
-`systemctl --user enable --now cargo-lane-pool.timer`; without it an idle slot
-keeps running until its auto-stop.
+The golden and sccache services run `~/.local/bin/cargo-lane` with `PATH` set
+to `~/.local/bin`, the directory `boat` was found in when you installed,
+`~/.cargo/bin`, `/usr/local/bin`, `/usr/bin`, `/bin` and the directory
+`sccache` was found in; run `drawbar install` again if you move `boat` or
+`sccache`. The lane gets every sandbox from the pool, so the lane's sandboxes
+are reaped by `drawbar-pool-reap.timer`, which `drawbar install` enables with
+the boat shim ([The boat pool](boat-pool.md#the-boat-shim)); without it an idle
+slot keeps running until its auto-stop.
 
-`drawbar uninstall` disables both timers, stops the golden refresh, the reaper
-and the sccache server's service, removes the units, the links and every lane directory no run
+`drawbar uninstall` disables the golden timer, stops the golden refresh and the
+sccache server's service, removes the units, the links and every lane directory no run
 holds, and leaves the real `cargo` first on `PATH`. When disabling or stopping
 a unit fails, it keeps the units, the links and the binary, so a later uninstall
 can stop them. When install took over an older lane, uninstall puts that lane
@@ -836,6 +791,9 @@ lane over:
 - Each link, unit and drop-in it replaces moves to
   `~/.local/opt/drawbar/displaced`, the units and the drop-in under
   `displaced/units`. Install leaves the lane off when one is there already.
+- The old lane's pool reaper, `cargo-lane-pool.service` and `.timer`, which
+  this lane no longer has, is stopped and moves to `displaced/units` too, its
+  timer still enabled.
 - `~/.config/cargo-lane/config` moves into `config.toml`, as for any install,
   and the lane's state in `~/.local/state/cargo-lane` stays.
 - The old install's directory stays where it is. `drawbar uninstall` puts the
@@ -871,8 +829,8 @@ bypasses in the last day, and the sccache hit rate.
   the lane directory the installed binary runs holds the files it carries; the
   tools the scripts run (`bash`, `jq`, `flock` and `systemd-run`); the links in
   `~/.local/bin`, `cargo` on `PATH` and the real cargo after it; that the lane's
-  units are drawbar's and loaded; the slice, `cargo-lane-pool.timer` while runs
-  go to pooled sandboxes, the settings, cargo-lane's old config, and the state
+  units are drawbar's and loaded, and that no unit of an earlier lane's pool
+  reaper is left; the slice, the settings, cargo-lane's old config, and the state
   directory; and it counts the last day's runs and bypasses.
   [Status and doctor](status-and-doctor.md#health-checks) lists each `lane`
   check.
@@ -889,7 +847,7 @@ Each routed run (`test`, `nextest`, `clippy` and `mutants`, and a direct
 carries the id as `run`, and when the run ends, one completion record with the
 same `run` is appended to `~/.local/state/cargo-lane/runs.jsonl`. A build that
 logs a decision, such as `unscoped`, or `local` under `CARGO_LANE=local`, gets
-a completion record too; a build that logs nothing gets neither. The reaper's and bypass records carry no `run`.
+a completion record too; a build that logs nothing gets neither. Bypass records carry no `run`.
 
 | Field | Meaning |
 |---|---|
@@ -942,9 +900,10 @@ The lane's settings live in `~/.config/drawbar/config.toml`: its own under
 `[lane.cargo]`, and its boat pool's under `[pool]`, which it shares with
 boat's other pool clients. [Configuration](configuration.md) lists every key
 with its default and maps cargo-lane's old pool keys to `[pool]`. This page
-names each setting as cargo-lane's messages and `cargo-lane pool status` do: by
-its key under `[lane.cargo]`, or by its old key for a pool setting, with
-`key=value` for a value.
+names each setting by its key under `[lane.cargo]`, or under `[pool]` for one
+the pool reads, with `key=value` for a value. `pool_start_reserve` and
+`min_plan_hours` are the lane's names for `pool.cargo.start_reserve` and
+`pool.min_plan_hours`, which cargo-lane's messages use.
 
 The binary reads the file each time it runs a lane script and hands the
 script every setting; the scripts read no config file. A file that cannot be read, or
