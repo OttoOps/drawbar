@@ -27,18 +27,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       statuses: read
     outputs:
       targets: ${{ steps.find.outputs.targets }}
     steps:
-      - name: Find the passed commits the fork pull request left
+      - name: Find the commits the fork pull request left
         id: find
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           set -euo pipefail
@@ -46,38 +50,92 @@ jobs:
             echo "The run names '$HEAD_SHA', not a commit SHA" >&2
             exit 1
           fi
-          prs=$(gh api --paginate -X GET "repos/$REPO/pulls" -f state=open -f per_page=100 |
-            jq -r --arg head "$HEAD_SHA" --arg repo "$HEAD_REPO" \
-              '.[] | select(.head.sha == $head and .head.repo.full_name == $repo) | .number')
+          if [[ ! $WORKFLOW_ID =~ ^[0-9]+$ || ! $RUN_ID =~ ^[0-9]+$ ]]; then
+            echo "The run names invalid workflow/run ids '$WORKFLOW_ID'/'$RUN_ID'" >&2
+            exit 1
+          fi
           left=()
-          for pr in $prs; do
-            oids=$(gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -F number="$pr" -f query="
-              query(\$owner: String!, \$name: String!, \$number: Int!) {
-                repository(owner: \$owner, name: \$name) {
-                  pullRequest(number: \$number) {
-                    commits(last: 100) {
-                      nodes { commit { oid status { context(name: \"ai-review\") { state } } } }
-                    }
-                    timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
-                      nodes {
-                        ... on HeadRefForcePushedEvent {
-                          beforeCommit { oid status { context(name: \"ai-review\") { state } } }
+          add_left() {
+            local oid=$1
+            if [[ $oid != "$HEAD_SHA" && $oid =~ ^[0-9a-f]{40}$ && " ${left[*]:-} " != *" $oid "* ]]; then
+              left+=("$oid")
+            fi
+          }
+          if [[ -n $HEAD_REPO ]]; then
+            if [[ -z $HEAD_BRANCH ]]; then
+              echo "The run for $HEAD_REPO names no head branch" >&2
+              exit 1
+            fi
+            iso_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+            cursor=''
+            found=end
+            for _ in {1..20}; do
+              page_oldest=''
+              for page in {1..10}; do
+                api_args=(-X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs"
+                  -f event=pull_request -f branch="$HEAD_BRANCH" -f per_page=100 -f page="$page")
+                if [[ -n $cursor ]]; then
+                  api_args+=(-f "created=<=$cursor")
+                fi
+                runs=$(gh api "${api_args[@]}")
+                found=$(jq -r --arg repo "$HEAD_REPO" --arg head "$HEAD_SHA" --argjson id "$RUN_ID" '
+                  if (.workflow_runs | length) == 0 then "end"
+                  else [.workflow_runs[]
+                        | select(.head_repository.full_name == $repo and .id < $id and .head_sha != $head)]
+                    | if length == 0 then "next" else "sha:\(max_by(.id).head_sha)" end
+                  end' <<<"$runs")
+                if [[ $found != next ]]; then break; fi
+                page_oldest=$(jq -r '[.workflow_runs[].created_at | select(type == "string" and length > 0)] | min // ""' <<<"$runs")
+              done
+              if [[ $found != next ]]; then break; fi
+              if [[ ! $page_oldest =~ $iso_re ]]; then break; fi
+              if [[ -n $cursor ]] && ! jq -en --arg next "$page_oldest" --arg cur "$cursor" '$next < $cur' >/dev/null; then
+                break
+              fi
+              cursor=$page_oldest
+            done
+            if [[ $found == next ]]; then
+              echo "Could not find an earlier run on $HEAD_REPO:$HEAD_BRANCH within the scan limit" >&2
+              exit 1
+            fi
+            if [[ $found == sha:* ]]; then
+              sha=${found#sha:}
+              if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+                echo "The earlier run names '$sha', not a commit SHA" >&2
+                exit 1
+              fi
+              add_left "$sha"
+            fi
+            prs=$(gh api --paginate -X GET "repos/$REPO/pulls" -f state=open -f per_page=100 |
+              jq -r --arg head "$HEAD_SHA" --arg repo "$HEAD_REPO" \
+                '.[] | select(.head.sha == $head and .head.repo.full_name == $repo) | .number')
+            for pr in $prs; do
+              oids=$(gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -F number="$pr" -f query="
+                query(\$owner: String!, \$name: String!, \$number: Int!) {
+                  repository(owner: \$owner, name: \$name) {
+                    pullRequest(number: \$number) {
+                      commits(last: 100) {
+                        nodes { commit { oid status { context(name: \"ai-review\") { state } } } }
+                      }
+                      timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+                        nodes {
+                          ... on HeadRefForcePushedEvent {
+                            beforeCommit { oid status { context(name: \"ai-review\") { state } } }
+                          }
                         }
                       }
                     }
                   }
-                }
-              }" --jq '.data.repository.pullRequest
-                | (.commits.nodes[].commit), (.timelineItems.nodes[].beforeCommit // empty)
-                | select(.status.context.state == "SUCCESS") | .oid')
-            for oid in $oids; do
-              if [[ $oid != "$HEAD_SHA" && $oid =~ ^[0-9a-f]{40}$ && " ${left[*]} " != *" $oid "* ]]; then
-                left+=("$oid")
-              fi
+                }" --jq '.data.repository.pullRequest
+                  | (.commits.nodes[].commit), (.timelineItems.nodes[].beforeCommit // empty)
+                  | select(.status.context.state == "SUCCESS") | .oid')
+              for oid in $oids; do
+                add_left "$oid"
+              done
             done
-          done
+          fi
           if [[ ${#left[@]} -eq 0 ]]; then
-            echo "No commit the pull request left holds a passing ai-review"
+            echo "No commit the fork pull request left needs another check"
             exit 0
           fi
           printf 'Checking %s again\n' "${left[@]}"
@@ -97,7 +155,8 @@ jobs:
       (github.event.issue.pull_request && (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' ||
         github.event.comment.user.login == 'coderabbitai[bot]' ||
         startsWith(github.event.comment.body, '/ai-review skip')))) &&
-      !cancelled()
+      !cancelled() &&
+      (needs.left.result == 'success' || needs.left.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:

@@ -267,17 +267,23 @@ pull request left turns to failure, and a pull request left alone on a shared
 head is checked on its own. The event of a push from a fork does not name the
 commit the push left, and GitHub runs no workflow for a push while the pull
 request has a merge conflict. After a push from a fork, the `ai-review relay`
-workflow checks again every commit whose `ai-review` passed among the pull
-request's last 100 commits and the commits its last 100 force pushes replaced.
+workflow checks again both the previous distinct head from earlier
+`pull_request` runs of `ai-review gate` on that fork and branch, regardless of
+its status, and every commit whose `ai-review` passed among the pull request's
+last 100 commits and the commits its last 100 force pushes replaced. One case
+stays outside both lookups: a fork head that passed through `/ai-review skip`
+while the pull request had a merge conflict, then had more commits pushed on
+top before a rebase replaced them all, has no `pull_request` run and is not the
+force push's `beforeCommit`.
 Runs that check the same commit go one at a time, and a newer one cancels an
 older one, so the last check of a commit sees every pull request that moved to
 or from it. Runs started by a comment do not wait for the others, so every run
 checks the commit again after it sets the status, and sets it again when the
 answer changed in between, such as when the `ai-review-skip` label was removed.
 
-When the workflow cannot read pull requests, reviews, comments, check runs,
-statuses or the merge queue from the GitHub API, or cannot set the status, the
-run fails, and `ai-review` keeps the last status set. Re-run the workflow, or
+When the workflow cannot read pull requests, workflow runs, reviews, comments,
+check runs, statuses or the merge queue from the GitHub API, or cannot set the
+status, the run fails, and `ai-review` keeps the last status set. Re-run the workflow, or
 trigger it again by adding or removing a label on the pull request.
 
 In a merge queue, the workflow sets `ai-review` on the queue's merge commit.
