@@ -2,7 +2,6 @@
 # shellcheck disable=SC2154
 # usage: cargo-lane route REAL_CARGO SUBCOMMAND ARGS...   (called by the cargo shim)
 #        cargo-lane status
-#        cargo-lane doctor
 #        cargo-lane runs [--since DUR] [--failed] [--json]
 #        cargo-lane pool reap|status
 set -u
@@ -551,77 +550,14 @@ run_times() {
 }
 
 doctor() {
-  local rc=0 shim real first first_real missing=() lim timer
-  check_ok() { printf 'ok    %s: %s\n' "$1" "$2"; }
-  check_warn() { printf 'warn  %s: %s\n' "$1" "$2"; [ -z "${3:-}" ] || printf '      fix: %s\n' "$3"; rc=1; }
-  check_fail() { printf 'fail  %s: %s\n' "$1" "$2"; [ -z "${3:-}" ] || printf '      fix: %s\n' "$3"; rc=1; }
-  echo "cargo-lane doctor"
-  echo
-  if [ -n "${CARGO_LANE_RELEASE:-}" ]; then
-    check_ok install "drawbar $CARGO_LANE_RELEASE runs the lane from the files its binary carries"
-  else
-    check_ok install "running from source checkout"
-  fi
-  shim=$(readlink -f "$here/cargo")
-  if real=$(cl_find_real_cargo "$shim"); then
-    first=$(type -P cargo || true)
-    first_real=""
-    [ -z "$first" ] || first_real=$(readlink -f "$first")
-    if [ -n "$first" ] && case ":$shim:${CARGO_LANE_SHIM:-}:" in *":$first_real:"*) true ;; *) false ;; esac; then
-      check_ok path.shim "cargo on PATH is $first (real cargo: $real)"
-    else
-      check_warn path.shim "cargo on PATH is ${first:-not found}, not $shim" "put the cargo-lane bin directory ahead of ~/.cargo/bin on PATH"
-    fi
-  else
-    check_fail path.shim "no real cargo found on PATH after $shim" "ensure ~/.cargo/bin is on PATH"
-  fi
-  if [ -n "${CARGO_LANE_SETTINGS+x}" ] && case ${CARGO_LANE_SOURCE:-} in *"(ignored; defaults)"*) true ;; *) false ;; esac; then
-    check_warn config "$(cl_config_source)" "fix the config file drawbar names on stderr"
-  elif [ -n "${CARGO_LANE_SETTINGS+x}" ]; then
-    check_ok config "$(cl_config_source)"
-  else
-    check_warn config "$(cl_config_source)" "run cargo through drawbar, which reads the lane's settings from its config"
-  fi
-  if mkdir -p "$CL_STATE" 2>/dev/null && [ -w "$CL_STATE" ]; then
-    check_ok state "$CL_STATE (writable)"
-  else
-    check_fail state "$CL_STATE is not writable" "check permissions on $CL_STATE"
-  fi
-  command -v jq >/dev/null 2>&1 || missing+=(jq)
-  command -v flock >/dev/null 2>&1 || missing+=(flock)
-  if [ ${#missing[@]} = 0 ]; then
-    check_ok tools "jq and flock available"
-  else
-    check_fail tools "missing required tools: ${missing[*]}" "install ${missing[*]}"
-  fi
-  case ${CARGO_LANE_SYSTEMD:-$scope} in
-    off|0) check_ok systemd.slice "scope is off" ;;
-    *)
-      if cl_scope_ok; then
-        check_ok systemd.slice "$scope_slice reachable"
-      else
-        check_warn systemd.slice "systemd-run --user --scope is unavailable; builds run unscoped" "check systemctl --user status"
-      fi ;;
-  esac
-  if [ "$offload" != off ] && [ "$pool" != off ] && cl_scope_ok; then
-    timer=$(systemctl --user is-active cargo-lane-pool.timer 2>/dev/null || true)
-    if [ "$timer" = active ]; then
-      check_ok systemd.pool_timer "cargo-lane-pool.timer is active"
-    else
-      check_warn systemd.pool_timer "cargo-lane-pool.timer is ${timer:-inactive}" "run systemctl --user enable --now cargo-lane-pool.timer"
-    fi
-  fi
-  if [ "$offload" != off ] || [ "$mutants_remote" = auto ]; then
-    if ! command -v boat >/dev/null 2>&1; then
-      check_warn boat.limits "boat CLI not found" "install boat or set offload=off and mutants_remote=off"
-    elif lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) \
-        && jq -e '.starts.day.remaining | numbers' >/dev/null 2>&1 <<<"$lim"; then
-      check_ok boat.limits "$(jq -r --argjson r "$pool_start_reserve" '"\(.starts.day.remaining) starts left today (\([.starts.day.remaining - $r, 0] | max) before pool_start_reserve=\($r))"' <<<"$lim")"
-    else
-      check_warn boat.limits "boat limits failed or returned unreadable JSON" "check boat auth with boat limits"
-    fi
-  fi
-  return "$rc"
+  local shim
+  echo "cargo-lane: drawbar doctor checks the cargo lane now" >&2
+  local IFS=:
+  for shim in ${CARGO_LANE_SHIM:-}; do
+    [ -x "$shim" ] && [ ! -d "$shim" ] && exec "$shim" doctor "$@"
+  done
+  echo "cargo-lane: run \`drawbar doctor\`" >&2
+  return 2
 }
 
 runs() {
@@ -734,7 +670,7 @@ case ${1:-} in
       route_offload "$real" "$sub" "$@"
     fi ;;
   status) status ;;
-  doctor) doctor; exit $? ;;
+  doctor) shift; doctor "$@"; exit $? ;;
   runs) shift; runs "$@" ;;
   pool)
     [ "$0" = "$self" ] || exec "$self" "$@"
@@ -750,5 +686,5 @@ case ${1:-} in
     [ $# -ge 1 ] || set -- $golden_repos
     [ $# -ge 1 ] || { echo "usage: cargo-lane golden OWNER/REPO... (or set golden_repos in $(cl_config_source))" >&2; exit 2; }
     rc=0; for s in "$@"; do ( golden "$s" ) || rc=$?; done; exit $rc ;;
-  *) echo "usage: cargo-lane route REAL SUB ARGS... | cargo-lane status | cargo-lane doctor | cargo-lane runs [--since DUR] [--failed] [--json] | cargo-lane golden OWNER/REPO... | cargo-lane pool reap|status" >&2; exit 2 ;;
+  *) echo "usage: cargo-lane route REAL SUB ARGS... | cargo-lane status | cargo-lane runs [--since DUR] [--failed] [--json] | cargo-lane golden OWNER/REPO... | cargo-lane pool reap|status" >&2; exit 2 ;;
 esac

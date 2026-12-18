@@ -459,7 +459,8 @@ pub fn lane_installed(layout: &Layout) -> bool {
 /// The directory of a lane `contrib/cargo-lane/install.sh` installed that is still in place: the
 /// marked directory one of the lane's links resolves into, else the marked [`LEGACY_DIR`] while a
 /// lane unit drawbar did not write is there.
-fn legacy_install(layout: &Layout) -> Option<PathBuf> {
+#[must_use]
+pub fn legacy_install(layout: &Layout) -> Option<PathBuf> {
     let linked = embedded::SCRIPTS.into_iter().find_map(|name| legacy_dir_of(&layout.bin.join(name), name));
     linked.or_else(|| {
         let theirs = unit_paths(layout).any(|path| unit_is_ours(&path).ok().flatten() == Some(false));

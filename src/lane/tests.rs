@@ -110,6 +110,33 @@ fn ensure_writes_each_file_once_with_its_mode() {
 }
 
 #[test]
+fn differences_name_what_a_lane_directory_lacks_or_holds_besides_the_carried_files() {
+    let tmp = TempDir::new();
+    let root = tmp.0.join("lane");
+    let dir = root.join(dir_name());
+    assert_eq!(differences(&dir).unwrap_err().kind(), io::ErrorKind::NotFound);
+    ensure(&root, &dir).unwrap();
+    assert_eq!(differences(&dir).unwrap(), Vec::<String>::new());
+
+    fs::remove_file(dir.join("cargo-lane/lib/common.sh")).unwrap();
+    fs::create_dir(dir.join("cargo-lane/lib/common.sh")).unwrap();
+    fs::write(dir.join("cargo-lane/bin/boat-cargo"), "#!/bin/sh\n").unwrap();
+    fs::create_dir(dir.join("cargo-lane/target")).unwrap();
+    assert_eq!(
+        differences(&dir).unwrap(),
+        [
+            "cargo-lane/bin/boat-cargo differs",
+            "cargo-lane/lib/common.sh is not a regular file",
+            "cargo-lane/target is not a file drawbar carries"
+        ]
+    );
+
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    assert_eq!(differences(&link).unwrap(), ["it is not a directory"]);
+}
+
+#[test]
 fn open_holds_a_shared_lock_that_blocks_removal_and_closes_on_exec() {
     let tmp = TempDir::new();
     let root = tmp.0.join("lane");

@@ -561,12 +561,19 @@ class CargoLaneTest(LaneHarness):
         self.assertNotIn("drawbar ran", r.stderr)
         self.assertEqual(self.calls("cargo"), ["fetch"])
 
-    def test_doctor_accepts_drawbars_cargo_link_first_on_path(self) -> None:
-        bindir, env = self.drawbar_on_path()
-        r = subprocess.run([str(self.lane / "bin" / "cargo-lane"), "doctor"], cwd=self.repo, env=env,
+    def test_doctor_runs_drawbar_doctor_from_the_binary_that_ran_the_lane(self) -> None:
+        bindir = self.tmp / "drawbar-bin"
+        bindir.mkdir()
+        write_exe(bindir / "drawbar", '#!/usr/bin/env bash\necho "drawbar $*"\nexit 7\n')
+        env = self.env(CARGO_LANE_SHIM=f"/elsewhere/drawbar:{bindir / 'drawbar'}")
+        r = subprocess.run([str(self.lane / "bin" / "cargo-lane"), "doctor", "--json"], cwd=self.repo, env=env,
                            capture_output=True, text=True, timeout=60)
-        self.assertIn("ok    install: drawbar 0.30.0 runs the lane from the files its binary carries", r.stdout)
-        self.assertIn(f"ok    path.shim: cargo on PATH is {bindir}/cargo (real cargo: {self.fake}/cargo)", r.stdout)
+        self.assertEqual((r.returncode, r.stdout), (7, "drawbar doctor --json\n"), r.stderr)
+        self.assertEqual(r.stderr, "cargo-lane: drawbar doctor checks the cargo lane now\n")
+        r = subprocess.run([str(self.lane / "bin" / "cargo-lane"), "doctor"], cwd=self.repo, env=self.env(),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertEqual(r.stderr, "cargo-lane: drawbar doctor checks the cargo lane now\ncargo-lane: run `drawbar doctor`\n")
 
     def test_cargo_lane_bypass_passes_everything_through(self) -> None:
         cg = self.tmp / "cgroup"
@@ -1355,15 +1362,6 @@ class CargoLaneTest(LaneHarness):
         r = subprocess.run(["cargo-lane", "status"], cwd=self.repo, env=self.env(CARGO_LANE_RELEASE="0.30.0"),
                            capture_output=True, text=True, timeout=60)
         self.assertTrue(r.stdout.startswith(f"release: drawbar 0.30.0 ({self.lane})\n"), r.stdout)
-
-    def test_doctor_warns_when_drawbar_ignored_the_config(self) -> None:
-        shown = "/home/acme/.config/drawbar/config.toml"
-        for source, line in [(f"{shown} (ignored; defaults)", f"warn  config: {shown} (ignored; defaults)\n"),
-                             (shown, f"ok    config: {shown}\n")]:
-            r = subprocess.run(["cargo-lane", "doctor"], cwd=self.repo,
-                               env=self.env(CARGO_LANE_SETTINGS="", CARGO_LANE_SOURCE=source),
-                               capture_output=True, text=True, timeout=60)
-            self.assertIn(line, r.stdout)
 
     def test_pool_slot_counts_match_repositories_in_any_case(self) -> None:
         script = (f'. "{self.lane}/lib/common.sh"; . "{self.lane}/lib/pool.sh"; cl_load_config; '

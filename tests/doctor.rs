@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -45,6 +45,7 @@ if [ -e "$dir/fail" ]; then cat "$dir/fail" >&2; exit 1; fi
 case "$2" in
   list-units) cat "$dir/list-units" ;;
   is-enabled|is-active) [ -e "$dir/$2-$4" ] ;;
+  daemon-reload) ;;
   show-environment) cat "$dir/environment" ;;
   show)
     shift 2
@@ -149,6 +150,59 @@ esac
         for name in ["git", "drawbar"] {
             symlink(&binary, self.home(".local/bin").join(name)).unwrap();
         }
+    }
+
+    /// A `PATH` of `~/.local/bin`, then stand-ins for the tools the cargo lane runs and the real
+    /// cargo, and nothing else.
+    fn lane_path(&self) -> String {
+        let tools = self.at("tools");
+        fs::create_dir_all(&tools).unwrap();
+        for tool in ["bash", "jq", "flock", "systemd-run", "cargo"] {
+            fs::write(tools.join(tool), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(tools.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cat = ["/usr/bin/cat", "/bin/cat"].into_iter().find(|p| std::path::Path::new(p).exists()).unwrap();
+        let _ = symlink(cat, tools.join("cat"));
+        format!("{}:{}", self.home(".local/bin").display(), tools.display())
+    }
+
+    /// Runs `drawbar install` with [`Self::lane_path`], which installs the cargo lane, and has the
+    /// fake systemd load each lane unit from where install wrote it.
+    fn install_lane(&self) -> String {
+        let path = self.lane_path();
+        let out = self.command(DRAWBAR).env("PATH", &path).arg("install").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("installed the cargo lane"), "{stdout}");
+        for (name, _) in drawbar::install::LANE_UNITS {
+            self.lane_unit(name, &format!("LoadState=loaded\nFragmentPath={}", self.units().join(name).display()));
+        }
+        path
+    }
+
+    /// A runtime directory for `XDG_RUNTIME_DIR` whose `bus` socket tells the cargo lane that the
+    /// systemd user manager listens.
+    fn bus(&self) -> String {
+        let run = self.at("run");
+        fs::create_dir_all(&run).unwrap();
+        if !run.join("bus").exists() {
+            drop(std::os::unix::net::UnixListener::bind(run.join("bus")).unwrap());
+        }
+        run.display().to_string()
+    }
+
+    fn units(&self) -> PathBuf {
+        self.home(".config/systemd/user")
+    }
+
+    /// What the fake systemd shows for the lane unit `name`.
+    fn lane_unit(&self, name: &str, show: &str) {
+        let memory = "ActiveState=active\nMemoryCurrent=1073741824\nMemoryMax=8589934592\n";
+        fs::write(self.at("systemd/units").join(name), format!("Id={name}\n{show}\n{memory}")).unwrap();
+    }
+
+    fn lane_dir(&self) -> PathBuf {
+        self.home(".local/opt/drawbar/lane").join(drawbar::lane::dir_name())
     }
 
     fn gitconfig(&self, body: &str) -> PathBuf {
@@ -301,13 +355,18 @@ fn a_healthy_install_passes_every_check_and_exits_zero() {
         "daemons.fsmonitor",
         "daemons.inotify",
         "drawbard.daemon",
+        "lane.install",
         "pool.shim",
     ] {
         assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
     }
     assert_eq!(check(&report, "repos.lease-lock")["message"], "the lease is free in 1 of 1 configured repositories");
     assert_eq!(check(&report, "daemons.fsmonitor")["message"], "no git fsmonitor--daemon is running");
-    assert!(text.contains("\nhealthy: 17 checks passed\n"), "{text}");
+    assert_eq!(
+        check(&report, "lane.install")["message"],
+        "the cargo lane is not installed; run `drawbar install` to add it"
+    );
+    assert!(text.contains("\nhealthy: 18 checks passed\n"), "{text}");
     assert!(!text.contains("fix:"), "{text}");
 }
 
@@ -1206,4 +1265,500 @@ fn off_path_boat_and_foreign_shim_conflicts_report_accurately() {
     let (code, report, text) = sb.report(&env);
     assert_eq!(code, Some(0), "{text}");
     assert_eq!(check(&report, "pool.shim")["level"], "ok", "{text}");
+}
+
+const LANE_CHECKS: [&str; 12] = [
+    "lane.install",
+    "lane.dir",
+    "lane.tools",
+    "lane.links",
+    "lane.path",
+    "lane.real-cargo",
+    "lane.units",
+    "lane.slice",
+    "lane.config",
+    "lane.state",
+    "lane.runs",
+    "install.config",
+];
+
+fn now_rfc3339(ago_secs: u64) -> String {
+    let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() - ago_secs;
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+#[test]
+fn an_installed_lane_passes_every_lane_check_and_reports_its_runs() {
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    let bus = sb.bus();
+    let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str())];
+
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(0), "{text}");
+    for id in LANE_CHECKS {
+        assert_eq!(check(&report, id)["level"], "ok", "{id} in:\n{text}");
+    }
+    assert!(checks(&report, "lane.reaper").is_empty(), "{text}");
+    assert!(checks(&report, "lane.old-config").is_empty(), "{text}");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        check(&report, "lane.dir")["message"],
+        format!(
+            "the cargo lane runs from {}, which holds the files drawbar {version} carries",
+            sb.lane_dir().display()
+        )
+    );
+    assert_eq!(
+        check(&report, "lane.path")["message"],
+        format!("cargo on PATH is {}, the cargo lane", sb.home(".local/bin/cargo").display())
+    );
+    assert_eq!(
+        check(&report, "lane.real-cargo")["message"],
+        format!("the cargo lane runs the real cargo {}", sb.at("tools/cargo").display())
+    );
+    assert_eq!(
+        check(&report, "lane.slice")["message"],
+        "cargo runs in cargo-lane.slice, which is active, using 1.0 GiB of its 8.0 GiB MemoryMax"
+    );
+    assert_eq!(check(&report, "lane.runs")["message"], "no cargo runs in the last day");
+
+    let state = sb.home(".local/state/cargo-lane");
+    fs::create_dir_all(&state).unwrap();
+    let run = |ago: u64, outcome: &str| format!("{{\"t\":\"{}\",\"outcome\":\"{outcome}\"}}\n", now_rfc3339(ago));
+    let runs = [run(90_000, "infra"), run(60, "ok"), "not json\n".to_owned(), run(30, "test-failure"), run(10, "ok")];
+    fs::write(state.join("runs.jsonl"), runs.concat()).unwrap();
+    let decision = |ago: u64, in_slice: bool| {
+        format!("{{\"t\":\"{}\",\"decision\":\"bypass\",\"in_slice\":{in_slice}}}\n", now_rfc3339(ago))
+    };
+    let routed = format!("{{\"t\":\"{}\",\"decision\":\"local\"}}\n", now_rfc3339(5));
+    fs::write(state.join("decisions.jsonl"), [decision(20, true), decision(15, false), routed].concat()).unwrap();
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        check(&report, "lane.runs")["message"],
+        "3 cargo runs in the last day: 2 ok, 1 test-failure; 2 bypasses, 1 of them outside the lane's slice"
+    );
+    assert_eq!(
+        check(&report, "lane.state")["message"],
+        format!("the cargo lane records its runs in {}", state.display())
+    );
+}
+
+#[test]
+fn a_missing_or_changed_lane_directory_fails_until_install_writes_it_again() {
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    let bus = sb.bus();
+    let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str())];
+    let dir = sb.lane_dir();
+
+    fs::write(dir.join("cargo-lane/bin/cargo"), "#!/bin/sh\n").unwrap();
+    fs::remove_file(dir.join("cargo-lane/lib/pool.sh")).unwrap();
+    fs::set_permissions(dir.join("cargo-lane/bin/cargo-lane"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(dir.join("cargo-lane/lib/extra.sh"), "").unwrap();
+    fs::write(dir.join(".drawbar-lane"), "someone else's\n").unwrap();
+    let changed = assert_problem(&sb, &env, "lane.dir", "fail", "then run `drawbar install`, which writes it again");
+    assert_eq!(
+        changed["message"],
+        format!(
+            "{} differs from the files drawbar {} carries: .drawbar-lane differs; cargo-lane/bin/cargo differs; \
+             cargo-lane/bin/cargo-lane is not executable; cargo-lane/lib/pool.sh is missing; cargo-lane/lib/extra.sh \
+             is not a file drawbar carries",
+            dir.display(),
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+    let missing = assert_problem(&sb, &env, "lane.dir", "fail", "run `drawbar install`, which writes it");
+    assert!(missing["message"].as_str().unwrap().ends_with(", is missing"), "{missing}");
+
+    let out = sb.command(DRAWBAR).env("PATH", &path).arg("install").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "lane.dir")["level"], "ok", "{text}");
+}
+
+#[test]
+fn a_tool_the_lane_runs_missing_from_path_fails() {
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    fs::remove_file(sb.at("tools/jq")).unwrap();
+    fs::remove_file(sb.at("tools/systemd-run")).unwrap();
+    let missing = assert_problem(&sb, &[("PATH", &path)], "lane.tools", "fail", "install jq and systemd-run; or");
+    assert!(missing["fix"].as_str().unwrap().contains("set enabled = false under [lane]"), "{missing}");
+    assert_eq!(missing["message"], "PATH holds no jq and systemd-run, which the cargo lane runs, so cargo calls fail");
+}
+
+#[test]
+fn lane_links_and_cargo_on_path_that_skip_the_lane_fail() {
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    let bus = sb.bus();
+    let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str())];
+
+    fs::remove_file(sb.home(".local/bin/mutants-remote")).unwrap();
+    let missing = assert_problem(&sb, &env, "lane.links", "fail", "run `drawbar install`");
+    assert!(missing["message"].as_str().unwrap().contains("mutants-remote is missing"), "{missing}");
+    assert_eq!(missing["fix"], "run `drawbar install`");
+
+    fs::remove_file(sb.home(".local/bin/cargo")).unwrap();
+    fs::write(sb.home(".local/bin/cargo"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(sb.home(".local/bin/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let foreign = assert_problem(&sb, &env, "lane.links", "fail", "drawbar install --force");
+    assert!(foreign["message"].as_str().unwrap().contains("cargo is not drawbar's"), "{foreign}");
+    let (_, report, _) = sb.report(&env);
+    assert_eq!(check(&report, "lane.path")["level"], "skip");
+    fs::remove_file(sb.home(".local/bin/cargo")).unwrap();
+    symlink(sb.home(".local/opt/drawbar/drawbar"), sb.home(".local/bin/cargo")).unwrap();
+    symlink(sb.home(".local/opt/drawbar/drawbar"), sb.home(".local/bin/mutants-remote")).unwrap();
+
+    let other = sb.at("rust/bin");
+    fs::create_dir_all(&other).unwrap();
+    fs::copy(sb.at("tools/cargo"), other.join("cargo")).unwrap();
+    let ahead = format!("{}:{path}", other.display());
+    let wrong = assert_problem(&sb, &[("PATH", &ahead)], "lane.path", "fail", "ahead of");
+    assert_eq!(
+        wrong["message"],
+        format!(
+            "cargo on PATH is {}, not the cargo lane, so cargo runs outside its slice",
+            other.join("cargo").display()
+        )
+    );
+    let another = sb.at("another/bin");
+    fs::create_dir_all(&another).unwrap();
+    symlink(DRAWBAR, another.join("cargo")).unwrap();
+    let elsewhere = format!("{}:{path}", another.display());
+    let foreign = assert_problem(&sb, &[("PATH", &elsewhere)], "lane.path", "fail", "ahead of");
+    assert_eq!(
+        foreign["message"],
+        format!(
+            "cargo on PATH is {}, a drawbar other than {}, so cargo runs that drawbar's lane",
+            another.join("cargo").display(),
+            sb.home(".local/opt/drawbar/drawbar").display()
+        )
+    );
+
+    fs::remove_file(sb.at("tools/cargo")).unwrap();
+    let old_shim = sb.at("old/cargo");
+    fs::create_dir_all(old_shim.parent().unwrap()).unwrap();
+    fs::write(&old_shim, "#!/usr/bin/env bash\n# cargo-lane shim\ncargo_lane_shim=1\n").unwrap();
+    fs::set_permissions(&old_shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let without = format!("{path}:{}", old_shim.parent().unwrap().display());
+    let none = assert_problem(&sb, &[("PATH", &without)], "lane.real-cargo", "warn", "CARGO_LANE_REAL");
+    assert!(none["fix"].as_str().unwrap().contains("set enabled = false under [lane]"), "{none}");
+    let named = other.join("cargo");
+    let real =
+        [("PATH", without.as_str()), ("XDG_RUNTIME_DIR", bus.as_str()), ("CARGO_LANE_REAL", named.to_str().unwrap())];
+    let (code, report, text) = sb.report(&real);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        check(&report, "lane.real-cargo")["message"],
+        format!("the cargo lane runs the real cargo {}, which CARGO_LANE_REAL names", named.display())
+    );
+}
+
+#[test]
+fn lane_units_that_are_not_drawbars_or_not_loaded_from_drawbars_file_fail() {
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    let bus = sb.bus();
+    let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str())];
+    let slice = sb.units().join("cargo-lane.slice");
+    let ours = fs::read_to_string(&slice).unwrap();
+
+    sb.lane_unit("cargo-lane-pool.timer", "LoadState=loaded\nNeedDaemonReload=yes");
+    sb.lane_unit("cargo-lane-golden.timer", "LoadState=not-found");
+    let stale = assert_problem(&sb, &env, "lane.units", "warn", "run `systemctl --user daemon-reload`");
+    assert_eq!(
+        stale["message"],
+        "systemd has not loaded cargo-lane-golden.timer; cargo-lane-pool.timer changed since systemd last loaded it"
+    );
+
+    let elsewhere = sb.at("elsewhere/cargo-lane-golden.timer");
+    sb.lane_unit("cargo-lane-golden.timer", &format!("LoadState=loaded\nFragmentPath={}", elsewhere.display()));
+    let shadowed =
+        assert_problem(&sb, &env, "lane.units", "fail", &format!("move {} out of the way", elsewhere.display()));
+    assert!(
+        shadowed["message"].as_str().unwrap().starts_with("systemd loads cargo-lane-golden.timer from"),
+        "{shadowed}"
+    );
+    sb.lane_unit("cargo-lane-golden.timer", "LoadState=masked");
+    assert_problem(&sb, &env, "lane.units", "fail", "systemctl --user unmask cargo-lane-golden.timer");
+    fs::write(sb.at("systemd/units/cargo-lane-golden.timer"), "").unwrap();
+    let unreported = assert_problem(&sb, &env, "lane.units", "fail", "run `systemctl --user daemon-reload`");
+    let message = unreported["message"].as_str().unwrap();
+    assert!(message.starts_with("`systemctl --user show` reports nothing for cargo-lane-golden.timer;"), "{message}");
+
+    fs::write(&slice, "[Slice]\nMemoryMax=50%\n").unwrap();
+    let foreign = assert_problem(&sb, &env, "lane.units", "fail", &format!("move {} out of the way", slice.display()));
+    assert!(foreign["message"].as_str().unwrap().starts_with(&format!("{} is not drawbar's", slice.display())));
+    fs::remove_file(&slice).unwrap();
+    assert_problem(&sb, &env, "lane.units", "fail", "run `drawbar install`");
+    fs::write(&slice, ours).unwrap();
+
+    fs::write(sb.at("systemd/fail"), "Failed to connect to bus\n").unwrap();
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(check(&report, "lane.units")["level"], "skip", "{text}");
+    let unscoped = check(&report, "lane.slice");
+    assert_eq!(unscoped["level"], "warn", "{text}");
+    assert!(unscoped["message"].as_str().unwrap().contains("so cargo runs unscoped"), "{unscoped}");
+}
+
+#[test]
+fn a_lane_switched_off_or_left_by_install_sh_says_how_to_add_it() {
+    let sb = Sandbox::healthy();
+    let config = sb.home(".config/drawbar/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[lane]\nenabled = false\n").unwrap();
+    let (code, report, text) = sb.report(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    let off = check(&report, "lane.install");
+    assert_eq!(off["level"], "ok");
+    assert!(off["message"].as_str().unwrap().contains("so the cargo lane is off; to add it"), "{off}");
+    assert_eq!(checks(&report, "lane.dir").len(), 0);
+
+    fs::write(&config, "").unwrap();
+    let path = sb.install_lane();
+    fs::write(&config, "[lane]\nenabled = false\n").unwrap();
+    assert_problem(&sb, &[("PATH", &path)], "lane.install", "warn", "run `drawbar install`, which removes it");
+
+    let sb = Sandbox::healthy();
+    let legacy = sb.home(".local/opt/cargo-lane");
+    fs::create_dir_all(legacy.join("bin")).unwrap();
+    fs::write(legacy.join(".cargo-lane-install"), "dirty=0\n").unwrap();
+    for name in drawbar::lane::SCRIPTS {
+        fs::write(legacy.join("bin").join(name), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(legacy.join("bin").join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(legacy.join("bin").join(name), sb.home(".local/bin").join(name)).unwrap();
+    }
+    let path = sb.lane_path();
+    let left = assert_problem(&sb, &[("PATH", &path)], "lane.install", "warn", "which takes it over");
+    assert!(left["message"].as_str().unwrap().contains(&legacy.display().to_string()), "{left}");
+    let config = sb.home(".config/drawbar/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[lane]\nenabled = false\n").unwrap();
+    let off = assert_problem(&sb, &[("PATH", &path)], "lane.install", "warn", "which takes it over");
+    let message = off["message"].as_str().unwrap();
+    assert!(message.contains("so drawbar's cargo lane is off, but the lane"), "{message}");
+    assert!(message.contains(&legacy.display().to_string()), "{message}");
+    fs::remove_file(&config).unwrap();
+
+    let out = sb.command(DRAWBAR).env("PATH", &path).arg("install").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for (name, _) in drawbar::install::LANE_UNITS {
+        sb.lane_unit(name, &format!("LoadState=loaded\nFragmentPath={}", sb.units().join(name).display()));
+    }
+    let bus = sb.bus();
+    let (code, report, text) = sb.report(&[("PATH", &path), ("XDG_RUNTIME_DIR", &bus)]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(check(&report, "lane.install")["message"].as_str().unwrap().contains("took over"), "{text}");
+}
+
+#[test]
+fn the_lane_config_and_cargo_lanes_old_config_are_reported() {
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    let bus = sb.bus();
+    let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str())];
+    let config = sb.home(".config/drawbar/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+
+    fs::write(&config, "[lane.cargo]\noffload = \"sometimes\"\n").unwrap();
+    let ignored = assert_problem(&sb, &env, "lane.config", "warn", "fix or remove the file the message names");
+    let message = ignored["message"].as_str().unwrap();
+    assert!(message.starts_with(&format!("each cargo call prints: ignoring {}", config.display())), "{message}");
+
+    let over = sb.at("override.toml");
+    fs::write(&config, "").unwrap();
+    fs::write(&over, "[lane.cargo]\nscope = \"off\"\n").unwrap();
+    let agent = [
+        ("PATH", path.as_str()),
+        ("XDG_RUNTIME_DIR", bus.as_str()),
+        ("CARGO_LANE_CONFIG", over.to_str().unwrap()),
+        ("CLAUDECODE", "1"),
+    ];
+    assert_problem(&sb, &agent, "lane.config", "warn", "an agent session can only tighten");
+    let (_, report, text) = sb.report(&agent);
+    assert_eq!(check(&report, "lane.slice")["level"], "ok", "{text}");
+    assert!(check(&report, "lane.slice")["message"].as_str().unwrap().starts_with("cargo runs in"), "{text}");
+    let replaced =
+        [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str()), ("CARGO_LANE_CONFIG", over.to_str().unwrap())];
+    let (_, report, text) = sb.report(&replaced);
+    assert_eq!(
+        check(&report, "lane.slice")["message"],
+        "scope = \"off\" under [lane.cargo], so cargo runs outside cargo-lane.slice",
+        "{text}"
+    );
+
+    let old = sb.home(".config/cargo-lane/config");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "local_slots=1\n").unwrap();
+    let unmoved = assert_problem(&sb, &env, "lane.old-config", "warn", "run `drawbar install`, which moves its keys");
+    assert!(unmoved["message"].as_str().unwrap().starts_with(&format!("nothing reads {}", old.display())));
+    let out = sb.command(DRAWBAR).env("PATH", &path).arg("install").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(checks(&report, "lane.old-config").is_empty(), "{text}");
+    assert_eq!(
+        check(&report, "lane.config")["message"],
+        format!("the cargo lane reads its settings from {}", config.display())
+    );
+
+    fs::write(&old, "local_slots=2\n").unwrap();
+    assert_problem(&sb, &env, "lane.old-config", "warn", "by hand");
+}
+
+#[test]
+fn the_pool_reaper_is_checked_once_the_lane_offloads_runs() {
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    let bus = sb.bus();
+    let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str())];
+    fs::create_dir_all(sb.home(".config/drawbar")).unwrap();
+    fs::write(sb.home(".config/drawbar/config.toml"), "[lane.cargo]\noffload_repos = [\"acme/widgets\"]\n").unwrap();
+    let off = assert_problem(&sb, &env, "lane.reaper", "warn", "systemctl --user enable --now cargo-lane-pool.timer");
+    assert!(off["message"].as_str().unwrap().contains("is not enabled"), "{off}");
+    fs::write(sb.at("systemd/is-enabled-cargo-lane-pool.timer"), "").unwrap();
+    fs::write(sb.at("systemd/is-active-cargo-lane-pool.timer"), "").unwrap();
+    let (code, report, text) = sb.report(&env);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(check(&report, "lane.reaper")["message"], "cargo-lane-pool.timer is enabled and active");
+
+    fs::write(
+        sb.home(".config/drawbar/config.toml"),
+        "[lane.cargo]\noffload_repos = [\"acme/widgets\"]\npool = \"off\"\n",
+    )
+    .unwrap();
+    let (_, report, _) = sb.report(&env);
+    assert!(checks(&report, "lane.reaper").is_empty());
+}
+
+#[test]
+fn a_lane_state_directory_that_cannot_hold_runs_fails() {
+    if uid() == 0 {
+        return;
+    }
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    let bus = sb.bus();
+    let state = sb.at("state");
+    let under = state.join("cargo-lane");
+    let at = |dir: &Path| {
+        [("PATH", path.clone()), ("XDG_RUNTIME_DIR", bus.clone()), ("CARGO_LANE_STATE", dir.display().to_string())]
+    };
+    let report = |dir: &Path| {
+        let env = at(dir);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (_, report, _) = sb.report(&env);
+        check(&report, "lane.state").clone()
+    };
+
+    fs::write(&state, "").unwrap();
+    let file = report(&state);
+    assert_eq!(
+        (file["level"].as_str(), file["fix"].as_str()),
+        (Some("fail"), Some(&*format!("move {} out of the way", state.display())))
+    );
+    let beneath = report(&under);
+    assert_eq!(beneath["level"], "fail", "{beneath}");
+    assert_eq!(
+        beneath["message"],
+        format!(
+            "{} is missing, and the cargo lane cannot make it in {}, so it records no runs",
+            under.display(),
+            state.display()
+        )
+    );
+
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    let locked = report(&state);
+    assert_eq!(
+        (locked["level"].as_str(), locked["fix"].as_str()),
+        (Some("fail"), Some(&*format!("make {} writable by you", state.display())))
+    );
+    let beneath = report(&under);
+    assert_eq!(beneath["level"], "fail", "{beneath}");
+    assert!(
+        beneath["fix"].as_str().unwrap().starts_with(&format!("make {} a directory writable by you", state.display()))
+    );
+
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let unset = report(Path::new(""));
+    assert_eq!(
+        unset["message"],
+        format!("{} holds nothing yet; the first cargo run makes it", sb.home(".local/state/cargo-lane").display())
+    );
+    let fresh = report(&under);
+    assert_eq!(fresh["level"], "ok", "{fresh}");
+    assert_eq!(fresh["message"], format!("{} holds nothing yet; the first cargo run makes it", under.display()));
+}
+
+#[test]
+fn a_lane_that_cannot_start_a_scope_warns_that_cargo_runs_unscoped() {
+    let sb = Sandbox::healthy();
+    let path = sb.install_lane();
+    let empty = sb.at("empty-run");
+    fs::create_dir_all(&empty).unwrap();
+    let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", empty.to_str().unwrap())];
+    let fix = "check `systemctl --user status`; cargo runs in the slice again once a scope starts";
+    let busless = assert_problem(&sb, &env, "lane.slice", "warn", fix);
+    assert_eq!(
+        busless["message"],
+        format!(
+            "{} is not a socket, so cargo runs unscoped, outside cargo-lane.slice's cap",
+            empty.join("bus").display()
+        )
+    );
+
+    let bus = sb.bus();
+    let env = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str())];
+    fs::write(sb.at("tools/systemd-run"), "#!/bin/sh\nexit 1\n").unwrap();
+    let refused = assert_problem(&sb, &env, "lane.slice", "warn", fix);
+    assert_eq!(
+        refused["message"],
+        format!(
+            "`{} --user --scope` starts no scope, so cargo runs unscoped, outside cargo-lane.slice's cap",
+            sb.at("tools/systemd-run").display()
+        )
+    );
+
+    let forced = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", empty.to_str().unwrap()), ("CARGO_LANE_SYSTEMD", "on")];
+    let fails = assert_problem(&sb, &forced, "lane.slice", "warn", "unset CARGO_LANE_SYSTEMD");
+    assert_eq!(
+        fails["message"],
+        format!(
+            "{} is not a socket, so every cargo build, check, test and lint fails, since CARGO_LANE_SYSTEMD=on \
+             forces a scope",
+            empty.join("bus").display()
+        )
+    );
+
+    fs::write(sb.at("tools/systemd-run"), "#!/bin/sh\n").unwrap();
+    let on = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str()), ("CARGO_LANE_SYSTEMD", "on")];
+    let (_, report, text) = sb.report(&on);
+    assert_eq!(check(&report, "lane.slice")["level"], "ok", "{text}");
+    let off = [("PATH", path.as_str()), ("XDG_RUNTIME_DIR", bus.as_str()), ("CARGO_LANE_SYSTEMD", "off")];
+    let (_, report, text) = sb.report(&off);
+    assert_eq!(
+        check(&report, "lane.slice")["message"],
+        "CARGO_LANE_SYSTEMD=off, so cargo runs outside cargo-lane.slice",
+        "{text}"
+    );
 }
