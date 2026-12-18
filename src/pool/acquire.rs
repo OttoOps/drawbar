@@ -1115,7 +1115,8 @@ impl Pool<'_> {
 
     /// Hands back what `reference` names: the lease whose token it is, the mutants batch whose
     /// token it is, or the sandbox whose id or pool name it is, under whatever lease it has now. A
-    /// lease that has already ended changes nothing. With `retire`, deletes the sandbox.
+    /// lease that has already ended changes nothing. With `retire`, and always for a one-shot
+    /// sandbox, deletes the sandbox.
     ///
     /// # Errors
     ///
@@ -1140,16 +1141,17 @@ impl Pool<'_> {
             if matches!(m.status, Status::Starting | Status::Stopping) {
                 return Some(Err(format!("{} is being started or stopped by another process", m.name)));
             }
+            let retire = retire || m.class == Class::OneShot;
             m.retire |= m.run().is_some_and(|run| run != self.me);
             m.release();
             if retire {
                 m.retire = true;
                 m.take(Status::Stopping, self.me);
             }
-            Some(Ok(Some((key, m.name.clone(), m.class.name()))))
+            Some(Ok(Some((key, m.name.clone(), m.class.name(), retire))))
         })?;
         let found = found.ok_or_else(|| format!("no pool sandbox or batch is named {reference}"))??;
-        let Some((key, name, class)) = found else {
+        let Some((key, name, class, retire)) = found else {
             return Ok(json!({ "released": null, "lease": reference, "note": "that lease had already ended" }));
         };
         let mut out = json!({ "released": key, "name": name, "class": class, "retired": false });
