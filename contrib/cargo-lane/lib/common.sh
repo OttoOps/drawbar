@@ -954,10 +954,10 @@ cl_local_slot() {
 }
 
 cl_snapshot_for() {
-  local slug=$1 name list
+  local slug=$1 name drawbar list
   name=golden-${slug##*/}
-  list=$(timeout -k 10 20 boat snapshots --json 2>/dev/null) || { printf '%s\n' "$snapshot_base"; return; }
-  if jq -e --arg n "$name" '[.named[]?, .saved[]?] | map(.name) | index($n)' >/dev/null 2>&1 <<<"$list"; then
+  if drawbar=$(cl_drawbar) && list=$(timeout -k 10 30 "$drawbar" pool snapshots 2>/dev/null) \
+    && jq -e --arg n "$name" '.snapshots | index($n)' >/dev/null 2>&1 <<<"$list"; then
     printf '%s\n' "$name"
   else
     printf '%s\n' "$snapshot_base"

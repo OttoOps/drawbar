@@ -444,9 +444,9 @@ Both tools:
 - pack only what `git ls-files --cached --others --exclude-standard` lists,
   leaving out `.env*`, `*.pem`, `credentials*`, nested repositories and
   `mutants.out`;
-- start each new sandbox from the saved snapshot `golden-<repo>` when it
-  exists, which holds a built `target/` for the default branch, and from
-  `rust-base` otherwise;
+- start each new sandbox from the saved snapshot `golden-<repo>` when
+  `drawbar pool snapshots` lists it, which holds a built `target/` for the
+  default branch, and from `rust-base` otherwise;
 - wait for the sandbox to finish hydrating before they copy files in, since
   files restored from a snapshot carry whole-second mtimes until then and
   cargo misses rebuilds;

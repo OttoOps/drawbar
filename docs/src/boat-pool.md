@@ -73,6 +73,7 @@ drawbar pool acquire oneshot --name NAME --from SNAPSHOT [--type TYPE] [--ttl SE
                              [--batch TOKEN] [--holder-pid PID]
 drawbar pool release REF [--retire | --snapshot NAME]
 drawbar pool note LEASE --manifest SHA256
+drawbar pool snapshots
 ```
 
 `--holder-pid` names the process that holds what the acquire hands out, and
@@ -92,7 +93,9 @@ one-shot sandbox of that lease, waits up to 10 minutes for boat to report it
 stopped, saves it as the snapshot `NAME`, and deletes it whether or not the save
 worked. `note LEASE --manifest SHA256` records the digest of the manifest
 cargo-lane synced into the slot that lease holds, and the slot's next grant
-returns it as `manifest`.
+returns it as `manifest`. `snapshots` lists the snapshots boat shows the pool's
+boat config, named and saved, as `{"snapshots":["rust-base","golden-widgets"]}`,
+and exits `75` when boat fails.
 
 An acquire exits 0 and prints what it handed out:
 
@@ -232,10 +235,10 @@ writable by nobody else; otherwise each call that needs the pool exits `75`.
 **cargo-lane.** cargo-lane gets its slots and one-shot sandboxes from the pool
 with `drawbar pool acquire`, so its own `boat` calls, such as `boat exec` and
 `boat ssh` in a slot, go through the shim as any agent's do, in the caller's
-environment. The boat config agents use must let them run there, and list
-snapshots, or the lane starts every sandbox from `snapshot_base`. The lane
-asks `drawbar pool status` whether a start may happen, so that check uses the
-pool's boat config
+environment, and the boat config agents use must let them run there. The lane
+asks `drawbar pool status` whether a start may happen and `drawbar pool
+snapshots` which snapshot to start from, so both answers come from the pool's
+boat config
 ([ADR 0045](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md)).
 
 `drawbar install` also installs `drawbar-pool-reap.timer`, which runs
