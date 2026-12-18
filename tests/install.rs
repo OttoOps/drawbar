@@ -1502,6 +1502,9 @@ fn assert_legacy_lane(sandbox: &Sandbox, legacy: &Path) {
 fn install_takes_over_an_install_sh_lane_and_uninstall_puts_it_back() {
     let sandbox = Sandbox::with_lane();
     let legacy = legacy_lane(&sandbox);
+    let wants = sandbox.home(UNIT_DIR).join("timers.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    symlink("../cargo-lane-pool.timer", wants.join("cargo-lane-pool.timer")).unwrap();
     let before = sandbox.snapshot();
     let out = sandbox.ok(&["install"]);
     assert!(
@@ -1560,14 +1563,31 @@ fn install_takes_over_an_install_sh_lane_and_uninstall_puts_it_back() {
     sandbox.assert_lane(true);
 
     let calls = sandbox.systemctl_calls().len();
-    sandbox.ok(&["uninstall"]);
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("drawbar: started cargo-lane-pool.timer again"), "{out}");
     let calls = &sandbox.systemctl_calls()[calls..];
     assert!(!calls.iter().any(|call| call.contains("disable") && call.contains("cargo-lane")), "{calls:?}");
+    let reload = calls.iter().rposition(|call| call == "--user daemon-reload").unwrap();
+    assert_eq!(calls[reload + 1..], ["--user start cargo-lane-pool.timer".to_owned()], "{calls:?}");
     assert_legacy_lane(&sandbox, &legacy);
     let mut after = sandbox.snapshot();
     after.remove(Path::new(CONFIG));
     after.remove(Path::new(".config/drawbar"));
     assert_eq!(after, before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uninstall_leaves_a_pool_timer_it_puts_back_stopped_when_it_is_not_enabled() {
+    let sandbox = Sandbox::with_lane();
+    legacy_lane(&sandbox);
+    sandbox.ok(&["install"]);
+    let calls = sandbox.systemctl_calls().len();
+    let out = sandbox.ok(&["uninstall"]);
+    assert!(out.contains("cargo-lane-pool.timer that install took away"), "{out}");
+    assert!(!out.contains("started"), "{out}");
+    let calls = &sandbox.systemctl_calls()[calls..];
+    assert!(!calls.iter().any(|call| call.starts_with("--user start")), "{calls:?}");
 }
 
 #[cfg(target_os = "linux")]

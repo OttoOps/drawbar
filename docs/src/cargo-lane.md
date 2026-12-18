@@ -803,7 +803,8 @@ lane over:
 `drawbar uninstall`, or `enabled = false` under `[lane]` followed by
 `drawbar install`, puts the old lane back as it was: its links, units and
 drop-in come back from the displaced directory, its timers stay enabled, and
-`config.moved-to-drawbar` is renamed back to `config`.
+`config.moved-to-drawbar` is renamed back to `config`. The pool reaper's
+timer, which install stopped, starts again when it is still enabled.
 
 ### Finding the real cargo
 
