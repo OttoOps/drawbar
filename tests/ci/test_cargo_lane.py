@@ -143,7 +143,9 @@ printf '%s\n' "$*" >> "$FAKE_LOG/boat.calls"
 case $1 in
   limits)
     [ -n "${FAKE_BOAT_DOWN:-}" ] && exit 1
-    if [ -n "${FAKE_BOAT_NO_STARTS:-}" ]; then
+    if [ -n "${FAKE_CALLER_CANNOT_START:-}" ] && [ "${XDG_CONFIG_HOME:-}" != "${FAKE_POOL_BOAT_HOME:-}" ]; then
+      echo '{"canStart":false,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":500}}}'
+    elif [ -n "${FAKE_BOAT_NO_STARTS:-}" ]; then
       echo '{"canStart":true,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"remaining":0}},"startWindowFull":{"freesAt":"2026-12-04T22:56:19Z"}}'
     else
       echo '{"canStart":'"${FAKE_CAN_START:-true}"',"planIncluded":{"vmHoursRemaining":'"${FAKE_PLAN_HOURS:-500}"'},"starts":{"day":{"remaining":'"${FAKE_STARTS_LEFT:-500}"'}}}'
@@ -757,10 +759,22 @@ class CargoLaneTest(LaneHarness):
         self.set_config(offload="always", offload_repos="OttoOps/drawbar")
         r = self.cargo("test", CLAUDECODE="1", FAKE_BOAT_NO_STARTS="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("no sandbox starts left until 2026-12-04T22:56:19Z", r.stderr)
+        self.assertIn("boat's start window is full until 2026-12-04T22:56:19Z", r.stderr)
         self.assertEqual(self.calls("cargo"), ["test"])
         self.assertFalse([c for c in self.calls("boat") if c.startswith("new ")])
         self.assertEqual(self.decisions()[-1]["reason"], "boat cannot start a sandbox")
+
+    def test_the_start_check_asks_the_pool_with_its_own_boat_config(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        home = self.tmp / "pool-boat"
+        home.mkdir(mode=0o700)
+        config = self.tmp / ".config" / "drawbar" / "config.toml"
+        config.write_text(config.read_text().replace("[pool]\n", f'[pool]\nboat_config_home = "{home}"\n', 1))
+        r = self.cargo("test", CLAUDECODE="1", FAKE_REMOTE_EXIT="101", FAKE_CALLER_CANNOT_START="1",
+                       FAKE_POOL_BOAT_HOME=str(home))
+        self.assertEqual(r.returncode, 101, r.stderr)
+        self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.decisions()[-1]["decision"], "offload")
 
     def test_local_runs_wait_for_a_slot(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar", local_slots="1", local_slot_wait="0")
@@ -1004,7 +1018,7 @@ class CargoLaneTest(LaneHarness):
         self.assertFalse([c for c in self.calls("boat") if c.startswith("new ")])
         (busy,) = self.decisions()
         self.assertEqual((busy["decision"], busy["boat_failure"]), (
-            "busy", "boat cannot start a sandbox: boat has no sandbox starts left until 2026-12-04T22:56:19Z"))
+            "busy", "boat cannot start a sandbox: boat's start window is full until 2026-12-04T22:56:19Z"))
 
     def test_offload_skips_repos_not_listed(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/inspan")
@@ -1180,8 +1194,8 @@ class CargoLaneTest(LaneHarness):
         r = self.remote("--shards", "1", FAKE_STARTS_LEFT="250", TMPDIR=str(tmp))
         self.assertEqual(r.returncode, 75, r.stderr)
         self.assertEqual(self.starts_spent(), 0)
-        self.assertIn("the pool did not count 1 starts for the shards (250 boat starts are left today; the mutants class "
-                      "starts a sandbox only while more than 250 remain)", r.stderr)
+        self.assertIn("250 boat starts are left today; the mutants class starts a sandbox only while more than 250 remain",
+                      r.stderr)
         self.assertFalse((self.repo / "mutants.out").exists())
         self.assertEqual(list(tmp.iterdir()), [])
         r = self.remote("--shards", "1", FAKE_STARTS_LEFT="251")
@@ -1248,7 +1262,7 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual((state["starts"], state["members"]), ([], {}))
 
     def test_the_batch_reserve_holds_after_the_routers_boat_check(self) -> None:
-        r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_STARTS_LEFT="100")
+        r = self.cargo("mutants", FAKE_MUTANTS="100", FAKE_STARTS_LEFT="251")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("falling back to the local lane", r.stderr)
         self.assertEqual(self.starts_spent(), 0)
@@ -3875,7 +3889,7 @@ class CargoLaneRunLogTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["where"], run["outcome"]), ("local", "ok"))
-        self.assertEqual(run["boat_failure"], "boat has no sandbox starts left until 2026-12-04T22:56:19Z")
+        self.assertEqual(run["boat_failure"], "boat's start window is full until 2026-12-04T22:56:19Z")
 
     def test_a_one_shot_exec_that_never_started_cargo_is_an_error(self) -> None:
         self.set_config(offload="always", offload_repos="OttoOps/drawbar")
@@ -3892,7 +3906,7 @@ class CargoLaneRunLogTest(LaneHarness):
         self.assertEqual(r.returncode, 2, r.stderr)
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["where"], run["outcome"]), ("local", "test-failure"))
-        self.assertEqual(run["boat_failure"], "boat has no sandbox starts left until 2026-12-04T22:56:19Z")
+        self.assertEqual(run["boat_failure"], "boat's start window is full until 2026-12-04T22:56:19Z")
 
     def test_a_completion_that_cannot_be_written_is_kept_for_later(self) -> None:
         self.state.mkdir(parents=True)

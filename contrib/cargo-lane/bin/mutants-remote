@@ -42,7 +42,7 @@ exec 8>"$CL_STATE/mutants-remote-$repo.lock"
 if ! flock -n 8; then
   infra "a remote mutants run for $repo is already in progress; not starting another"
 fi
-if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || infra ""; fi
+if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready mutants || infra ""; fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/$run.XXXX")
 launched="" batch=""
 release_starts() { cl_release "$batch"; batch=""; }

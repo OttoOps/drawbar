@@ -425,7 +425,7 @@ deletes its sandbox when it ends, and the pool deletes one whose shard was
 killed while boat started it as soon as boat answers. A run cancelled with
 INT, TERM or HUP stops its shards and waits up to about 12 minutes for them.
 When the pool does not count the batch, or `boat limits` fails, says no sandbox
-can start, shows a full start window or fewer than `min_plan_hours`, it exits
+can start, shows a full start window or fewer than `pool.min_plan_hours`, it exits
 75 before it starts a sandbox, and cargo-lane grades the run on the local lane,
 as it does whenever boat fails before grading. That leaves the day's last 250
 starts to offloaded test runs, which stop starting sandboxes at
@@ -450,7 +450,7 @@ Both tools:
 - wait for the sandbox to finish hydrating before they copy files in, since
   files restored from a snapshot carry whole-second mtimes until then and
   cargo misses rebuilds;
-- refuse to start a sandbox when fewer than `min_plan_hours` (40) of the plan's
+- refuse to start a sandbox when fewer than `pool.min_plan_hours` (40) of the plan's
   included hours are left.
 
 Each tool gives a fresh sandbox back to the pool when its run ends, on
@@ -523,7 +523,7 @@ class's ([The boat pool](boat-pool.md#classes-and-the-days-starts)): they run
 only while more than `pool_start_reserve` (60, `pool.cargo.start_reserve`)
 starts are left today, after the starts other acquires have begun, and while
 boat says a sandbox can start, its start window is not full, a start is left
-this hour and this minute, and at least `min_plan_hours` included hours are
+this hour and this minute, and at least `pool.min_plan_hours` included hours are
 left. The pool resumes, creates or extends the slot with an auto-stop of
 `offload_ttl` (3600) seconds, which the run passes it, so an idle slot stops on
 its own within an hour of its last run. When the run ends it hands the slot
@@ -901,9 +901,8 @@ The lane's settings live in `~/.config/drawbar/config.toml`: its own under
 boat's other pool clients. [Configuration](configuration.md) lists every key
 with its default and maps cargo-lane's old pool keys to `[pool]`. This page
 names each setting by its key under `[lane.cargo]`, or under `[pool]` for one
-the pool reads, with `key=value` for a value. `pool_start_reserve` and
-`min_plan_hours` are the lane's names for `pool.cargo.start_reserve` and
-`pool.min_plan_hours`, which cargo-lane's messages use.
+the pool reads, with `key=value` for a value. `pool_start_reserve` is the
+lane's name for `pool.cargo.start_reserve`, which `cargo-lane status` uses.
 
 The binary reads the file each time it runs a lane script and hands the
 script every setting; the scripts read no config file. A file that cannot be read, or

@@ -425,8 +425,8 @@ macro_rules! lane {
 }
 
 /// Every setting under the name cargo-lane gave it, from `config`, in a fixed order. The lane's
-/// scripts no longer read the pool's slot, wait and reaper settings, since the pool hands out their
-/// sandboxes (ADR 0045); they stay so an old cargo-lane config converts.
+/// scripts no longer read the pool's slot, wait, reaper and plan-hour settings, since the pool hands
+/// out their sandboxes (ADR 0045); they stay so an old cargo-lane config converts.
 #[must_use]
 pub fn settings(config: &Config) -> Vec<Setting> {
     let c = &config.lane.cargo;
