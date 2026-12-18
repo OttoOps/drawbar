@@ -696,6 +696,39 @@ fn a_slot_renamed_outside_the_pool_is_forgotten_and_left_alone() {
 }
 
 #[test]
+fn a_cargo_wait_ends_when_its_holder_exits() {
+    let env = Env::new("[pool.cargo]\nslots = 1\n");
+    let first = Sleeper::new();
+    let mut held = cargo("acme/widgets");
+    let first_pid = first.pid();
+    held.extend(["--holder-pid", &first_pid]);
+    env.ok(&held);
+    let used = env.used();
+
+    let waiter = Sleeper::new();
+    let pid = waiter.pid();
+    let mut args = cargo("acme/widgets");
+    args.extend(["--wait", "60", "--holder-pid", &pid]);
+    let acquire = env.command(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while env.status()["waiting"] != 1 {
+        assert!(Instant::now() < deadline, "the acquire never waited");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let began = Instant::now();
+    waiter.end();
+    first.end();
+    let out = acquire.wait_with_output().unwrap();
+    assert!(began.elapsed() < Duration::from_secs(15), "the wait outlived its holder by {:?}", began.elapsed());
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(75), "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains(&format!("process {pid} exited")), "{answer}");
+    assert_eq!(env.used(), used);
+    assert!(env.calls("extend").is_empty(), "{:?}", env.calls("extend"));
+    assert_eq!(env.status()["waiting"], 0);
+}
+
+#[test]
 fn refuses_what_the_pool_never_serves_and_bad_usage() {
     let env = Env::new(QUICK);
     let (code, refused) = env.json(&["acquire", "agent", "--", "--count", "3"]);
