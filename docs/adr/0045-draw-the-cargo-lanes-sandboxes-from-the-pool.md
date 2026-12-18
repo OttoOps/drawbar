@@ -15,16 +15,17 @@ stand.
 
 ADR 0041 moved the pool into the drawbar binary, with one count of the day's
 starts, one reaper and one `[pool]` table. cargo-lane's scripts still kept
-their own slot state, locks and reaper: `boat-cargo` listed, resumed, created,
-extended and deleted its slots itself, `mutants-remote` counted its batch
-against `boat limits` under a start lock of its own, `cargo-lane golden`
+their own slot state, locks and reaper. `boat-cargo` listed, resumed, created,
+extended and deleted its slots itself, and `mutants-remote` counted its batch
+against `boat limits` under a start lock of its own. `cargo-lane golden`
 created and saved its own sandbox, and `cargo-lane pool reap` ran from
 `cargo-lane-pool.timer`. To let them, ADR 0044 had the `boat` shim pass any
 call from a `cargo-lane/bin/` script to the real boat unchanged.
 
-So the lane's starts were not in the pool's count, an agent's `boat new` and a
-lane offload could spend the same start, two reapers acted on the account, and
-the shim trusted any process whose command line named a lane script.
+The pool's count therefore missed the lane's starts, so an agent's `boat new`
+and a lane offload could spend the same start. Two reapers acted on the
+account, and the shim trusted any process whose command line named a lane
+script.
 
 How does the lane get its sandboxes from the pool, and what does it still do
 itself?
@@ -61,15 +62,16 @@ sandbox, and the lane's bash loses its slot state, locks and reaper.
   next grant of that slot returns. A run hands its slot back with
   `drawbar pool release LEASE`, and one that failed before cargo started with
   `--retire`, which deletes it.
-- **A slot boat cannot extend** is named for a retry: the pool deletes it, or
+- **A slot boat cannot extend** is named for a retry. The pool deletes it, or
   forgets it when boat no longer lists it, and the acquire exits 75 with
   `retry` true and the slot in `sandbox` and `slot`. One that stopped meanwhile
   stays, for a later resume.
 - **One-shot sandboxes.** A run the pool does not cover, each mutants shard and
   each golden build get a new sandbox from
   `drawbar pool acquire oneshot --name NAME --from SNAPSHOT --type TYPE --ttl
-  SECS --holder-pid PID`, a member of a fourth class, `oneshot`, created with
-  `--no-env` and never handed out again. Its start counts against the cargo
+  SECS --holder-pid PID`. That sandbox is a member of a fourth class,
+  `oneshot`, which boat creates with `--no-env` and the pool never hands out
+  again. Its start counts against the cargo
   class's reserve, or is one of a mutants batch's counted starts with
   `--batch TOKEN`. A create that fails is named for a retry whatever boat's
   error, as ADR 0042 has a one-shot run retry on a new sandbox. A sandbox whose
@@ -103,11 +105,12 @@ sandbox, and the lane's bash loses its slot state, locks and reaper.
   `boat delete` of a lane slot or one-shot sandbox exits 77.
 - **The pool answers what a start depends on.** Before it packs a tree for a
   one-shot run, a mutants batch or a golden build, the lane asks
-  `drawbar pool status --json` whether the class may start a sandbox, and it
-  picks `golden-<repo>` or `snapshot_base` from `drawbar pool snapshots`. Both
-  answers come from the pool's boat config and `[pool]` settings, the ones the
-  acquire uses. The lane no longer reads `boat limits` or `boat snapshots`
-  itself, nor `min_plan_hours`.
+  `drawbar pool status --json` whether the class may start a sandbox. It picks
+  the snapshot each new sandbox starts from, `golden-<repo>` or
+  `snapshot_base`, from what `drawbar pool snapshots` lists. Both answers
+  come from the pool's boat config and `[pool]` settings, the ones the acquire
+  uses. The lane no longer reads `boat limits`, `boat snapshots` or
+  `min_plan_hours` itself.
 
 ### Consequences
 
@@ -126,10 +129,10 @@ sandbox, and the lane's bash loses its slot state, locks and reaper.
 
 ### What this supersedes
 
-- **ADR 0044:** its rule that a `boat` call from a script under a
-  `cargo-lane/bin/` directory, directly or through a wrapper, reaches the real
-  boat unchanged with the pool's credential. The lane's calls go through the
-  shim as any agent's.
+- ADR 0044 had a `boat` call from a script under a `cargo-lane/bin/`
+  directory, directly or through a wrapper, reach the real boat unchanged with
+  the pool's credential. This ADR replaces that rule, and the lane's calls go
+  through the shim as any agent's do.
 
 ## Pros and cons of the other options
 
