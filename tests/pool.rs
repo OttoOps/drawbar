@@ -765,6 +765,40 @@ fn a_one_shot_sandbox_is_new_each_time_counts_as_cargo_and_is_deleted_when_relea
 }
 
 #[test]
+fn a_one_shot_create_boat_refuses_is_named_for_a_retry_whatever_its_error() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/new_fails"), "{\"error\":\"no_ready_machine\"}\n").unwrap();
+    let (code, failed) = env.json(&oneshot("cargo-lane-run-widgets-1796378400-44", &[]));
+    assert_eq!(code, 75, "{failed}");
+    assert_eq!(failed["retry"], true, "{failed}");
+    assert_eq!(failed["slot"], "cargo-lane-run-widgets-1796378400-44");
+    assert!(failed["error"].as_str().unwrap().contains("boat new failed: no_ready_machine"), "{failed}");
+    assert_eq!(env.status()["members"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn a_one_shot_sandbox_whose_holder_exits_while_boat_starts_it_is_deleted_at_once() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/new_sleep"), "2").unwrap();
+    let holder = Sleeper::new();
+    let pid = holder.pid();
+    let acquire = env
+        .command(&oneshot("cargo-lane-mutants-widgets-1796378400-45-0", &["--holder-pid", &pid]))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(500));
+    holder.end();
+    let out = acquire.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(75), "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains(&format!("process {pid} exited")), "{answer}");
+    assert!(env.boxes().is_empty(), "{:?}", env.boxes());
+    assert_eq!(env.status()["members"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
 fn a_one_shot_sandbox_whose_holder_exits_is_deleted_by_the_reaper() {
     let env = Env::new(QUICK);
     let holder = Sleeper::new();

@@ -1161,11 +1161,13 @@ impl Pool<'_> {
     /// Creates a sandbox for one of cargo-lane's runs, which is never handed out again. Its start
     /// counts against the cargo class's reserve, or is one of the starts the mutants batch
     /// `req.batch` counted, which moves to this create and leaves the count when boat answers it.
+    /// A sandbox whose holder exited while boat started it is deleted at once.
     ///
     /// # Errors
     ///
-    /// [`Refusal`] with `retry` when boat failed on the sandbox, and without it when the budget,
-    /// the batch or boat refuses the start now.
+    /// [`Refusal`] with `retry` when `boat new` failed, whatever its error, since a one-shot run
+    /// retries on a new sandbox (ADR 0042), and without it when the budget or the batch refuses the
+    /// start.
     pub fn oneshot(&self, req: &OneShot, holder: Option<Holder>) -> Result<Grant, Refusal> {
         let member = Member::pending(req.name.clone(), Class::OneShot, self.me, Some(req.from.clone()));
         let key = member.key();
@@ -1211,6 +1213,10 @@ impl Pool<'_> {
         drop(ticket);
         if let Some(id) = boat::ready_id(&answer.text).filter(|_| answer.ok) {
             claim.set_id(&id).map_err(Refusal::now)?;
+            if let Some(gone) = holder.filter(|h| !h.alive()) {
+                self.delete(claim, &id, "its holder exited while boat started it");
+                return Err(Refusal::now(format!("process {} exited while boat started {}", gone.pid, req.name)));
+            }
             return claim
                 .finish(|m| {
                     lease(m, holder, ttl);
@@ -1219,12 +1225,8 @@ impl Pool<'_> {
                 .map_err(Refusal::now);
         }
         let id = self.discard(claim, &answer.text);
-        let err = boat::last_error(&answer.text);
-        if boat::soft_error(&answer.text) {
-            return Err(Refusal::now(format!("boat new: {err}")));
-        }
         Err(Refusal {
-            why: format!("boat new failed: {err}"),
+            why: format!("boat new failed: {}", boat::last_error(&answer.text)),
             retry: true,
             sandbox: id,
             slot: Some(req.name.clone()),
