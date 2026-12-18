@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/OttoOps/drawbar/compare/v0.33.0...v0.34.0) - 2026-12-18
+
+### Added
+
+- *(pool)* drop the shim's cargo-lane bypass
+- *(cargo-lane)* draw lane slots from the pool
+- *(install)* retire the lane's pool reaper units
+- *(pool)* add one-shot sandboxes for the lane
+
+### Fixed
+
+- *(cargo-lane)* let a signal stop any pool call
+- *(install)* restart a restored lane pool timer
+- *(pool)* keep one-shots out of old readers' view
+- *(pool)* delete a one-shot on any release
+- *(pool)* stop a cargo wait once its holder exits
+- *(pool)* forget a slot renamed outside the pool
+- *(pool)* list snapshots with the pool's config
+- *(cargo-lane)* ask the pool before a start
+- *(pool)* retry one-shot creates, drop orphans
+- *(pool)* count only busy waits as waited
+- *(pool)* retry a cargo slot boat cannot extend
+- *(ci)* recheck missed fork heads
+
+### Other
+
+- note cancel and one-shot rules in ADR 0045
+- split long sentences in the lane's pool docs
+- draw the lane's sandboxes from the pool
+
 ## [0.33.0](https://github.com/OttoOps/drawbar/compare/v0.32.0...v0.33.0) - 2026-12-18
 
 ### Added
