@@ -37,9 +37,13 @@ of starts that `boat limits` reports:
 
 | Class | What it holds | Reserve |
 | --- | --- | --- |
-| `cargo` | cargo-lane's slots, `pool-cargo-<owner>--<repo>-NN`, per repository, so each keeps its warm `target/` (ADR 0019) | 60 |
+| `cargo` | cargo-lane's slots, `pool-cargo-<owner>--<repo>-NN`, per repository, so each keeps its warm `target/` (ADR 0019), and the one-shot sandboxes of its other runs and golden builds | 60 |
 | `agent` | every other agent's sandboxes, `pool-any-<shape>-NN`, pooled by the shape of their `boat new` | 150 |
 | `mutants` | no sandbox, only a share of the starts for a mutants batch's one-shot sandboxes | 250 |
+
+A one-shot sandbox, `cargo-lane-run-*`, `cargo-lane-mutants-*` or
+`cargo-lane-golden-*`, serves one run and is never handed out again
+([ADR 0045](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md)).
 
 A class starts a sandbox only while more starts than its reserve are left
 today. Starts the pool has begun but boat may not have counted yet are taken
@@ -55,30 +59,40 @@ answer, or no daily count, no class starts a sandbox.
 
 ## Handing out and taking back
 
-The lane and a mutants batch call `drawbar pool acquire` and
-`drawbar pool release`, and the `boat` shim does the same in its own process.
-Each prints one JSON object on stdout and its progress on stderr.
+cargo-lane's scripts call `drawbar pool acquire` and `drawbar pool release`
+for every sandbox they use, and the `boat` shim does the same in its own
+process. Each prints one JSON object on stdout and its progress on stderr.
 
 ```text
 drawbar pool acquire agent [--ttl SECS] [--wait SECS] [--holder-pid PID] [-- BOAT-NEW-ARGS...]
 drawbar pool acquire cargo --repo OWNER/REPO --from SNAPSHOT [--prefer-create]
-                           [--avoid-id ID] [--avoid-slot NAME] [--wait SECS] [--holder-pid PID]
+                           [--avoid-id ID] [--avoid-slot NAME] [--wait SECS] [--ttl SECS]
+                           [--holder-pid PID]
 drawbar pool acquire mutants --count N [--holder-pid PID]
-drawbar pool release REF [--retire]
+drawbar pool acquire oneshot --name NAME --from SNAPSHOT [--type TYPE] [--ttl SECS]
+                             [--batch TOKEN] [--holder-pid PID]
+drawbar pool release REF [--retire | --snapshot NAME]
+drawbar pool note LEASE --manifest SHA256
 ```
 
 `--holder-pid` names the process that holds what the acquire hands out, and
 the hold ends when that process exits. Without it, an agent sandbox's lease ends
 after `--ttl` seconds (`pool.agent.lease_secs` by default, at most
 `pool.agent.lease_max_secs`, and at least 300 when that maximum allows it), or once `pool.agent.lease_idle_secs` pass
-with no use recorded since its acquire, and a cargo slot's after
-`pool.cargo.ttl_secs`. A mutants batch keeps its starts
+with no use recorded since its acquire, and a cargo slot's or one-shot
+sandbox's after `--ttl` seconds (`pool.cargo.ttl_secs` by default). A mutants batch keeps its starts
 counted until its holder exits or 15 minutes pass, by which time boat counts the
 starts it made. `release` ends a hold at once. With the `lease` token an acquire
 printed, it ends that lease and no later one, so a release that comes after the
 lease ended changes nothing and prints `"released":null`. With a sandbox's id or
 name it ends whatever lease the sandbox has now, and with a batch's token it
-ends the batch. `release --retire` also deletes the sandbox.
+ends the batch. `release --retire` also deletes the sandbox, and so does any
+release of a one-shot sandbox. `release LEASE --snapshot NAME` stops the
+one-shot sandbox of that lease, waits up to 10 minutes for boat to report it
+stopped, saves it as the snapshot `NAME`, and deletes it whether or not the save
+worked. `note LEASE --manifest SHA256` records the digest of the manifest
+cargo-lane synced into the slot that lease holds, and the slot's next grant
+returns it as `manifest`.
 
 An acquire exits 0 and prints what it handed out:
 
@@ -91,6 +105,8 @@ An acquire exits 0 and prints what it handed out:
 `via` is `running`, `resumed` or `created`, and `start` says whether it spent a
 boat start. An agent sandbox carries `shape` and `options` in place of `repo`
 and `slot`. A mutants batch prints `{"class":"mutants","token":...,"count":N}`.
+A one-shot acquire prints the same object with `class` `oneshot`, `via`
+`created`, and no `repo` or `slot`.
 
 An acquire that cannot be served now exits 75 and prints
 `{"error":...,"retry":...,"sandbox":...,"slot":...}`. `retry` is true when boat
@@ -115,8 +131,12 @@ A cargo acquire takes a running slot of the repository first. Then, with
 ([ADR 0028](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0028-prefer-a-golden-create-over-a-slower-resume.md)),
 replacing a stopped slot when no number is free. Otherwise it resumes the
 stopped slot used last, and creates one in the first free number when none
-resumes. It extends a running slot's TTL before handing it out, and never
-creates the slot `--avoid-slot` names. A repository has `pool.cargo.slots` slots, or
+resumes. It extends a running slot's TTL before handing it out, and resumes,
+creates and extends with `--ttl` seconds, `pool.cargo.ttl_secs` by default. A
+running slot boat cannot extend is deleted, or forgotten when boat no longer
+lists it, and the acquire exits 75 with `retry` true and that slot named; one
+that stopped meanwhile stays, for a later resume. It never creates the slot
+`--avoid-slot` names. A repository has `pool.cargo.slots` slots, or
 the number `pool.cargo.repo_slots` gives it. The pool matches `OWNER/REPO`
 without regard to case, as GitHub does. A slot's name holds the repository in
 lowercase, with `/` written `--` and each `-`, `.` and `_` written `-d`, `-p`
@@ -125,6 +145,15 @@ and `-u`, so two repositories never share a slot name: `acme/foo-bar` gets
 `pool-cargo-acme-dfoo--bar-01`. An acquire deletes only its own
 repository's slots: one numbered above that count, and one marked for
 deletion.
+
+A one-shot acquire creates a new sandbox named `--name` from `--from`, of
+`--type` (`pool.cargo.type` by default), with `--no-env`. Its start
+counts against the cargo class's reserve, or, with `--batch`, is one of the
+starts that mutants batch counted. A `boat new` that fails exits 75 with `retry`
+true whatever boat's error, since a one-shot run retries on a new sandbox
+([ADR 0042](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0042-retry-a-busy-offload-once-and-never-fall-back-to-a-busy-desktop.md)),
+and a sandbox whose holder exits while boat starts it is deleted at once. A
+name the pool already holds exits 77.
 
 ## The boat shim
 
@@ -159,8 +188,8 @@ subcommands that only read, such as `boat billing`, `boat env list` and
 `unshare`; `resume`, `fork` and `rename` of a pool sandbox; a `boat new` or
 `boat run` the pool never serves; a `--org` or `--api-url` before `new` or
 `run`; a `stop` or `delete` with no sandbox, or with `--org`, `--api-url` or
-`--label`; a `stop` or `delete` of a cargo-lane slot or run or a `golden-*`
-sandbox; and `recover` of a pool sandbox another agent leases. When the pool's
+`--label`; a `stop` or `delete` of a cargo-lane slot or one-shot sandbox or a
+`golden-*` sandbox; and `recover` of a pool sandbox another agent leases. When the pool's
 state cannot be read, `resume`, `fork`, `rename`, `recover` and the commands that
 work in a sandbox, such as `exec`, exit `75`, and so does a command in a pool
 sandbox when the pool cannot record its use. `-h` and `--help` reach boat
@@ -200,11 +229,11 @@ and give agents' own boat config a narrower one, and only the pool decides when
 a sandbox starts, stops or is deleted. The directory must be owned by you and
 writable by nobody else; otherwise each call that needs the pool exits `75`.
 
-**cargo-lane.** A `boat` call from a script in a `cargo-lane/bin/` directory,
-directly or through `timeout`, `env`, `setsid`, `flock`, `nice` or `stdbuf`,
-reaches the real boat unchanged, with the pool's boat config, since cargo-lane
-still manages its own slots. What a lane script runs, such as cargo or a test,
-goes through the pool.
+**cargo-lane.** cargo-lane gets its slots and one-shot sandboxes from the pool
+with `drawbar pool acquire`, so its own `boat` calls, such as `boat exec` and
+`boat ssh` in a slot, go through the shim as any agent's do, in the caller's
+environment, and the boat config agents use must let them run there
+([ADR 0045](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md)).
 
 `drawbar install` also installs `drawbar-pool-reap.timer`, which runs
 `drawbar pool reap` every minute. `drawbar doctor` checks the shim, that it
@@ -258,8 +287,9 @@ nobody holds:
 - forgets a sandbox boat no longer lists.
 
 It applies the same rule to a stopped sandbox with a pool name that the pool
-does not know, and deletes a stopped one-shot `cargo-lane-run-*` sandbox once it
-has been stopped longer than `pool.stopped_retire_secs`. It never stops a
+does not know, and deletes a stopped one-shot sandbox it does not hold,
+`cargo-lane-run-*`, `cargo-lane-mutants-*` or `cargo-lane-golden-*`, once it has
+been stopped longer than `pool.stopped_retire_secs`. It never stops a
 running sandbox it does not know. It leaves a sandbox an acquire or release
 changed since the list, and before each stop or delete it checks that no other
 process took the sandbox, asks boat about it again, and leaves it when it

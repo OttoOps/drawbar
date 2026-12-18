@@ -247,7 +247,8 @@ printed.
 
 The pool stops and deletes only sandboxes it holds in its state, and stopped
 sandboxes named as the pool names them: `pool-any-*`, `pool-cargo-*` and
-cargo-lane's one-shot `cargo-lane-run-*`. It never stops a running sandbox it
+cargo-lane's one-shot `cargo-lane-run-*`, `cargo-lane-mutants-*` and
+`cargo-lane-golden-*`. It never stops a running sandbox it
 does not hold. Just before each stop or delete it checks that it still holds
 the sandbox, asks boat about it again, and leaves it when its name or state
 changed since the list. A release by lease token ends only that lease, never a
@@ -270,11 +271,10 @@ use.
 `boat stop` and `boat delete` hand a pool sandbox back only for the agent that
 leased it, which the lease records as a digest of the agent's session id, or of
 its working directory, so the state holds no session id. The state also keeps the name an
-agent gave `boat new --name`. A `boat` call from a script in a `cargo-lane/bin/`
-directory, directly or through a wrapper such as `timeout`, reaches the real
-boat unchanged, with the pool's boat config, as cargo-lane needs until it
-takes its slots from the pool. A program the script runs, such as cargo or a
-test, is not the script, so its `boat` calls go through the pool.
+agent gave `boat new --name`. cargo-lane takes every sandbox it uses from the
+pool, so the shim trusts no caller for where it runs from: a lane script's
+`boat` calls go through it as any agent's do, in the caller's environment
+([ADR 0045](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md)).
 
 Every agent runs as the same user, can read the pool's boat config and can set
 any variable, so these rules keep agents from mistakes, such as a late

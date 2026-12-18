@@ -61,7 +61,7 @@ clone:
   for every agent, with one reaper and one count of the day's starts. On Linux,
   `drawbar install` makes drawbar the `boat` on `PATH`, so an agent's
   `boat new` draws from the pool and its `boat delete` hands the sandbox back.
-  cargo-lane keeps a pool of its own until it moves under ADR 0041.
+  cargo-lane's slots and one-shot sandboxes come from the same pool.
 
 ## Where to go next
 
