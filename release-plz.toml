@@ -6,3 +6,16 @@ release_always = false
 semver_check = false
 features_always_increment_minor = true
 pr_labels = ["release"]
+
+[changelog]
+commit_parsers = [
+    { message = '(?i)^.*\bround[- ]?\d+\b', skip = true },
+    { message = '(?i)^.*\breview findings\b', skip = true },
+    { message = "^feat", group = "added" },
+    { message = "^changed", group = "changed" },
+    { message = "^deprecated", group = "deprecated" },
+    { message = "^removed", group = "removed" },
+    { message = "^fix", group = "fixed" },
+    { message = "^security", group = "security" },
+    { message = ".*", group = "other" },
+]
