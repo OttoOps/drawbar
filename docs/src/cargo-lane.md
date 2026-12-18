@@ -747,12 +747,31 @@ When an entry in the lane's way is not drawbar's, such as a `cargo` in
 `~/.local/bin` that does not link to drawbar or a lane unit without drawbar's
 header, or when the user manager does not answer, `drawbar install` leaves the
 lane off, says why, and installs the rest. `--force` replaces a `cargo` link
-that is not drawbar's, and `drawbar uninstall` puts it back. A lane installed by
-`install.sh`, as [Installing from a checkout](#installing-from-a-checkout)
-describes, is in the way, so remove it with `install.sh --uninstall` before
-`drawbar install`. On macOS, `drawbar install` installs the git shim
-only. `drawbar install --refresh-units`, which `drawbar update` runs, leaves the
-lane as it is.
+that is not drawbar's, and `drawbar uninstall` puts it back. A lane that
+`contrib/cargo-lane/install.sh` installed is not in the way: install takes it
+over, as [Taking over an older lane](#taking-over-an-older-lane) describes. On
+macOS, `drawbar install` installs the git shim only.
+
+`drawbar install --refresh-units`, which `drawbar update` runs, carries an
+installed lane over to the new binary. It writes the new binary's lane
+directory before it swaps the binary, so `cargo` runs the old lane or the new
+one at every moment. It rewrites each lane unit drawbar wrote that differs from
+the binary's copy, and runs `systemctl --user daemon-reload` when it rewrote one
+or systemd reports that a unit changed since it last loaded it. It enables,
+disables, starts and stops nothing. It then removes the older lane directories
+no run holds, and `cargo-lane status` reports the new release on its first
+line. It takes over an older lane as install does. On a machine with no lane it
+adds none, and says to run `drawbar install` to add one.
+
+While the lane is installed, `drawbar update --version` and `deploy/install.sh`
+refuse a release older than v0.31.0, the first whose lane reads its settings
+from `config.toml`, and any release whose `drawbar install --help` does not name
+`~/.local/bin/cargo`. After install took over an older lane, they also refuse a
+release whose `drawbar install --help` does not say it keeps the units it
+replaces for uninstall to put back, since an older release would remove those
+units without putting them back. To install such a release, set
+`enabled = false` under `[lane]` and run `drawbar install` first, which removes
+the lane and puts back one it took over.
 
 To switch the lane off, set `enabled = false` under `[lane]` in
 `~/.config/drawbar/config.toml` and run `drawbar install` again, which removes
@@ -767,9 +786,10 @@ The lane reads its settings from `[lane.cargo]` and `[pool]` in the same
 file, as [Configuration](#configuration) describes, and runs on their defaults
 until you set them: every build, test and lint in `cargo-lane.slice`, nothing
 sent to boat. When `~/.config/cargo-lane/config` exists, `drawbar install`
-moves its keys into `config.toml` once the lane is in place, prints each key it
-moved or left out, and renames the old file to `config.moved-to-drawbar`.
-Until then the lane keeps reading the old file. When it cannot move them,
+moves its keys into `config.toml` before it swaps the binary, prints each key it
+moved or left out, and renames the old file to `config.moved-to-drawbar` once
+the lane is in place. The old lane reads the old file until the swap and the new
+binary reads `config.toml` after it, so no run sees a setting change. When it cannot move them,
 install fails and leaves the old file for the next install; when `config.toml`
 is broken, a file cannot be read, or the moved keys would take `config.toml`
 past 64 KiB, it fails before it changes anything.
@@ -789,50 +809,41 @@ keeps running until its auto-stop.
 and the sccache server's service, removes the units, the links and every lane directory no run
 holds, and leaves the real `cargo` first on `PATH`. When disabling or stopping
 a unit fails, it keeps the units, the links and the binary, so a later uninstall
-can stop them.
+can stop them. When install took over an older lane, uninstall puts that lane
+back instead, as [Taking over an older lane](#taking-over-an-older-lane)
+describes.
 
-### Installing from a checkout
+### Taking over an older lane
 
-`contrib/cargo-lane/install.sh` installs the lane on its own, from a checkout:
+Before drawbar carried the lane, `contrib/cargo-lane/install.sh` installed it
+on its own: it copied the scripts to a directory, `~/.local/opt/cargo-lane` by
+default, marked it with a `.cargo-lane-install` file, linked `cargo`,
+`cargo-lane`, `mutants-remote` and `boat-cargo` in `~/.local/bin` into it, and
+wrote the six lane units and the slice's CPU drop-in. drawbar no longer ships
+that installer. `drawbar install`, and `drawbar update` through it, take such a
+lane over:
 
-```sh
-contrib/cargo-lane/install.sh
-cargo-lane status
-```
+- A link is replaced only when the filesystem resolves it to the script of the
+  same name in the `bin` directory of a marked install. A link that resolves
+  anywhere else is not drawbar's, so install leaves the lane off and names it.
+- A lane unit is replaced only when it is as `install.sh` wrote it from that
+  install's copy of the units, and so is
+  `cargo-lane.slice.d/50-cargo-lane-cpu.conf`, which install writes again from
+  the current CPU count. A unit you changed is not drawbar's, so install leaves
+  the lane off and names it. The slice's other drop-ins stay, and install names
+  them.
+- Each link, unit and drop-in it replaces moves to
+  `~/.local/opt/drawbar/displaced`, the units and the drop-in under
+  `displaced/units`. Install leaves the lane off when one is there already.
+- `~/.config/cargo-lane/config` moves into `config.toml`, as for any install,
+  and the lane's state in `~/.local/state/cargo-lane` stays.
+- The old install's directory stays where it is. `drawbar uninstall` puts the
+  old lane back from it, so keep it while you may uninstall.
 
-The installer copies the scripts to `~/.local/opt/cargo-lane`, records the
-source directory, git commit, dirty state and timestamp in
-`~/.local/opt/cargo-lane/.cargo-lane-install`, links `cargo`,
-`cargo-lane`, `mutants-remote` and `boat-cargo` into `~/.local/bin`, installs
-`cargo-lane.slice`, the golden and pool reaper services and timers, and the
-sccache server's service in `~/.config/systemd/user`, and writes
-`~/.config/cargo-lane/config` from `config.example` if there is none. A lane
-installed this way runs its scripts without the drawbar binary, so it reads
-that file, in the `key=value` format of earlier releases, and not
-`config.toml`.
-It refuses to
-replace a file it did not install, and it refuses a prefix with a quote,
-backslash or control character in it, such as a newline, tab or carriage
-return, which a systemd unit cannot run. A `$` in the prefix is kept as it is,
-because systemd does not expand variables in the program a unit runs. With
-the default prefix, the paths a `boat` wrapper has to trust contain
-`/cargo-lane/bin/`. The
-reaper, golden and sccache services run with `PATH` set to the `--bin` directory, the
-directory `boat` was found in when you installed, then `~/.local/bin`,
-`~/.cargo/bin`, `/usr/local/bin`, `/usr/bin`, `/bin` and the directory
-`sccache` was found in; run the installer again if you move `boat` or
-`sccache`. It refuses a `--bin` with a quote, backslash, colon
-or control character in it, which that `PATH` cannot hold, and warns when
-`boat` is not on `PATH` or sits in such a directory.
-`install.sh --uninstall` first stops the reaper's timer and any reap in
-progress. If a stop fails, it starts the timer again when it was running and
-exits without changing anything else. When the pool service is installed but
-the user manager cannot be reached, it cannot tell whether a reap is running,
-so it exits 1 and changes nothing; on a machine with no user manager, run it
-with `CARGO_LANE_UNIT_DIR=~/.config/systemd/user`, which skips `systemctl`.
-Then it disables both timers, stops the sccache server's service (when that
-fails it warns, and the server exits at its idle timeout), removes the links,
-the copy and the units, and leaves the config and state.
+`drawbar uninstall`, or `enabled = false` under `[lane]` followed by
+`drawbar install`, puts the old lane back as it was: its links, units and
+drop-in come back from the displaced directory, its timers stay enabled, and
+`config.moved-to-drawbar` is renamed back to `config`.
 
 ### Finding the real cargo
 
@@ -850,31 +861,16 @@ attaching a `run` id. The `reason` is `CARGO_LANE=bypass` or
 last ten non-bypass decisions with the current lane holder, the load, any
 bypasses in the last day, and the sccache hit rate.
 
-### Drift detection and `cargo-lane doctor`
+### `cargo-lane status` and `cargo-lane doctor`
 
-When `~/.local/opt/cargo-lane/.cargo-lane-install` is present, cargo-lane checks
-whether the installed `bin/`, `lib/` and `systemd/` copies still match the
-source recorded at install time (both on-disk file differences and git commits
-touching the source directory since the recorded commit; commits elsewhere in
-the repository do not trigger a warning). All git checks pass
-`--no-optional-locks -c core.fsmonitor=false` so periodic checks do not contend
-with index writes or keep an idle `git fsmonitor--daemon` alive (ADR 0022), and
-`git status` runs only when installed files already differ at the same commit.
-An older install with an empty marker file or a missing source directory warns
-too.
-
-- `cargo-lane status` prints an `install:` line and a `warning:` line when the
-  installed copy has drifted.
-- `cargo-lane doctor` checks install drift, `PATH` and real cargo resolution,
-  config readability, state writability, required tools (`jq`, `flock`),
+- `cargo-lane status` prints the drawbar release that runs the lane and the
+  lane's directory first, as in
+  `release: drawbar 0.31.0 (~/.local/opt/drawbar/lane/0.31.0-<digest>/cargo-lane)`.
+- `cargo-lane doctor` checks `PATH` and real cargo resolution, the settings
+  drawbar passed, state writability, required tools (`jq`, `flock`),
   `cargo-lane.slice`, `cargo-lane-pool.timer` (when pool offloading is enabled)
   and `boat limits`, printing `ok`, `warn` or `fail` with a `fix:` line under
-  each problem and exiting 1 when any check warns or fails. A lane that
-  `drawbar install` installed has no install marker and passes the drift check.
-- `cargo-lane pool reap` checks drift on its timer and logs the warning to
-  stderr and to `decisions.jsonl` (`"cmd":"pool-reap","decision":"drift"`) at
-  most once every 24 hours, tracked in `~/.local/state/cargo-lane/drift-warned`
-  (cleared once the install matches its source again).
+  each problem and exiting 1 when any check warns or fails.
 
 ## The run log
 
@@ -941,9 +937,7 @@ its key under `[lane.cargo]`, or by its old key for a pool setting, with
 `key=value` for a value.
 
 The binary reads the file each time it runs a lane script and hands the
-script every setting; the scripts read no config file, unless
-`~/.config/cargo-lane/config` still waits for `drawbar install` to move it, as
-the last paragraph of this section describes. A file that cannot be read, or
+script every setting; the scripts read no config file. A file that cannot be read, or
 that holds one unknown key or bad value, is ignored whole: the lane runs on its
 defaults, each call prints one `drawbar:` line, and `cargo-lane doctor` warns.
 So do settings that come to more than 64 KiB once the binary writes them out
@@ -974,17 +968,10 @@ exist, cannot be read, or holds an unknown key or a bad value is ignored whole
 and `config.toml` stays in force, with one `drawbar: ignoring ...` line on each
 call.
 
-A lane that `contrib/cargo-lane/install.sh` installed runs without the binary,
-so it still reads `~/.config/cargo-lane/config`, which holds `key=value` lines
-in the old names, and `CARGO_LANE_CONFIG` names a file in that format. A lane
-that drawbar runs does the same while that file exists and drawbar has not
-renamed one to `config.moved-to-drawbar`. Unknown
-keys there are ignored with a warning, a blank or malformed pool number keeps
-that key's default, and a `pool_max` entry whose size is not a whole number
-keeps its repository's default size, so a typo never deletes slots.
-`contrib/cargo-lane/config.example` lists every key. `drawbar install`, when
-it installs the lane, moves that file's keys into `config.toml` once, as
-[Configuration](configuration.md) describes.
+Nothing reads cargo-lane's old `~/.config/cargo-lane/config`, which held
+`key=value` lines in the old names. `drawbar install` and `drawbar update` move
+its keys into `config.toml` once, as [Configuration](configuration.md)
+describes.
 
 See [ADR 0012](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md),
 [ADR 0019](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0019-reuse-warm-boat-sandboxes-for-offloaded-cargo-runs.md),

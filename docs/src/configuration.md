@@ -194,8 +194,8 @@ settings above apply from it. An override that cannot be read, or that holds an
 unknown key or a bad value, is ignored whole and this file stays in force, with
 one `drawbar: ignoring ...` line on each call.
 
-`drawbar install`, once it has put the lane in place, moves the keys of an existing
-`~/.config/cargo-lane/config` into this file once, as the table above maps
+`drawbar install`, and `drawbar update` through it, moves the keys of an existing
+`~/.config/cargo-lane/config` into this file once, before it swaps the binary, as the table above maps
 them, and prints each key it moved and each one it left out, with the reason: a
 key this file already sets keeps this file's value, and a key drawbar does not
 know or a value it would not accept stays behind, as does a pool number that
@@ -205,10 +205,11 @@ end, and it writes nothing unless the result reads back with every moved value.
 A new file gets the old file's permissions and group, and an existing one loses
 any group or other permission the old file did not grant, counting a directory
 above the old file that kept it from other users. Either one loses its
-group permissions when its group cannot match the old file's. It then renames
-the old file to `config.moved-to-drawbar`, and nothing reads it again. Until
-then the lane keeps reading the old file the way cargo-lane did, so a new
-binary changes no lane setting before install moves them. When it cannot read
+group permissions when its group cannot match the old file's. Once the lane is
+in place, it renames the old file to `config.moved-to-drawbar`. The old lane
+reads the old file until the swap and the new binary reads this file after it,
+so no run sees a setting change, and nothing reads the old file again.
+`drawbar uninstall`, and an install that removes the lane, rename it back. When it cannot read
 the old file or this file, ignores this file, or the moved keys would take this
 file past 64 KiB, install stops before it changes anything; when it cannot
 write this file or rename the old one, install fails. Either way the old file
