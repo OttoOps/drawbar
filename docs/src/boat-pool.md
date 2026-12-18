@@ -54,7 +54,7 @@ stops starting while an agent is waiting for a sandbox.
 
 Every class also stops when boat says no sandbox can start, when boat's start
 window is full, when no start is left this hour or this minute, or when fewer
-than `min_plan_hours` included boat hours are left. When `boat limits` gives no
+than `pool.min_plan_hours` included boat hours are left. When `boat limits` gives no
 answer, or no daily count, no class starts a sandbox.
 
 ## Handing out and taking back
@@ -232,7 +232,10 @@ writable by nobody else; otherwise each call that needs the pool exits `75`.
 **cargo-lane.** cargo-lane gets its slots and one-shot sandboxes from the pool
 with `drawbar pool acquire`, so its own `boat` calls, such as `boat exec` and
 `boat ssh` in a slot, go through the shim as any agent's do, in the caller's
-environment, and the boat config agents use must let them run there
+environment. The boat config agents use must let them run there, and list
+snapshots, or the lane starts every sandbox from `snapshot_base`. The lane
+asks `drawbar pool status` whether a start may happen, so that check uses the
+pool's boat config
 ([ADR 0045](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md)).
 
 `drawbar install` also installs `drawbar-pool-reap.timer`, which runs

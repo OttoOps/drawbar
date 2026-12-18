@@ -72,10 +72,11 @@ fn assert_invalid(text: &str, key: &str, problem: &str) {
     }
 }
 
-const POOLS_OWN: [&str; 7] = [
+const POOLS_OWN: [&str; 8] = [
     "pool_hot_idle",
     "pool_retire_age",
     "pool_stopped_retire",
+    "min_plan_hours",
     "pool_max",
     "pool_ttl",
     "pool_wait",

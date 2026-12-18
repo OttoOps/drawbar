@@ -98,10 +98,15 @@ sandbox, and the lane's bash loses its slot state, locks and reaper.
   `pool_resume_min_runs`. The binary keeps cargo-lane's other old pool names
   only to convert an old config into `[pool]`.
 - **No bypass.** The shim no longer passes a lane script's calls to the real
-  boat. The lane's `boat exec`, `ssh`, `info`, `limits`, `usage` and
-  `snapshots` go through the shim as any agent's do, in the caller's
-  environment, and a `boat stop` or `boat delete` of a lane slot or one-shot
-  sandbox exits 77.
+  boat. The lane's `boat exec`, `ssh`, `info`, `usage` and `snapshots` go
+  through the shim as any agent's do, in the caller's environment, and a
+  `boat stop` or `boat delete` of a lane slot or one-shot sandbox exits 77.
+- **The pool decides whether a start may happen.** Before it packs a tree for
+  a one-shot run, a mutants batch or a golden build, the lane asks
+  `drawbar pool status --json` whether the class may start a sandbox, so that
+  answer comes from the pool's boat config and `[pool]` settings, as the
+  acquire's will. The lane no longer reads `boat limits` to decide, nor
+  `min_plan_hours`.
 
 ### Consequences
 
@@ -114,7 +119,8 @@ sandbox, and the lane's bash loses its slot state, locks and reaper.
   that would offload runs as boat cannot serve it (ADR 0042), and a mutants
   batch grades locally.
 - Bad: the boat config the lane's calls see is the caller's, so a narrower key
-  for agents must still allow `exec`, `ssh`, `info` and `usage`.
+  for agents must still allow `exec`, `ssh`, `info` and `usage`, and list
+  snapshots, or the lane starts every sandbox from `snapshot_base`.
 - Bad: a lane script's `boat exec` and `ssh` in a slot are recorded as uses of
   its lease, which costs a write to the pool's state each.
 

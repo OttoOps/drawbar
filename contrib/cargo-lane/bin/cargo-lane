@@ -224,7 +224,7 @@ route_mutants() {
     why="CARGO_LANE=$CARGO_LANE"
     field=",\"reason\":$(cl_json "$why")"
   elif [ -n "$top" ] && [ ${#pre[@]} = 0 ] && [ "$count" -gt "$mutants_local_max" ] && [ "$mutants_remote" = auto ]; then
-    if cl_boat_ready; then remote=1; else cl_run_note boat_failure "$(cl_json "$CL_WHY")"; fi
+    if cl_boat_ready mutants; then remote=1; else cl_run_note boat_failure "$(cl_json "$CL_WHY")"; fi
   fi
   if [ -n "$remote" ]; then
     cl_say "$count mutants is more than mutants_local_max=$mutants_local_max: grading on boat, $shards x $mutants_remote_type (about \$$est)"

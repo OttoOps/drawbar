@@ -40,7 +40,6 @@ cl_defaults() {
   golden_repos=""
   scope=auto
   scope_slice=cargo-lane.slice
-  min_plan_hours=40
   status_post=auto
   seed_target=auto
   seed_timeout=120
@@ -61,7 +60,7 @@ cl_known_key() {
     mutants_local_max|mutants_cache_hours|mutants_remote|mutants_remote_type|mutants_remote_shards|\
     mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_seconds_per_mutant|\
     mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
-    offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
+    offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|status_post|\
     local_slots|local_slot_wait|scope|scope_slice|pool|pool_disk_wipe_pct|pool_start_reserve|pool_resume_window_hours|\
     pool_resume_min_runs|seed_target|seed_timeout) return 0 ;;
   esac
@@ -920,24 +919,14 @@ cl_github_slug() {
 }
 
 cl_boat_ready() {
+  local class=${1:-cargo} drawbar status why
   command -v boat >/dev/null 2>&1 || { cl_why "boat CLI not found"; return 1; }
   command -v jq >/dev/null 2>&1 || { cl_why "jq not found"; return 1; }
-  local lim
-  lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || { cl_why "boat limits failed (signed out or API down)"; return 1; }
-  cl_limits_ready "$lim"
-}
-
-cl_limits_ready() {
-  local lim=$1 left
-  jq -e '.canStart == true' >/dev/null <<<"$lim" || { cl_why "boat says no sandbox can start now: $(jq -r '.startBlockedReason // .blockedReason // "unknown"' <<<"$lim")"; return 1; }
-  jq -e '.startWindowFull == null and (.starts.day.remaining // 1) > 0' >/dev/null <<<"$lim" || {
-    cl_why "boat has no sandbox starts left until $(jq -r '.startWindowFull.freesAt // "later"' <<<"$lim")"; return 1; }
-  left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
-  if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
-    cl_why "only ${left} included boat hours left (min_plan_hours=$min_plan_hours); not starting sandboxes"
-    return 1
-  fi
-  return 0
+  drawbar=$(cl_drawbar) || { cl_why "drawbar is not installed, and the pool hands out every sandbox"; return 1; }
+  status=$(timeout -k 10 90 "$drawbar" pool status --json 2>/dev/null)
+  why=$(jq -er --arg c "$class" 'first(.classes[]? | select(.class == $c) | if .mayStart then "" else (.why // "the pool may not start one") end)' <<<"$status" 2>/dev/null) \
+    || { cl_why "drawbar pool status gave no answer"; return 1; }
+  [ -z "$why" ] || { cl_why "$why"; return 1; }
 }
 
 cl_why() {
