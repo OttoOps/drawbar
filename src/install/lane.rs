@@ -780,8 +780,9 @@ fn unit_paths(layout: &Layout) -> impl Iterator<Item = PathBuf> + '_ {
 /// Disables and stops the lane's timers, stops its golden and sccache services, then removes every
 /// lane unit file drawbar wrote and reloads systemd. A unit file install took over is put back in
 /// its place instead, a retired one included, and its timer is left as it is, so it runs the old
-/// lane's service once systemd reloads. A unit systemd loads from another file is left running. When disabling or stopping
-/// fails, the unit files stay, so uninstall can stop them later.
+/// lane's service once systemd reloads. A retired timer install stopped starts again when it is
+/// still enabled. A unit systemd loads from another file is left running. When disabling or
+/// stopping fails, the unit files stay, so uninstall can stop them later.
 ///
 /// # Errors
 ///
@@ -856,6 +857,12 @@ pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
             println!("drawbar: removed {}", path.display());
         }
     }
+    let wants = layout.units.join("timers.target.wants");
+    let enabled: Vec<&str> = RETIRED
+        .into_iter()
+        .filter(|name| name.ends_with(".timer") && restore.contains(&layout.units.join(name)))
+        .filter(|name| wants.join(name).symlink_metadata().is_ok())
+        .collect();
     for path in restore {
         fs::rename(displaced_unit(layout, &path), &path)
             .map_err(|err| format!("cannot put back {}: {err}", path.display()))?;
@@ -864,7 +871,15 @@ pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
     remove_empty([slice_dir(&layout.units), slice_dir(&aside), Some(aside.clone())].into_iter().flatten())?;
     systemctl(layout, &["daemon-reload"], Stdio::inherit()).map_err(|err| {
         format!("{err}; the cargo lane's units are stopped and removed, so run `systemctl --user daemon-reload`")
-    })
+    })?;
+    if enabled.is_empty() {
+        return Ok(());
+    }
+    let args: Vec<&str> = ["start"].into_iter().chain(enabled.iter().copied()).collect();
+    systemctl(layout, &args, Stdio::inherit())
+        .map_err(|err| format!("{err}; run `systemctl --user start {}` to start it again", enabled.join(" ")))?;
+    println!("drawbar: started {} again", enabled.join(" and "));
+    Ok(())
 }
 
 fn remove_empty(dirs: impl IntoIterator<Item = PathBuf>) -> Result<(), String> {
