@@ -14,9 +14,13 @@
 //!
 //! Both take over a lane that `contrib/cargo-lane/install.sh` installed, which they recognize by its
 //! [`LEGACY_MARKER`]: a link only when the filesystem resolves it to `bin/<name>` in the marked
-//! directory, and a unit only when it is one of [`UNITS`] or [`DROP_IN`] as `install.sh` wrote it
-//! from the marked directory. Each one replaced waits in the displaced directory, where uninstall, or switching the
-//! lane off, takes it back from. The marked directory and cargo-lane's state stay where they are.
+//! directory, and a unit only when it is one of [`UNITS`], [`RETIRED`] or [`DROP_IN`] as `install.sh`
+//! wrote it from the marked directory. Each one replaced waits in the displaced directory, where
+//! uninstall, or switching the lane off, takes it back from. The marked directory and cargo-lane's
+//! state stay where they are.
+//!
+//! Both also stop and take away the [`RETIRED`] units an earlier lane had: drawbar's own are removed,
+//! and `install.sh`'s wait in the displaced directory like any unit install replaced (ADR 0045).
 //!
 //! When the lane's links are drawbar's after install, and cargo-lane's old config is there, install
 //! moves its keys into drawbar's config file ([`config::convert`]) before it swaps the binary, and
@@ -43,21 +47,21 @@ use crate::lane::{self as embedded, Removal};
 
 /// The cargo lane's systemd user units, by file name, from `contrib/cargo-lane/systemd`. The
 /// services' `@PREFIX@` and `@PATH@` are filled in when install writes them.
-pub const UNITS: [(&str, &str); 6] = [
+pub const UNITS: [(&str, &str); 4] = [
     ("cargo-lane.slice", include_str!("../../contrib/cargo-lane/systemd/cargo-lane.slice")),
     ("cargo-lane-sccache.service", include_str!("../../contrib/cargo-lane/systemd/cargo-lane-sccache.service")),
     ("cargo-lane-golden.service", include_str!("../../contrib/cargo-lane/systemd/cargo-lane-golden.service")),
     ("cargo-lane-golden.timer", include_str!("../../contrib/cargo-lane/systemd/cargo-lane-golden.timer")),
-    ("cargo-lane-pool.service", include_str!("../../contrib/cargo-lane/systemd/cargo-lane-pool.service")),
-    ("cargo-lane-pool.timer", include_str!("../../contrib/cargo-lane/systemd/cargo-lane-pool.timer")),
 ];
+/// The units of an earlier lane that this one no longer has: the cargo-lane pool's reaper, whose
+/// work `drawbar-pool-reap.timer` does now that the lane's slots are the pool's (ADR 0045).
+pub const RETIRED: [&str; 2] = ["cargo-lane-pool.service", "cargo-lane-pool.timer"];
 /// The slice's drop-in that caps its CPU at half the CPUs, relative to the unit directory.
 pub const DROP_IN: &str = "cargo-lane.slice.d/50-cargo-lane-cpu.conf";
 /// The timers uninstall disables and stops.
-pub const TIMERS: [&str; 2] = ["cargo-lane-golden.timer", "cargo-lane-pool.timer"];
-/// The services uninstall stops: a golden refresh, the reaper, which may be stopping sandboxes, and
-/// the sccache server.
-pub const SERVICES: [&str; 3] = ["cargo-lane-golden.service", "cargo-lane-pool.service", "cargo-lane-sccache.service"];
+pub const TIMERS: [&str; 1] = ["cargo-lane-golden.timer"];
+/// The services uninstall stops: a golden refresh and the sccache server.
+pub const SERVICES: [&str; 2] = ["cargo-lane-golden.service", "cargo-lane-sccache.service"];
 /// The file `contrib/cargo-lane/install.sh` wrote in the directory it installed the lane to.
 pub const LEGACY_MARKER: &str = ".cargo-lane-install";
 /// Where `contrib/cargo-lane/install.sh` installed the lane unless told otherwise, relative to the
@@ -88,10 +92,12 @@ enum Step {
     Install(Lane),
 }
 
-/// The lane install puts in place: these links, found as these slots, and these unit files.
+/// The lane install puts in place: these links, found as these slots, and these unit files, with
+/// the retired units it takes away.
 struct Lane {
     links: Vec<(&'static str, Slot)>,
     files: Vec<UnitFile>,
+    retired: Vec<Retired>,
     /// The directory of the lane `contrib/cargo-lane/install.sh` installed, which install takes over.
     legacy: Option<PathBuf>,
     /// Whether install only carries the lane in place, as `--refresh-units` does.
@@ -102,6 +108,15 @@ struct Lane {
 struct UnitFile {
     path: PathBuf,
     contents: String,
+    aside: Option<PathBuf>,
+}
+
+/// One of [`RETIRED`] that install stops and takes away, and where it waits when `install.sh` wrote
+/// it. A timer whose earlier file waits in the displaced directory stays enabled, so it runs again
+/// once uninstall puts that file back.
+struct Retired {
+    name: &'static str,
+    path: PathBuf,
     aside: Option<PathBuf>,
 }
 
@@ -163,13 +178,14 @@ fn carry(layout: &Layout, linked: bool) -> Result<Step, String> {
             stale.push(UnitFile { path, contents, aside: None });
         }
     }
-    if ours.is_empty() {
+    let retired = retirements(layout, None)?;
+    if ours.is_empty() && retired.is_empty() {
         return Ok(Step::Leave((!linked).then(|| {
             "the cargo lane is not installed, and an update adds none; run drawbar install to add it".to_owned()
         })));
     }
     let names: Vec<&str> = UNITS.iter().map(|(name, _)| *name).filter(|name| ours.iter().any(|o| o == name)).collect();
-    if stale.is_empty() && !reload_wanted(layout, &names) {
+    if stale.is_empty() && retired.is_empty() && !reload_wanted(layout, &names) {
         return Ok(Step::Leave(None));
     }
     if let Err(err) = systemctl(layout, &["show-environment"], Stdio::null()) {
@@ -178,7 +194,7 @@ fn carry(layout: &Layout, linked: bool) -> Result<Step, String> {
              update again where it is"
         ))));
     }
-    Ok(Step::Install(Lane { links: Vec::new(), files: stale, legacy: None, carry: true }))
+    Ok(Step::Install(Lane { links: Vec::new(), files: stale, retired, legacy: None, carry: true }))
 }
 
 /// Whether systemd reports that a unit file of `names` changed since it last loaded it.
@@ -219,7 +235,15 @@ fn put(layout: &Layout, options: &Options, legacy: Option<&Path>) -> Result<Step
         };
         units.push(UnitFile { path, contents, aside });
     }
-    let mut took = units.iter().any(|unit| unit.aside.is_some());
+    let retired = retirements(layout, legacy)?;
+    for Retired { path, aside, .. } in &retired {
+        if let Some(aside) =
+            aside.as_ref().filter(|aside| aside.symlink_metadata().is_ok() && !super::same_file(path, aside))
+        {
+            return leave(format!("{} already holds a replaced unit; move it away first", aside.display()));
+        }
+    }
+    let mut took = units.iter().any(|unit| unit.aside.is_some()) || retired.iter().any(|r| r.aside.is_some());
     if took {
         let displaced = layout.displaced.ancestors().find(|dir| dir.exists()).unwrap_or(&layout.displaced);
         let device = |dir: &Path| fs::metadata(dir).map(|meta| meta.dev()).ok();
@@ -293,7 +317,34 @@ fn put(layout: &Layout, options: &Options, legacy: Option<&Path>) -> Result<Step
         }
     }
     let legacy = legacy.filter(|_| took).map(Path::to_owned);
-    Ok(Step::Install(Lane { links, files: units, legacy, carry: false }))
+    Ok(Step::Install(Lane { links, files: units, retired, legacy, carry: false }))
+}
+
+/// The [`RETIRED`] units install takes away: each one drawbar wrote, and each one
+/// `contrib/cargo-lane/install.sh` wrote from `legacy`, which waits in the displaced directory. It
+/// says which ones it leaves, since drawbar did not write them.
+fn retirements(layout: &Layout, legacy: Option<&Path>) -> Result<Vec<Retired>, String> {
+    let mut out = Vec::new();
+    for name in RETIRED {
+        let path = layout.units.join(name);
+        let aside = match unit_is_ours(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))? {
+            None => continue,
+            Some(true) => None,
+            Some(false) if legacy.is_some_and(|dir| written_by(dir, layout, &path)) => {
+                Some(displaced_unit(layout, &path))
+            }
+            Some(false) => {
+                println!(
+                    "drawbar: left {} where it is: drawbar did not write it; drawbar-pool-reap.timer reaps the cargo \
+                     lane's sandboxes now, so disable it and remove it",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        out.push(Retired { name, path, aside });
+    }
+    Ok(out)
 }
 
 /// Puts in place what has to be there before install swaps the binary: this binary's lane
@@ -362,7 +413,9 @@ pub(super) fn apply(layout: &Layout, plan: Plan) -> Result<(), String> {
 }
 
 fn install(layout: &Layout, lane: Lane) -> Result<(), String> {
-    keep_aside(layout, &lane.files)?;
+    let files = lane.files.iter().filter_map(|f| Some((f.path.as_path(), f.aside.as_deref()?)));
+    let retired = lane.retired.iter().filter_map(|r| Some((r.path.as_path(), r.aside.as_deref()?)));
+    keep_aside(layout, files.chain(retired))?;
     for (name, slot) in &lane.links {
         super::link(layout, name, *slot)?;
     }
@@ -375,6 +428,7 @@ fn install(layout: &Layout, lane: Lane) -> Result<(), String> {
             None => println!("drawbar: wrote {}", path.display()),
         }
     }
+    retire(layout, &lane.retired)?;
     systemctl(layout, &["daemon-reload"], Stdio::inherit()).map_err(|err| {
         format!("{err}; the cargo lane's units are in {}, and drawbar uninstall removes them", layout.units.display())
     })?;
@@ -402,13 +456,13 @@ fn install(layout: &Layout, lane: Lane) -> Result<(), String> {
     Ok(())
 }
 
-/// Links each unit file of `files` that install replaces to its place in the displaced directory,
-/// before anything else changes, so that one it cannot keep changes nothing. A place that already
-/// is the unit file, left by an install that stopped before it wrote the unit, stays as it is.
-fn keep_aside(layout: &Layout, files: &[UnitFile]) -> Result<(), String> {
+/// Links each unit file that install replaces or retires to its place in the displaced directory,
+/// given as `(file, place)`, before anything else changes, so that one it cannot keep changes
+/// nothing. A place that already is the unit file, left by an install that stopped before it wrote
+/// or took away the unit, stays as it is.
+fn keep_aside<'a>(layout: &Layout, files: impl IntoIterator<Item = (&'a Path, &'a Path)>) -> Result<(), String> {
     let mut made = Vec::new();
-    for UnitFile { path, aside, .. } in files {
-        let Some(aside) = aside else { continue };
+    for (path, aside) in files {
         if super::same_file(path, aside) {
             continue;
         }
@@ -422,6 +476,44 @@ fn keep_aside(layout: &Layout, files: &[UnitFile]) -> Result<(), String> {
         }
         made.push(aside);
     }
+    Ok(())
+}
+
+/// Stops the retired units systemd loads from the unit directory, disabling each timer unless an
+/// earlier file of it waits in the displaced directory, then takes their files away.
+fn retire(layout: &Layout, retired: &[Retired]) -> Result<(), String> {
+    if retired.is_empty() {
+        return Ok(());
+    }
+    let kept =
+        |err: String| format!("{err}; left the cargo lane's retired units in place, so run drawbar install again");
+    let mut live: Vec<&Retired> = retired.iter().collect();
+    let names: Vec<&str> = retired.iter().map(|r| r.name).collect();
+    for Loaded { name, fragment, .. } in fragments(layout, &names).map_err(kept)? {
+        if !loads_ours(layout, &name, fragment.as_deref()) {
+            println!("drawbar: left {name} running: systemd loads it from {}", fragment.unwrap_or_default().display());
+            live.retain(|r| r.name != name);
+        }
+    }
+    let waits = |r: &Retired| r.aside.is_some() || displaced_unit(layout, &r.path).symlink_metadata().is_ok();
+    let disable: Vec<&str> = live.iter().filter(|r| r.name.ends_with(".timer") && !waits(r)).map(|r| r.name).collect();
+    let stop: Vec<&str> = live.iter().filter(|r| !disable.contains(&r.name)).map(|r| r.name).collect();
+    if !disable.is_empty() {
+        let args: Vec<&str> = ["disable", "--now"].into_iter().chain(disable.iter().copied()).collect();
+        systemctl(layout, &args, Stdio::inherit()).map_err(kept)?;
+    }
+    if !stop.is_empty() {
+        let args: Vec<&str> = ["stop"].into_iter().chain(stop.iter().copied()).collect();
+        systemctl(layout, &args, Stdio::inherit()).map_err(kept)?;
+    }
+    for Retired { path, aside, .. } in retired {
+        fs::remove_file(path).map_err(|err| format!("cannot remove {}: {err}", path.display()))?;
+        match aside {
+            Some(aside) => println!("drawbar: moved {} to {}", path.display(), aside.display()),
+            None => println!("drawbar: removed {}", path.display()),
+        }
+    }
+    println!("drawbar: took away the cargo lane's own pool reaper: drawbar-pool-reap.timer reaps its sandboxes now");
     Ok(())
 }
 
@@ -682,13 +774,13 @@ pub(super) fn units_left(layout: &Layout) -> bool {
 }
 
 fn unit_paths(layout: &Layout) -> impl Iterator<Item = PathBuf> + '_ {
-    UNITS.iter().map(|(name, _)| *name).chain([DROP_IN]).map(|name| layout.units.join(name))
+    UNITS.iter().map(|(name, _)| *name).chain(RETIRED).chain([DROP_IN]).map(|name| layout.units.join(name))
 }
 
-/// Disables and stops the lane's timers, stops its pool and sccache services, then removes every
+/// Disables and stops the lane's timers, stops its golden and sccache services, then removes every
 /// lane unit file drawbar wrote and reloads systemd. A unit file install took over is put back in
-/// its place instead, and its timer is left as it is, so it runs the old lane's service once systemd
-/// reloads. A unit systemd loads from another file is left running. When disabling or stopping
+/// its place instead, a retired one included, and its timer is left as it is, so it runs the old
+/// lane's service once systemd reloads. A unit systemd loads from another file is left running. When disabling or stopping
 /// fails, the unit files stay, so uninstall can stop them later.
 ///
 /// # Errors
@@ -710,17 +802,27 @@ pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
             None => {}
         }
     }
+    let restore: Vec<PathBuf> = RETIRED
+        .iter()
+        .map(|name| layout.units.join(name))
+        .filter(|path| path.symlink_metadata().is_err() && displaced_unit(layout, path).symlink_metadata().is_ok())
+        .collect();
     let aside = layout.displaced.join(DISPLACED_UNITS);
     let slice_dir = |dir: &Path| dir.join(DROP_IN).parent().map(Path::to_path_buf);
-    if ours.is_empty() {
+    if ours.is_empty() && restore.is_empty() {
         return remove_empty([slice_dir(&aside), Some(aside.clone())].into_iter().flatten());
     }
     let kept = |err: String| {
         format!("{err}; kept the cargo lane's units in {} so uninstall can stop them later", layout.units.display())
     };
     let replaced = |name: &str| displaced_unit(layout, &layout.units.join(name)).symlink_metadata().is_ok();
-    let mut running: Vec<&str> =
-        TIMERS.iter().chain(&SERVICES).copied().filter(|name| ours.contains(&layout.units.join(name))).collect();
+    let mut running: Vec<&str> = TIMERS
+        .iter()
+        .chain(&SERVICES)
+        .chain(&RETIRED)
+        .copied()
+        .filter(|name| ours.contains(&layout.units.join(name)))
+        .collect();
     if !running.is_empty() {
         for Loaded { name, fragment, .. } in fragments(layout, &running).map_err(kept)? {
             if !loads_ours(layout, &name, fragment.as_deref()) {
@@ -732,7 +834,7 @@ pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
             }
         }
     }
-    let (timers, services): (Vec<&str>, Vec<&str>) = running.into_iter().partition(|name| TIMERS.contains(name));
+    let (timers, services): (Vec<&str>, Vec<&str>) = running.into_iter().partition(|name| name.ends_with(".timer"));
     let timers: Vec<&str> = timers.into_iter().filter(|name| !replaced(name)).collect();
     if !timers.is_empty() {
         let args: Vec<&str> = ["disable", "--now"].into_iter().chain(timers.iter().copied()).collect();
@@ -753,6 +855,11 @@ pub(super) fn remove_units(layout: &Layout) -> Result<(), String> {
             fs::remove_file(&path).map_err(|err| format!("cannot remove {}: {err}", path.display()))?;
             println!("drawbar: removed {}", path.display());
         }
+    }
+    for path in restore {
+        fs::rename(displaced_unit(layout, &path), &path)
+            .map_err(|err| format!("cannot put back {}: {err}", path.display()))?;
+        println!("drawbar: put back the {} that install took away", path.display());
     }
     remove_empty([slice_dir(&layout.units), slice_dir(&aside), Some(aside.clone())].into_iter().flatten())?;
     systemctl(layout, &["daemon-reload"], Stdio::inherit()).map_err(|err| {

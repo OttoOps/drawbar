@@ -90,8 +90,9 @@ per check, with a one-line fix under each problem:
              its directory holds the files this drawbar carries, PATH holds
              bash, jq, flock and systemd-run, its links in ~/.local/bin are
              drawbar's, cargo on PATH is the lane and a real cargo follows it,
-             its units are drawbar's and loaded, and its slice, pool reaper,
-             config, state and last day of runs (Linux)
+             its units are drawbar's and loaded, no unit of an earlier lane's
+             pool reaper is left, and its slice, config, state and last day of
+             runs (Linux)
   pool       ~/.local/bin/boat is the boat shim when the real boat CLI is
              installed, and comes first on PATH; the pool's boat config is
              private, its reaper timer is enabled, and its state reads (Linux)

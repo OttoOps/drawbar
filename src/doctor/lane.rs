@@ -1,7 +1,8 @@
 //! The cargo lane's checks (ADR 0041), which replace `cargo-lane doctor`: whether the lane is
 //! installed, the lane directory the installed binary runs, the tools the lane runs, its links in
-//! `~/.local/bin`, `cargo` on `PATH` and the real cargo behind it, its units and slice, its pool
-//! reaper, its config, its state, and its runs in the last day.
+//! `~/.local/bin`, `cargo` on `PATH` and the real cargo behind it, its units and slice, the pool
+//! reaper units of an earlier lane still in place, its config, its state, and its runs in the last
+//! day.
 //!
 //! A lane that `lane.enabled = false` switched off, or that is not installed, passes with a line
 //! saying how to add it. Only an installed lane gets the checks after `lane.install`.
@@ -18,10 +19,10 @@ use serde_json::Value;
 
 use super::{Check, Context, PATH_FIX, is_executable_file};
 use crate::config::convert::moved_path;
-use crate::config::lane::{CargoLane, Offload, Run, Scope, Switch, for_run};
+use crate::config::lane::{CargoLane, Run, Scope, for_run};
 use crate::install::{
-    LANE_DROP_IN, LANE_UNITS, Layout, Slot, classify, lane_installed, legacy_install, loads_ours, took_over,
-    unit_is_ours,
+    LANE_DROP_IN, LANE_RETIRED, LANE_UNITS, Layout, Slot, classify, lane_installed, legacy_install, loads_ours,
+    took_over, unit_is_ours,
 };
 use crate::lane::{self as embedded, SCRIPTS};
 use crate::pool::time;
@@ -29,8 +30,6 @@ use crate::resolve;
 
 /// The programs the lane's scripts run, which `PATH` has to hold.
 pub const TOOLS: [&str; 4] = ["bash", "jq", "flock", "systemd-run"];
-/// The lane's pool reaper, which install writes but does not enable.
-pub const REAPER: &str = "cargo-lane-pool.timer";
 /// The environment variable naming the lane's state directory in place of the default.
 pub const STATE_ENV: &str = "CARGO_LANE_STATE";
 /// The environment variable naming the real cargo the lane runs.
@@ -78,7 +77,7 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
     let shown = show(&layout, &runtime, &names);
     out.push(units(&layout, shown.as_ref()));
     out.push(slice(ctx, &run.cargo, &runtime, shown.as_ref()));
-    out.extend(reaper(&run.cargo, &layout, &runtime));
+    out.extend(retired(&layout));
     out.push(config(&run, &warnings));
     out.extend(old_config(&layout));
     let state = state_dir(ctx);
@@ -537,34 +536,36 @@ fn scope_starts(runtime: &Path, run: Option<&Path>) -> Result<(), String> {
     if started { Ok(()) } else { Err(format!("`{} --user --scope` starts no scope", run.display())) }
 }
 
-/// The pool's reaper, when the lane offloads runs to pooled sandboxes: `offload` and `pool` are on,
-/// and `offload_repos` names a repository.
-fn reaper(cargo: &CargoLane, layout: &Layout, runtime: &Path) -> Option<Check> {
-    const ID: &str = "lane.reaper";
-    if cargo.offload == Offload::Off || cargo.pool == Switch::Off || cargo.offload_repos.is_empty() {
+/// The units of an earlier lane that install takes away, when any is still in place: the
+/// cargo-lane pool's reaper, which `drawbar-pool-reap.timer` replaced (ADR 0045).
+fn retired(layout: &Layout) -> Option<Check> {
+    const ID: &str = "lane.retired";
+    let left: Vec<(&str, bool)> = LANE_RETIRED
+        .iter()
+        .filter_map(|name| unit_is_ours(&layout.units.join(name)).ok().flatten().map(|ours| (*name, ours)))
+        .collect();
+    if left.is_empty() {
         return None;
     }
-    let is = |state: &str| {
-        Command::new(&layout.systemctl)
-            .args(["--user", state, "--quiet", REAPER])
-            .env("XDG_RUNTIME_DIR", runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+    let names: Vec<&str> = left.iter().map(|(name, _)| *name).collect();
+    let fix = if left.iter().all(|(_, ours)| *ours) {
+        "run `drawbar install`, which stops and removes them".to_owned()
+    } else {
+        format!(
+            "drawbar did not write them: run `systemctl --user disable --now {}`, then remove them from {}",
+            names.join(" "),
+            layout.units.display()
+        )
     };
-    Some(match (is("is-enabled"), is("is-active")) {
-        (true, true) => Check::ok(ID, format!("{REAPER} is enabled and active")),
-        (enabled, _) => Check::warn(
-            ID,
-            format!(
-                "{REAPER} is {}, so an idle pool slot runs until its auto-stop",
-                if enabled { "not active" } else { "not enabled" }
-            ),
-            format!("run `systemctl --user enable --now {REAPER}`"),
+    Some(Check::warn(
+        ID,
+        format!(
+            "{} from an earlier cargo lane {} still installed; drawbar-pool-reap.timer reaps the lane's sandboxes now",
+            names.join(" and "),
+            if names.len() == 1 { "is" } else { "are" }
         ),
-    })
+        fix,
+    ))
 }
 
 /// The settings a cargo run gets: drawbar's config file, with any override over it.
