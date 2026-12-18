@@ -290,7 +290,8 @@ nobody holds:
 - deletes a stopped sandbox created more than `pool.retire_age_secs` ago or
   stopped more than `pool.stopped_retire_secs` ago, and one the pool
   marked for deletion, such as one whose earlier delete failed;
-- forgets a sandbox boat no longer lists.
+- forgets a sandbox boat no longer lists, or lists under a name other than its
+  pool name, leaving a renamed one to whoever renamed it.
 
 It applies the same rule to a stopped sandbox with a pool name that the pool
 does not know, and deletes a stopped one-shot sandbox it does not hold,

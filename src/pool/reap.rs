@@ -18,7 +18,7 @@ use std::process::ExitCode;
 
 use serde_json::{Value, json};
 
-use super::acquire::observe;
+use super::acquire::{listed, observe};
 use super::boat::{self, Kind, Sandbox, limit};
 use super::names::{self, Named};
 use super::state::{Claim, Class, Status};
@@ -117,12 +117,12 @@ impl Pool<'_> {
                     decision: "forget",
                     name: m.name,
                     id,
-                    reason: "boat no longer lists it".into(),
+                    reason: "boat no longer lists it under its pool name".into(),
                 });
             }
             let mut actions = Vec::new();
             for (key, m) in &mut d.members {
-                let Some(sb) = m.id.as_ref().and_then(|id| list.get(id)) else { continue };
+                let Some(sb) = listed(&list, m) else { continue };
                 if m.since >= listed_at {
                     continue;
                 }

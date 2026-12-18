@@ -667,8 +667,32 @@ fn the_reaper_forgets_what_boat_no_longer_lists() {
     thread::sleep(Duration::from_millis(1100));
     let out = env.pool(&["reap"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains(&format!("forgot pool-cargo-acme--widgets-01 ({id}): boat no longer lists it")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "forgot pool-cargo-acme--widgets-01 ({id}): boat no longer lists it under its pool name"
+        )),
+        "{text}"
+    );
     assert!(env.status()["members"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_slot_renamed_outside_the_pool_is_forgotten_and_left_alone() {
+    let env = Env::new(QUICK);
+    let slot = env.ok(&cargo("acme/widgets"));
+    let id = slot["id"].as_str().unwrap().to_owned();
+    env.ok(&["release", &id]);
+    env.set(&id, "name", "kept-by-hand");
+    thread::sleep(Duration::from_millis(1100));
+
+    let next = env.ok(&cargo("acme/widgets"));
+    assert_ne!(next["id"].as_str(), Some(id.as_str()), "{next}");
+    assert_eq!((next["name"].as_str(), next["via"].as_str()), (Some("pool-cargo-acme--widgets-01"), Some("created")));
+    assert!(env.calls("extend").iter().all(|c| !c.contains(&id)), "{:?}", env.calls("extend"));
+    assert!(env.calls("delete").is_empty(), "{:?}", env.calls("delete"));
+    let members = env.status()["members"].as_array().unwrap().clone();
+    assert!(members.iter().all(|m| m["id"].as_str() != Some(id.as_str())), "{members:?}");
+    assert!(env.boxes().iter().any(|(b, name, _)| *b == id && name == "kept-by-hand"), "{:?}", env.boxes());
 }
 
 #[test]
