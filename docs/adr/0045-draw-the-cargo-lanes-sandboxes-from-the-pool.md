@@ -76,6 +76,8 @@ sandbox, and the lane's bash loses its slot state, locks and reaper.
   `--batch TOKEN`. A create that fails is named for a retry whatever boat's
   error, as ADR 0042 has a one-shot run retry on a new sandbox. A sandbox whose
   holder exits while boat starts it is deleted at once. Its release deletes it.
+  `pool.json` keeps one-shot records under their own key, which a drawbar from
+  before this ADR ignores, so a downgrade can still read the pool.
 - **Mutants batches.** `mutants-remote` counts its shards with
   `drawbar pool acquire mutants --count N --holder-pid PID` against the
   mutants reserve (250), each shard draws its start from that batch, and the
@@ -85,8 +87,10 @@ sandbox, and the lane's bash loses its slot state, locks and reaper.
   the sandbox, waits for boat to report it stopped, saves the snapshot, and
   deletes the sandbox whether or not the save worked.
 - **Cancellation.** The lane runs each `drawbar pool` call in the background and
-  waits for it, so a trapped signal ends the wait at once. The pool then sees
-  its holder gone and gives back, or deletes, what that call got.
+  reads its answer with a shell builtin, so a trapped signal ends the wait at
+  once. The pool then sees its holder gone and gives back, or deletes, what that
+  call got. A cargo acquire that waits for a busy slot stops once its holder
+  exits and starts nothing.
 - **One reaper.** `drawbar-pool-reap.timer` reaps the lane's slots and one-shot
   sandboxes. `cargo-lane pool reap`, `cargo-lane pool status` and
   `cargo-lane-pool.service` and `.timer` are gone. `drawbar install` and
