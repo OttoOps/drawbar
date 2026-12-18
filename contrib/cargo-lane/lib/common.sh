@@ -18,7 +18,6 @@ cl_defaults() {
   mutants_remote_shards=8
   mutants_remote_per_shard=40
   mutants_remote_ttl=14400
-  mutants_remote_start_reserve=250
   mutants_remote_max_dollars=0.50
   mutants_seconds_per_mutant="default=10 drawbar=6.5 inspan=45 t3-codemode=45"
   mutants_local_hard_max=200
@@ -33,14 +32,8 @@ cl_defaults() {
   local_slots=2
   local_slot_wait=1800
   pool=auto
-  pool_max="OttoOps/inspan:12 OttoOps/drawbar:8"
-  pool_hot_idle=180
-  pool_ttl=7200
-  pool_retire_age=86400
-  pool_stopped_retire=600
   pool_disk_wipe_pct=70
   pool_start_reserve=60
-  pool_wait=600
   pool_resume_window_hours=168
   pool_resume_min_runs=5
   snapshot_base=rust-base
@@ -66,11 +59,11 @@ cl_known_key() {
   case $1 in
     mutants_lane_memory_max|mutants_lane_build_jobs|mutants_lane_max_jobs|mutants_lane_wait|\
     mutants_local_max|mutants_cache_hours|mutants_remote|mutants_remote_type|mutants_remote_shards|\
-    mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_remote_start_reserve|mutants_seconds_per_mutant|\
+    mutants_remote_per_shard|mutants_remote_ttl|mutants_remote_max_dollars|mutants_seconds_per_mutant|\
     mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
     offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|min_plan_hours|status_post|\
-    local_slots|local_slot_wait|scope|scope_slice|pool|pool_max|pool_hot_idle|pool_ttl|pool_retire_age|pool_stopped_retire|pool_disk_wipe_pct|\
-    pool_start_reserve|pool_wait|pool_resume_window_hours|pool_resume_min_runs|seed_target|seed_timeout) return 0 ;;
+    local_slots|local_slot_wait|scope|scope_slice|pool|pool_disk_wipe_pct|pool_start_reserve|pool_resume_window_hours|\
+    pool_resume_min_runs|seed_target|seed_timeout) return 0 ;;
   esac
   return 1
 }
@@ -952,22 +945,6 @@ cl_why() {
   cl_say "$*"
 }
 
-cl_start_allowed() {
-  local lim=$1 left
-  left=$(jq -r '.starts.day.remaining // 0' <<<"$lim" 2>/dev/null)
-  if ! jq -e --argjson r "$pool_start_reserve" '.canStart == true and .startWindowFull == null
-      and (.starts.day.remaining // 0) > $r and (.starts.hour.remaining // 0) > 0
-      and (.starts.minute.remaining // 0) > 0' >/dev/null 2>&1 <<<"$lim"; then
-    CL_WHY="no free boat start (${left:-0} left today, pool_start_reserve=$pool_start_reserve)"
-    return 1
-  fi
-  left=$(jq -r '.planIncluded.vmHoursRemaining // 0' <<<"$lim")
-  if awk -v l="$left" -v m="$min_plan_hours" 'BEGIN{exit !(l < m)}'; then
-    CL_WHY="only ${left} included boat hours left (min_plan_hours=$min_plan_hours)"
-    return 1
-  fi
-}
-
 cl_local_slot() {
   local i waited=0
   mkdir -p "$CL_STATE"
@@ -1018,18 +995,68 @@ cl_tar_worktree() {
   return $rc
 }
 
-cl_new_sandbox() {
-  local id
-  id=$(cl_create_sandbox "$@") && cl_wait_hydrated "$id"
+cl_drawbar() {
+  local shim IFS=:
+  for shim in ${CARGO_LANE_SHIM:-}; do
+    [ -x "$shim" ] && [ ! -d "$shim" ] && { printf '%s\n' "$shim"; return 0; }
+  done
+  command -v drawbar
 }
 
-cl_create_sandbox() {
-  local name=$1 type=$2 ttl=$3 from=$4 out id
-  out=$(timeout -k 10 600 boat new --from "$from" --type "$type" --ttl "$ttl" --no-env --name "$name" --json 2>&1) || {
-    cl_say "boat new failed: $(tail -1 <<<"$out")"; return 1; }
-  id=$(jq -rR 'fromjson? | select(.event=="ready") | .id' <<<"$out" 2>/dev/null | head -1)
-  [ -n "$id" ] || { cl_say "boat new gave no ready event: $(tail -1 <<<"$out")"; return 1; }
-  printf '%s\n' "$id"
+# Draws a fresh sandbox from the pool for one run, held by this shell until cl_release hands it back
+# (ADR 0045). With BATCH, it takes one of the starts that mutants batch counted. Sets CL_LEASE and
+# CL_ID; on failure CL_WHY, CL_RETRY when another sandbox may serve, and CL_FAILED_ID.
+# Runs DRAWBAR pool ARGS... in the background and waits for it, so a trapped signal stops the
+# wait at once; drawbar sees its holder gone and gives back what it got. Sets CL_OUT to its answer.
+cl_pool_call() {
+  local drawbar=$1 fd pid rc
+  shift
+  exec {fd}< <(exec "$drawbar" pool "$@")
+  pid=$!
+  wait "$pid"
+  rc=$?
+  CL_OUT=$(cat <&"$fd")
+  exec {fd}<&-
+  return "$rc"
+}
+
+cl_oneshot() {
+  local name=$1 from=$2 type=$3 ttl=$4 batch=${5:-} drawbar out rc
+  local -a args=(acquire oneshot --name "$name" --from "$from" --type "$type" --ttl "$ttl" --holder-pid "$BASHPID")
+  CL_LEASE="" CL_ID="" CL_WHY="" CL_RETRY="" CL_FAILED_ID=""
+  drawbar=$(cl_drawbar) || { CL_WHY="drawbar is not installed, and the pool hands out every sandbox"; return 1; }
+  [ -z "$batch" ] || args+=(--batch "$batch")
+  cl_pool_call "$drawbar" "${args[@]}"
+  rc=$?
+  out=$CL_OUT
+  if [ "$rc" != 0 ]; then
+    CL_WHY=$(jq -r '.error // empty' <<<"$out" 2>/dev/null)
+    [ -n "$CL_WHY" ] || CL_WHY="drawbar pool acquire failed with exit $rc"
+    [ "$(jq -r .retry <<<"$out" 2>/dev/null)" != true ] || CL_RETRY=1
+    CL_FAILED_ID=$(jq -r '.sandbox // empty' <<<"$out" 2>/dev/null)
+    return 1
+  fi
+  CL_LEASE=$(jq -r '.lease // empty' <<<"$out" 2>/dev/null)
+  CL_ID=$(jq -r '.id // empty' <<<"$out" 2>/dev/null)
+  if [ -z "$CL_LEASE" ] || [ -z "$CL_ID" ]; then
+    CL_LEASE="" CL_ID="" CL_WHY="drawbar pool acquire gave JSON cargo-lane cannot read"
+    return 1
+  fi
+}
+
+# Hands back what LEASE holds: with --retire, deletes it; with --snapshot NAME, saves it first.
+# Passes on what drawbar says only when the release, or the delete it asked for, failed.
+cl_release() {
+  local lease=$1 drawbar out rc
+  shift
+  [ -n "$lease" ] || return 0
+  drawbar=$(cl_drawbar) || { cl_say "drawbar is not installed; the pool's reaper deletes the sandbox of lease $lease"; return 1; }
+  out=$("$drawbar" pool release "$lease" "$@" 2>&1)
+  rc=$?
+  if [ "$rc" != 0 ] || { [ "${1:-}" = --retire ] && [[ $out != *'"retired":true'* ]]; }; then
+    grep -v '^{' <<<"$out" >&2
+  fi
+  return "$rc"
 }
 
 cl_wait_hydrated() {
@@ -1040,15 +1067,4 @@ cl_wait_hydrated() {
     sleep 2
   done
   printf '%s\n' "$id"
-}
-
-cl_delete_id() {
-  [ -n "${1:-}" ] || return 0
-  timeout -k 10 60 boat delete "$1" --yes --json >/dev/null 2>&1 && cl_say "deleted sandbox $1"
-}
-
-cl_delete_named() {
-  local prefix=$1
-  timeout -k 10 60 boat list --all --json 2>/dev/null | jq -r --arg p "$prefix" '.sandboxes[] | select(.name | startswith($p)) | .id' \
-    | while read -r i; do timeout -k 10 60 boat delete "$i" --yes --json >/dev/null 2>&1 && cl_say "deleted sandbox $i"; done
 }

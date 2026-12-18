@@ -2,7 +2,7 @@
 # shellcheck disable=SC2154
 # usage: mutants-remote [--shards N] [--type T] [--from SNAPSHOT] [--root DIR] [WORKTREE] [-- CARGO-MUTANTS-ARGS...]
 # Grades WORKTREE (uncommitted changes included) on N boat sandboxes, one shard each,
-# and writes the merged result to DIR/mutants.out. Exits like cargo-mutants; 75 when boat failed first or the shards would spend the start reserve.
+# and writes the merged result to DIR/mutants.out. Exits like cargo-mutants; 75 when boat failed first or the pool's mutants reserve refused the shards.
 set -uo pipefail
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=../lib/common.sh
@@ -44,24 +44,17 @@ if ! flock -n 8; then
 fi
 if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || infra ""; fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/$run.XXXX")
-launched="" startfd=""
-release_starts() { [ -z "$startfd" ] || exec {startfd}>&-; startfd=""; }
+launched="" batch=""
+release_starts() { cl_release "$batch"; batch=""; }
 stop_workers() {
   local k n=0
   [ -n "$launched" ] || return 0
   for k in $(seq 1 "$shards"); do kill -TERM "%$k" 2>/dev/null; done
   while [ -n "$(jobs -pr)" ] && [ $n -lt 700 ]; do sleep 1; n=$((n+1)); done
 }
-creates_done() {
-  local fd
-  { exec {fd}>"$CL_STATE/pool/starts.lock"; } 2>/dev/null || return 0
-  flock -w 620 "$fd"
-  exec {fd}>&-
-}
 cleanup() {
-  release_starts
   stop_workers
-  if [ -n "$launched" ]; then creates_done; cl_delete_named "$run-"; fi
+  release_starts
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -96,14 +89,19 @@ t0=$(date +%s)
 
 shard() {
   local k=$1 d=$work/shard-$1 pid st i=0
-  id=""
-  trap '[ -z "$id" ] || timeout -k 10 60 boat delete "$id" --yes --json >/dev/null 2>&1' EXIT
+  id="" lease=""
+  trap 'cl_release "$lease" --retire' EXIT
   trap 'exit 143' TERM
   mkdir -p "$d"
-  id=$(cl_create_sandbox "$run-$k" "$type" "$mutants_remote_ttl" "$from")
+  cl_oneshot "$run-$k" "$from" "$type" "$mutants_remote_ttl" "$batch"
   local rc=$?
-  release_starts
-  { [ "$rc" = 0 ] && cl_wait_hydrated "$id" >/dev/null; } || { echo infra > "$d/failed"; return; }
+  : > "$d/drawn"
+  if [ "$rc" != 0 ]; then
+    cl_say "shard $k/$shards: $CL_WHY"
+    echo infra > "$d/failed"; return
+  fi
+  lease=$CL_LEASE id=$CL_ID
+  cl_wait_hydrated "$id" >/dev/null || { echo infra > "$d/failed"; return; }
   if ! boat ssh "$id" -- "mkdir -p ~/src && tar xzf - -C ~/src" < "$work/src.tar.gz" >/dev/null; then echo infra > "$d/failed"; return; fi
   [ -n "$diff_local" ] && boat ssh "$id" -- "cat > ~/in.diff" < "$diff_local" >/dev/null
   ! mkdir "$work/started" 2>/dev/null || cl_run_note cargo_start "$(cl_ms)"
@@ -119,7 +117,7 @@ shard() {
     fi
     if [ "$fails" -ge 15 ] || [ "$(date +%s)" -ge "$deadline" ]; then
       echo "lost track of the shard" > "$d/failed"; boat usage "$id" --json > "$d/usage.json" 2>/dev/null
-      boat delete "$id" --yes --json >/dev/null 2>&1; id=""; return
+      return
     fi
     i=$((i+1)); [ $((i % 15)) = 0 ] && cl_say "shard $k/$shards still running ($(( ($(date +%s)-t0)/60 )) min)"
     sleep 20 & wait $!
@@ -128,26 +126,18 @@ shard() {
   boat usage "$id" --json > "$d/usage.json" 2>/dev/null
   jq -r '.exitCode // 1' <<<"$st" > "$d/exit"
   jq -e '.total_mutants != null' "$d/mutants.out/outcomes.json" >/dev/null 2>&1 || echo "no result came back" > "$d/failed"
-  boat delete "$id" --yes --json >/dev/null 2>&1
-  id=""
 }
 
-case $mutants_remote_start_reserve in
-  ''|*[!0-9]*) infra "mutants_remote_start_reserve needs a whole number, not '$mutants_remote_start_reserve'; not starting sandboxes" ;;
-esac
-mkdir -p "$CL_STATE/pool"
-{ exec {startfd}>"$CL_STATE/pool/starts.lock"; } 2>/dev/null || infra "cannot open the boat start lock in $CL_STATE/pool"
-flock -w 60 "$startfd" || infra "another run held the boat start lock for 60 s; not starting sandboxes"
-lim=$(timeout -k 10 20 boat limits --json 2>/dev/null) || infra "boat limits failed; not starting sandboxes"
-cl_limits_ready "$lim" || infra ""
-left=$(jq -r '.starts.day.remaining // 0' <<<"$lim" 2>/dev/null)
-[[ $left =~ ^[0-9]+$ ]] || left=0
-if ! awk -v l="$left" -v r="$mutants_remote_start_reserve" -v n="$shards" 'BEGIN{exit !(l + 0 >= r + n)}'; then
-  infra "$left boat starts left today; mutants-remote starts a sandbox only while more than mutants_remote_start_reserve=$mutants_remote_start_reserve remain, and needs $shards; not starting sandboxes"
+drawbar=$(cl_drawbar) || infra "drawbar is not installed, and the pool hands out every sandbox; not starting sandboxes"
+answer=$("$drawbar" pool acquire mutants --count "$shards" --holder-pid "$$")
+batch=$(jq -r 'select(.class == "mutants") | .token // empty' <<<"$answer" 2>/dev/null)
+if [ -z "$batch" ]; then
+  infra "the pool did not count $shards starts for the shards ($(jq -r '.error // "no answer"' <<<"$answer" 2>/dev/null)); not starting sandboxes"
 fi
 
 launched=1
 for k in $(seq 0 $((shards-1))); do shard "$k" & sleep 1; done
+while [ "$(compgen -G "$work/shard-*/drawn" | wc -l)" -lt "$shards" ] && [ -n "$(jobs -pr)" ]; do sleep 1; done
 release_starts
 wait
 
