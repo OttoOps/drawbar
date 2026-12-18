@@ -5,7 +5,7 @@
 //! behind the pool's back, exit [`REFUSED`]. Every other command runs the real boat by its absolute
 //! path in the caller's own environment, with a `--name` the caller gave `boat new` turned into
 //! its sandbox's id, and a command run in a pooled sandbox keeps the caller's lease from ending
-//! idle. A call from cargo-lane's scripts runs the real boat unchanged, with the pool's boat config.
+//! idle.
 
 use std::env;
 use std::ffi::OsString;
@@ -130,16 +130,6 @@ const RUN_SHAPE: [&str; 6] = ["--from", "--type", "--env", "--environment", "--o
 /// use the pool's own boat config.
 const RUN_VALUE: [&str; 4] = ["--push", "--cwd", "--timeout", "--key-file"];
 
-/// Where cargo-lane's scripts live, under any prefix. A call from a process running one of them
-/// runs the real boat unchanged, since cargo-lane keeps its own sandboxes.
-pub const DIRECT_CALLERS: [&str; 1] = ["/cargo-lane/bin/"];
-
-/// How many ancestors of the shim are checked for a direct caller.
-const ANCESTORS: usize = 10;
-
-/// Programs that only wrap the command they run, which a direct caller may run `boat` through.
-const WRAPPERS: [&str; 6] = ["timeout", "env", "setsid", "flock", "nice", "stdbuf"];
-
 /// The variables that name the agent session a call comes from, first match wins.
 pub const SESSION_VARS: [&str; 3] = ["T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"];
 
@@ -152,12 +142,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Ok(boat) => boat,
         Err(why) => return unavailable(&why),
     };
-    if direct_caller() {
-        return match Cli::new(boat, cfg.boat_config_home) {
-            Ok(cli) => exec(cli.command().args(&args), &cli.path),
-            Err(why) => unavailable(&why),
-        };
-    }
     let call = Call::parse(&args);
     let Some(command) = call.command.clone().filter(|_| !call.help) else {
         return passthrough(&boat, &args);
@@ -307,43 +291,6 @@ pub fn owner() -> String {
     let key = session
         .unwrap_or_else(|| format!("cwd={}", env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()));
     Sha256::digest(key.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Whether the process that ran this one, through any [`WRAPPERS`], runs a script from one of
-/// the [`DIRECT_CALLERS`] directories. A program such as cargo or a test that a lane script started
-/// is not one, so what it runs goes through the pool.
-fn direct_caller() -> bool {
-    let mut pid = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get().unsigned_abs());
-    for _ in 0..ANCESTORS {
-        if pid <= 1 {
-            return false;
-        }
-        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-        let args: Vec<String> =
-            cmdline.split(|b| *b == 0).take(2).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-        let runs_lane = args.iter().any(|arg| {
-            !arg.starts_with('-') && DIRECT_CALLERS.iter().any(|dir| arg.contains(dir)) && Path::new(arg).is_file()
-        });
-        if runs_lane {
-            return true;
-        }
-        let wraps = args
-            .first()
-            .and_then(|arg| Path::new(arg).file_name())
-            .is_some_and(|name| WRAPPERS.iter().any(|w| name == *w));
-        if !wraps {
-            return false;
-        }
-        pid = parent_of(pid);
-    }
-    false
-}
-
-fn parent_of(pid: u32) -> u32 {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| stat.rsplit_once(')').and_then(|(_, after)| after.split_whitespace().nth(1)?.parse().ok()))
-        .unwrap_or(0)
 }
 
 fn exec(cmd: &mut Command, path: &Path) -> ExitCode {

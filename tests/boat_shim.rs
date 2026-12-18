@@ -361,31 +361,43 @@ fn a_sandbox_outside_the_pool_is_stopped_never_deleted() {
 }
 
 #[test]
-fn cargo_lane_reaches_the_real_boat_unchanged_but_what_it_runs_does_not() {
+fn a_lane_scripts_boat_calls_go_through_the_pool_like_any_agents() {
     let env = Env::new("");
-    let lane = env.at("opt/cargo-lane/bin/cargo-lane");
+    let acquire = |args: &[&str]| -> Value {
+        let out = env.pool(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let slot = acquire(&["acquire", "cargo", "--repo", "acme/widgets", "--from", "golden-widgets"]);
+    let once = acquire(&["acquire", "oneshot", "--name", "cargo-lane-run-widgets-1-2", "--from", "golden-widgets"]);
+    let lease = slot["lease"].as_str().unwrap().to_owned();
+    let (slot, once) = (slot["id"].as_str().unwrap(), once["id"].as_str().unwrap());
+    let lane = env.at("opt/cargo-lane/bin/boat-cargo");
     fs::create_dir_all(lane.parent().unwrap()).unwrap();
-    let build = env.at("work/build.sh");
-    fs::write(&build, "#!/bin/sh\nboat new --type large\nexit $?\n").unwrap();
     fs::write(
         &lane,
-        format!(
-            "#!/bin/sh\ntimeout 30 boat new --name cargo-lane-run-widgets-1-2 --json || exit 1\n/bin/sh {}\nexit $?\n",
-            build.display()
-        ),
+        "#!/bin/sh\ntimeout 30 boat exec \"$1\" -- true || exit 1\nboat stop \"$1\"; echo \"stop $?\"\n\
+         boat delete \"$2\" --yes; echo \"delete $?\"\nboat new --type large --json >/dev/null; echo \"new $?\"\n",
     )
     .unwrap();
     fs::set_permissions(&lane, fs::Permissions::from_mode(0o755)).unwrap();
-    let out = env.command("/bin/sh", "agent-a").arg(&lane).output().unwrap();
+
+    let out = env.command("/bin/sh", "agent-a").arg(&lane).args([slot, once]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "stop 77\ndelete 77\nnew 0\n");
+    assert_eq!(env.homes("exec"), [env.at("config").display().to_string()]);
+    assert_eq!((env.state_of(slot), env.state_of(once)), ("running".to_owned(), "running".to_owned()));
     let calls = env.calls();
-    assert_eq!(calls[0], "new --name cargo-lane-run-widgets-1-2 --json");
-    assert!(
-        calls[1..].iter().any(|c| c.starts_with("new --type large --ttl ") && c.contains("--name pool-any-")),
-        "{calls:?}"
+    assert!(!calls.iter().any(|c| c.starts_with("stop") || c.starts_with("delete")), "{calls:?}");
+    let created = calls.iter().filter(|c| c.starts_with("new ")).collect::<Vec<_>>();
+    assert_eq!(created.len(), 3, "{calls:?}");
+    assert!(created[2].contains("--name pool-any-"), "{calls:?}");
+    let released = acquire(&["release", &lease]);
+    assert_eq!(released["retired"], false, "{released}");
+    assert_eq!(
+        (env.member(slot)["status"].as_str(), env.member(slot)["retire"].as_bool()),
+        (Some("free"), Some(false))
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().last(), Some("bx_2"));
-    assert_eq!(env.member("bx_2")["status"], "leased");
 }
 
 #[test]
@@ -552,12 +564,8 @@ fn a_sandbox_handed_back_under_a_running_command_is_never_handed_out_again() {
 fn a_credential_directory_others_can_write_stops_only_the_calls_that_need_it() {
     let env = Env::new("");
     fs::set_permissions(env.at("credential"), fs::Permissions::from_mode(0o777)).unwrap();
-    let lane = env.at("opt/cargo-lane/bin/cargo-lane");
-    fs::create_dir_all(lane.parent().unwrap()).unwrap();
-    fs::write(&lane, "#!/bin/sh\nboat list\nexit $?\n").unwrap();
-    let direct = env.command("/bin/sh", "agent-a").arg(&lane).output().unwrap();
     let run = env.boat("agent-a", &["run", "--", "ls"]);
-    for out in [direct, run, env.boat("agent-a", &["new"]), env.boat("agent-a", &["delete", "bx_1"])] {
+    for out in [run, env.boat("agent-a", &["new"]), env.boat("agent-a", &["delete", "bx_1"])] {
         assert_eq!(out.status.code(), Some(75), "{out:?}");
         assert!(stderr(&out).contains("others can write it"), "{}", stderr(&out));
     }
