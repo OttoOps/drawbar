@@ -235,7 +235,8 @@ if [ -n "${CARGO_LANE_SUB:-}" ]; then
   if [ -z "${CARGO_LANE_BOAT_READY:-}" ]; then cl_boat_ready || infra "boat cannot start a sandbox"; fi
   CARGO_LANE_BOAT_READY=1
 fi
-from=$(cl_snapshot_for "$slug")
+cl_snapshot_for "$slug"
+from=$CL_FROM
 name=cargo-lane-run-$repo-$(date +%s)-$$
 work=$(mktemp -d "${TMPDIR:-/tmp}/$name.XXXX")
 id="" lease=""

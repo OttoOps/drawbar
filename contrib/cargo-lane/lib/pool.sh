@@ -64,7 +64,8 @@ pool_acquire() {
   local ttl=$1 out rc row
   local -a args
   [ -n "$PL_DRAWBAR" ] || { PL_WHY="drawbar is not installed, and the pool hands out every sandbox"; return 1; }
-  PL_FROM=$(cl_snapshot_for "$PL_SLUG")
+  cl_snapshot_for "$PL_SLUG"
+  PL_FROM=$CL_FROM
   args=(acquire cargo --repo "$PL_SLUG" --from "$PL_FROM" --ttl "$ttl" --holder-pid "$$")
   [ -z "$PL_AVOID_ID" ] || args+=(--avoid-id "$PL_AVOID_ID")
   [ -z "$PL_AVOID_SLOT" ] || args+=(--avoid-slot "$PL_AVOID_SLOT")
