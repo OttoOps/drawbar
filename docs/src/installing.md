@@ -87,7 +87,9 @@ scripts under `~/.local/opt/drawbar/lane`, links `~/.local/bin/cargo`,
 `~/.config/systemd/user` without enabling a timer. It needs the systemd user
 manager. When the manager does not answer, or an entry in the lane's way is not
 drawbar's, install leaves the lane off, says why, and installs the rest; a
-`cargo` it replaces with `--force` comes back at uninstall. On macOS, install
+`cargo` it replaces with `--force` comes back at uninstall. A lane that
+`contrib/cargo-lane/install.sh` installed is taken over, and uninstall puts it
+back (see [cargo-lane](cargo-lane.md#taking-over-an-older-lane)). On macOS, install
 leaves the lane out. To keep the lane off, set `enabled = false` under `[lane]`
 in `~/.config/drawbar/config.toml` (see [Configuration](configuration.md));
 `drawbar install` then removes a lane it installed. `drawbar uninstall` stops
@@ -137,8 +139,9 @@ that way, and it leaves a unit drawbar did not write alone. It restarts a
 running `drawbard.service` only when systemd loads drawbar's own unit file with
 no drop-ins; otherwise it prints what to check and leaves the daemon running.
 Unlike `--timers`, `--drawbard` and `--prune-worktrees`, it rewrites drawbar's file even when systemd
-loads that unit from another file. It leaves the cargo lane as it is, and never
-adds the boat shim or its timer, so a machine gets them from a plain
+loads that unit from another file. It carries an installed cargo lane over to
+the new binary and rewrites the lane's units the same way, but adds no lane, and
+never adds the boat shim or its timer, so a machine gets them from a plain
 `drawbar install`. `drawbar update` runs it for you.
 
 ## Updating
@@ -156,7 +159,8 @@ drawbar: updated 0.7.0 -> 0.8.0
 ```
 
 `drawbar update` finds the latest release, or the one `--version vX.Y.Z` names,
-older ones included back to v0.7.0, and when it differs from the running
+older ones included back to v0.7.0, or back to v0.31.0 while the cargo lane is
+installed (see [cargo-lane](cargo-lane.md#installing)), and when it differs from the running
 drawbar:
 
 1. downloads the archive into a scratch directory under
@@ -167,7 +171,8 @@ drawbar:
    and skips the check. A `gh` older than 2.49, or one with an account whose
    token it cannot read, stops the update;
 3. unpacks the archive and requires the new binary to report the release's
-   version, so a binary that does not run here never becomes `git`;
+   version, so a binary that does not run here never becomes `git`, and, while
+   the cargo lane or the boat shim is installed, to be able to run as it;
 4. runs the new binary's `drawbar install --refresh-units`, which swaps the
    copy and the links as install always does and refreshes exactly the units
    you have, so the timers and drawbard run the new definitions without you
