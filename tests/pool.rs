@@ -77,6 +77,9 @@ case $1 in
   delete)
     [ -d "$D/boxes/$2" ] && [ ! -e "$D/delete_fails" ] || exit 1
     rm -r "$D/boxes/$2" ;;
+  snapshot)
+    [ "$(cat "$D/boxes/$2/state" 2>/dev/null)" = stopped ] && [ ! -e "$D/snapshot_fails" ] || exit 1
+    echo "$3" >> "$D/snapshots" ;;
   *) exit 2 ;;
 esac
 "#;
@@ -693,4 +696,121 @@ fn a_dead_acquire_leaves_no_claim_behind() {
     assert_eq!(slot["name"], "pool-cargo-acme--widgets-01");
     assert_eq!(env.status()["inFlight"], 0);
     assert_eq!(Path::new(&state.join("pool.json")).metadata().unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+fn oneshot<'a>(name: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["acquire", "oneshot", "--name", name, "--from", "golden-widgets", "--ttl", "3600"];
+    args.extend_from_slice(extra);
+    args
+}
+
+#[test]
+fn a_one_shot_sandbox_is_new_each_time_counts_as_cargo_and_is_deleted_when_released() {
+    let env = Env::new(QUICK);
+    env.starts_left(61);
+    let run = env.ok(&oneshot("cargo-lane-run-widgets-1796378400-42", &["--type", "xlarge"]));
+    assert_eq!(
+        (run["class"].as_str(), run["via"].as_str(), run["start"].as_bool()),
+        (Some("oneshot"), Some("created"), Some(true))
+    );
+    let create = env.calls("new").pop().unwrap();
+    assert!(
+        create.contains(
+            "--from golden-widgets --type xlarge --ttl 3600 --no-env --name cargo-lane-run-widgets-1796378400-42 --json"
+        ),
+        "{create}"
+    );
+    let (code, same) = env.json(&oneshot("cargo-lane-run-widgets-1796378400-42", &[]));
+    assert_eq!(code, 77, "{same}");
+    let (code, spent) = env.json(&oneshot("cargo-lane-run-widgets-1796378400-43", &[]));
+    assert_eq!(code, 75, "{spent}");
+    assert!(spent["error"].as_str().unwrap().contains("the cargo class"), "{spent}");
+
+    let lease = run["lease"].as_str().unwrap();
+    let (code, refused) = env.json(&["note", lease, "--manifest", &"a".repeat(64)]);
+    assert_eq!(code, 1, "{refused}");
+    let released = env.ok(&["release", lease, "--retire"]);
+    assert_eq!((released["class"].as_str(), released["retired"].as_bool()), (Some("oneshot"), Some(true)));
+    assert!(env.boxes().is_empty(), "{:?}", env.boxes());
+}
+
+#[test]
+fn a_one_shot_sandbox_whose_holder_exits_is_deleted_by_the_reaper() {
+    let env = Env::new(QUICK);
+    let holder = Sleeper::new();
+    let got = env.ok(&oneshot("cargo-lane-mutants-widgets-1796378400-42-0", &["--holder-pid", &holder.pid()]));
+    let id = got["id"].as_str().unwrap().to_owned();
+    assert!(env.pool(&["reap"]).status.success());
+    assert_eq!(env.boxes().len(), 1, "a held one-shot sandbox was reaped");
+    holder.end();
+    assert!(env.pool(&["reap"]).status.success());
+    thread::sleep(Duration::from_millis(1100));
+    assert!(env.pool(&["reap"]).status.success());
+    assert!(env.boxes().iter().all(|(box_id, ..)| *box_id != id), "{:?}", env.boxes());
+}
+
+#[test]
+fn shards_draw_on_their_batch_and_each_leaves_the_count_when_boat_answers() {
+    let env = Env::new(QUICK);
+    env.starts_left(300);
+    let batch = env.ok(&["acquire", "mutants", "--count", "2"]);
+    let token = batch["token"].as_str().unwrap().to_owned();
+    assert_eq!(env.status()["inFlight"], 2);
+    for k in ["0", "1"] {
+        let name = format!("cargo-lane-mutants-widgets-1796378400-42-{k}");
+        env.ok(&oneshot(&name, &["--batch", &token]));
+    }
+    assert_eq!(env.status()["inFlight"], 0, "a shard's start stayed counted after boat answered");
+    assert_eq!(env.used(), 2);
+    let (code, third) = env.json(&oneshot("cargo-lane-mutants-widgets-1796378400-42-2", &["--batch", &token]));
+    assert_eq!(code, 75, "{third}");
+    assert!(third["error"].as_str().unwrap().contains("started every sandbox it counted"), "{third}");
+    let ended = env.ok(&["release", &token]);
+    assert_eq!(ended["class"], "mutants");
+    let (code, gone) = env.json(&oneshot("cargo-lane-mutants-widgets-1796378400-42-3", &["--batch", &token]));
+    assert_eq!(code, 75, "{gone}");
+    assert!(gone["error"].as_str().unwrap().contains("no mutants batch"), "{gone}");
+    assert_eq!(env.used(), 2);
+}
+
+#[test]
+fn a_golden_build_is_stopped_saved_and_deleted() {
+    let env = Env::new(QUICK);
+    let got = env.ok(&oneshot("cargo-lane-golden-widgets-1796378400-42", &[]));
+    let lease = got["lease"].as_str().unwrap();
+    let saved = env.ok(&["release", lease, "--snapshot", "golden-widgets"]);
+    assert_eq!((saved["snapshot"].as_str(), saved["retired"].as_bool()), (Some("golden-widgets"), Some(true)));
+    assert_eq!(fs::read_to_string(env.at("boat/snapshots")).unwrap(), "golden-widgets\n");
+    assert!(env.boxes().is_empty());
+
+    fs::write(env.at("boat/snapshot_fails"), "").unwrap();
+    let got = env.ok(&oneshot("cargo-lane-golden-widgets-1796378400-43", &[]));
+    let (code, failed) = env.json(&["release", got["lease"].as_str().unwrap(), "--snapshot", "golden-widgets"]);
+    assert_eq!(code, 1, "{failed}");
+    assert!(failed["error"].as_str().unwrap().contains("boat snapshot failed"), "{failed}");
+    assert!(env.boxes().is_empty(), "a failed snapshot left its sandbox");
+
+    let slot = env.ok(&cargo("acme/widgets"));
+    let (code, refused) = env.json(&["release", slot["lease"].as_str().unwrap(), "--snapshot", "golden-widgets"]);
+    assert_eq!(code, 1, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("not a one-shot sandbox"), "{refused}");
+}
+
+#[test]
+fn a_slot_keeps_the_manifest_its_last_sync_noted_and_takes_the_lanes_ttl() {
+    let env = Env::new(QUICK);
+    let slot = env.ok(&[&cargo("acme/widgets")[..], &["--ttl", "3600"]].concat());
+    assert!(env.calls("new").pop().unwrap().contains("--ttl 3600 --no-env"), "{:?}", env.calls("new"));
+    assert_eq!(slot["manifest"], Value::Null);
+    let lease = slot["lease"].as_str().unwrap();
+    let digest = "0123456789abcdef".repeat(4);
+    env.ok(&["note", lease, "--manifest", &digest]);
+    assert_eq!(env.pool(&["note", lease, "--manifest", "ABC"]).status.code(), Some(2));
+    env.ok(&["release", lease]);
+    let (code, late) = env.json(&["note", lease, "--manifest", &digest]);
+    assert_eq!(code, 1, "{late}");
+
+    let again = env.ok(&[&cargo("acme/widgets")[..], &["--ttl", "1800"]].concat());
+    assert_eq!((again["via"].as_str(), again["manifest"].as_str()), (Some("running"), Some(digest.as_str())));
+    assert!(env.calls("extend").pop().unwrap().contains("--ttl 1800"), "{:?}", env.calls("extend"));
 }

@@ -5,8 +5,9 @@
 pub const AGENT_PREFIX: &str = "pool-any-";
 /// Prefix of a cargo-lane slot: `pool-cargo-<owner>--<repo>-<NN>`, as [`cargo_repo`] writes it.
 pub const CARGO_PREFIX: &str = "pool-cargo-";
-/// Prefix of a sandbox cargo-lane started for one run: `cargo-lane-run-<repo>-<secs>-<pid>`.
-pub const ONE_SHOT_PREFIX: &str = "cargo-lane-run-";
+/// Prefixes of the sandboxes cargo-lane creates for one run, one mutants shard or one golden
+/// build: `<prefix><repo>-<secs>-<pid>`, and a shard's number after that.
+pub const ONE_SHOT_PREFIXES: [&str; 3] = ["cargo-lane-run-", "cargo-lane-mutants-", "cargo-lane-golden-"];
 
 /// What a sandbox's name says about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +27,7 @@ pub enum Named {
         /// The slot's number.
         slot: u32,
     },
-    /// A sandbox cargo-lane started for one run.
+    /// A sandbox cargo-lane created for one run, one mutants shard or one golden build.
     OneShot,
 }
 
@@ -61,12 +62,15 @@ pub fn cargo_repo(slug: &str) -> String {
         .collect()
 }
 
+/// Whether `s` is a plain name: letters, digits, `.`, `_` and `-` only, and not `.` or `..`.
+#[must_use]
+pub fn plain(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// What `name` says, or `None` when the pool did not make it.
 #[must_use]
 pub fn parse(name: &str) -> Option<Named> {
-    let plain = |s: &str| {
-        !s.is_empty() && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
     let numbered = |rest: &str| {
         let (head, number) = rest.rsplit_once('-')?;
         let ok = number.len() >= 2 && number.bytes().all(|b| b.is_ascii_digit());
@@ -80,7 +84,7 @@ pub fn parse(name: &str) -> Option<Named> {
         let (shape, number) = numbered(rest)?;
         return plain(&shape).then_some(Named::Agent { shape, number });
     }
-    let rest = name.strip_prefix(ONE_SHOT_PREFIX)?;
+    let rest = ONE_SHOT_PREFIXES.iter().find_map(|prefix| name.strip_prefix(prefix))?;
     let mut parts = rest.rsplitn(3, '-');
     let (pid, secs, repo) = (parts.next()?, parts.next()?, parts.next()?);
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -103,6 +107,8 @@ mod tests {
         assert_eq!(agent("abcd1234", 1), "pool-any-abcd1234-01");
         assert_eq!(parse("pool-any-abcd1234-01"), Some(Named::Agent { shape: "abcd1234".into(), number: 1 }));
         assert_eq!(parse("cargo-lane-run-widgets-1796378400-4242"), Some(Named::OneShot));
+        assert_eq!(parse("cargo-lane-mutants-widgets-1796378400-4242-3"), Some(Named::OneShot));
+        assert_eq!(parse("cargo-lane-golden-widgets-1796378400-4242"), Some(Named::OneShot));
     }
 
     fn decode(encoded: &str) -> String {
@@ -160,6 +166,8 @@ mod tests {
             "golden-widgets",
             "cargo-lane-run-widgets-17963784x0-4242",
             "cargo-lane-run--1-2",
+            "cargo-lane-golden-widgets-1796378400",
+            "cargo-lane-other-widgets-1796378400-4242",
             "my-sandbox",
         ] {
             assert_eq!(parse(name), None, "{name:?}");
