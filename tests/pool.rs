@@ -822,9 +822,10 @@ fn a_one_shot_sandbox_is_new_each_time_counts_as_cargo_and_is_deleted_when_relea
     let lease = run["lease"].as_str().unwrap();
     let (code, refused) = env.json(&["note", lease, "--manifest", &"a".repeat(64)]);
     assert_eq!(code, 1, "{refused}");
-    let released = env.ok(&["release", lease, "--retire"]);
+    let released = env.ok(&["release", lease]);
     assert_eq!((released["class"].as_str(), released["retired"].as_bool()), (Some("oneshot"), Some(true)));
     assert!(env.boxes().is_empty(), "{:?}", env.boxes());
+    assert_eq!(env.ok(&["release", lease])["released"], Value::Null);
 }
 
 #[test]
