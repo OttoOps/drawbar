@@ -503,6 +503,29 @@ pub fn limits(boat: &dyn Boat) -> Result<Limits, String> {
         .ok_or_else(|| "boat limits returned no JSON".to_owned())
 }
 
+/// The names `boat snapshots --json` lists, named and saved.
+///
+/// # Errors
+///
+/// When boat fails or answers with JSON the pool cannot read.
+pub fn snapshots(boat: &dyn Boat) -> Result<Vec<String>, String> {
+    let answer = boat.call(&["snapshots", "--json"], limit::READ);
+    if !answer.ok {
+        return Err(format!("boat snapshots failed: {}", last_error(&answer.text)));
+    }
+    let listing = objects(&answer.text)
+        .into_iter()
+        .rev()
+        .find(|o| o.contains_key("named") || o.contains_key("saved"))
+        .ok_or("boat snapshots returned JSON the pool cannot read")?;
+    Ok(["named", "saved"]
+        .iter()
+        .filter_map(|kind| listing.get(*kind).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|snapshot| snapshot.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect())
+}
+
 /// The id in a `boat new --json` answer's `ready` event, when there is one.
 #[must_use]
 pub fn ready_id(text: &str) -> Option<String> {

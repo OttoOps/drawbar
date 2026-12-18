@@ -81,6 +81,12 @@ case $1 in
   snapshot)
     [ "$(cat "$D/boxes/$2/state" 2>/dev/null)" = stopped ] && [ ! -e "$D/snapshot_fails" ] || exit 1
     echo "$3" >> "$D/snapshots" ;;
+  snapshots)
+    [ "${XDG_CONFIG_HOME:-}" = "$(cat "$D/snapshots_home" 2>/dev/null)" ] || { echo '{"error":"forbidden"}'; exit 1; }
+    printf '{"named":[{"name":"rust-base"}],"saved":['
+    sep=""
+    while read -r name; do printf '%s{"name":"%s"}' "$sep" "$name"; sep=","; done < "$D/snapshots" 2>/dev/null
+    printf ']}\n' ;;
   *) exit 2 ;;
 esac
 "#;
@@ -858,6 +864,27 @@ fn a_golden_build_is_stopped_saved_and_deleted() {
     let (code, refused) = env.json(&["release", slot["lease"].as_str().unwrap(), "--snapshot", "golden-widgets"]);
     assert_eq!(code, 1, "{refused}");
     assert!(refused["error"].as_str().unwrap().contains("not a one-shot sandbox"), "{refused}");
+}
+
+#[test]
+fn snapshots_are_listed_with_the_pools_boat_config() {
+    let env = Env::new("");
+    let home = env.at("pool-boat");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = env.at("config/drawbar/config.toml");
+    let body = fs::read_to_string(&config).unwrap() + &format!("boat_config_home = \"{}\"\n", home.display());
+    fs::write(&config, body).unwrap();
+    fs::write(env.at("boat/snapshots"), "golden-widgets\n").unwrap();
+
+    fs::write(env.at("boat/snapshots_home"), env.at("config").display().to_string()).unwrap();
+    let (code, refused) = env.json(&["snapshots"]);
+    assert_eq!(code, 75, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("boat snapshots failed: forbidden"), "{refused}");
+
+    fs::write(env.at("boat/snapshots_home"), home.display().to_string()).unwrap();
+    assert_eq!(env.ok(&["snapshots"]), serde_json::json!({ "snapshots": ["rust-base", "golden-widgets"] }));
+    assert_eq!(env.pool(&["snapshots", "--json"]).status.code(), Some(2));
 }
 
 #[test]

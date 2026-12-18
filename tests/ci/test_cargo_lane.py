@@ -215,6 +215,9 @@ case $1 in
     used=$(cat "$FAKE_LOG/starts.used" 2>/dev/null || echo 0)
     echo '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"used":'"$used"',"remaining":'"$(( ${FAKE_STARTS_LEFT:-500} - used ))"'},"hour":{"remaining":'"${FAKE_HOUR_LEFT:-100}"'},"minute":{"remaining":10}}}' ;;
   snapshots)
+    if [ -n "${FAKE_CALLER_CANNOT_LIST:-}" ] && [ "${XDG_CONFIG_HOME:-}" != "${FAKE_POOL_BOAT_HOME:-}" ]; then
+      echo '{"error":"forbidden"}'; exit 1
+    fi
     if [ -n "${FAKE_NO_GOLDEN:-}" ]; then echo '{"named":[],"saved":[]}'; else echo '{"named":[{"name":"golden-drawbar"}],"saved":[]}'; fi ;;
   new)
     [ -n "${FAKE_NEW_ERROR:-}" ] && { echo "{\"error\":\"$FAKE_NEW_ERROR\"}"; exit 1; }
@@ -3578,6 +3581,16 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(self.boat_calls("snapshot"), [])
         self.assertEqual(self.boat_calls("delete"), [f"delete {box} --yes --json"])
         self.assertEqual((self.boxes(), self.pool_state()["members"]), ({}, {}))
+
+    def test_the_golden_snapshot_is_found_with_the_pools_boat_config(self) -> None:
+        home = self.tmp / "pool-boat"
+        home.mkdir(mode=0o700)
+        config = self.tmp / ".config" / "drawbar" / "config.toml"
+        config.write_text(config.read_text().replace("[pool]\n", f'[pool]\nboat_config_home = "{home}"\n', 1))
+        r = self.cargo("test", CLAUDECODE="1", FAKE_CALLER_CANNOT_LIST="1", FAKE_POOL_BOAT_HOME=str(home))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (new,) = self.boat_calls("new")
+        self.assertIn("--from golden-drawbar", new)
 
     def test_a_slower_resume_creates_from_golden_in_a_free_slot(self) -> None:
         seeded = self.seed("01", "stopped")

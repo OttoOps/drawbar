@@ -7,8 +7,8 @@
 //! deleted after it (ADR 0045). A mutants batch counts its starts before its first shard, and its
 //! shards draw on them. Each class keeps its own reserve against the one count ([`budget`]).
 //!
-//! `drawbar pool acquire`, `release` and `note` are the interface for a caller outside this binary,
-//! such as cargo-lane's bash: each prints one JSON object on stdout. `drawbar pool reap` is the
+//! `drawbar pool acquire`, `release`, `note` and `snapshots` are the interface for a caller outside
+//! this binary, such as cargo-lane's bash: each prints one JSON object on stdout. `drawbar pool reap` is the
 //! reaper, and `drawbar pool status` reports the pool.
 
 use std::ffi::OsString;
@@ -66,6 +66,7 @@ Commands:
                             with --snapshot save the one-shot sandbox of lease REF as NAME first
   note LEASE --manifest SHA256
                             Record the manifest digest cargo-lane synced into the slot LEASE holds
+  snapshots                 List the snapshots the pool's boat config sees, as {\"snapshots\": [NAME...]}
 
 acquire and release print one JSON object on stdout. acquire exits 0 with what it handed out, 75 with
 {\"error\", \"retry\", \"sandbox\", \"slot\"} when the pool cannot serve it now, and 77 when it never will.
@@ -105,6 +106,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         "acquire" => acquire::Request::parse(rest).map(Command::Acquire),
         "release" => parse_release(rest),
         "note" => parse_note(rest),
+        "snapshots" => match rest {
+            [] => Ok(Command::Snapshots),
+            [extra, ..] => Err(format!("unexpected argument '{extra}'")),
+        },
         other => Err(format!("unknown pool command '{other}'")),
     };
     let command = match parsed {
@@ -115,7 +120,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Ok(command) => command,
         Err(message) => return usage(&message),
     };
-    let json_answer = matches!(command, Command::Acquire(_) | Command::Release { .. } | Command::Note { .. });
+    let json_answer =
+        matches!(command, Command::Acquire(_) | Command::Release { .. } | Command::Note { .. } | Command::Snapshots);
     let fail = |why: String, code: u8| {
         say(&why);
         if json_answer {
@@ -143,6 +149,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Command::Acquire(request) => acquire::run(&pool, &request),
         Command::Release { reference, ending } => acquire::run_release(&pool, &reference, &ending),
         Command::Note { lease, manifest } => acquire::run_note(&pool, &lease, &manifest),
+        Command::Snapshots => match boat::snapshots(&boat) {
+            Ok(names) => {
+                print_line(&json!({ "snapshots": names }));
+                ExitCode::SUCCESS
+            }
+            Err(why) => fail(why, TEMPFAIL),
+        },
     }
 }
 
@@ -152,6 +165,7 @@ enum Command {
     Acquire(acquire::Request),
     Release { reference: String, ending: acquire::Ending },
     Note { lease: String, manifest: String },
+    Snapshots,
 }
 
 /// Where the real boat CLI is, as `[pool]`, install's record and `PATH` name it.
