@@ -726,7 +726,8 @@ impl Data {
     }
 
     fn to_json(&self) -> Value {
-        let members: Map<String, Value> = self.members.iter().map(|(k, m)| (k.clone(), m.to_json())).collect();
+        let (oneshots, members): (Map<String, Value>, Map<String, Value>) =
+            self.members.iter().map(|(k, m)| (k.clone(), m.to_json())).partition(|(_, m)| m["class"] == "oneshot");
         let starts: Vec<Value> = self
             .starts
             .iter()
@@ -743,7 +744,9 @@ impl Data {
             .map(|w| json!({ "class": w.policy.name(), "holder": w.holder.to_json(), "at": w.at }))
             .collect();
         let left: Vec<Value> = self.left.iter().map(|l| json!({ "atMs": l.at_ms, "count": l.count })).collect();
-        json!({ "version": 1, "members": members, "starts": starts, "left": left, "waiters": waiters })
+        json!({
+            "version": 1, "members": members, "oneshots": oneshots, "starts": starts, "left": left, "waiters": waiters,
+        })
     }
 
     fn from_json(value: &Value) -> Result<Self, String> {
@@ -751,8 +754,13 @@ impl Data {
             return Err("it is not version 1".to_owned());
         }
         let members = value.get("members").and_then(Value::as_object).ok_or("it has no members")?;
+        let oneshots = match value.get("oneshots") {
+            None => None,
+            Some(v) => Some(v.as_object().ok_or("its oneshots are malformed")?),
+        };
         let members = members
             .iter()
+            .chain(oneshots.into_iter().flatten())
             .map(|(k, v)| Member::from_json(k, v).map(|m| (k.clone(), m)).ok_or(format!("member {k} is malformed")))
             .collect::<Result<_, _>>()?;
         let list = |key: &str| value.get(key).and_then(Value::as_array).ok_or(format!("it has no {key}"));
@@ -1016,6 +1024,32 @@ mod tests {
         assert_eq!(data.find("pool-cargo-widgets-01").unwrap().from.as_deref(), Some("golden-widgets"));
         assert_eq!(data.find("bx_a").unwrap().status, Status::Leased);
         assert_eq!(data.in_flight(), 8);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn one_shot_sandboxes_are_kept_apart_from_the_members_older_releases_read() {
+        let (store, base) = store();
+        let me = Holder::me().unwrap();
+        store
+            .with(|d| {
+                let mut o = Member::pending("cargo-lane-run-widgets-1796378400-42".into(), Class::OneShot, me, None);
+                o.id = Some("bx_o".into());
+                let mut c = Member::pending("pool-cargo-widgets-01".into(), cargo(1), me, None);
+                c.id = Some("bx_c".into());
+                d.members.insert(o.key(), o);
+                d.members.insert(c.key(), c);
+            })
+            .unwrap();
+        let raw: Value = serde_json::from_str(&fs::read_to_string(store.file()).unwrap()).unwrap();
+        let classes = |key: &str| -> Vec<String> {
+            raw[key].as_object().unwrap().values().map(|m| m["class"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(classes("members"), ["cargo"]);
+        assert_eq!(classes("oneshots"), ["oneshot"]);
+        let data = store.read().unwrap();
+        assert_eq!(data.members.len(), 2);
+        assert_eq!(data.find("bx_o").unwrap().class, Class::OneShot);
         let _ = fs::remove_dir_all(base);
     }
 

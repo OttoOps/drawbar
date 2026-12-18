@@ -29,6 +29,10 @@ again after you move the CLI or want another one.
 The pool keeps its state in `$XDG_STATE_HOME/drawbar/pool`
 (`~/.local/state/drawbar/pool` when `XDG_STATE_HOME` is unset or not an
 absolute path), a private directory that holds `pool.json` and its locks.
+`pool.json` keeps one-shot sandboxes under their own key, so a drawbar from
+before ADR 0045 still reads the file after a downgrade. That drawbar drops the
+one-shot records, and the reaper of a later one deletes those sandboxes once
+they stop.
 
 ## Classes and the day's starts
 
