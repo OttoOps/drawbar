@@ -761,7 +761,8 @@ or systemd reports that a unit changed since it last loaded it. It enables,
 disables, starts and stops nothing. It then removes the older lane directories
 no run holds, and `cargo-lane status` reports the new release on its first
 line. It takes over an older lane as install does. On a machine with no lane it
-adds none, and says to run `drawbar install` to add one.
+adds none, and says to run `drawbar install` to add one, as `drawbar doctor`
+does.
 
 While the lane is installed, `drawbar update --version` and `deploy/install.sh`
 refuse a release older than v0.31.0, the first whose lane reads its settings
@@ -861,16 +862,25 @@ attaching a `run` id. The `reason` is `CARGO_LANE=bypass` or
 last ten non-bypass decisions with the current lane holder, the load, any
 bypasses in the last day, and the sccache hit rate.
 
-### `cargo-lane status` and `cargo-lane doctor`
+### `cargo-lane status` and `drawbar doctor`
 
 - `cargo-lane status` prints the drawbar release that runs the lane and the
   lane's directory first, as in
   `release: drawbar 0.31.0 (~/.local/opt/drawbar/lane/0.31.0-<digest>/cargo-lane)`.
-- `cargo-lane doctor` checks `PATH` and real cargo resolution, the settings
-  drawbar passed, state writability, required tools (`jq`, `flock`),
-  `cargo-lane.slice`, `cargo-lane-pool.timer` (when pool offloading is enabled)
-  and `boat limits`, printing `ok`, `warn` or `fail` with a `fix:` line under
-  each problem and exiting 1 when any check warns or fails.
+- `drawbar doctor` checks the lane: that it is installed, or how to add it; that
+  the lane directory the installed binary runs holds the files it carries; the
+  tools the scripts run (`bash`, `jq`, `flock` and `systemd-run`); the links in
+  `~/.local/bin`, `cargo` on `PATH` and the real cargo after it; that the lane's
+  units are drawbar's and loaded; the slice, `cargo-lane-pool.timer` while runs
+  go to pooled sandboxes, the settings, cargo-lane's old config, and the state
+  directory; and it counts the last day's runs and bypasses.
+  [Status and doctor](status-and-doctor.md#health-checks) lists each `lane`
+  check.
+- `cargo-lane doctor` has no checks of its own. It says on stderr that
+  `drawbar doctor` checks the lane now, and runs `drawbar doctor` with its
+  arguments through the drawbar binary that ran the lane. Run outside drawbar,
+  it says to run `drawbar doctor` and exits 2. The boat start count it read
+  from `boat limits` is in `cargo-lane status` and `drawbar pool status`.
 
 ## The run log
 
@@ -939,7 +949,7 @@ its key under `[lane.cargo]`, or by its old key for a pool setting, with
 The binary reads the file each time it runs a lane script and hands the
 script every setting; the scripts read no config file. A file that cannot be read, or
 that holds one unknown key or bad value, is ignored whole: the lane runs on its
-defaults, each call prints one `drawbar:` line, and `cargo-lane doctor` warns.
+defaults, each call prints one `drawbar:` line, and `drawbar doctor` warns.
 So do settings that come to more than 64 KiB once the binary writes them out
 for the scripts. The defaults
 route every build, test and lint into `cargo-lane.slice` and send nothing to
