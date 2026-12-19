@@ -49,3 +49,4 @@ them all and has the template.
 - [ADR 0042: Retry a busy offload once on another sandbox, and never fall back to a busy desktop](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0042-retry-a-busy-offload-once-and-never-fall-back-to-a-busy-desktop.md)
 - [ADR 0043: Count pool starts in flight, and end each hold with its holder](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0043-count-pool-starts-in-flight-and-end-holds-with-their-holder.md)
 - [ADR 0044: Hand a pooled sandbox back only for the agent that leased it](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0044-hand-a-pooled-sandbox-back-only-for-the-agent-that-leased-it.md)
+- [ADR 0046: Prove the pool start budget with Kani](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0046-prove-the-pool-start-budget-with-kani.md)

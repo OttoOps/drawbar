@@ -25,9 +25,46 @@ cargo test --locked
 cargo build --locked
 ```
 
-CI runs them on `ubuntu-latest` and `ubuntu-24.04-arm`. A change that touches
-only `docs/`, `.github/`, `LICENSE`, `.coderabbit.yaml` or `.gitignore`, or
-only Markdown files in the repository root, skips them.
+CI runs the Rust checks on x86_64 and arm64 Linux and adds macOS for
+platform-sensitive changes. Documentation-only pull requests and pure release
+bumps skip them.
+
+## Pool start budget
+
+On x86_64 Linux, run the same proof check as CI from the repository root.
+
+```bash
+tests/kani.sh
+```
+
+You need rustup with its Cargo proxy on `PATH`, Bash, curl, tar, sha256sum and
+jq. Allow about 2 GiB of temporary space and network access. The script checks
+the Kani 0.68.0 archive (CBMC 6.11.0) against its pinned SHA-256, installs the
+matching `nightly-2026-08-21` and fetches the locked dependencies. It uses a private
+directory under `TMPDIR` (default `/var/tmp`) and removes it on exit. Normal
+builds and tests stay on their usual toolchain.
+
+The check requires both proofs to pass and all seven boundary cases to be
+reachable. The [harnesses](https://github.com/OttoOps/drawbar/blob/main/src/pool/budget/proofs.rs)
+compare the production code with sums computed in `u128`.
+
+- A request fits exactly when its count, the starts already in flight and the
+  reserve together fit the daily balance. All four inputs range over every
+  `u64` value. The CLI separately requires a positive count.
+- For two live records and two completed records, the pool charges all live
+  starts and those completed at or after the limits read began. Counts and
+  timestamps span all of `u64`. The reported total caps at `u64::MAX`.
+  This proof uses an unwind bound of 3 with unwinding checks enabled.
+
+The proofs cover arithmetic on a snapshot. They do not establish that locks,
+clocks, process liveness or boat supplied the right snapshot, or cover arbitrary
+list lengths. Run `cargo test --locked --test pool` for the CLI and fake boat.
+
+The x86_64 Linux job runs the proof step on pushes to `main` and on pull
+requests and merge groups that touch the pool, its config, the library root,
+the Cargo files, the proof script or the CI workflow. It has a five-minute
+timeout. See [ADR 0046](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0046-prove-the-pool-start-budget-with-kani.md)
+for the cost and scope.
 
 ## Commits and pull requests
 

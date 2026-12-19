@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      kani: ${{ steps.diff.outputs.kani }}
       os: ${{ steps.diff.outputs.os }}
     steps:
       - uses: actions/checkout@v7
@@ -32,8 +33,7 @@ jobs:
           linux='["ubuntu-latest","ubuntu-24.04-arm"]'
           every='["ubuntu-latest","ubuntu-24.04-arm","macos-15"]'
           if [ -z "$BASE" ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "os=$linux" >> "$GITHUB_OUTPUT"
+            printf 'code=true\nkani=true\nos=%s\n' "$linux" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BASE"
@@ -44,9 +44,13 @@ jobs:
           fi
           files=$(git diff --name-only --no-renames "$BASE" HEAD)
           code=false
+          kani=false
           while IFS= read -r path; do
             case "$path" in
-              .github/workflows/ci.yml|.github/scripts/*.py) code=true ;;
+              .github/workflows/ci.yml|tests/kani.sh|Cargo.toml|Cargo.lock|src/lib.rs|src/config/pool.rs|src/pool.rs|src/pool/*)
+                code=true
+                kani=true ;;
+              .github/scripts/*.py) code=true ;;
               docs/*|.github/*|LICENSE|.coderabbit.yaml|.gitignore) ;;
               */*) code=true ;;
               *.md) ;;
@@ -56,6 +60,7 @@ jobs:
           printf '%s\n' "$files"
           echo "code=$code"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "kani=$kani" >> "$GITHUB_OUTPUT"
           if [ "$(python3 .github/scripts/macos_scope.py "$BASE")" = true ]; then
             echo "os=$every" >> "$GITHUB_OUTPUT"
           else
@@ -102,6 +107,10 @@ jobs:
           readelf -p .comment target/debug/drawbar | grep -q 'mold '
       - if: matrix.os == 'ubuntu-latest'
         run: python3 -m unittest discover -s tests/ci -v
+      - name: Prove the daily pool start budget
+        if: matrix.os == 'ubuntu-latest' && needs.changes.outputs.kani == 'true'
+        timeout-minutes: 5
+        run: tests/kani.sh
 
   check:
     needs: [changes, platform]

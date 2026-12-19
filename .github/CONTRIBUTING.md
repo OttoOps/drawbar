@@ -134,9 +134,8 @@ graph.
 **Requirements.** Use Linux or macOS, Git, and Rust 1.85 or newer (the
 `rust-version` in `Cargo.toml`). Linux gets every command. On macOS,
 `drawbar gc-daemons` and the systemd timers are not available, because they
-read Linux `/proc` and need systemd. CI runs the checks on Linux (x86_64 and
-arm64) only, so run them yourself when you change code that branches on the
-operating system. To change the installer or a workflow, also install
+read Linux `/proc` and need systemd. CI checks Linux (x86_64 and arm64) and
+adds macOS for platform-sensitive changes. To change the installer or a workflow, also install
 [ShellCheck](https://www.shellcheck.net/) and
 [actionlint](https://github.com/rhysd/actionlint). To change the CI helper
 scripts in `.github/scripts/`, you need Python 3.
@@ -199,6 +198,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
+tests/kani.sh                       # pool start accounting, on x86_64 Linux
 shellcheck deploy/install.sh        # when you change the installer
 actionlint                          # when you change a workflow
 python3 -m unittest discover -s tests/ci   # when you change a helper script
@@ -206,10 +206,16 @@ python3 -m unittest discover -s tests/ci   # when you change a helper script
 
 `cargo fmt` applies the formatting rather than just reporting it.
 
+The [pool proofs](../docs/src/contributing.md#pool-start-budget) use rustup,
+curl, tar, sha256sum and jq. The script downloads Kani and its matching nightly
+into temporary storage and removes them on exit. Stable builds and tests need
+neither. To debug a refusal through the CLI, run `cargo test --locked --test pool`.
+
 For documentation-only changes, build the site with `docs/build.sh`, check the
-examples and links, and say that no code tests were needed. A change that
-touches only `docs/`, `.github/`, `LICENSE`, `.coderabbit.yaml` or `.gitignore`,
-or only Markdown files in the repository root, skips the Rust checks in CI.
+examples and links, and say that no code tests were needed. Pull requests
+limited to `docs/`, root Markdown files, `LICENSE`, `.coderabbit.yaml`,
+`.gitignore` or `.github/` skip the Rust checks, except for changes to
+`.github/workflows/ci.yml` and `.github/scripts/*.py`.
 
 ## Submit a pull request
 

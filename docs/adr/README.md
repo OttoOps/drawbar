@@ -111,3 +111,4 @@ the code.
 | [0043](0043-count-pool-starts-in-flight-and-end-holds-with-their-holder.md) | Count pool starts in flight, and end each hold with its holder | Accepted; settles the start count, holds and reaper limits ADR 0041 left open | 2026-12-17 |
 | [0044](0044-hand-a-pooled-sandbox-back-only-for-the-agent-that-leased-it.md) | Hand a pooled sandbox back only for the agent that leased it | Accepted; settles the `boat` shim's hand back, credential and install rules ADR 0041 left open | 2026-12-17 |
 | [0045](0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md) | Draw the cargo lane's sandboxes from the pool | Accepted; supersedes 0044's rule that a call from cargo-lane's scripts reaches the real boat unchanged | 2026-12-17 |
+| [0046](0046-prove-the-pool-start-budget-with-kani.md) | Prove the pool start budget with Kani | Accepted | 2026-12-19 |
