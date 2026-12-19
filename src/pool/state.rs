@@ -579,6 +579,10 @@ pub struct Start {
     pub at: u64,
 }
 
+fn count_starts(starts: &[Start]) -> u64 {
+    starts.iter().map(|s| s.count).fold(0, u64::saturating_add)
+}
+
 /// An acquire waiting for a sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Waiter {
@@ -654,14 +658,14 @@ impl Data {
     /// Starts in flight, all classes together.
     #[must_use]
     pub fn in_flight(&self) -> u64 {
-        self.starts.iter().map(|s| s.count).sum()
+        count_starts(&self.starts)
     }
 
     /// Starts a `boat limits` read begun at `read_ms` may not count: those in flight, and those
     /// that left the count since it began.
     #[must_use]
     pub fn in_flight_since(&self, read_ms: u64) -> u64 {
-        self.in_flight() + self.left.iter().filter(|l| l.at_ms >= read_ms).map(|l| l.count).sum::<u64>()
+        self.left.iter().filter(|l| l.at_ms >= read_ms).map(|l| l.count).fold(self.in_flight(), u64::saturating_add)
     }
 
     /// Takes the starts `gone` picks out of the count, and remembers that they left at `ms`.
@@ -669,7 +673,7 @@ impl Data {
         let (ended, kept): (Vec<Start>, Vec<Start>) =
             std::mem::take(&mut self.starts).into_iter().partition(|s| gone(s));
         self.starts = kept;
-        let count = ended.iter().map(|s| s.count).sum();
+        let count = count_starts(&ended);
         if count > 0 {
             self.left.push(Left { at_ms: ms, count });
         }
@@ -1168,6 +1172,22 @@ mod tests {
         d.left.push(Left { at_ms: now_ms() - LEFT_MS, count: 3 });
         d.settle(now());
         assert_eq!(d.in_flight_since(0), 2);
+    }
+
+    #[test]
+    fn too_many_starts_never_wrap_back_into_the_budget() {
+        let mut d = Data::default();
+        for count in [u64::MAX - 1, 2] {
+            d.starts.push(Start { token: count.to_string(), policy: Policy::Mutants, count, holder: None, at: 0 });
+        }
+        assert_eq!(d.in_flight(), u64::MAX);
+        assert_eq!(d.end_starts(10, |_| true), u64::MAX);
+        assert_eq!(d.in_flight_since(10), u64::MAX);
+        assert_eq!(d.in_flight_since(11), 0);
+
+        d.starts.push(Start { token: "next".into(), policy: Policy::Agent, count: 1, holder: None, at: 0 });
+        assert_eq!(d.in_flight_since(10), u64::MAX);
+        assert_eq!(d.in_flight_since(11), 1);
     }
 
     #[test]

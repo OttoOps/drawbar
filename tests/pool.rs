@@ -35,7 +35,8 @@ case $1 in
   limits)
     used=$(cat "$D/used" 2>/dev/null || echo 0)
     left=$(cat "$D/starts_left" 2>/dev/null || echo 500)
-    printf '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"used":%s,"remaining":%s},"hour":{"remaining":100},"minute":{"remaining":10}}}\n' "$used" $((left - used)) ;;
+    [ "$used" = 0 ] || left=$((left - used))
+    printf '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"used":%s,"remaining":%s},"hour":{"remaining":100},"minute":{"remaining":10}}}\n' "$used" "$left" ;;
   list)
     printf '{"sandboxes":['
     sep=""
@@ -560,6 +561,21 @@ fn boat_failures_say_whether_another_sandbox_may_serve_a_retry() {
     assert_eq!(code, 75);
     assert_eq!(soft["retry"], false, "{soft}");
     assert!(env.status()["members"].as_array().unwrap().is_empty(), "a failed create left a member behind");
+}
+
+#[test]
+fn a_batch_cannot_spend_the_reserve_at_the_largest_daily_limit() {
+    let env = Env::new("[pool.mutants]\nstart_reserve = 1\n");
+    env.starts_left(u64::MAX);
+    let (code, refused) = env.json(&["acquire", "mutants", "--count", &u64::MAX.to_string()]);
+    assert_eq!(code, 75, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("more than 1 remain"), "{refused}");
+    assert_eq!(env.status()["inFlight"], 0);
+
+    let fits = u64::MAX - 1;
+    let batch = env.ok(&["acquire", "mutants", "--count", &fits.to_string()]);
+    assert_eq!(batch["count"], fits);
+    assert_eq!(env.status()["inFlight"], fits);
 }
 
 #[test]

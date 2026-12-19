@@ -9,6 +9,10 @@ use super::boat::Limits;
 use super::state::Policy;
 use crate::config::pool::Pool;
 
+fn fits_daily_budget(remaining: u64, in_flight: u64, keep: u64, count: u64) -> bool {
+    remaining.checked_sub(in_flight).and_then(|left| left.checked_sub(keep)).is_some_and(|room| count <= room)
+}
+
 /// The reserve `policy` keeps, from the config.
 #[must_use]
 pub fn reserve(cfg: &Pool, policy: Policy) -> u64 {
@@ -56,9 +60,9 @@ pub fn verdict(
     if policy.can_wait() && waiting {
         return Err(format!("an agent is waiting for a sandbox, so the {} class does not start one", policy.name()));
     }
-    let left = remaining.saturating_sub(in_flight);
     let keep = reserve(cfg, policy);
-    if left < keep.saturating_add(count) {
+    if !fits_daily_budget(remaining, in_flight, keep, count) {
+        let left = remaining.saturating_sub(in_flight);
         let need = if count > 1 { format!(", and needs {count}") } else { String::new() };
         return Err(format!(
             "{left} boat starts are left today; the {} class starts a sandbox only while more than {keep} remain{need}",
