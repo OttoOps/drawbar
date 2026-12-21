@@ -193,7 +193,7 @@ jobs:
           QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           QUEUE_BASE_REF: ${{ github.event.merge_group.base_ref }}
           REVIEWER: ${{ vars.AI_REVIEWER || 'coderabbit' }}
-          SCRIPT_BLOB: 0e3854d79f2148081af5f98fc63be1cf32e399ae
+          SCRIPT_BLOB: ad8e34967b542bdd4f6b45826fae73c455dd2c4c
           SKIP_COMMAND: >-
             ${{ github.event_name == 'issue_comment' && github.event.action != 'deleted' &&
               github.event.sender.type == 'User' && github.event.comment.user.login == github.event.sender.login &&
