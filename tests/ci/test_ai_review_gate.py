@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -9,10 +10,14 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from typing import Any
 
+Record = dict[str, Any]
 ROOT = Path(__file__).resolve().parents[2]
 GATE_WORKFLOW = ROOT / ".github" / "workflows" / "ai-review-gate.yml"
 RELAY_WORKFLOW = ROOT / ".github" / "workflows" / "ai-review-relay.yml"
+
+SCRIPT = ROOT / ".github" / "scripts" / "ai_review.py"
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -22,6 +27,7 @@ SHA_E = "e" * 40
 
 FAKE_GH = """\
 #!{python}
+import base64
 import json
 import os
 import subprocess
@@ -92,7 +98,19 @@ def main():
             "paginate": paginate,
         }}) + "\\n")
 
+    if "/git/blobs/" in endpoint:
+        data = Path(os.environ["FAKE_BLOB"]).read_bytes()
+        if fixture.get("bad_blob"):
+            data = b"raise SystemExit(123)"
+        emit({{"content": base64.b64encode(data).decode()}}, jq_expr)
+        return
+
     if method == "POST" and "/statuses/" in endpoint:
+        sha = endpoint.rsplit("/", 1)[1]
+        status = dict(fields, creator={{"login": "github-actions[bot]"}})
+        fixture.setdefault("statuses", {{}}).setdefault(sha, []).insert(0, status)
+        fixture.update(fixture.pop("after_post", {{}}))
+        Path(os.environ["FAKE_GH_FIXTURE"]).write_text(json.dumps(fixture))
         emit({{"state": fields.get("state", ""), "description": fields.get("description", "")}}, jq_expr)
         return
 
@@ -121,9 +139,29 @@ def main():
         emit(fixture.get("open_pulls", []), jq_expr)
         return
 
-    if "/pulls/" in endpoint and endpoint.endswith("/reviews"):
-        pr_num = endpoint.split("/pulls/")[1].split("/")[0]
-        emit(fixture.get("reviews", {{}}).get(pr_num, []), jq_expr)
+    route = endpoint.split("?")[0]
+    if "/collaborators/" in route:
+        emit({{"permission": fixture.get("permission", "read")}}, jq_expr)
+        return
+    if route.endswith("/events"):
+        emit(fixture.get("events", []), jq_expr)
+        return
+    if route.endswith(("/reviews", "/comments", "/check-runs")):
+        if not paginate or "--slurp" not in sys.argv or "per_page=100" not in endpoint:
+            sys.exit(2)
+        if route.endswith("/reviews"):
+            if fixture.get("reviews_error"):
+                sys.exit(1)
+            pr_num = route.split("/")[-2]
+            pages = [fixture.get("reviews", {{}}).get(pr_num, [])] + fixture.get("more_reviews", [])
+        elif route.endswith("/comments"):
+            pages = [fixture.get("comments", [])]
+        else:
+            pages = [{{"check_runs": fixture.get("runs", [])}}]
+        emit(pages, jq_expr)
+        return
+    if "/commits/" in route and not route.endswith("/statuses"):
+        emit({{"commit": {{"committer": {{"date": "2026-12-21T12:00:00Z"}}}}}}, jq_expr)
         return
 
     if "/pulls/" in endpoint:
@@ -192,7 +230,9 @@ def extract_step_env(path: Path, job_name: str, *, step_id: str) -> dict[str, st
     return env_map
 
 
-def extract_step_script(path: Path, job_name: str, *, step_id: str | None = None, step_name: str | None = None) -> str:
+def extract_step_script(
+    path: Path, job_name: str, *, step_id: str | None = None, step_name: str | None = None
+) -> str:
     block = extract_job_block(path, job_name)
     step_start = None
     for i, line in enumerate(block):
@@ -218,12 +258,14 @@ def extract_step_script(path: Path, job_name: str, *, step_id: str | None = None
     raise AssertionError(f"run: | block not found in {path.name} job {job_name!r}")
 
 
-def graphql_pr(*, commits: list[tuple[str, str | None]], force_pushes: list[tuple[str, str | None] | None]) -> dict:
+def graphql_pr(
+    *, commits: list[tuple[str, str | None]], force_pushes: list[tuple[str, str | None] | None]
+) -> Record:
     commit_nodes = []
     for oid, state in commits:
         status = {"context": {"state": state}} if state is not None else None
         commit_nodes.append({"commit": {"oid": oid, "status": status}})
-    timeline_nodes = []
+    timeline_nodes: list[Record] = []
     for item in force_pushes:
         if item is None:
             timeline_nodes.append({"beforeCommit": None})
@@ -243,7 +285,7 @@ def graphql_pr(*, commits: list[tuple[str, str | None]], force_pushes: list[tupl
     }
 
 
-class TestAiReviewLeftLookup(unittest.TestCase):
+class GateHarness(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
@@ -258,7 +300,7 @@ class TestAiReviewLeftLookup(unittest.TestCase):
 
     def run_left(
         self,
-        fixture: dict,
+        fixture: Record,
         *,
         repo: str = "acme/widgets",
         workflow_id: str = "42",
@@ -266,7 +308,7 @@ class TestAiReviewLeftLookup(unittest.TestCase):
         head_sha: str = SHA_C,
         head_branch: str = "fix/topic",
         head_repo: str = "contrib/widgets",
-    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[dict]]:
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[Record]]:
         fixture_path = self.tmp / "fixture.json"
         log_path = self.tmp / "gh.log"
         output_path = self.tmp / "github_output"
@@ -311,13 +353,14 @@ class TestAiReviewLeftLookup(unittest.TestCase):
 
     def run_gate(
         self,
-        fixture: dict,
+        fixture: Record,
         *,
         event_head: str,
         before_sha: str,
         repo: str = "acme/widgets",
         reviewer: str = "coderabbit",
-    ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+        **overrides: str,
+    ) -> tuple[subprocess.CompletedProcess[str], list[Record]]:
         fixture_path = self.tmp / "gate_fixture.json"
         log_path = self.tmp / "gate_gh.log"
         runner_temp = self.tmp / "runner_temp"
@@ -348,6 +391,9 @@ class TestAiReviewLeftLookup(unittest.TestCase):
             "SKIP_BODY": "",
             "SKIP_BY": "",
             "BEFORE_SHA": before_sha,
+            "SCRIPT_BLOB": re.findall(r"SCRIPT_BLOB: ([a-f0-9]{40})", GATE_WORKFLOW.read_text())[0],
+            "FAKE_BLOB": str(SCRIPT),
+            **overrides,
         }
         proc = subprocess.run(
             ["bash", "-c", script],
@@ -363,6 +409,8 @@ class TestAiReviewLeftLookup(unittest.TestCase):
         )
         return proc, calls
 
+
+class TestAiReviewLeftLookup(GateHarness):
     def test_permissions_restore_actions_read(self) -> None:
         relay_perms = extract_permissions(RELAY_WORKFLOW, "gate")
         left_perms = extract_permissions(GATE_WORKFLOW, "left")
@@ -378,7 +426,9 @@ class TestAiReviewLeftLookup(unittest.TestCase):
         self.assertEqual(step_env.get("RUN_ID"), "${{ github.event.workflow_run.id }}")
         self.assertEqual(step_env.get("HEAD_SHA"), "${{ github.event.workflow_run.head_sha }}")
         self.assertEqual(step_env.get("HEAD_BRANCH"), "${{ github.event.workflow_run.head_branch }}")
-        self.assertEqual(step_env.get("HEAD_REPO"), "${{ github.event.workflow_run.head_repository.full_name }}")
+        self.assertEqual(
+            step_env.get("HEAD_REPO"), "${{ github.event.workflow_run.head_repository.full_name }}"
+        )
 
     def test_gate_job_does_not_run_when_left_fails(self) -> None:
         gate_block = "\n".join(extract_job_block(GATE_WORKFLOW, "gate"))
@@ -433,7 +483,9 @@ class TestAiReviewLeftLookup(unittest.TestCase):
 
         gate_proc, gate_calls = self.run_gate(fixture, event_head=SHA_C, before_sha=SHA_A)
         self.assertEqual(gate_proc.returncode, 0, gate_proc.stdout + gate_proc.stderr)
-        status_posts = [c for c in gate_calls if c["method"] == "POST" and c["endpoint"].endswith(f"/statuses/{SHA_A}")]
+        status_posts = [
+            c for c in gate_calls if c["method"] == "POST" and c["endpoint"].endswith(f"/statuses/{SHA_A}")
+        ]
         self.assertEqual(len(status_posts), 1)
         self.assertEqual(status_posts[0]["fields"]["state"], "success")
         self.assertEqual(status_posts[0]["fields"]["target_url"], "https://github.com/acme/widgets/pull/10")
@@ -466,7 +518,9 @@ class TestAiReviewLeftLookup(unittest.TestCase):
 
         gate_proc, gate_calls = self.run_gate(fixture, event_head=SHA_C, before_sha=SHA_A)
         self.assertEqual(gate_proc.returncode, 0, gate_proc.stdout + gate_proc.stderr)
-        status_posts = [c for c in gate_calls if c["method"] == "POST" and c["endpoint"].endswith(f"/statuses/{SHA_A}")]
+        status_posts = [
+            c for c in gate_calls if c["method"] == "POST" and c["endpoint"].endswith(f"/statuses/{SHA_A}")
+        ]
         self.assertEqual(len(status_posts), 1)
         self.assertEqual(status_posts[0]["fields"]["state"], "failure")
         self.assertIn("No open pull request has head", status_posts[0]["fields"]["description"])
@@ -654,7 +708,11 @@ class TestAiReviewLeftLookup(unittest.TestCase):
                 fixture = {
                     "workflow_runs_pages": {
                         "1": [
-                            {"id": 150, "head_sha": bad_sha, "head_repository": {"full_name": "contrib/widgets"}},
+                            {
+                                "id": 150,
+                                "head_sha": bad_sha,
+                                "head_repository": {"full_name": "contrib/widgets"},
+                            },
                         ]
                     },
                     "open_pulls": [],
@@ -666,18 +724,20 @@ class TestAiReviewLeftLookup(unittest.TestCase):
                 self.assertNotIn("targets", outputs)
 
     def test_deleted_fork_skips_lookups_cleanly(self) -> None:
-        fixture = {
+        fixture: Record = {
             "workflow_runs_pages": {},
             "open_pulls": [],
             "graphql": {},
         }
-        proc, outputs, calls = self.run_left(fixture, run_id="200", head_sha=SHA_C, head_repo="", head_branch="")
+        proc, outputs, calls = self.run_left(
+            fixture, run_id="200", head_sha=SHA_C, head_repo="", head_branch=""
+        )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("targets", outputs)
         self.assertEqual(calls, [])
 
     def test_missing_branch_for_live_fork_fails_closed(self) -> None:
-        fixture = {
+        fixture: Record = {
             "workflow_runs_pages": {},
             "open_pulls": [],
             "graphql": {},
@@ -693,6 +753,265 @@ class TestAiReviewLeftLookup(unittest.TestCase):
         self.assertIn("no head branch", proc.stderr)
         self.assertNotIn("targets", outputs)
         self.assertEqual(calls, [])
+
+
+RABBIT = "coderabbitai[bot]"
+DEER = "heydeer[bot]"
+CODEX = "chatgpt-codex-connector[bot]"
+COPILOT = "copilot-pull-request-reviewer[bot]"
+LINE = "Reviewed with review-loop: 2 rounds with a reviewer"
+NOW = "2026-12-21T13:00:00Z"
+
+
+def review(bot: str = RABBIT, state: str = "APPROVED", head: str = SHA_A) -> Record:
+    return {"user": {"login": bot}, "state": state, "commit_id": head}
+
+
+def check(result: str, title: str = "", *, rabbit: bool = False) -> Record:
+    return {
+        "id": 1,
+        "head_sha": SHA_A,
+        "app": {"slug": "coderabbitai" if rabbit else "heydeer"},
+        "name": "CodeRabbit" if rabbit else "HeyDeer Review",
+        "status": "completed",
+        "conclusion": result,
+        "output": {"title": title},
+    }
+
+
+def marker(status: str, head: str = SHA_A) -> Record:
+    data = {"code_review": {"commit_sha": head, "status": status}}
+    return {
+        "user": {"login": CODEX},
+        "body": f"<!-- codex-review-state:v1 {json.dumps(data)} -->",
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+
+
+class TestHeadVerdict(GateHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.pr: Record = {
+            "number": 10,
+            "state": "open",
+            "head": {"sha": SHA_A, "repo": {"full_name": "acme/widgets"}},
+            "user": {"login": "ottoops-agents[bot]", "type": "Bot"},
+            "labels": [],
+            "body": "",
+        }
+        self.fixture: Record = {"open_pulls": [self.pr], "pull_by_number": {"10": self.pr}}
+
+    def expect(self, state: str, *reviews: Record, chain: str = "heydeer", **env: str) -> str:
+        self.fixture["reviews"] = {"10": reviews}
+        proc, calls = self.run_gate(self.fixture, event_head=SHA_A, before_sha="", reviewer=chain, **env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        posts = [c for c in calls if c["method"] == "POST"]
+        self.assertTrue(posts)
+        self.assertEqual(posts[-1]["endpoint"], f"repos/acme/widgets/statuses/{SHA_A}")
+        self.assertEqual(posts[-1]["fields"]["state"], state, proc.stdout)
+        return str(posts[-1]["fields"]["description"])
+
+    def test_unlisted_approval_overrides_wait_even_for_bad_configuration(self) -> None:
+        self.fixture["runs"] = [check("skipped", "Not enough credits")]
+        for chain in ("heydeer", "codex,copilot", "unknown", ""):
+            with self.subTest(chain=chain):
+                self.assertIn("CodeRabbit", self.expect("success", review(), chain=chain))
+
+    def test_any_rejection_beats_pass_and_provenance_even_on_later_page(self) -> None:
+        self.pr["body"] = LINE
+        self.fixture.update(runs=[check("skipped", "Not enough credits")], comments=[marker("completed")])
+        for bot in (RABBIT, DEER, CODEX, COPILOT):
+            with self.subTest(bot=bot):
+                self.fixture["more_reviews"] = [[review(bot, "CHANGES_REQUESTED"), review(bot, "COMMENTED")]]
+                self.assertIn("requested changes", self.expect("failure", review()))
+
+    def test_replaced_dismissed_and_stale_verdicts(self) -> None:
+        self.expect("success", review(state="CHANGES_REQUESTED"), review())
+        self.expect("pending", review(), review(state="DISMISSED"), review(COPILOT, "DISMISSED"))
+        self.fixture.update(
+            runs=[dict(check("success"), head_sha=SHA_B)],
+            comments=[marker("completed", SHA_B), marker("failed", SHA_B)],
+        )
+        self.expect("pending", review(head=SHA_B), review(COPILOT, "CHANGES_REQUESTED", SHA_B), review(DEER))
+        self.expect("success", review(COPILOT, "COMMENTED"), review(state="CHANGES_REQUESTED", head=SHA_B))
+
+    def test_heydeer_needs_both_the_latest_official_check_and_this_pr_review(self) -> None:
+        self.fixture["runs"] = [dict(check("success"), id=2), check("failure")]
+        self.expect("pending")
+        for state in ("PENDING", "DISMISSED"):
+            self.expect("pending", review(DEER, state))
+        self.expect("pending", review(DEER, "COMMENTED", SHA_B))
+        self.expect("success", review(DEER, "COMMENTED"), chain="coderabbit")
+        for run in (
+            dict(check("success"), app={"slug": "not-heydeer"}),
+            dict(check("success"), app={"slug": None}),
+            dict(check("success"), name="Other"),
+            dict(check("success"), status="in_progress"),
+            check("cancelled"),
+        ):
+            with self.subTest(run=run):
+                self.fixture["runs"] = [run]
+                self.expect("pending", review(DEER))
+
+    def test_check_failures_block_but_green_coderabbit_check_alone_never_passes(self) -> None:
+        self.fixture["runs"] = [check("success", rabbit=True)]
+        self.expect("pending")
+        for rabbit in (True, False):
+            self.fixture["runs"] = [check("failure", "Rate limit exceeded", rabbit=rabbit)]
+            self.expect("failure", review(COPILOT, "COMMENTED"), chain="copilot")
+        self.fixture["runs"] = [dict(check("failure"), app={"slug": "other"})]
+        self.expect("success", review())
+
+    def test_codex_edited_marker_and_failure(self) -> None:
+        self.fixture["comments"] = [
+            dict(marker("completed"), updated_at="2026-12-21T14:00:00Z"),
+            marker("failed"),
+        ]
+        self.expect("success")
+        self.fixture["comments"] = [marker("failed")]
+        self.expect("failure", review())
+        self.fixture["comments"] = [
+            dict(marker("completed"), body="<!-- codex-review-state:v1 {bad} -->"),
+            dict(marker("completed"), user={"login": "someone"}),
+        ]
+        self.expect("pending")
+        self.expect("success", review(CODEX))
+
+    def test_only_listed_reviewers_control_retry_and_throttling(self) -> None:
+        self.fixture["runs"] = [check("skipped", "Not enough credits")]
+        self.assertIn("@codex review", self.expect("pending", chain=" HeyDeer, CODEX, copilot "))
+        self.pr["body"] = LINE
+        self.assertIn("review-loop", self.expect("success"))
+        self.expect("failure", review(COPILOT, "CHANGES_REQUESTED"))
+        self.fixture["runs"] = [dict(check("skipped", "Not enough credits"), app={"slug": "other"})]
+        self.expect("pending")
+
+    def test_only_recent_coderabbit_limit_notices_enable_fallback(self) -> None:
+        self.pr["body"] = LINE
+        notice = {
+            "user": {"login": RABBIT},
+            "body": "Rate limit exceeded",
+            "created_at": NOW,
+            "updated_at": NOW,
+        }
+        self.fixture["comments"] = [dict(notice, created_at="2026-12-21T11:00:00Z")]
+        self.expect("pending", chain="coderabbit")
+        self.fixture["comments"] = [notice]
+        self.assertIn("review-loop", self.expect("success", chain="coderabbit"))
+
+    def test_all_four_throttled_need_provenance(self) -> None:
+        chain = "heydeer,coderabbit,codex,copilot"
+        comment = marker("skipped")
+        comment["body"] += " Not enough credits"
+        self.fixture.update(
+            runs=[
+                check("skipped", "Not enough credits"),
+                check("neutral", "Rate limit exceeded", rabbit=True),
+            ],
+            comments=[comment],
+        )
+        limited = dict(review(COPILOT, "COMMENTED"), body="Usage limit reached")
+        self.assertIn(chain, self.expect("pending", limited, chain=chain))
+        self.pr["body"] = LINE
+        self.assertIn("review-loop", self.expect("success", limited, chain=chain))
+
+    def test_provenance_requires_first_party_same_repo_and_unfenced_line(self) -> None:
+        self.fixture["runs"] = [check("skipped", "Not enough credits")]
+        for body in (f"~~~~\n~~~\n{LINE}\n~~~~", LINE.replace("2", "0")):
+            self.pr["body"] = body
+            self.expect("pending")
+        self.pr["body"] = LINE
+        self.pr["head"]["repo"] = {"full_name": "fork/widgets"}
+        self.expect("pending")
+        self.pr["head"]["repo"] = {"full_name": "acme/widgets"}
+        self.pr["user"] = {"login": "other[bot]", "type": "Bot"}
+        self.expect("pending")
+        self.pr["user"] = {"login": "alice", "type": "User"}
+        self.expect("pending")
+        self.fixture["permission"] = "maintain"
+        self.expect("success")
+
+    def test_skip_is_durable_and_requires_permission_and_exact_head(self) -> None:
+        env = {
+            "PR": "10",
+            "SKIP_COMMAND": "true",
+            "SKIP_BODY": f"/ai-review skip {SHA_A}",
+            "SKIP_BY": "alice",
+        }
+        self.expect("pending", **env)
+        self.fixture["permission"] = "write"
+        self.expect("pending", **dict(env, SKIP_BODY=f"/ai-review skip {SHA_B}"))
+        self.assertIn("Skipped by", self.expect("success", review(state="CHANGES_REQUESTED"), **env))
+        self.assertIn("github.event.sender.type == 'User'", GATE_WORKFLOW.read_text())
+        self.assertIn("!github.event.comment.performed_via_github_app", GATE_WORKFLOW.read_text())
+
+    def test_label_requires_human_writer_and_release_is_exempt(self) -> None:
+        label = {"name": "ai-review-skip"}
+        self.pr["labels"] = [label]
+        actor = {"login": "alice", "type": "User"}
+        event = {"id": 1, "actor": actor, "label": label, "event": "labeled"}
+        self.fixture["events"] = [event]
+        self.expect("pending")
+        self.fixture["permission"] = "write"
+        self.expect("success")
+        self.fixture["events"] = [dict(event, performed_via_github_app={"slug": "app"})]
+        self.expect("pending")
+        self.pr["user"] = {"login": "ottoops-release-bot[bot]"}
+        self.assertIn("Release PR", self.expect("success"))
+
+    def test_shared_head_blocks_even_an_approved_pr(self) -> None:
+        self.fixture["open_pulls"].append(dict(self.pr, number=11))
+        self.assertIn("share head", self.expect("failure", review()))
+
+    def test_queue_rechecks_the_status_for_the_queued_revision(self) -> None:
+        entry = {
+            "headCommit": {"oid": SHA_C, "parents": {"nodes": [{"oid": SHA_B}, {"oid": SHA_A}]}},
+            "baseCommit": {"oid": SHA_B},
+            "pullRequest": {"number": 10, "headRefOid": SHA_D},
+        }
+        status = {
+            "context": "ai-review",
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+            "target_url": "https://github.com/acme/widgets/pull/10",
+        }
+        self.fixture["graphql"] = {
+            "": {"data": {"repository": {"mergeQueue": {"entries": {"nodes": [entry]}}}}}
+        }
+        self.fixture["statuses"] = {SHA_A: [status]}
+        self.fixture["after_post"] = {"statuses": {SHA_A: [dict(status, state="failure")]}}
+        proc, calls = self.run_gate(
+            self.fixture, event_head="", before_sha="", QUEUE_HEAD_SHA=SHA_C, QUEUE_BASE_REF="refs/heads/main"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        posts = [c for c in calls if c["method"] == "POST"]
+        self.assertEqual([c["fields"]["state"] for c in posts], ["success", "failure"])
+        self.assertTrue(all(c["endpoint"].endswith(f"/statuses/{SHA_C}") for c in posts))
+
+    def test_rejection_after_post_replaces_success(self) -> None:
+        self.fixture.update(
+            reviews={"10": [review()]}, after_post={"reviews": {"10": [review(COPILOT, "CHANGES_REQUESTED")]}}
+        )
+        proc, calls = self.run_gate(self.fixture, event_head=SHA_A, before_sha="")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            [c["fields"]["state"] for c in calls if c["method"] == "POST"], ["success", "failure"]
+        )
+
+    def test_missing_reviews_replace_a_pass_with_error(self) -> None:
+        self.fixture.update(reviews={"10": [review()]}, after_post={"reviews_error": True})
+        proc, calls = self.run_gate(self.fixture, event_head=SHA_A, before_sha="")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual([c["fields"]["state"] for c in calls if c["method"] == "POST"], ["success", "error"])
+
+    def test_pinned_blob_must_match_before_execution(self) -> None:
+        self.assertNotIn("actions/checkout", GATE_WORKFLOW.read_text())
+        self.fixture["bad_blob"] = True
+        proc, calls = self.run_gate(self.fixture, event_head=SHA_A, before_sha="")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertTrue(any("/git/blobs/" in c["endpoint"] for c in calls))
+        self.assertFalse(any(c["method"] == "POST" for c in calls))
 
 
 if __name__ == "__main__":
