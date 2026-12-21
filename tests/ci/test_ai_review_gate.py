@@ -490,6 +490,27 @@ class TestAiReviewLeftLookup(GateHarness):
         self.assertEqual(status_posts[0]["fields"]["state"], "success")
         self.assertEqual(status_posts[0]["fields"]["target_url"], "https://github.com/acme/widgets/pull/10")
 
+    def test_only_the_dependabot_app_is_exempt(self) -> None:
+        for login, state, description in (
+            ("dependabot[bot]", "success", "Dependabot PR: no AI review needed"),
+            ("dependabot", "pending", "Waiting for coderabbit"),
+        ):
+            with self.subTest(login=login):
+                pull = {
+                    "number": 10,
+                    "state": "open",
+                    "head": {"sha": SHA_A, "repo": {"full_name": "acme/widgets"}},
+                    "user": {"login": login},
+                    "labels": [],
+                    "body": "",
+                }
+                fixture = {"open_pulls": [pull], "pull_by_number": {"10": pull}}
+                proc, calls = self.run_gate(fixture, event_head=SHA_A, before_sha="")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                posts = [c for c in calls if c["method"] == "POST"]
+                self.assertEqual([c["fields"]["state"] for c in posts], [state])
+                self.assertIn(description, posts[0]["fields"]["description"])
+
     def test_rechecks_passing_head_hidden_by_conflicted_ff_and_force_push(self) -> None:
         # Head A passed in an earlier pull_request run. Fast-forward B arrived during a
         # merge conflict so no pull_request run exists for B. A rebase force-pushed C,
