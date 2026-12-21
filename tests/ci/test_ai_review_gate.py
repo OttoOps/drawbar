@@ -900,6 +900,45 @@ class TestHeadVerdict(GateHarness):
         self.fixture["comments"] = [notice]
         self.assertIn("review-loop", self.expect("success", chain="coderabbit"))
 
+    def test_copilot_review_prose_is_not_a_limit_notice(self) -> None:
+        for body in (
+            "The retry logic now handles Too Many Requests responses.",
+            "Usage limit reached errors are now caught before the retry.",
+            "Rate limit exceeded errors now trigger retries.",
+            "## Pull request overview\n\nThe updated client handles rate-limited requests.",
+        ):
+            with self.subTest(body=body):
+                comment = dict(review(COPILOT, "COMMENTED"), body=body)
+                self.assertIn("Copilot reviewed", self.expect("success", comment))
+
+    def test_copilot_limit_notice_does_not_count_as_review(self) -> None:
+        for body in (
+            "Usage limit reached",
+            "Rate limit exceeded. Please try again later.",
+            "You've reached your Copilot usage limit.",
+            (
+                "Copilot was unable to review this pull request because the requester has "
+                "insufficient remaining quota.\n\nSee billing help."
+            ),
+        ):
+            with self.subTest(body=body):
+                comment = dict(review(COPILOT, "COMMENTED"), body=body)
+                self.assertIn("credit/rate-limited", self.expect("pending", comment, chain="copilot"))
+
+    def test_copilot_unavailable_without_quota_evidence_cannot_use_provenance(self) -> None:
+        self.pr["body"] = LINE
+        body = "Copilot was unable to review this pull request. Please try again later."
+        self.expect("pending", dict(review(COPILOT, "COMMENTED"), body=body), chain="copilot")
+
+    def test_copilot_throttled_retry_keeps_the_current_head_verdict(self) -> None:
+        notice = dict(review(COPILOT, "COMMENTED"), body="Usage limit reached")
+        for state in ("APPROVED", "COMMENTED"):
+            with self.subTest(state=state):
+                self.expect("success", review(COPILOT, state), notice)
+        self.expect("failure", review(COPILOT, "CHANGES_REQUESTED"), notice)
+        self.expect("pending", review(COPILOT), review(COPILOT, "DISMISSED"), notice)
+        self.expect("pending", review(COPILOT, head=SHA_B), notice)
+
     def test_all_four_throttled_need_provenance(self) -> None:
         chain = "heydeer,coderabbit,codex,copilot"
         comment = marker("skipped")
