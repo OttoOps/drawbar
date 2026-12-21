@@ -230,11 +230,12 @@ problem or suggesting a change, and allow time for maintainer review.
 ## AI review
 
 Merging into `main` needs the `ai-review` status to pass. The `ai-review gate`
-workflow sets it on the head commit from the configured AI reviewer: pending
-until that reviewer has accepted the head commit, success once it has, and
-failure if it rejects it. A push resets it to pending. The workflow passes
-release pull requests from `ottoops-release-bot`, whose changes were reviewed
-before they merged.
+workflow checks the current head for reviews from CodeRabbit, HeyDeer, Codex
+and Copilot. Any active request for changes or failed review blocks that head,
+even if another reviewer approved it. Otherwise one passing review suffices.
+Dismissed reviews and reviews of earlier commits do not count. Without a
+verdict the status stays pending unless a fallback or skip applies. Release
+pull requests from `ottoops-release-bot[bot]` pass automatically.
 
 When the reviewer is unavailable, a maintainer passes the check by hand in one
 of two ways:
@@ -252,8 +253,8 @@ of two ways:
   admin permission on the repository, whatever their organization membership
   shows. A comment that names no commit, a shortened SHA, or a commit that is
   no longer the head when the workflow runs is ignored: comment again with the
-  new head. Editing the comment counts as a new skip from the person who
-  edited it.
+  new head. Only direct comments and edits by the human author count.
+  Deleting the comment does not revoke a recorded skip.
 
 A commit status belongs to the commit, not the pull request. When two open
 pull requests share a head commit, the status fails on both until all but one
@@ -281,10 +282,16 @@ or from it. Runs started by a comment do not wait for the others, so every run
 checks the commit again after it sets the status, and sets it again when the
 answer changed in between, such as when the `ai-review-skip` label was removed.
 
-When the workflow cannot read pull requests, workflow runs, reviews, comments,
-check runs, statuses or the merge queue from the GitHub API, or cannot set the
-status, the run fails, and `ai-review` keeps the last status set. Re-run the workflow, or
-trigger it again by adding or removing a label on the pull request.
+If the evaluator cannot read the reviews, comments, check runs or commit,
+the workflow posts an error on that head and fails. Other API failures, such
+as failure to list pull requests or post a status, can leave the previous
+status in place. Re-run the workflow or trigger it by changing a label.
+
+The job with status write access fetches `.github/scripts/ai_review.py` by
+Git blob ID and verifies it before execution. When editing the evaluator,
+set `SCRIPT_BLOB` in `.github/workflows/ai-review-gate.yml` to the output of
+`git hash-object .github/scripts/ai_review.py` and run
+`python3 -m unittest discover -s tests/ci`.
 
 In a merge queue, the workflow sets `ai-review` on the queue's merge commit.
 That commit holds the pull request it was built for and every pull request
@@ -305,16 +312,18 @@ merges and a linear history, so its queue, if it had one, would use the rebase
 method. The merge method's exact check needs a repository that allows merge
 commits, such as one that copies this workflow.
 
-The repository variable `AI_REVIEWER` picks one reviewer or a comma-separated
-fallback chain (for example `heydeer,coderabbit` or
-`heydeer,coderabbit,codex,copilot`), defaulting to `coderabbit` when unset.
-Any reviewer in the chain passing on the head commit passes `ai-review` as
-long as no reviewer in the chain rejected that commit. When every reviewer in
-the chain is verified as credit-limited or rate-limited on the head commit,
-the gate passes automatically for first-party same-repository pull requests
-whose description carries a `Reviewed with review-loop: <N> rounds with ...`
-line (`N >= 1`, outside fenced code blocks). External and fork pull requests
-never use this fallback.
+The repository variable `AI_REVIEWER` lists reviewers in wait and retry
+order, for example `heydeer,coderabbit`. It defaults to `coderabbit`. The
+gate consults this list only when no supported reviewer has settled the
+decision. If the list names only HeyDeer and HeyDeer runs out of credits,
+a CodeRabbit approval of the same head still passes.
+
+When every listed reviewer reports a credit or rate limit, the gate accepts
+a line of the form `Reviewed with review-loop: <N> rounds with ...` in the
+pull request description (positive N, outside fenced code blocks). The
+branch must be in this repository and the author must be either
+`ottoops-agents[bot]` or a human with write, maintain or admin permission.
+Forks never qualify.
 
 - `heydeer`: [HeyDeer](https://heydeer.ai/) reviews pull requests that are
   ready for review, and again after each push, up to five automatic reviews per
@@ -324,16 +333,16 @@ never use this fallback.
   with inline comments and reports on its `HeyDeer Review` check run. The
   status passes when that check succeeds on the head commit and HeyDeer has
   posted its review of this pull request at that commit, which it does on a
-  clean review too, and fails when the check fails; a skipped or cancelled
-  review leaves it pending unless it reports credit or rate-limit exhaustion
-  and a fallback applies. The check run belongs to the commit, so the review
+  clean review too. A failed check blocks merge. A skipped or cancelled
+  check supplies no pass. The check run belongs to the commit, so the review
   ties the pass to the pull request it reviewed. It reads `AGENTS.md`
   and `CLAUDE.md` from the pull request and `REVIEW.md` from `main`; its other
   settings are in the HeyDeer app.
 - `coderabbit`: [CodeRabbit](https://www.coderabbit.ai/) reviews pull requests
   that are ready for review, and again after each push until it has reviewed
   two commits, when it pauses; `@coderabbitai review` reviews the latest
-  commit. The status passes when CodeRabbit approves the head commit. Only
+  commit. CodeRabbit must approve the head commit. A green `CodeRabbit`
+  check alone cannot pass the gate and a failed check blocks merge. Only
   Major and Critical findings block: it requests changes for those and
   approves once its threads are resolved. Minor and Trivial findings are
   advisory. To have it review again from scratch, a member of the OttoOps
@@ -341,11 +350,13 @@ never use this fallback.
   `.coderabbit.yaml`.
 - `codex`: [Codex code review](https://learn.chatgpt.com/docs/third-party/github)
   comments with P0 and P1 findings and keeps a summary comment that records
-  which commit it reviewed. The status passes once that review of the head
-  commit has finished; comment `@codex review` to ask again.
+  which commit it reviewed. An approval or a completed review marker for
+  the head passes. A failed marker blocks unless it reports throttling.
+  Comment `@codex review` to ask again.
 - `copilot`: [GitHub Copilot code review](https://docs.github.com/en/copilot/using-github-copilot/code-review/using-copilot-code-review)
-  posts its review as `copilot-pull-request-reviewer[bot]`. The status passes
-  once that review of the head commit is submitted.
+  posts its review as `copilot-pull-request-reviewer[bot]`. An approval
+  or a submitted comment on the head counts as a pass. A limit notice
+  counts as throttling. A comment cannot clear a request for changes.
 
 Switching reviewers also means turning automatic reviews on for the new one
 (`reviews.auto_review.enabled` in `.coderabbit.yaml`, Codex code review in the
