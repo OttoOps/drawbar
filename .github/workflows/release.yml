@@ -119,9 +119,6 @@ jobs:
           sudo apt-get update && sudo apt-get install -y "${pkgs[@]}"
           mold --version
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - run: cargo build --profile dist --locked --target "$TARGET" --bin drawbar
       - name: Locate the binary
         run: echo "BIN=target/$TARGET/dist/drawbar" >> "$GITHUB_ENV"
