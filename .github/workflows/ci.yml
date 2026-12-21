@@ -126,7 +126,7 @@ jobs:
           shared-key: platform
           save-if: false
       - run: cargo build --locked
-      - run: python3 -m unittest discover -s tests/ci -v
+      - run: python3 .github/scripts/run_ci_tests.py
 
   check:
     needs: [changes, platform, scripts]
