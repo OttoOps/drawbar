@@ -113,3 +113,4 @@ the code.
 | [0045](0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md) | Draw the cargo lane's sandboxes from the pool | Accepted; supersedes 0044's rule that a call from cargo-lane's scripts reaches the real boat unchanged | 2026-12-17 |
 | [0046](0046-count-all-supported-head-reviews.md) | Count all supported reviews of the head commit | Accepted. Supersedes the reviewer selection rule of 0032 | 2026-12-21 |
 | [0047](0047-run-the-ci-script-tests-in-their-own-job.md) | Run the tests in `tests/ci` in their own ci job | Accepted; supersedes 0011's step in the `platform` job | 2026-12-21 |
+| [0048](0048-save-build-caches-from-main-only.md) | Save build caches from `main` only, and build releases without one | Accepted | 2026-12-21 |
