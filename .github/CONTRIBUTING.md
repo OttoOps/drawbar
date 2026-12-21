@@ -234,8 +234,9 @@ workflow checks the current head for reviews from CodeRabbit, HeyDeer, Codex
 and Copilot. Any active request for changes or failed review blocks that head,
 even if another reviewer approved it. Otherwise one passing review suffices.
 Dismissed reviews and reviews of earlier commits do not count. Without a
-verdict the status stays pending unless a fallback or skip applies. Release
-pull requests from `ottoops-release-bot[bot]` pass automatically.
+verdict the status stays pending unless a fallback or skip applies. Pull
+requests opened by `ottoops-release-bot[bot]` or `dependabot[bot]` pass
+automatically.
 
 When the reviewer is unavailable, a maintainer passes the check by hand in one
 of two ways:

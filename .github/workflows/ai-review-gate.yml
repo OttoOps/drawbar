@@ -434,6 +434,8 @@ jobs:
               verdict success "Skipped by the ai-review-skip label from @$label_by"
             elif [[ $author == "ottoops-release-bot[bot]" ]]; then
               verdict success "Release PR: no AI review needed"
+            elif [[ $author == "dependabot[bot]" ]]; then
+              verdict success "Dependabot PR: no AI review needed"
             elif [[ -n $recorded ]]; then
               verdict success "$recorded"
             else
