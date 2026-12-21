@@ -100,22 +100,48 @@ jobs:
         run: |
           readelf -p .comment target/debug/drawbar
           readelf -p .comment target/debug/drawbar | grep -q 'mold '
-      - if: matrix.os == 'ubuntu-latest'
-        run: python3 -m unittest discover -s tests/ci -v
+
+  scripts:
+    name: scripts
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install mold
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+        with:
+          make-default: false
+      - name: Link with mold
+        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      - name: Restore the platform job's cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: platform
+          save-if: false
+      - run: cargo build --locked
+      - run: python3 -m unittest discover -s tests/ci -v
 
   check:
-    needs: [changes, platform]
+    needs: [changes, platform, scripts]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Every platform passed, or the change needs none
+      - name: Every platform and the scripts passed, or the change needs none
         env:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
-          RESULT: ${{ needs.platform.result }}
+          PLATFORM: ${{ needs.platform.result }}
+          SCRIPTS: ${{ needs.scripts.result }}
         run: |
           test "$CHANGES" = success
-          case "$CODE/$RESULT" in
-            true/success|false/skipped) ;;
+          case "$CODE/$PLATFORM/$SCRIPTS" in
+            true/success/success|false/skipped/skipped) ;;
             *) exit 1 ;;
           esac

@@ -76,7 +76,7 @@ the code.
 | [0008](0008-install-by-copy-with-reversible-edits.md) | Install by copy, with every replaced file kept and every config edit reversible | Accepted | 2026-12-02 |
 | [0009](0009-scheduled-maintenance-through-the-shim.md) | Scheduled maintenance runs each repository through the shim | Accepted | 2026-12-02 |
 | [0010](0010-adopt-the-t3-codemode-release-pipeline.md) | Adopt the t3-codemode release pipeline | Accepted | 2026-12-02 |
-| [0011](0011-run-macos-tests-on-demand-and-gate-the-helper-scripts.md) | Run macOS tests when a change can behave differently there, and gate the helper scripts in ci | Accepted | 2026-12-02 |
+| [0011](0011-run-macos-tests-on-demand-and-gate-the-helper-scripts.md) | Run macOS tests when a change can behave differently there, and gate the helper scripts in ci | Accepted; the job its script tests run in is superseded by 0047 | 2026-12-02 |
 | [0012](0012-route-cargo-runs-by-cost-across-local-boat-and-actions.md) | Route cargo runs by cost across the desktop, boat and GitHub Actions | Accepted | 2026-12-03 |
 | [0013](0013-gate-merges-on-a-codex-review-status.md) | Gate merges on a Codex review status instead of CodeRabbit's approval | Superseded by 0032 | 2026-12-03 |
 | [0014](0014-coalesce-equivalent-fetches-in-a-fail-open-daemon.md) | Coalesce equivalent fetches in a per-user daemon that fails open to the lease | Accepted | 2026-12-03 |
@@ -112,3 +112,4 @@ the code.
 | [0044](0044-hand-a-pooled-sandbox-back-only-for-the-agent-that-leased-it.md) | Hand a pooled sandbox back only for the agent that leased it | Accepted; settles the `boat` shim's hand back, credential and install rules ADR 0041 left open | 2026-12-17 |
 | [0045](0045-draw-the-cargo-lanes-sandboxes-from-the-pool.md) | Draw the cargo lane's sandboxes from the pool | Accepted; supersedes 0044's rule that a call from cargo-lane's scripts reaches the real boat unchanged | 2026-12-17 |
 | [0046](0046-count-all-supported-head-reviews.md) | Count all supported reviews of the head commit | Accepted. Supersedes the reviewer selection rule of 0032 | 2026-12-21 |
+| [0047](0047-run-the-ci-script-tests-in-their-own-job.md) | Run the tests in `tests/ci` in their own ci job | Accepted; supersedes 0011's step in the `platform` job | 2026-12-21 |
