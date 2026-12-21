@@ -357,7 +357,8 @@ Forks never qualify.
   posts its review as `copilot-pull-request-reviewer[bot]`. An approval
   or a submitted comment on the head counts as a pass. The gate recognizes
   quota notices by their opening sentence, so a review can discuss rate
-  limits. A throttled retry preserves a prior pass on the same head.
+  limits. Any other notice that Copilot could not review the pull request
+  leaves it pending. A throttled retry preserves a prior pass on the same head.
   A comment cannot clear a request for changes.
 
 Switching reviewers also means turning automatic reviews on for the new one

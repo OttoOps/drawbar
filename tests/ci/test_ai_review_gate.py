@@ -920,6 +920,10 @@ class TestHeadVerdict(GateHarness):
                 "Copilot was unable to review this pull request because the requester has "
                 "insufficient remaining quota.\n\nSee billing help."
             ),
+            (
+                "Copilot was unable to review this pull request because the user who requested "
+                "the review has reached their quota limit."
+            ),
         ):
             with self.subTest(body=body):
                 comment = dict(review(COPILOT, "COMMENTED"), body=body)
@@ -927,8 +931,15 @@ class TestHeadVerdict(GateHarness):
 
     def test_copilot_unavailable_without_quota_evidence_cannot_use_provenance(self) -> None:
         self.pr["body"] = LINE
-        body = "Copilot was unable to review this pull request. Please try again later."
-        self.expect("pending", dict(review(COPILOT, "COMMENTED"), body=body), chain="copilot")
+        for body in (
+            "Copilot was unable to review this pull request. Please try again later.",
+            "Copilot was unable to review this pull request because the user who requested the review is ineligible.",
+            "Copilot encountered an error and was unable to review this pull request. You can try again.",
+            "Copilot wasn't able to review this pull request because it exceeds the maximum number of files (300).",
+        ):
+            with self.subTest(body=body):
+                notice = dict(review(COPILOT, "COMMENTED"), body=body)
+                self.assertIn("Waiting for copilot", self.expect("pending", notice, chain="copilot"))
 
     def test_copilot_throttled_retry_keeps_the_current_head_verdict(self) -> None:
         notice = dict(review(COPILOT, "COMMENTED"), body="Usage limit reached")

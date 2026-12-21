@@ -37,6 +37,9 @@ LIMIT = re.compile(
     r"quota (?:exceeded|exhausted)|rate[- ]?limit(?:ed| exceeded| reached| hit)|too many requests|throttled",
     re.IGNORECASE,
 )
+COPILOT_UNABLE = re.compile(
+    r"copilot (?:encountered an error and )?(?:was unable|wasn['\u2019]t able) to review (?:this pull request|any files)\b"
+)
 COPILOT_LIMIT_NOTICE = re.compile(
     r"(?:(?:usage|credit|rate)[- ]limit (?:reached|exceeded|hit)|quota (?:exceeded|exhausted)|"
     r"too many requests|(?:not enough|out of|insufficient) credits|rate[- ]limited|throttled|"
@@ -92,8 +95,8 @@ def provenance(pr: Record) -> str:
 
 def copilot_comment_state(body: str) -> str:
     opening = re.split(r"[.!?\n]", body.strip(), maxsplit=1)[0].strip().lower()
-    if opening.startswith("copilot was unable to review this pull request"):
-        limited = "insufficient remaining quota" in opening or LIMIT.search(opening)
+    if COPILOT_UNABLE.match(opening):
+        limited = re.search(r"\bquota\b", opening) or LIMIT.search(opening)
         return "THROTTLED" if limited else "PENDING"
     return "THROTTLED" if COPILOT_LIMIT_NOTICE.fullmatch(opening) else "COMMENTED"
 
