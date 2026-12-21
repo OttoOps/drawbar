@@ -201,7 +201,7 @@ cargo test --locked
 cargo build --locked
 shellcheck deploy/install.sh        # when you change the installer
 actionlint                          # when you change a workflow
-python3 -m unittest discover -s tests/ci   # when you change a helper script
+python3 .github/scripts/run_ci_tests.py   # when you change a helper script
 ```
 
 `cargo fmt` applies the formatting rather than just reporting it.
