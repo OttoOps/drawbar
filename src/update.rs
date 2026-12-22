@@ -48,6 +48,10 @@ A failed update leaves the old install as it was; one stopped after the swap
 is finished by running `drawbar update` again.
 
 Options:
+  --require-attestation  Require a signed release workflow and tag
+  --json               Emit one update result on stdout, with --version and
+                       --require-attestation. Refuse downgrades or adoption.
+  --from-sha256 <hex>   Match the installed executable before a JSON update
   --check              Report whether the release differs from this drawbar,
                        and change nothing
   --version <vX.Y.Z>   Use that release instead of the latest, including an
@@ -106,6 +110,9 @@ impl fmt::Display for Version {
 pub struct Options {
     /// `--check`.
     pub check: bool,
+    pub require_attestation: bool,
+    pub json: bool,
+    pub from_sha256: Option<String>,
     /// `--version`.
     pub version: Option<Version>,
     /// `--help`.
@@ -130,6 +137,16 @@ impl Options {
             match flag {
                 "-h" | "--help" if inline.is_none() => out.help = true,
                 "--check" if inline.is_none() => out.check = true,
+                "--require-attestation" if inline.is_none() => out.require_attestation = true,
+                "--json" if inline.is_none() => out.json = true,
+                "--from-sha256" => {
+                    let value = inline
+                        .or_else(|| args.next())
+                        .and_then(|v| v.into_string().ok())
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or("--from-sha256 needs a SHA-256 digest")?;
+                    out.from_sha256 = Some(value.to_ascii_lowercase());
+                }
                 "--version" => {
                     let value =
                         inline.or_else(|| args.next()).filter(|v| !v.is_empty()).ok_or("--version needs a value")?;
@@ -139,6 +156,12 @@ impl Options {
                 }
                 _ => return Err(format!("unknown argument '{text}'")),
             }
+        }
+        if out.json && (!out.require_attestation || out.check || out.version.is_none()) {
+            return Err("--json needs --require-attestation and --version without --check".to_owned());
+        }
+        if out.from_sha256.is_some() && !out.json {
+            return Err("--from-sha256 needs --json".to_owned());
         }
         Ok(out)
     }
@@ -458,7 +481,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    match update(&options) {
+    let mut report = match options.json.then(crate::operation::Report::open).transpose() {
+        Ok(report) => report,
+        Err(_) => return ExitCode::from(FAILED),
+    };
+    let mut outcome = apply::Outcome::default();
+    let result = update(&options, &mut outcome);
+    if let Some(output) = &mut report {
+        if output.send(&outcome.json(options.version)).is_err() {
+            return ExitCode::from(FAILED);
+        }
+    }
+    match result {
         Ok(code) => code,
         Err(Stop::Error(message)) => {
             eprintln!("drawbar: {message}");
@@ -538,7 +572,7 @@ pub fn refresh_cache(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Ve
     Ok(Some(release.version))
 }
 
-fn update(options: &Options) -> Result<ExitCode, Stop> {
+fn update(options: &Options, outcome: &mut apply::Outcome) -> Result<ExitCode, Stop> {
     let running = Version::parse(crate::version())
         .ok_or_else(|| format!("this drawbar's version {} is not X.Y.Z", crate::version()))?;
     if !options.check {
@@ -550,7 +584,18 @@ fn update(options: &Options) -> Result<ExitCode, Stop> {
         let runner = Runner::guarded().map_err(|err| format!("cannot handle signals: {err}"))?;
         apply::preflight(&layout, &exe, options.version, running)?;
         apply::still_installed(&layout, &runner, seen, running)?;
-        let update = apply::Update { layout, exe, runner, lock, env: &env };
+        if options.json {
+            if options.version.is_some_and(|version| version < running) {
+                return Err("managed updates cannot downgrade drawbar".to_owned().into());
+            }
+            if let Some(expected) = &options.from_sha256 {
+                if *expected != crate::operation::digest(&layout.binary)? {
+                    return Err("the installed copy changed since approval".to_owned().into());
+                }
+            }
+        }
+        outcome.installed = Some(running);
+        let mut update = apply::Update { layout, exe, runner, lock, env: &env, options, outcome };
         return update.run(options.version, running);
     }
     let (base, target) = release_host(env)?;
