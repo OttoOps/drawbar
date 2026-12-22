@@ -555,10 +555,30 @@ pub fn tightens(name: &str, new: &str, old: &str) -> bool {
         | "mutants_lane_max_jobs"
         | "mutants_local_max"
         | "mutants_local_hard_max"
+        | "mutants_remote_shards"
+        | "mutants_remote_max_dollars"
+        | "mutants_remote_ttl"
+        | "offload_ttl"
+        | "browser_ttl"
+        | "browser_workers"
+        | "pool_ttl"
+        | "pool_hot_idle"
         | "offload_min_load" => at_most(),
         "seed_timeout" => at_most() && number(new).is_some_and(|new| new >= 1.0),
-        "offload_min_mem_avail_gib" => number(new).zip(number(old)).is_some_and(|(new, old)| new >= old),
-        "scope_slice" | "offload_repos" | "browser_repos" | "mutants_lane_memory_max" => false,
+        "offload_min_mem_avail_gib" | "min_plan_hours" | "pool_start_reserve" | "mutants_remote_start_reserve" => {
+            number(new).zip(number(old)).is_some_and(|(new, old)| new >= old)
+        }
+        "scope_slice"
+        | "offload_repos"
+        | "browser_repos"
+        | "mutants_lane_memory_max"
+        | "mutants_remote_type"
+        | "mutants_remote_per_shard"
+        | "mutants_seconds_per_mutant"
+        | "offload_type"
+        | "browser_type"
+        | "pool_max"
+        | "pool" => false,
         "seed_target" => new == "off",
         _ => true,
     }
@@ -658,7 +678,8 @@ pub(crate) fn for_session(
         }
     }
     let mut rendered = render(&settings(&config));
-    if rendered.len() > MAX_SETTINGS_BYTES && source != kept {
+    let refusal_bytes = refused.iter().map(|line| line.len() + 1).sum::<usize>();
+    if (rendered.len() > MAX_SETTINGS_BYTES || refusal_bytes > MAX_SETTINGS_BYTES) && source != kept {
         let fallback = render(&settings(&base));
         if fallback.len() <= MAX_SETTINGS_BYTES {
             warn(

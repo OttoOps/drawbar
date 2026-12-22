@@ -687,10 +687,12 @@ impl Data {
     }
 
     /// The percentage the agent class's limits have grown to, 100 once the last reading is older
-    /// than [`GROWTH_SECS`].
+    /// than [`GROWTH_SECS`]. A lowered ceiling takes effect even before the next reading.
     #[must_use]
-    pub fn grown(&self, t: u64) -> u64 {
-        self.growth.filter(|g| t.saturating_sub(g.at) < GROWTH_SECS).map_or(100, |g| g.percent)
+    pub fn grown(&self, t: u64, max_growth: u64) -> u64 {
+        self.growth
+            .filter(|g| t.saturating_sub(g.at) < GROWTH_SECS)
+            .map_or(100, |g| g.percent.clamp(100, max_growth.max(1).saturating_mul(100)))
     }
 
     /// Starts in flight, all classes together.
@@ -1033,6 +1035,15 @@ mod tests {
 
     fn cargo(slot: u32) -> Class {
         Class::Cargo { slug: "acme/widgets".to_owned(), slot }
+    }
+
+    #[test]
+    fn cached_growth_respects_the_current_ceiling() {
+        let data = Data { growth: Some(Growth { at: 10, percent: 250 }), ..Data::default() };
+        assert_eq!(data.grown(11, 3), 250);
+        assert_eq!(data.grown(11, 2), 200);
+        assert_eq!(data.grown(11, 1), 100);
+        assert_eq!(data.grown(10 + GROWTH_SECS, 3), 100);
     }
 
     #[test]

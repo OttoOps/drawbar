@@ -810,7 +810,7 @@ impl Pool<'_> {
         list: &BTreeMap<String, Sandbox>,
         group: Option<&str>,
     ) -> Plan {
-        let cfg = &self.cfg.agent.grown(d.grown(now()));
+        let cfg = &self.cfg.agent.grown(d.grown(now(), self.cfg.agent.max_growth));
         if let Some(name) = group {
             let max = cfg.groups.get(name).and_then(|g| g.max_held);
             if let Some(max) = max.filter(|max| held_by(d, name) >= *max) {

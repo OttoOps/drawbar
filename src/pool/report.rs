@@ -49,7 +49,7 @@ pub fn run(pool: &Pool<'_>, json: bool) -> ExitCode {
     };
     let mut members: Vec<&Member> = data.members.values().collect();
     members.sort_by(|a, b| (a.class.name(), &a.name).cmp(&(b.class.name(), &b.name)));
-    let grown = data.grown(t);
+    let grown = data.grown(t, pool.cfg.agent.max_growth);
     let cfg = &pool.cfg.agent.grown(grown);
     let load = list.as_ref().ok().map(|_| Load::of(&seen));
     let ease = limits.as_ref().ok().and_then(|lim| {
