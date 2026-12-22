@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/OttoOps/drawbar/compare/v0.35.0...v0.36.0) - 2026-12-22
+
+### Added
+
+- fit agent sandbox limits to size and usage
+- use default size boat sandboxes for browsers
+
+### Fixed
+
+- clear read-only leftovers from a warm sandbox
+- keep read-only output out of the next run
+- remove read-only copies browser-lane made
+- keep links out of what browser-lane unpacks
+- keep browser snapshots apart from cargo's
+- keep every file a browser run sends back
+
+### Other
+
+- say when browser-lane keeps the sandbox
+
 ## [0.35.0](https://github.com/OttoOps/drawbar/compare/v0.34.3...v0.35.0) - 2026-12-22
 
 ### Added
