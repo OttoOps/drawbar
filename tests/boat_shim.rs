@@ -338,8 +338,13 @@ fn other_commands_reach_the_real_boat_in_the_callers_environment_by_the_callers_
     assert!(env.member("bx_1")["lastActive"].is_u64());
     assert_eq!(env.member("bx_1")["users"].as_array().map(Vec::len), Some(1));
 
-    let out = env.boat("agent-a", &["resume", "build"]);
-    assert_eq!(out.status.code(), Some(77), "{out:?}");
+    for args in [&["resume", "build"][..], &["extend", "build", "--ttl", "36000"], &["extend", "--ttl=36000", "bx_1"]] {
+        let out = env.boat("agent-a", args);
+        assert_eq!(out.status.code(), Some(77), "{args:?}: {out:?}");
+    }
+    assert!(!env.calls().iter().any(|c| c.starts_with("extend")), "{:?}", env.calls());
+    env.add_box("bx_9", "mine");
+    assert_eq!(env.boat("agent-a", &["extend", "bx_9", "--ttl", "60"]).status.code(), Some(0));
     let out = env.boat("agent-b", &["recover", "bx_1"]);
     assert_eq!(out.status.code(), Some(77), "{out:?}");
     assert_eq!(env.boat("agent-a", &["recover", "build"]).status.code(), Some(2));
@@ -503,6 +508,7 @@ fn an_unreadable_pool_state_refuses_what_could_take_a_pool_sandbox() {
     for args in [
         &["resume", "bx_1"][..],
         &["recover", "bx_1"],
+        &["extend", "bx_1", "--ttl", "60"],
         &["exec", "bx_1", "--", "make"],
         &["scp", "bx_1:out.txt", "."],
         &["files", "get", "bx_1", "out.txt"],
@@ -512,7 +518,9 @@ fn an_unreadable_pool_state_refuses_what_could_take_a_pool_sandbox() {
         assert!(stderr(&out).contains("cannot tell whether"), "{}", stderr(&out));
     }
     let calls = env.calls();
-    assert!(!calls.iter().any(|c| ["resume", "recover", "exec", "scp", "files"].iter().any(|v| c.starts_with(v))));
+    assert!(
+        !calls.iter().any(|c| ["resume", "recover", "extend", "exec", "scp", "files"].iter().any(|v| c.starts_with(v)))
+    );
     assert_eq!(env.boat("agent-a", &["list"]).status.code(), Some(0));
 }
 
