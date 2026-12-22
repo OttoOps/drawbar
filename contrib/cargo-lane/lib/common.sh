@@ -922,6 +922,11 @@ cl_github_slug() {
   esac
 }
 
+cl_valid_slug() {
+  case $1 in ./*|../*|*/.|*/..) return 1 ;; esac
+  [[ $1 =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+}
+
 cl_boat_ready() {
   local class=${1:-cargo} drawbar status why
   command -v boat >/dev/null 2>&1 || { cl_why "boat CLI not found"; return 1; }

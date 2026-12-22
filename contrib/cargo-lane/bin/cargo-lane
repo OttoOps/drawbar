@@ -401,6 +401,7 @@ route_offload() {
 golden() {
   local slug=$1 branch=${2:-main} repo
   repo=${slug##*/}
+  cl_valid_slug "$slug" || { cl_say "golden takes repositories as OWNER/REPO, not $slug"; return 2; }
   cl_boat_ready || return 75
   id="" lease=""
   trap 'cl_release "$lease" --retire' EXIT
