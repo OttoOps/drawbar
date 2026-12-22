@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.2](https://github.com/OttoOps/drawbar/compare/v0.36.1...v0.36.2) - 2026-12-22
+
+### Other
+
+- check snapshots with the pool's own account
+- say what no match in the pool's state means
+- check the pool's state before deleting
+- name every snapshot the lanes start from
+- show owners how to run a refused command
+
 ## [0.36.1](https://github.com/OttoOps/drawbar/compare/v0.36.0...v0.36.1) - 2026-12-22
 
 ### Fixed
