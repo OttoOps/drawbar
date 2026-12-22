@@ -246,13 +246,29 @@ class BrowserLaneTest(LaneHarness):
         self.assertNotIn("copied", r.stderr)
         self.assertEqual((self.web / "test-results" / "trace.zip").read_text(), "mine\n")
 
-    def test_tracked_test_results_are_never_overwritten(self) -> None:
-        (self.repo / ".gitignore").write_text("node_modules/\n")
-        (self.web / "test-results").mkdir()
-        (self.web / "test-results" / "trace.zip").write_text("mine\n")
+    def test_test_results_git_does_not_ignore_or_that_are_a_link_here_are_not_touched(self) -> None:
+        results, kept = self.web / "test-results", self.tmp / "kept"
+        results.mkdir()
+        (results / "trace.zip").write_text("mine\n")
         (self.web / "fail.spec.ts").write_text("fails\n")
-        self.assertEqual(self.browser("--", "npx", "playwright", "test").returncode, 1)
-        self.assertEqual((self.web / "test-results" / "trace.zip").read_text(), "mine\n")
+
+        def stays() -> None:
+            r = self.browser("--", "npx", "playwright", "test")
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("did not bring test-results/ back", r.stderr)
+            self.assertEqual((results / "trace.zip").read_text(), "mine\n")
+
+        ignored = (self.repo / ".gitignore").read_text()
+        (self.repo / ".gitignore").write_text("node_modules/\n")
+        stays()
+        (self.repo / ".gitignore").write_text(ignored)
+        self.git("add", "-f", "web/test-results/trace.zip")
+        stays()
+        self.git("rm", "-q", "--cached", "web/test-results/trace.zip")
+        results.rename(kept)
+        (self.repo / ".gitignore").write_text(ignored + "test-results\n")
+        results.symlink_to(kept)
+        stays()
 
     def test_a_repository_that_is_not_listed_stays_here(self) -> None:
         self.set_config(browser_repos="acme/other")
