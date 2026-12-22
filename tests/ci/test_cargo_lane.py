@@ -188,6 +188,7 @@ case $1 in
         echo '{"running":false,"exitCode":'"${FAKE_SHARD_EXIT:-2}"'}' ;;
       *)
         [ -z "${FAKE_EXEC_HOLD:-}" ] || { echo started >> "$FAKE_LOG/exec.held"; sleep "$FAKE_EXEC_HOLD" >/dev/null 2>&1; }
+        echo '{"type":"stderr","data":"   Compiling sample v0.1.0\n"}'
         if [[ "$*" == *"CARGO_TARGET_DIR="* ]]; then
           profile=debug
           [[ " $* " != *" --release "* ]] || profile=release
@@ -725,6 +726,53 @@ class CargoLaneTest(LaneHarness):
         self.assertTrue((other / "debug/sample").is_file())
         self.assertEqual(self.calls("cargo"), [])
 
+    def test_remote_json_output_holds_nothing_from_stderr(self) -> None:
+        self.contended()
+        r = self.boat_only("build", "--message-format=json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([json.loads(line)["reason"] for line in r.stdout.splitlines()],
+                         ["compiler-artifact", "build-finished"])
+        self.assertIn("Compiling sample", r.stderr)
+        r = self.boat_only("build")
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertIn("Compiling sample", r.stderr)
+
+    def test_boat_build_returns_outputs_to_the_configured_target_directory(self) -> None:
+        self.contended()
+        member = self.repo / "member"
+        member.mkdir()
+        cargo_dir = self.repo / ".cargo"
+        cargo_dir.mkdir()
+        shared = cargo_dir / "shared.toml"
+
+        def build(expected: Path, *args: str, **env: str) -> None:
+            r = subprocess.run(["cargo", "build", *args], cwd=member, capture_output=True, text=True, timeout=60,
+                               env=self.env(T3CODE_THREAD_ID="thread", DRAWBAR_AGENT_POLICY="boat", **env), check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((expected / "debug/sample").is_file(), r.stderr)
+            shutil.rmtree(expected)
+            self.assertFalse(list(self.repo.rglob("sample")))
+
+        (cargo_dir / "config.toml").write_text('[build]\ntarget-dir = "out"\n')
+        build(self.repo / "out")
+        build(member / "from-env", CARGO_BUILD_TARGET_DIR="from-env")
+        build(member / "first", CARGO_TARGET_DIR="first", CARGO_BUILD_TARGET_DIR="second")
+        build(member / "flag", "--target-dir", "flag", CARGO_TARGET_DIR="first")
+        (cargo_dir / "config.toml").write_text(f'[build]\ntarget-dir = "{self.tmp}/absolute"\n')
+        build(self.tmp / "absolute")
+        (cargo_dir / "config.toml").write_text('include = ["shared.toml"]\n')
+        shared.write_text('build.target-dir = "included"\n')
+        build(self.repo / "included")
+
+        ran = len(self.calls("boat"))
+        for args in (("--config", "build.target-dir='x'"), (f"--config={shared}",)):
+            r = self.boat_only("build", *args)
+            self.assertEqual(r.returncode, 77, r.stderr)
+            self.assertIn("--target-dir", r.stderr)
+        self.assertEqual(self.boat_only("build", CARGO_TARGET_DIR="").returncode, 77)
+        self.assertEqual(len(self.calls("boat")), ran)
+        self.assertEqual(self.calls("cargo"), [])
+
     def test_boat_build_never_retries_or_replaces_outputs_after_a_copy_error(self) -> None:
         self.contended()
         product = self.repo / "target/debug/sample"
@@ -803,6 +851,86 @@ class CargoLaneTest(LaneHarness):
             self.assertIn("not approved", r.stderr)
         self.assertEqual(self.calls("boat"), [])
         self.assertEqual(self.calls("cargo"), [])
+
+    def test_an_agent_policy_never_takes_a_manifest_url_for_an_approved_origin(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        copy = self.tmp / "review-copy"
+        copy.mkdir()
+        (copy / "Cargo.toml").write_text(
+            '[package]\nname = "drawbar"\nrepository = "https://github.com/OttoOps/drawbar"\n')
+        (copy / ".gitignore").write_text("/target\n")
+        for policy in ("boat", "permit"):
+            for args in (("cargo", "test"), ("boat-cargo", "--", "test")):
+                with self.subTest(policy=policy, args=args):
+                    r = subprocess.run(args, cwd=copy, capture_output=True, text=True, timeout=30, check=False,
+                                       env=self.env(T3CODE_THREAD_ID="agent", DRAWBAR_AGENT_POLICY=policy))
+                    self.assertEqual(r.returncode, 77, r.stderr)
+                    self.assertIn("not in a Git worktree", r.stderr)
+        self.assertEqual(self.calls("boat"), [])
+        self.assertEqual(self.calls("cargo"), [])
+
+    def add_submodule(self, parent: Path, name: str, origin: str) -> Path:
+        source = self.tmp / f"source-{name}"
+        source.mkdir()
+        identity = ("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "protocol.file.allow=always")
+
+        def git(cwd: Path, *args: str) -> None:
+            subprocess.run(["git", *identity, *args], cwd=cwd, check=True, capture_output=True)
+
+        git(source, "init", "-q")
+        (source / "lib.c").write_text("int f;\n")
+        (source / ".gitignore").write_text("/private.key\n")
+        git(source, "add", ".")
+        git(source, "commit", "-q", "-m", "init")
+        git(parent, "submodule", "add", "-q", str(source), f"vendor/{name}")
+        checkout = parent / "vendor" / name
+        git(checkout, "remote", "set-url", "origin", origin)
+        for secret in (".env", "private.key", "credentials.json"):
+            (checkout / secret).write_text("secret\n")
+        (checkout / "new.c").write_text("int g;\n")
+        return checkout
+
+    def packed(self) -> set[str]:
+        with tarfile.open(self.log / "upload.tar.gz") as tar:
+            return {m.name for m in tar if not m.isdir()}
+
+    def test_submodules_are_filtered_and_need_their_own_approval(self) -> None:
+        outer = self.add_submodule(self.repo, "outer", "https://github.com/acme/outer.git")
+        self.add_submodule(outer, "inner", "git@github.com:acme/inner.git")
+        files = {f"vendor/outer/{f}" for f in ("lib.c", "new.c", ".gitignore", ".gitmodules")}
+        files |= {f"vendor/outer/vendor/inner/{f}" for f in ("lib.c", "new.c", ".gitignore")}
+
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual({f for f in self.packed() if f.startswith("vendor/")}, files)
+
+        (self.log / "upload.tar.gz").unlink()
+        (self.log / "boat.calls").unlink()
+        for approved, missing in (("", "vendor/outer"), (" acme/outer", "vendor/outer/vendor/inner")):
+            for pool in ("off", "auto"):
+                self.set_config(offload_repos="OttoOps/drawbar" + approved, pool=pool)
+                r = self.boat_only("test")
+                self.assertEqual(r.returncode, 77, r.stderr)
+                self.assertIn(f"submodule {missing} is not approved", r.stderr)
+        self.assertFalse([c for c in self.calls("boat") if c.split()[0] in ("new", "ssh", "exec")])
+        self.assertFalse((self.log / "upload.tar.gz").exists())
+
+        self.set_config(offload_repos="OttoOps/drawbar acme/outer acme/inner")
+        r = self.boat_only("test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual({f for f in self.packed() if f.startswith("vendor/")}, files)
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_a_tracked_file_replaced_by_a_directory_does_not_bypass_the_filter(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar")
+        (self.repo / "src/lib.rs").unlink()
+        (self.repo / "src/lib.rs").mkdir()
+        (self.repo / "src/lib.rs/.env").write_text("secret\n")
+        (self.repo / "src/lib.rs/mod.rs").write_text("\n")
+        r = self.cargo("test", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.packed(), {".gitignore", "src/lib.rs/mod.rs"})
 
     def test_boat_only_refuses_unscoped_dev_and_local_exceptions(self) -> None:
         r = self.cargo("run", CARGO_LANE="local", CARGO_LANE_SYSTEMD="off",
@@ -3401,8 +3529,9 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 101, r.stderr)
         self.assertEqual(self.calls("cargo"), [])
         self.assertIn("ran on boat", r.stdout)
-        self.assertIn("warning: slow network\n", r.stdout)
-        self.assertNotIn("cargo-lane-", r.stdout)
+        self.assertIn("warning: slow network\n", r.stderr)
+        self.assertNotIn("warning", r.stdout)
+        self.assertNotIn("cargo-lane-started", r.stdout + r.stderr)
 
     def test_a_member_whose_environment_cannot_be_read_stops_the_cleanup(self) -> None:
         r = self.cargo("test", CLAUDECODE="1")

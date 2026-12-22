@@ -43,11 +43,16 @@ outside the agent. Choose the command that matches the work.
 | `drawbar agents allow browser` | This origin's browser and frontend projects |
 | `drawbar agents allow both` | Both kinds of work from this origin |
 
-Approval covers other worktrees of that origin. It permits sending the current
+Approval covers other worktrees of that origin. A copy without Git has no origin
+to check, so its Cargo runs stop with exit 77 whatever `Cargo.toml` names.
+Approval permits sending the current
 files, **including uncommitted changes and untracked files**. The lanes leave
 out Git-ignored untracked files and filter names such as `.env*`, `*.pem`
 and `credentials*`. Review the working copy before approving it. Filename
-filters cannot identify all sensitive data. The two lists live in
+filters cannot identify all sensitive data. Cargo uploads include the
+submodules that are checked out, through the same filters. Each submodule's own
+origin needs approval too: run `drawbar agents allow cargo` inside it, or
+deinitialize it when the build does not need it. The two lists live in
 `~/.config/drawbar/config.toml` under `lane.cargo.offload_repos` and
 `lane.browser.repos`. For an unlisted project Drawbar stops before an upload.
 
@@ -69,7 +74,9 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
 
 - Cargo builds, checks, links, tests, Clippy and Nextest use Boat. Build and
   `rustc` runs return top-level executables and libraries under the requested
-  target directory. They need Python 3 locally. Dependencies and incremental
+  target directory, from `--target-dir`, Cargo's environment variables or its
+  config files. A target directory given through `--config` is refused. Returning
+  outputs needs Python 3 locally. Dependencies and incremental
   build caches stay in the sandbox. Out-of-tree manifests, local installs and
   automatic source fixes need a local exception. Mutant grading still has to
   pass its cost check. Enable `mutants_remote = "auto"` to use it.
@@ -79,7 +86,9 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
   `--out` for files to bring back.
 - With the npm shell active, ordinary `npx playwright test`, `npm exec` and npm
   scripts that call `playwright test`, `vitest run`, `tsc --noEmit` or
-  `vite build` also use Boat. Vite builds return files to a Git-ignored `dist/`.
+  `vite build` also use Boat. Vite builds replace a Git-ignored `dist/` once the
+  new files have arrived. A build that sets `emptyOutDir` to `false` on its command
+  line or literally in its Vite config adds to `dist/` instead.
   Use the explicit lane for custom output paths or an entire multi-step script.
   Custom browser commands such as an `e2e` script that starts a Node helper
   can stop with exit 77. Use `browser-lane -- npm run e2e` for the entire
@@ -119,7 +128,7 @@ BROWSER_LANE=local browser-lane -- npx playwright test e2e/device.spec.ts
 The switch is shared by all agent sessions for that user. Keep it open only
 for the exception. The owner closes it with `drawbar agents local off` and
 checks `drawbar agents local status`. Removing the login runtime directory
-also closes it. Ordinary commands still use Boat while exceptions are open.
+also closes it, and so does `drawbar uninstall`. Ordinary commands still use Boat while exceptions are open.
 An environment variable alone cannot open the switch.
 
 ## Scope

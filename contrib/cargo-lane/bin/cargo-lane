@@ -301,7 +301,7 @@ busy_on_boat() {
 
 route_offload() {
   local real=$1 sub=$2; shift 2
-  local a slug drop="" rest="" target_dir=${CARGO_TARGET_DIR:-} format="" value=""
+  local a slug drop="" rest="" target_dir="" format="" value="" config=""
   local manifest="" manifest_arg="" project=. top
   local -a args=()
   local_run() {
@@ -370,6 +370,9 @@ route_offload() {
     esac
   done
   [ -z "$manifest_arg" ] || { cl_say "--manifest-path needs a path"; exit 2; }
+  if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] && ! cl_in_git .; then
+    cl_refuse_local "$sub" "Approval covers a GitHub origin, and this directory is not in a Git worktree"
+  fi
   if cl_in_git .; then slug=$(cl_repo_slug .); else slug=$(cl_manifest_repo .); fi \
     || queued_run "no GitHub repository for this directory" "$@"
   unset DRAWBAR_BUILD_TO DRAWBAR_HIDE_JSON
@@ -378,6 +381,23 @@ route_offload() {
       build|b|rustc)
         [ -z "$drop$value" ] || { cl_say "missing cargo option value"; exit 2; }
         command -v python3 >/dev/null || cl_refuse_local "$sub" "Returning build outputs needs python3"
+        if [ -z "$target_dir$drop" ] && [ -z "${CARGO_TARGET_DIR+x}" ]; then
+          for a in "${args[@]}"; do
+            case $a in
+              --) break ;;
+              --config) config=1; continue ;;
+              --config=*) a=${a#*=} ;;
+              *) [ -n "$config" ] || continue ;;
+            esac
+            config=""
+            if [[ $a == *target-dir* ]] || { [ -f "$a" ] && cl_cargo_config_key "$a" target-dir >/dev/null; }; then
+              cl_refuse_local "$sub" "Pass the target directory as --target-dir, not through --config"
+            fi
+          done
+        fi
+        if [ -z "$target_dir" ] && target_dir=$(cl_cargo_build_setting target-dir); then
+          [ -n "$target_dir" ] || cl_refuse_local "$sub" "The configured target directory is empty"
+        fi
         if [ -z "$target_dir" ]; then
           target_dir=$(cl_cargo_root "$project" || git rev-parse --show-toplevel) || cl_refuse_local "$sub" "No workspace root"
           target_dir=$target_dir/target

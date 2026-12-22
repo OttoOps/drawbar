@@ -66,7 +66,10 @@ calls from an agent session
 repository without `.git`, such as a reviewer's export in `/tmp`, is matched by
 the `repository` URL in its root `Cargo.toml` (the workspace root, the same
 tree that is packed) and packed by its `.gitignore`, plus any ignored
-`Cargo.lock`. A copy with neither `.git` nor `.gitignore` runs locally. IDE-style calls
+`Cargo.lock`. A copy with neither `.git` nor `.gitignore` runs locally. With
+[agent routing](agents.md) enabled, a copy without `.git` is refused. Checked-out
+submodules are packed too, each by its own ignore rules. A remote run prints
+cargo's stdout and stderr on the same streams as a local one. IDE-style calls
 pass straight through: `--message-format`, `--no-run`, `--manifest-path`,
 `--list` and `--fix`. An offloaded run drops `--target-dir`, since its build
 stays on the sandbox. A run that boat cannot serve goes as
