@@ -183,6 +183,9 @@ run_local() {
 run_shards() {
   local n=$1 i rc pid worst=0 busy=0
   shift
+  for ((i = 1; i <= n; i++)); do
+    [ -z "$out" ] || [ ! -L "$out/shard-$i" ] || { cl_say "$out/shard-$i is a link; remove it first"; exit 2; }
+  done
   local -a pids=()
   local -A shard=()
   logs=$(mktemp -d)
@@ -225,6 +228,15 @@ interrupted() {
   exit 130
 }
 broken() { running=1; infra "$*"; }
+
+# Unpacks the archive on stdin into DIR without its links, which could lead a later copy out of DIR.
+unpack() {
+  local t links
+  t=$(mktemp -d "$work/unpack.XXXXXX") && tar xf - --no-same-owner -C "$t" \
+    && links=$(find "$t" -type l -print -delete | wc -l) || return 1
+  [ "$links" = 0 ] || cl_say "left $links links out of $1"
+  mkdir -p "$1" && tar cf - -C "$t" . | tar xf - --no-same-owner -C "$1"
+}
 
 run_on_boat() {
   local top slug repo rel from out_json rc t0 t1 t2 known sha token a into cmd="" code drawbar
@@ -283,7 +295,7 @@ run_on_boat() {
   fi
   running="" code=${res[0]}
   if [ -n "$out" ]; then
-    if timeout -k 10 600 boat ssh "$id" -- 'tar cf - -C ~/.browser-lane/out .' | tar xf - --no-same-owner -C "$out"; then
+    if timeout -k 10 600 boat ssh "$id" -- '[ ! -L ~/.browser-lane/out ] && tar cf - -C ~/.browser-lane/out .' | unpack "$out"; then
       cl_say "copied $(find "$out" -type f | wc -l) files to $out"
     else
       running=1
@@ -297,13 +309,13 @@ run_on_boat() {
     fi
     for a in test-results playwright-report; do
       [[ " ${res[*]:1} " == *" $a "* ]] || continue
-      if ! git -C "$top" check-ignore -q "$rel/$a/x" 2>/dev/null || [ -n "$(git --literal-pathspecs -C "$top" ls-files -co --exclude-standard -- "$rel/$a")" ]; then
+      into=$PWD/$a${BROWSER_LANE_SHARD:+/shard-$BROWSER_LANE_SHARD}
+      if [ -L "$into" ] || ! git -C "$top" check-ignore -q "$rel/$a/x" 2>/dev/null || [ -n "$(git --literal-pathspecs -C "$top" ls-files -co --exclude-standard -- "$rel/$a")" ]; then
         cl_say "did not bring $a/ back: here git does not ignore all of it, or it is a link"
         continue
       fi
-      into=$PWD/$a${BROWSER_LANE_SHARD:+/shard-$BROWSER_LANE_SHARD}
-      if mkdir -p "$into" && timeout -k 10 600 boat ssh "$id" -- "cd ~/$(printf '%q' "$repo/$rel") && [ ! -L $a ] && tar cf - -C $a ." \
-        | tar xf - --no-same-owner -C "$into"; then
+      if timeout -k 10 600 boat ssh "$id" -- "cd ~/$(printf '%q' "$repo/$rel") && [ ! -L $a ] && tar cf - -C $a ." \
+        | unpack "$into"; then
         cl_say "copied $a/ back"
       else
         running=1
