@@ -1081,6 +1081,22 @@ fn managed_preview_is_read_only_and_apply_binds_the_configuration_and_binary() {
 }
 
 #[test]
+fn managed_apply_creates_private_directories_even_with_a_group_writable_umask() {
+    let s = Sandbox::new();
+    let plan = s.preview();
+    let result = s
+        .command("/bin/sh")
+        .args(["-c", r#"umask 002 && exec "$@""#, "test", DRAWBAR, "install", "--apply-plan"])
+        .args([plan["id"].as_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(result_json(&result, 0)["status"], "installed");
+    for name in [".local/opt", ".local/opt/drawbar", ".local/bin"] {
+        assert_eq!(s.home(name).metadata().unwrap().mode() & 0o022, 0, "{name}");
+    }
+}
+
+#[test]
 fn managed_install_refuses_a_link_created_after_preview_and_all_takeover_flags() {
     let s = Sandbox::new();
     let plan = s.preview();

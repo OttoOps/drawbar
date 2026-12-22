@@ -173,7 +173,7 @@ fn execute(options: &Options) -> Result<Value, String> {
 
 pub(super) fn run(options: &Options) -> ExitCode {
     let Ok(mut output) = Report::open() else { return ExitCode::from(FAILED) };
-    let response = execute(options).unwrap_or_else(|err| {
+    let response = crate::lease::with_umask(0o077, || execute(options)).unwrap_or_else(|err| {
         eprintln!("drawbar: {err}");
         json!({"schema": 1, "operation": if options.refresh_units {"refresh"} else {"install"}, "status": "blocked"})
     });
