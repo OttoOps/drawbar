@@ -187,6 +187,17 @@ class BrowserLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(list((self.tmp / "second").iterdir()), [])
 
+    def test_a_read_only_output_directory_leaves_no_temporary_copy(self) -> None:
+        shots, temp = self.tmp / "shots", self.tmp / "temp"
+        temp.mkdir()
+        r = self.browser("--out", str(shots), "--", "bash", "-c", "mkdir $0/ro; echo a > $0/ro/a.txt; chmod 555 $0/ro",
+                         "@out", TMPDIR=str(temp))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((shots / "ro").stat().st_mode & 0o777, 0o555)
+        (shots / "ro").chmod(0o755)
+        self.assertEqual((shots / "ro" / "a.txt").read_text(), "a\n")
+        self.assertEqual(list(temp.glob("browser-lane.*")), [])
+
     def test_with_sends_a_directory_from_outside_the_worktree(self) -> None:
         kit = self.tmp / "my kit"
         kit.mkdir()
