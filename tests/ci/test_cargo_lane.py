@@ -163,6 +163,13 @@ case $1 in
   ssh)
     if [[ "$*" == *cargo-lane-started* ]]; then
       [ -z "${FAKE_NOT_STARTED:-}" ] || exit 1
+    elif [[ "$*" == *"tar cf - --no-recursion"* ]]; then
+      [ -z "${FAKE_COPY_FAILS:-}" ] || exit 42
+      mkdir -p "$FAKE_LOG/products/debug"
+      echo "ran on boat" > "$FAKE_LOG/products/debug/sample"
+      chmod +x "$FAKE_LOG/products/debug/sample"
+      [ -z "${FAKE_LINK:-}" ] || ln -sf unrelated "$FAKE_LOG/products/debug/sample"
+      tar cf - -C "$FAKE_LOG/products" --no-recursion --null -T -
     elif [[ "$*" == *"tar czf -"* ]]; then
       t=$(mktemp -d); mkdir -p "$t/mutants.out"
       printf '{"total_mutants":2,"caught":1,"missed":1,"timeout":0,"unviable":0,"success":0,"outcomes":[{"summary":"Success"}]}' > "$t/mutants.out/outcomes.json"
@@ -179,7 +186,13 @@ case $1 in
         echo '{"running":false,"exitCode":'"${FAKE_SHARD_EXIT:-2}"'}' ;;
       *)
         [ -z "${FAKE_EXEC_HOLD:-}" ] || { echo started >> "$FAKE_LOG/exec.held"; sleep "$FAKE_EXEC_HOLD" >/dev/null 2>&1; }
-        echo '{"type":"stdout","data":"ran on boat\n"}'; exit "${FAKE_REMOTE_EXIT:-0}" ;;
+        if [[ "$*" == *"CARGO_TARGET_DIR="* ]]; then
+          jq -nc --argjson data '{"reason":"compiler-artifact","manifest_path":"/home/user/drawbar/Cargo.toml","filenames":["/home/user/drawbar/target/debug/sample","/home/user/drawbar/target/debug/deps/libdep.rlib"],"executable":"/home/user/drawbar/target/debug/sample"}' '{type:"stdout",data:(($data|tostring)+"\n")}'
+          jq -nc '{type:"stdout",data:"{\"reason\":\"build-finished\",\"success\":true}\n"}'
+        else
+          echo '{"type":"stdout","data":"ran on boat\n"}'
+        fi
+        exit "${FAKE_REMOTE_EXIT:-0}" ;;
     esac ;;
   usage) echo '{"dollars":0.01}' ;;
   list) echo '{"sandboxes":[{"id":"bx_fake","name":"'"${FAKE_BOAT_NAME:-x}"'"}]}' ;;
@@ -674,8 +687,48 @@ class CargoLaneTest(LaneHarness):
             with self.subTest(sub=sub):
                 r = self.boat_only(sub, FAKE_RUSTC="0")
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertIn("ran on boat", r.stdout)
+                if sub in ("build", "b", "rustc"):
+                    product = self.repo / "target/debug/sample"
+                    self.assertIn("ran on boat", product.read_text())
+                    self.assertTrue(os.access(product, os.X_OK))
+                    self.assertFalse((product.parent / "deps").exists())
+                    self.assertNotIn("compiler-artifact", r.stdout)
+                    product.unlink()
+                else:
+                    self.assertIn("ran on boat", r.stdout)
                 self.assertEqual(self.decisions()[-1]["decision"], "offload")
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_boat_build_returns_explicit_outputs_and_keeps_json(self) -> None:
+        self.contended()
+        path = self.tmp / "requested target"
+        r = self.boat_only("build", "--target-dir", str(path), "--message-format=json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("compiler-artifact", r.stdout)
+        self.assertTrue((path / "debug/sample").is_file())
+        self.assertNotIn(str(path), (self.log / "boat.exec").read_text().splitlines()[0])
+        other = self.tmp / "other"
+        r = self.boat_only("build", CARGO_TARGET_DIR=str(other))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((other / "debug/sample").is_file())
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_boat_build_never_retries_or_replaces_outputs_after_a_copy_error(self) -> None:
+        self.contended()
+        product = self.repo / "target/debug/sample"
+        product.parent.mkdir(parents=True)
+        product.write_text("original")
+        for i, mode in enumerate(("FAKE_COPY_FAILS", "FAKE_LINK"), start=1):
+            r = self.boat_only("build", **{mode: "1"})
+            self.assertEqual(r.returncode, 75, r.stderr)
+            self.assertEqual(product.read_text(), "original")
+            self.assertEqual(len((self.log / "boat.exec").read_text().splitlines()), i)
+        product.unlink()
+        product.parent.rmdir()
+        product.parent.symlink_to(self.tmp)
+        r = self.boat_only("build")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertFalse((self.tmp / "sample").exists())
         self.assertEqual(self.calls("cargo"), [])
 
     def test_boat_only_never_uses_a_local_slot_after_failure(self) -> None:
@@ -3581,6 +3634,16 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertLess(time.monotonic() - began, 60)
         self.assertEqual(self.calls("cargo"), ["test"])
+
+    def test_an_unreadable_status_does_not_spend_another_start_or_discard_the_slot(self) -> None:
+        box = self.log / "boxes" / self.seed("01", "running")
+        box.write_text(json.dumps({**json.loads(box.read_text()), "hydrated": False}))
+        r = self.cargo("test", T3CODE_THREAD_ID="thread", DRAWBAR_AGENT_POLICY="boat", FAKE_INFO_FAILS="1")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("three attempts", r.stderr)
+        for verb in ("new", "delete"):
+            self.assertFalse(self.boat_calls(verb))
+        self.assertFalse(self.calls("cargo"))
 
     def test_an_unreadable_sandbox_list_is_not_an_empty_pool(self) -> None:
         r = self.cargo("test", CLAUDECODE="1", FAKE_LIST_BAD="1")

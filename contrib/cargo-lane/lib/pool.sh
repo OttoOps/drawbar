@@ -104,7 +104,7 @@ pool_wait_hydrated() {
       [ "$hyd" = true ] && return 0
     else
       fails=$((fails + 1))
-      [ "$fails" -lt 3 ] || return 1
+      [ "$fails" -lt 3 ] || return 2
     fi
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || return 1

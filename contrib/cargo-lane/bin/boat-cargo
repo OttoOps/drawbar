@@ -52,6 +52,11 @@ infra() {
   exit 75
 }
 
+return_outputs() {
+  [ -n "${DRAWBAR_BUILD_TO:-}" ] || return 0
+  python3 -I "$here/../lib/artifacts.py" "$1" "$repo" "$DRAWBAR_BUILD_TO" "$work/exec.stdout" || return 75
+}
+
 stop_child() {
   local n=0
   [ -n "${child:-}" ] || return 0
@@ -101,7 +106,12 @@ pool_run() {
   cl_run_note sandbox "$(cl_json "$PL_NAME")"
   [ "$PL_VIA" != created ] || cl_run_note snapshot "$(cl_json "$PL_FROM")"
   [ -z "$PL_CHECK" ] || cl_run_note resume_check "$PL_CHECK"
-  pool_wait_hydrated || pool_fail "pool sandbox $PL_ID did not finish hydrating in 10 min"
+  pool_wait_hydrated
+  case $? in
+    0) ;;
+    2) infra "boat info could not read $PL_ID after three attempts. Check the CLI account and connection" ;;
+    *) pool_fail "pool sandbox $PL_ID did not finish hydrating in 10 min" ;;
+  esac
   sync=$(base64 -w0 < "$here/../lib/pool-sync.sh")
   printf -v qslug '%q' "$slug"
   printf -v qseen '%q' "$PL_MANIFEST"
@@ -139,12 +149,12 @@ pool_run() {
   inner='c=~/.cargo-lane; t='"$token"'; ok() { [ "$(cat $c/current 2>/dev/null)" = $t ] && [ ! -e $c/cancelled/$t ]; }; ok || exit 75; echo "$$" > $c/runs/$t; ok || { rm -f $c/runs/$t; exit 75; }; p=$(command -v "$1") && [ -x "$p" ] || { rm -f $c/runs/$t; exit 127; }; echo "cargo-lane-started $t" >&2; "$@"; r=$?; echo $r > $c/result.$t 2>/dev/null || true; if [ "$r" != 0 ]; then '"$stats_cmd"' > $c/stats.$t 2>/dev/null || true; fi; rm -f $c/runs/$t; exit $r'
   started=1
   (
-    boat exec "$PL_ID" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$qrepo/$qrel && exec env CARGO_LANE_RUN=$token setsid -w sh -c $(printf '%q' "$inner") sh cargo $quoted" 2>"$work/boat.stderr" \
+    boat exec "$PL_ID" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; ${build_env}cd ~/$qrepo/$qrel && exec env CARGO_LANE_RUN=$token setsid -w sh -c $(printf '%q' "$inner") sh cargo $quoted" 2>"$work/boat.stderr" \
       | tee "$work/exec.jsonl" \
-      | jq -n --unbuffered -j --arg m "cargo-lane-started $token"$'\n' '
+      | jq -n --unbuffered -j --arg hide "${DRAWBAR_HIDE_JSON:-}" --arg m "cargo-lane-started $token"$'\n' '
           def held($s): [range(1; ([($s | length), ($m | length)] | min) + 1)
             | select(. as $k | $m | startswith($s[($s | length) - $k:]))] | max // 0;
-          foreach ((inputs | select(.type == "stdout" or .type == "stderr")), {type: "end"}) as $e
+          foreach ((inputs | select((.type == "stdout" and $hide == "") or .type == "stderr")), {type: "end"}) as $e
             ({pend: "", done: false, out: ""};
              if $e.type == "end" then .out = .pend
              elif $e.type == "stdout" or .done then .out = $e.data
@@ -203,6 +213,7 @@ pool_run() {
     fi
   fi
   started=0
+  if [ "$code" = 0 ]; then return_outputs "$PL_ID" || return $?; fi
   cl_run_note cargo_end "$(cl_ms)"
   cl_say "cargo finished on boat with exit $code after $(( $(date +%s)-t0 )) s"
   return "$code"
@@ -220,6 +231,8 @@ repo=${slug##*/}
 rel=$(realpath --relative-to="$top" "$PWD")
 printf -v qrel '%q' "$rel"
 printf -v qrepo '%q' "$repo"
+build_env=""
+[ -z "${DRAWBAR_BUILD_TO:-}" ] || build_env="export CARGO_TARGET_DIR=\$HOME/$qrepo/target; "
 pool_allowed() {
   local item r found=""
   [ -z "$gitless" ] && [ "$repo" != .cargo-lane ] || return 1
@@ -283,9 +296,9 @@ cl_run_note snapshot "$(cl_json "$from")"
 cl_run_note cargo_start "$(cl_ms)"
 quoted=$(printf '%q ' "$@")
 (
-  boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; cd ~/$qrepo/$qrel && command -v cargo >/dev/null && : > ~/.cargo-lane-started && cargo $quoted" 2>"$work/boat.stderr" \
+  boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; ${build_env}cd ~/$qrepo/$qrel && command -v cargo >/dev/null && : > ~/.cargo-lane-started && cargo $quoted" 2>"$work/boat.stderr" \
     | tee "$work/exec.jsonl" \
-    | jq --unbuffered -j 'select(.type=="stdout" or .type=="stderr") | .data'
+    | jq --unbuffered -j --arg hide "${DRAWBAR_HIDE_JSON:-}" 'select((.type=="stdout" and $hide=="") or .type=="stderr") | .data'
   exit "${PIPESTATUS[0]}"
 ) 0<&0 &
 child=$!
@@ -329,6 +342,7 @@ if [ "$code" != 0 ]; then
     fi
   fi
 else
+  return_outputs "$id" || exit $?
   cl_run_note cargo_end "$(cl_ms)"
 fi
 cl_say "cargo finished on boat with exit $code after $(( $(date +%s)-t0 )) s"
