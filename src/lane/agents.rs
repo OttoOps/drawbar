@@ -147,10 +147,10 @@ pub(crate) fn check_install(layout: &install::Layout, remove: bool) -> Result<()
 }
 
 pub(crate) fn uninstall(layout: &install::Layout) -> Result<(), String> {
-    uninstall_with(layout, &policy::permit())
+    uninstall_with(layout, &policy::runtime())
 }
 
-fn uninstall_with(layout: &install::Layout, permit: &Path) -> Result<(), String> {
+fn uninstall_with(layout: &install::Layout, runtime: &Path) -> Result<(), String> {
     let rule = layout.opt.join("boat-only");
     let launcher = layout.home.join(LAUNCHER);
     if script_matches(&launcher) {
@@ -167,7 +167,8 @@ fn uninstall_with(layout: &install::Layout, permit: &Path) -> Result<(), String>
         }
     }
     if fs::symlink_metadata(&rule).is_ok_and(|m| m.is_file() && m.len() == 0) {
-        policy::revoke(permit).map_err(|e| format!("cannot close local exceptions at {} ({e})", permit.display()))?;
+        let permit = policy::permit_path(&rule, runtime).map_err(|e| e.to_string())?;
+        policy::revoke(&permit).map_err(|e| format!("cannot close local exceptions at {} ({e})", permit.display()))?;
         fs::remove_file(rule).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -436,21 +437,24 @@ mod tests {
         let dir = TempDir::new();
         let home = dir.0.join("home");
         let layout = install::Layout::from_lookup(|name| (name == "HOME").then(|| home.clone().into())).unwrap();
-        let permit = dir.0.join("drawbar-local");
+        let legacy = dir.0.join("drawbar-local");
         let rule = layout.opt.join("boat-only");
         fs::create_dir_all(&layout.opt).unwrap();
 
+        fs::write(&legacy, "").unwrap();
+        uninstall_with(&layout, &dir.0).unwrap();
+        assert!(legacy.exists());
+
+        fs::write(&rule, "").unwrap();
+        let permit = policy::permit_path(&rule, &dir.0).unwrap();
         fs::write(&permit, "").unwrap();
-        uninstall_with(&layout, &permit).unwrap();
-        assert!(permit.exists(), "an install without the policy leaves another install's permit alone");
-
-        fs::write(&rule, "").unwrap();
-        uninstall_with(&layout, &permit).unwrap();
+        uninstall_with(&layout, &dir.0).unwrap();
         assert!(!permit.exists() && !rule.exists());
+        assert!(legacy.exists());
 
         fs::write(&rule, "").unwrap();
-        fs::create_dir(&permit).unwrap();
-        assert!(uninstall_with(&layout, &permit).is_err());
+        fs::create_dir(policy::permit_path(&rule, &dir.0).unwrap()).unwrap();
+        assert!(uninstall_with(&layout, &dir.0).is_err());
         assert!(rule.exists());
     }
 

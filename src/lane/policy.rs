@@ -10,10 +10,28 @@ use crate::config::lane::AGENT_ENV;
 
 use super::Policy;
 
-fn paths() -> io::Result<(PathBuf, PathBuf)> {
+fn rule_path() -> io::Result<PathBuf> {
     let exe = env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| io::Error::other("cannot locate the installed executable"))?;
-    Ok((dir.join("boat-only"), permit()))
+    Ok(dir.join("boat-only"))
+}
+
+pub(super) fn runtime() -> PathBuf {
+    let uid = rustix::process::getuid().as_raw();
+    format!("/run/user/{uid}").into()
+}
+
+pub(super) fn permit_path(rule: &Path, runtime: &Path) -> io::Result<PathBuf> {
+    let m = fs::symlink_metadata(rule)?;
+    Ok(runtime.join(format!("drawbar-local-{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec())))
+}
+
+fn installed(rule: &Path, runtime: &Path, owner: u32) -> Policy {
+    match permit_path(rule, runtime) {
+        Ok(permit) => read(rule, &permit, owner),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::Standard,
+        Err(_) => Policy::Boat,
+    }
 }
 
 fn marker(path: &Path, owner: u32) -> bool {
@@ -25,10 +43,6 @@ fn permit_directory(permit: &Path, owner: u32) -> bool {
         .parent()
         .and_then(|p| fs::symlink_metadata(p).ok())
         .is_some_and(|m| m.is_dir() && m.uid() == owner && m.mode() & 0o022 == 0)
-}
-
-pub(super) fn permit() -> PathBuf {
-    format!("/run/user/{}/drawbar-local", rustix::process::getuid().as_raw()).into()
 }
 
 pub(super) fn revoke(permit: &Path) -> io::Result<()> {
@@ -72,7 +86,7 @@ fn change_local(rule: &Path, permit: &Path, owner: u32, on: bool) -> io::Result<
 
 impl Policy {
     pub(super) fn current() -> Self {
-        paths().map(|(rule, permit)| read(&rule, &permit, rustix::process::getuid().as_raw())).unwrap_or(Self::Boat)
+        rule_path().map(|rule| installed(&rule, &runtime(), rustix::process::getuid().as_raw())).unwrap_or(Self::Boat)
     }
 
     pub(super) fn local(self, args: impl Iterator<Item = OsString>, agent: bool) -> ExitCode {
@@ -93,7 +107,8 @@ impl Policy {
                 eprintln!("drawbar agents local: run `drawbar agents enable` first");
                 return ExitCode::from(77);
             }
-            let result = paths().and_then(|(rule, permit)| {
+            let result = rule_path().and_then(|rule| {
+                let permit = permit_path(&rule, &runtime())?;
                 change_local(&rule, &permit, rustix::process::getuid().as_raw(), action == "on")
             });
             if let Err(e) = result {

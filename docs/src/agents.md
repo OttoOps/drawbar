@@ -130,7 +130,10 @@ BROWSER_LANE=local browser-lane -- npx playwright test e2e/device.spec.ts
 The switch is shared by all agent sessions for that user. Keep it open only
 for the exception. The owner closes it with `drawbar agents local off` and
 checks `drawbar agents local status`. Removing the login runtime directory
-also closes it, and so does `drawbar uninstall`. Ordinary commands still use Boat while exceptions are open.
+also closes it, and so does `drawbar uninstall`. The exception belongs to the
+installation that opened it. Another installation or a fresh enable after
+uninstall starts closed. Ordinary commands still use Boat while exceptions
+are open.
 An environment variable alone cannot open the switch.
 
 ## Scope
