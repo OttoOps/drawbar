@@ -139,7 +139,7 @@ class BrowserLaneTest(LaneHarness):
         self.assertEqual((self.git("status", "--porcelain"), self.git("count-objects")), before)
         (new,) = [c for c in self.calls("boat") if c.startswith("new ")]
         self.assertIn("--from golden-web-drawbar", new)
-        self.assertIn("--type large", new)
+        self.assertIn("--type default", new)
         self.assertEqual(self.member()["status"], "free")
         (entry,) = self.decisions()
         self.assertEqual((entry["cmd"], entry["decision"], entry["repo"], entry["exit"]),

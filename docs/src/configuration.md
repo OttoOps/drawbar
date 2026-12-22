@@ -99,7 +99,7 @@ mutants_cache_hours = 6    # hours a mutants result answers the same run again
 
 [lane.browser]
 repos = []                 # "OWNER/REPO" whose browser runs may go to boat
-type = "large"             # boat machine type of a sandbox
+type = "default"           # boat machine type of a sandbox
 ttl = 3600                 # seconds a sandbox may run
 workers = 4                # --workers for a `playwright test` that names none, 1 to 99
 ```
