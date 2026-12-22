@@ -27,8 +27,8 @@ Called by that path, it skips the shim and uses your own boat config:
 When boat answers that your API key cannot perform the action, your own boat
 config holds a narrow key, as [The boat pool](boat-pool.md#the-boat-shim)
 recommends. The pool's key can do more. It is in the directory that
-`pool.boat_config_home` names in `~/.config/drawbar/config.toml`. Set that
-directory for the one command, and never export it:
+`pool.boat_config_home` names in [drawbar's config file](configuration.md). Set
+that directory for the one command, and never export it:
 
 ```sh
 XDG_CONFIG_HOME=<pool.boat_config_home> \
@@ -37,12 +37,18 @@ XDG_CONFIG_HOME=<pool.boat_config_home> \
 
 ## Delete a saved snapshot
 
-1. List the snapshots with `boat snapshots`. Check that no sandbox in
-   `drawbar pool status` shows the one you want to delete after `from=`.
-2. Keep the ones drawbar starts sandboxes from: `lane.cargo.snapshot_base`,
-   `golden-<repo>` for each repository in `lane.cargo.golden_repos`, and
-   `web-golden-<owner>--<repo>` for each one in `lane.browser.repos`.
-3. Delete it. Boat does not ask first:
+1. List the snapshots with `boat snapshots`.
+2. Keep each one that something still starts sandboxes from:
+   - the one `lane.cargo.snapshot_base` names;
+   - `golden-<repo>` of every repository that uses cargo-lane, which takes it
+     whenever it exists, listed in `lane.cargo.golden_repos` or not;
+   - `web-golden-<owner>--<repo>` of every repository that uses browser-lane;
+   - one an agent names itself. `drawbar pool status` shows the snapshot of each
+     agent and one-shot sandbox. For a cargo slot it shows only the repository,
+     which may have started from its `golden-<repo>` or from the base.
+3. Delete it. Boat does not ask first. `cargo-lane golden OWNER/REPO` and
+   `browser-lane golden OWNER/REPO` build a golden snapshot again, but nothing
+   in drawbar rebuilds the base:
 
    ```sh
    XDG_CONFIG_HOME=<pool.boat_config_home> \
