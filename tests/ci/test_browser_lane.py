@@ -261,6 +261,8 @@ class BrowserLaneTest(LaneHarness):
         ignored = (self.repo / ".gitignore").read_text()
         (self.repo / ".gitignore").write_text("node_modules/\n")
         stays()
+        (self.repo / ".gitignore").write_text("node_modules/\nweb/test-results/x\n")
+        stays()
         (self.repo / ".gitignore").write_text(ignored)
         self.git("add", "-f", "web/test-results/trace.zip")
         stays()
