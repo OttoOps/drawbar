@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.3](https://github.com/OttoOps/drawbar/compare/v0.34.2...v0.34.3) - 2026-12-22
+
+### Other
+
+- save build caches from main only
+- exempt Dependabot PRs from AI review
+- run the script tests on every CPU
+- run the script tests in their own job
+
 ## [0.34.2](https://github.com/OttoOps/drawbar/compare/v0.34.1...v0.34.2) - 2026-12-22
 
 ### Fixed
