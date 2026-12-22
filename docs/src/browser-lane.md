@@ -73,11 +73,13 @@ from there.
 When the command fails, `test-results/` and `playwright-report/` come back to
 the same directory here. They replace files of the same name from an earlier run
 and leave the others. A local Playwright run deletes all of `test-results/` when
-it starts. A directory does not come back, and the lane says so, when git tracks
-or does not ignore a file in it here, or when it is a link on either side.
+it starts. A directory does not come back when git tracks or does not ignore a
+file in it here, or when it is a link here. The lane says so, and the directory
+stays in the sandbox until the next run there.
 
-When files cannot be copied back, the lane says so and deletes the sandbox. A
-command that passed then exits `75`. One that failed keeps its own code.
+When a copy fails, which includes a directory that the command made a link, the
+lane says so and deletes the sandbox. A command that passed then exits `75`. One
+that failed keeps its own code.
 
 ## Files in and out
 
