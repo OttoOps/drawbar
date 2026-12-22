@@ -115,3 +115,4 @@ the code.
 | [0047](0047-run-the-ci-script-tests-in-their-own-job.md) | Run the tests in `tests/ci` in their own ci job | Accepted; supersedes 0011's step in the `platform` job | 2026-12-21 |
 | [0048](0048-save-build-caches-from-main-only.md) | Save build caches from `main` only, and build releases without one | Accepted | 2026-12-21 |
 | [0049](0049-run-browser-commands-on-boat-from-the-agent-class.md) | Run browser commands on boat, in sandboxes of the agent class | Accepted; extends 0041's update rule to link lane scripts an earlier release did not have | 2026-12-22 |
+| [0050](0050-build-macos-releases-on-linux.md) | Build the macOS release binaries on Linux | Accepted | 2026-12-22 |

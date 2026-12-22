@@ -15,6 +15,7 @@ from pathlib import Path
 MACOS_PATHS = {
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
+    ".github/scripts/check_macho.py",
     ".github/scripts/macos_scope.py",
     ".github/scripts/retry.sh",
     "deploy/install.sh",

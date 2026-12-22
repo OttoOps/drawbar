@@ -1,0 +1,39 @@
+name: macOS cross-build
+description: Set up a Linux runner to compile for macOS with cargo-zigbuild (ADR 0050)
+
+inputs:
+  target:
+    description: aarch64-apple-darwin or x86_64-apple-darwin
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Zig and cargo-zigbuild
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        case "$TARGET" in
+          aarch64-apple-darwin) oldest_macos=11.0 ;;
+          x86_64-apple-darwin) oldest_macos=10.12 ;;
+          *)
+            echo "::error::no oldest macOS version is set for $TARGET"
+            exit 1
+            ;;
+        esac
+        venv="$RUNNER_TEMP/macos-cross"
+        python3 -m venv "$venv"
+        "$venv/bin/pip" install --quiet --disable-pip-version-check --only-binary :all: \
+          --require-hashes --requirement "$GITHUB_ACTION_PATH/requirements.txt"
+        mkdir "$venv/path"
+        ln -s ../bin/cargo-zigbuild "$venv/path/cargo-zigbuild"
+        echo "$venv/path" >> "$GITHUB_PATH"
+        zig=$("$venv/bin/python" -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).with_name("zig"))')
+        "$zig" version
+        rustflags="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<< "$TARGET")_RUSTFLAGS"
+        {
+          echo "CARGO_ZIGBUILD_ZIG_PATH=$zig"
+          echo "MACOSX_DEPLOYMENT_TARGET=$oldest_macos"
+          echo "$rustflags=-C link-arg=-Wl,-dead_strip_dylibs"
+        } >> "$GITHUB_ENV"
