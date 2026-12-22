@@ -219,12 +219,9 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn script(root: &Path, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = root.join("git");
-    let tmp = root.join("git.tmp");
-    std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(&tmp, &path).unwrap();
+    std::fs::write(root.join("git.body"), format!("{body}\n")).unwrap();
+    std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/script.sh"), &path).unwrap();
     path
 }
 
