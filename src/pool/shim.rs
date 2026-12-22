@@ -1,7 +1,7 @@
 //! The `boat` shim (ADR 0041, ADR 0044): the drawbar binary run as `boat`, first on `PATH`.
 //!
 //! `boat new`, `boat run`, and `boat stop` or `boat delete` go through the pool in this process.
-//! Billing, key and admin commands, and the ones that would start or rename a pooled sandbox
+//! Billing, key and admin commands, and the ones that would start, extend or rename a pooled sandbox
 //! behind the pool's back, exit [`REFUSED`]. Every other command runs the real boat by its absolute
 //! path in the caller's own environment, with a `--name` the caller gave `boat new` turned into
 //! its sandbox's id, and a command run in a pooled sandbox keeps the caller's lease from ending
@@ -73,8 +73,9 @@ const BARE_READS: [&str; 10] =
 /// `boat snapshot` subcommands that delete or share a snapshot.
 const SNAPSHOT_REFUSED: [&str; 4] = ["delete", "rm", "share", "unshare"];
 
-/// Commands that would start or rename a sandbox, which the pool alone does to its own.
-const POOL_ONLY: [&str; 3] = ["resume", "fork", "rename"];
+/// Commands that would start, extend or rename a sandbox, which the pool alone does to its own: it
+/// counts their machine time against `pool.min_plan_hours` first.
+const POOL_ONLY: [&str; 4] = ["resume", "fork", "rename", "extend"];
 
 /// Commands that restart a sandbox, which reach a pooled one only for the agent that leases it.
 const LESSEE_ONLY: [&str; 1] = ["recover"];
@@ -320,7 +321,7 @@ fn refuse(what: &str) -> ExitCode {
 }
 
 /// Runs a command on the real boat, after turning the caller's alias for a pooled sandbox into its
-/// id, refusing to start or rename a pooled sandbox, and recording the use of a pooled sandbox.
+/// id, refusing to start, extend or rename a pooled sandbox, and recording the use of a pooled sandbox.
 fn in_place(boat: &Path, args: &[OsString], at: usize, command: &str, positionals: &[(usize, String)]) -> ExitCode {
     let guarded = [&POOL_ONLY[..], &LESSEE_ONLY, &IN_SANDBOX].iter().any(|commands| commands.contains(&command));
     let data = open_store().and_then(|store| Ok((store.read()?, store)));

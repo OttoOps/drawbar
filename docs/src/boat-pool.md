@@ -250,12 +250,13 @@ you need, `billing`, `wallet`, `org`, `api-key`, `app`, `webhook`, `telemetry`,
 `unshare`, `key`, `dpa` and `subprocessors`, except their bare forms and
 subcommands that only read, such as `boat billing`, `boat env list` and
 `boat api-key usage`. It also refuses `boat snapshot delete`, `rm`, `share` and
-`unshare`; `resume`, `fork` and `rename` of a pool sandbox; a `boat new` or
+`unshare`; `resume`, `fork`, `rename` and `extend` of a pool sandbox, whose
+machine time the pool counts itself; a `boat new` or
 `boat run` the pool never serves; a `--org` or `--api-url` before `new` or
 `run`; a `stop` or `delete` with no sandbox, or with `--org`, `--api-url` or
 `--label`; a `stop` or `delete` of a cargo-lane slot or one-shot sandbox or a
 `golden-*` sandbox; and `recover` of a pool sandbox another agent leases. When the pool's
-state cannot be read, `resume`, `fork`, `rename`, `recover` and the commands that
+state cannot be read, `resume`, `fork`, `rename`, `extend`, `recover` and the commands that
 work in a sandbox, such as `exec`, exit `75`, and so does a command in a pool
 sandbox when the pool cannot record its use. `-h` and `--help` reach boat
 whatever the command, and so does `boat stop --status`, which only reports an
