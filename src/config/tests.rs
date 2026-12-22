@@ -186,12 +186,23 @@ fn parses_every_pool_key() {
 
         [pool.agent]
         start_reserve = 120
+        hour_reserve = 20
         max_running = 6
+        max_running_size = 8
+        ease_below = 40
+        max_growth = 3
         max_members = 10
         lease_secs = 1200
         lease_max_secs = 7200
         lease_idle_secs = 900
         wait_secs = 30
+
+        [pool.agent.groups.browser]
+        max_held = 4
+        start_reserve = 200
+        hour_reserve = 60
+
+        [pool.agent.groups.shots]
 
         [pool.cargo]
         start_reserve = 40
@@ -219,12 +230,24 @@ fn parses_every_pool_key() {
         pool.agent,
         pool::AgentClass {
             start_reserve: 120,
+            hour_reserve: 20,
             max_running: 6,
+            max_running_size: Some(8),
+            ease_below: 40,
+            max_growth: 3,
             max_members: 10,
             lease_secs: 1200,
             lease_max_secs: 7200,
             lease_idle_secs: 900,
             wait_secs: 30,
+            groups: [
+                (
+                    "browser".to_owned(),
+                    pool::AgentGroup { max_held: Some(4), start_reserve: Some(200), hour_reserve: Some(60) }
+                ),
+                ("shots".to_owned(), pool::AgentGroup::default()),
+            ]
+            .into(),
         }
     );
     assert_eq!(
@@ -248,6 +271,8 @@ fn pool_defaults_keep_todays_reserves_and_retirement() {
     assert_eq!((pool.hot_idle_secs, pool.retire_age_secs, pool.stopped_retire_secs), (180, 86_400, 600));
     assert_eq!((pool.cargo.slots, pool.cargo.ttl_secs, pool.cargo.wait_secs), (4, 7200, 600));
     assert_eq!((pool.agent.max_running, pool.agent.max_members, pool.agent.wait_secs), (12, 24, 900));
+    assert_eq!((pool.agent.max_running_size, pool.agent.hour_reserve, pool.agent.groups.len()), (None, 0, 0));
+    assert_eq!((pool.agent.ease_below, pool.agent.max_growth), (50, 1));
 }
 
 #[test]
@@ -256,6 +281,11 @@ fn bad_pool_values_warn_once_and_yield_defaults() {
     assert_invalid("pool.boat_config_home = \"cfg\"", "pool.boat_config_home", "absolute path");
     assert_invalid("pool.enabled = \"yes\"", "pool.enabled", "true or false");
     assert_invalid("pool.agent.max_running = 0", "pool.agent.max_running", "1 or more");
+    assert_invalid("pool.agent.max_running_size = 0", "pool.agent.max_running_size", "1 or more");
+    assert_invalid("pool.agent.max_growth = 0", "pool.agent.max_growth", "from 1 to 10");
+    assert_invalid("pool.agent.ease_below = 101", "pool.agent.ease_below", "from 0 to 100");
+    assert_invalid("pool.agent.groups.web.max_held = 0", "pool.agent.groups.web.max_held", "1 or more");
+    assert_invalid("pool.agent.groups.\"a b\" = {}", "pool.agent.groups.a b", "must be named with");
     assert_invalid("pool.cargo.slots = 100", "pool.cargo.slots", "from 0 to 99");
     assert_invalid("pool.cargo.type = \"x l\"", "pool.cargo.type", "machine type");
     assert_invalid(

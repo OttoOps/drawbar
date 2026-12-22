@@ -71,8 +71,19 @@ impl Default for Pool {
 pub struct AgentClass {
     /// `pool.agent.start_reserve`: starts left today that this class never spends.
     pub start_reserve: u64,
+    /// `pool.agent.hour_reserve`: starts left this hour that this class never spends.
+    pub hour_reserve: u64,
     /// `pool.agent.max_running`: running sandboxes of this class at once.
     pub max_running: u64,
+    /// `pool.agent.max_running_size`: what the running sandboxes of this class may add up to, in
+    /// boat's `default` size. `None` leaves their sizes out of it.
+    pub max_running_size: Option<u64>,
+    /// `pool.agent.ease_below`: the percentage of boat's daily or hourly starts under which the
+    /// running limits shrink with what is left, down to the reserve. 0 keeps them fixed.
+    pub ease_below: u64,
+    /// `pool.agent.max_growth`: how many times over the limits of this class and the time an idle
+    /// sandbox stays up may grow while the plan's hours run ahead of its month. 1 keeps them.
+    pub max_growth: u64,
     /// `pool.agent.max_members`: sandboxes of this class, running or stopped.
     pub max_members: u64,
     /// `pool.agent.lease_secs`: how long an acquire holds a sandbox when it names no time.
@@ -83,18 +94,53 @@ pub struct AgentClass {
     pub lease_idle_secs: u64,
     /// `pool.agent.wait_secs`: how long an acquire waits for a sandbox before it gives up.
     pub wait_secs: u64,
+    /// `[pool.agent.groups.NAME]`: tighter limits for the acquires that name a group.
+    pub groups: BTreeMap<String, AgentGroup>,
+}
+
+impl AgentClass {
+    /// These settings with every limit on running, kept and held sandboxes at `percent` of itself.
+    #[must_use]
+    pub fn grown(&self, percent: u64) -> Self {
+        let grow = |n: u64| n.saturating_mul(percent) / 100;
+        let mut out = self.clone();
+        out.max_running = grow(self.max_running);
+        out.max_running_size = self.max_running_size.map(grow);
+        out.max_members = grow(self.max_members);
+        for group in out.groups.values_mut() {
+            group.max_held = group.max_held.map(grow);
+        }
+        out
+    }
+}
+
+/// `[pool.agent.groups.NAME]`: limits on top of the class's for the acquires with `--group NAME`.
+/// `None` leaves only the class's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentGroup {
+    /// `max_held`: sandboxes the group's callers hold at once.
+    pub max_held: Option<u64>,
+    /// `start_reserve`, in place of the class's when it is higher.
+    pub start_reserve: Option<u64>,
+    /// `hour_reserve`, in place of the class's when it is higher.
+    pub hour_reserve: Option<u64>,
 }
 
 impl Default for AgentClass {
     fn default() -> Self {
         Self {
             start_reserve: 150,
+            hour_reserve: 0,
             max_running: 12,
+            max_running_size: None,
+            ease_below: 50,
+            max_growth: 1,
             max_members: 24,
             lease_secs: 3600,
             lease_max_secs: 14_400,
             lease_idle_secs: 1800,
             wait_secs: 900,
+            groups: BTreeMap::new(),
         }
     }
 }
@@ -153,10 +199,14 @@ impl Default for MutantsClass {
 /// Whether `slug` is `OWNER/REPO` with only letters, digits, `.`, `_` and `-` in each part.
 #[must_use]
 pub fn valid_slug(slug: &str) -> bool {
-    let part = |p: &str| {
-        !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    slug.split_once('/').is_some_and(|(owner, repo)| part(owner) && part(repo))
+    slug.split_once('/').is_some_and(|(owner, repo)| valid_name(owner) && valid_name(repo))
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 pub(super) fn parse_pool(table: &Table, home: Option<&Path>, out: &mut Pool) -> Result<(), ConfigError> {
@@ -184,16 +234,50 @@ fn parse_agent(table: &Table, out: &mut AgentClass) -> Result<(), ConfigError> {
         let key = format!("pool.agent.{name}");
         match name.as_str() {
             "start_reserve" => out.start_reserve = count(&key, value)?,
+            "hour_reserve" => out.hour_reserve = count(&key, value)?,
             "max_running" => out.max_running = positive(&key, value)?,
+            "max_running_size" => out.max_running_size = Some(positive(&key, value)?),
+            "ease_below" => {
+                let percent = count(&key, value).ok().filter(|&n| n <= 100);
+                out.ease_below = percent.ok_or_else(|| invalid(&key, "a whole number from 0 to 100", value))?;
+            }
+            "max_growth" => {
+                let times = count(&key, value).ok().filter(|n| (1..=10).contains(n));
+                out.max_growth = times.ok_or_else(|| invalid(&key, "a whole number from 1 to 10", value))?;
+            }
             "max_members" => out.max_members = positive(&key, value)?,
             "lease_secs" => out.lease_secs = positive(&key, value)?,
             "lease_max_secs" => out.lease_max_secs = positive(&key, value)?,
             "lease_idle_secs" => out.lease_idle_secs = positive(&key, value)?,
             "wait_secs" => out.wait_secs = count(&key, value)?,
+            "groups" => {
+                for (group, value) in section(&key, value)? {
+                    let key = format!("{key}.{group}");
+                    if !valid_name(group) {
+                        let problem = "must be named with letters, digits, `.`, `_` and `-`".to_owned();
+                        return Err(ConfigError::Invalid { key, problem });
+                    }
+                    out.groups.insert(group.clone(), parse_group(&key, section(&key, value)?)?);
+                }
+            }
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }
     Ok(())
+}
+
+fn parse_group(key: &str, table: &Table) -> Result<AgentGroup, ConfigError> {
+    let mut out = AgentGroup::default();
+    for (name, value) in table {
+        let key = format!("{key}.{name}");
+        match name.as_str() {
+            "max_held" => out.max_held = Some(positive(&key, value)?),
+            "start_reserve" => out.start_reserve = Some(count(&key, value)?),
+            "hour_reserve" => out.hour_reserve = Some(count(&key, value)?),
+            _ => return Err(ConfigError::UnknownKey(key)),
+        }
+    }
+    Ok(out)
 }
 
 fn parse_cargo(table: &Table, out: &mut CargoClass) -> Result<(), ConfigError> {

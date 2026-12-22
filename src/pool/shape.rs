@@ -102,6 +102,26 @@ pub fn parse(args: &[String]) -> Result<Request, Refused> {
     Ok(Request { id, options: items, ttl })
 }
 
+/// How much of `pool.agent.max_running_size` a sandbox with these options takes, in halves of
+/// boat's `default` size: what boat bills for its hour, with `xlarge` rounded up. A size this does
+/// not know counts as the largest one it does.
+#[must_use]
+pub fn half_sizes(options: &[Opt]) -> u64 {
+    match options.iter().rev().find(|(k, _)| k == "--type").and_then(|(_, v)| v.as_deref()) {
+        Some("small") => 1,
+        None | Some("default") => 2,
+        Some("large") => 4,
+        Some(_) => 12,
+    }
+}
+
+/// `halves` of a size as whole ones, such as `6.5`.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn sizes(halves: u64) -> f64 {
+    halves as f64 / 2.0
+}
+
 /// The options as `boat new` arguments.
 #[must_use]
 pub fn to_args(options: &[Opt]) -> Vec<String> {
@@ -182,6 +202,14 @@ fn setup_hash(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_counts_by_what_its_size_costs() {
+        let halves = |args: &[&str]| half_sizes(&req(args).unwrap().options);
+        assert_eq!(["small", "default", "large", "xlarge", "huge"].map(|t| halves(&["--type", t])), [1, 2, 4, 12, 12]);
+        assert_eq!((halves(&[]), halves(&["--type=large", "--from", "golden-widgets"])), (2, 4));
+        assert_eq!((sizes(12).to_string(), sizes(13).to_string()), ("6".to_owned(), "6.5".to_owned()));
+    }
 
     fn req(args: &[&str]) -> Result<Request, Refused> {
         parse(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())

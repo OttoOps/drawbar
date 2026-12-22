@@ -257,7 +257,7 @@ run_on_boat() {
   trap finish EXIT
   trap interrupted INT TERM HUP
   t0=$(cl_ms)
-  cl_pool_call "$drawbar" acquire agent --ttl "$browser_ttl" --holder-pid "$$" -- --from "$from" --type "$browser_type"
+  cl_pool_call "$drawbar" acquire agent --group browser --ttl "$browser_ttl" --holder-pid "$$" -- --from "$from" --type "$browser_type"
   rc=$?
   out_json=$CL_OUT
   [ "$rc" = 0 ] || infra "the pool has no sandbox: $(jq -r '.error // empty' <<<"$out_json" 2>/dev/null)"

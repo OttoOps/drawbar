@@ -4,9 +4,12 @@
 //!
 //! - ends a lease whose sandbox stopped, or an agent lease no process holds that went unused for
 //!   `pool.agent.lease_idle_secs`, unless a command the boat shim started still runs in it;
-//! - stops a running sandbox idle more than `pool.hot_idle_secs`;
+//! - stops a running sandbox idle more than `pool.hot_idle_secs`, or for an agent sandbox as many
+//!   times that as the agent class's limits have grown;
 //! - deletes a stopped sandbox created more than `pool.retire_age_secs` ago, or stopped more than
 //!   `pool.stopped_retire_secs` ago (ADR 0033), and one marked for deletion.
+//!
+//! When `pool.agent.max_growth` lets those limits grow, it first records how far they do now.
 //!
 //! It applies the same retirement rule to stopped sandboxes with a pool name that the state does
 //! not know, and the stop rule alone to cargo-lane's one-shot sandboxes, and leaves running ones it
@@ -20,9 +23,10 @@ use serde_json::{Value, json};
 
 use super::acquire::{listed, observe};
 use super::boat::{self, Kind, Sandbox, limit};
+use super::budget;
 use super::names::{self, Named};
-use super::state::{Claim, Class, Status};
-use super::time::{now, span};
+use super::state::{Claim, Class, Growth, Status};
+use super::time::{now, now_ms, span};
 use super::{Pool, print_line};
 use crate::output;
 
@@ -108,9 +112,16 @@ impl Pool<'_> {
         };
         let listed_at = now();
         let list = boat::list(self.boat).map_err(|why| format!("{why}; leaving every sandbox alone"))?;
+        let read_ms = now_ms();
+        let limits = (self.cfg.agent.max_growth > 1).then(|| boat::limits(self.boat).ok()).flatten();
         let mut decisions = Vec::new();
         let actions = self.store.with(|d| {
             let t = now();
+            if let Some(lim) = &limits {
+                let percent = budget::growth(lim, self.cfg, d.in_flight_since(read_ms), t);
+                d.growth = Some(Growth { percent, at: t });
+            }
+            let agent_idle = self.cfg.hot_idle_secs.saturating_mul(d.grown(t)) / 100;
             for m in observe(d, &list, listed_at) {
                 let id = m.id.clone().unwrap_or_default();
                 decisions.push(Decision {
@@ -158,9 +169,10 @@ impl Pool<'_> {
                     why,
                     rule,
                 };
+                let hot_idle = if matches!(m.class, Class::Agent { .. }) { agent_idle } else { self.cfg.hot_idle_secs };
                 let action = if m.retire && kind != Kind::Busy {
                     delete("marked for deletion".to_owned(), Rule::Marked)
-                } else if kind == Kind::Running && t.saturating_sub(m.released) > self.cfg.hot_idle_secs {
+                } else if kind == Kind::Running && t.saturating_sub(m.released) > hot_idle {
                     Action::Stop { key: key.clone(), name: m.name.clone(), last_use: m.released }
                 } else if let Some(why) = retired {
                     delete(why, Rule::Retire)

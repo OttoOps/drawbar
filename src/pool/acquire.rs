@@ -18,7 +18,7 @@ use super::budget;
 use super::holder::Holder;
 use super::names;
 use super::shape;
-use super::state::{Claim, Class, Data, Member, Policy, Start, Status, Ticket, Waiting, token};
+use super::state::{Claim, Class, Data, Growth, Member, Policy, Start, Status, Ticket, Waiting, token};
 use super::time::{now, now_ms};
 use super::{Pool, REFUSED, TEMPFAIL, print_line};
 use crate::config::pool::valid_slug;
@@ -43,6 +43,8 @@ pub enum Request {
         wait: Option<u64>,
         /// `--holder-pid`.
         holder: Option<u32>,
+        /// `--group`: whose limits it counts against besides the class's.
+        group: Option<String>,
     },
     /// A cargo-lane slot.
     Cargo(Cargo),
@@ -110,7 +112,7 @@ impl Request {
         let mut switches: BTreeSet<&str> = BTreeSet::new();
         let mut boat_args = Vec::new();
         let valued: &[&str] = match class.as_str() {
-            "agent" => &["--ttl", "--wait", "--holder-pid"],
+            "agent" => &["--group", "--ttl", "--wait", "--holder-pid"],
             "cargo" => &["--repo", "--from", "--avoid-id", "--avoid-slot", "--wait", "--ttl", "--holder-pid"],
             "mutants" => &["--count", "--holder-pid"],
             "oneshot" => &["--name", "--from", "--type", "--ttl", "--batch", "--holder-pid"],
@@ -154,7 +156,13 @@ impl Request {
         let ttl =
             number("--ttl")?.map(|t| if t == 0 { Err("--ttl needs 1 or more seconds") } else { Ok(t) }).transpose()?;
         match class.as_str() {
-            "agent" => Ok(Self::Agent { args: boat_args, ttl, wait: number("--wait")?, holder }),
+            "agent" => {
+                let group = flags.get("--group").cloned();
+                if group.as_deref().is_some_and(|g| !names::plain(g)) {
+                    return Err("--group needs a name of letters, digits, `.`, `_` and `-`".to_owned());
+                }
+                Ok(Self::Agent { args: boat_args, ttl, wait: number("--wait")?, holder, group })
+            }
             "cargo" => {
                 let slug = flags
                     .get("--repo")
@@ -289,6 +297,8 @@ pub struct Lessee {
     pub owner: Option<String>,
     /// The `--name` the caller gave `boat new`, which stands for the sandbox's id in its later calls.
     pub alias: Option<String>,
+    /// The group whose limits the sandbox counts against while it is held.
+    pub group: Option<String>,
 }
 
 /// What a `boat stop` or `boat delete` from the shim did with a pooled sandbox.
@@ -370,6 +380,7 @@ fn lease_to(m: &mut Member, holder: Option<Holder>, ttl: u64, lessee: &Lessee) {
     lease(m, holder, ttl);
     m.owner.clone_from(&lessee.owner);
     m.alias.clone_from(&lessee.alias);
+    m.group.clone_from(&lessee.group);
 }
 
 fn lease(m: &mut Member, holder: Option<Holder>, ttl: u64) {
@@ -416,24 +427,108 @@ pub fn observe(d: &mut Data, list: &BTreeMap<String, Sandbox>, listed_at: u64) -
     gone
 }
 
+/// What the agent sandboxes of the pool take of its limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    /// Those that run, or that an acquire is starting or stopping.
+    pub running: u64,
+    /// The sizes of those, in halves of `default`.
+    pub halves: u64,
+    /// The sizes of those that run and that nobody holds.
+    pub idle_halves: u64,
+}
+
+impl Load {
+    /// The load of `d`'s agent sandboxes, as the last [`observe`] saw them.
+    #[must_use]
+    pub fn of(d: &Data) -> Self {
+        let mut load = Self::default();
+        for m in d.members.values() {
+            let Class::Agent { options, .. } = &m.class else { continue };
+            if m.status == Status::Free && !m.running {
+                continue;
+            }
+            let halves = shape::half_sizes(options);
+            load.running += 1;
+            load.halves += halves;
+            if m.running && m.available() {
+                load.idle_halves += halves;
+            }
+        }
+        load
+    }
+}
+
+/// How many sandboxes of `d` the callers of `group` hold.
+#[must_use]
+pub fn held_by(d: &Data, group: &str) -> u64 {
+    d.members.values().filter(|m| m.status != Status::Free && m.group.as_deref() == Some(group)).count() as u64
+}
+
 impl Pool<'_> {
-    /// Counts `count` starts of `policy` against the day's budget, under the start lock, and
-    /// returns the ticket that keeps them counted until boat does.
+    /// Counts `count` starts of `policy`, or of its group `group`, against the day's budget, under
+    /// the start lock, and returns the ticket that keeps them counted until boat does.
     ///
     /// # Errors
     ///
     /// Why the budget refuses them, or why it could not be read.
-    pub fn begin_start(&self, policy: Policy, count: u64, holder: Option<Holder>) -> Result<Ticket<'_>, String> {
+    pub fn begin_start(
+        &self,
+        policy: Policy,
+        group: Option<&str>,
+        count: u64,
+        holder: Option<Holder>,
+    ) -> Result<Ticket<'_>, String> {
         let _lock = self.store.start_lock(START_LOCK_WAIT)?;
         let read_ms = now_ms();
         let lim = boat::limits(self.boat)?;
         let token = token("start");
         self.store.with(|d| {
-            budget::verdict(&lim, self.cfg, policy, count, d.in_flight_since(read_ms), d.interactive_waiting())?;
+            let (in_flight, waiting) = (d.in_flight_since(read_ms), d.interactive_waiting());
+            budget::verdict(&lim, self.cfg, policy, group, count, in_flight, waiting)?;
+            let percent = budget::growth(&lim, self.cfg, in_flight, now());
+            d.growth = Some(Growth { percent, at: now() });
+            if policy == Policy::Agent {
+                self.within_current_limits(d, &lim, group, in_flight, percent)?;
+            }
             d.starts.push(Start { token: token.clone(), policy, count, holder, at: now() });
             Ok::<_, String>(())
         })??;
         Ok(Ticket::new(self.store, token))
+    }
+
+    /// Whether the agent sandboxes that run, with the one this process is starting, stay within
+    /// their limits as `lim` grows them to `percent` or eases them off ([`budget::ease`]). The plan
+    /// for this start knew only an earlier reading. Easing never holds back one alone.
+    fn within_current_limits(
+        &self,
+        d: &Data,
+        lim: &boat::Limits,
+        group: Option<&str>,
+        in_flight: u64,
+        percent: u64,
+    ) -> Result<(), String> {
+        let cfg = &self.cfg.agent.grown(percent);
+        let keep = budget::reserve(self.cfg, Policy::Agent, group);
+        let load = Load::of(d);
+        let ease = budget::ease(lim, self.cfg, keep, in_flight, now()).filter(|_| load.running > 1);
+        let now_of = |max: u64| ease.as_ref().map_or(max, |e| e.of(max));
+        let over = |used: u64, max: Option<u64>| max.filter(|max| used > now_of(*max));
+        let halves = cfg.max_running_size.map(|max| max.saturating_mul(2));
+        let what = if let Some(max) = over(load.running, Some(cfg.max_running)) {
+            format!("{} of {max} agent sandboxes", now_of(max))
+        } else if let Some(max) = over(load.halves, halves) {
+            format!("size {} of {}", shape::sizes(now_of(max)), shape::sizes(max))
+        } else if let Some((name, max)) = group.and_then(|name| {
+            let max = cfg.groups.get(name).and_then(|g| g.max_held);
+            over(held_by(d, name), max).map(|max| (name, max))
+        }) {
+            format!("{} of {max} sandboxes of the {name} group", now_of(max))
+        } else {
+            return Ok(());
+        };
+        let why = ease.map_or_else(|| "the limits have not grown past that".to_owned(), |e| e.why);
+        Err(format!("only {what} may run now, because {why}"))
     }
 
     /// Counts a mutants batch's starts, all of them before the first, and keeps them counted until
@@ -443,7 +538,7 @@ impl Pool<'_> {
     ///
     /// Why the batch may not start.
     pub fn mutants(&self, count: u64, holder: Option<Holder>) -> Result<Batch, Refusal> {
-        let ticket = self.begin_start(Policy::Mutants, count, holder).map_err(Refusal::now)?;
+        let ticket = self.begin_start(Policy::Mutants, None, count, holder).map_err(Refusal::now)?;
         Ok(Batch { token: ticket.keep(), count })
     }
 
@@ -465,8 +560,14 @@ impl Pool<'_> {
             ..Refusal::now(format!("`boat {}` is not served by the pool", refused.0))
         })?;
         let cfg = &self.cfg.agent;
+        let size = shape::half_sizes(&request.options);
+        let widest = cfg.max_running_size.filter(|max| size > max.saturating_mul(2 * cfg.max_growth));
+        if let Some(max) = widest {
+            let why = format!("the sandbox counts as {}, over pool.agent.max_running_size={max}", shape::sizes(size));
+            return Err(Refusal { refused: true, ..Refusal::now(why) });
+        }
         let ttl = ttl.or(request.ttl).unwrap_or(cfg.lease_secs).max(MIN_LEASE_SECS).min(cfg.lease_max_secs);
-        let backstop = ttl + self.cfg.hot_idle_secs + 600;
+        let backstop = ttl + self.cfg.hot_idle_secs.saturating_mul(cfg.max_growth) + 600;
         let began = Instant::now();
         let deadline = began + Duration::from_secs(wait);
         let mut waiting = None;
@@ -501,6 +602,7 @@ impl Pool<'_> {
         holder: Option<Holder>,
         lessee: &Lessee,
     ) -> Result<Agent, Refusal> {
+        let group = lessee.group.as_deref();
         let listed_at = now();
         let list = match boat::list(self.boat) {
             Ok(list) => list,
@@ -510,7 +612,7 @@ impl Pool<'_> {
             .store
             .with(|d| {
                 observe(d, &list, listed_at);
-                self.plan_agent(d, req, &list)
+                self.plan_agent(d, req, &list, group)
             })
             .map_err(Refusal::now)?;
         let backstop = backstop.to_string();
@@ -562,7 +664,7 @@ impl Pool<'_> {
             }
             Plan::Resume(key) => {
                 let claim = Claim::new(self.store, key.clone(), self.me);
-                let ticket = match self.begin_start(Policy::Agent, 1, Some(self.me)) {
+                let ticket = match self.begin_start(Policy::Agent, group, 1, Some(self.me)) {
                     Ok(ticket) => ticket,
                     Err(why) => {
                         return Ok(Agent::Wait(format!("cannot start a sandbox: {why}"), Duration::from_secs(15)));
@@ -587,7 +689,7 @@ impl Pool<'_> {
             }
             Plan::Create(key) => {
                 let mut claim = Claim::new(self.store, key, self.me);
-                let ticket = match self.begin_start(Policy::Agent, 1, Some(self.me)) {
+                let ticket = match self.begin_start(Policy::Agent, group, 1, Some(self.me)) {
                     Ok(ticket) => ticket,
                     Err(why) => {
                         return Ok(Agent::Wait(format!("cannot start a sandbox: {why}"), Duration::from_secs(15)));
@@ -660,8 +762,23 @@ impl Pool<'_> {
         }
     }
 
-    fn plan_agent(&self, d: &mut Data, req: &shape::Request, list: &BTreeMap<String, Sandbox>) -> Plan {
-        let cfg = &self.cfg.agent;
+    fn plan_agent(
+        &self,
+        d: &mut Data,
+        req: &shape::Request,
+        list: &BTreeMap<String, Sandbox>,
+        group: Option<&str>,
+    ) -> Plan {
+        let cfg = &self.cfg.agent.grown(d.grown(now()));
+        if let Some(name) = group {
+            let max = cfg.groups.get(name).and_then(|g| g.max_held);
+            if let Some(max) = max.filter(|max| held_by(d, name) >= *max) {
+                return Plan::Wait(format!("the {name} group holds its limit of {max} sandboxes"));
+            }
+        }
+        let load = Load::of(d);
+        let size = shape::half_sizes(&req.options);
+        let room = cfg.max_running_size.map_or(u64::MAX, |max| max.saturating_mul(2));
         let agents: Vec<(&String, &Member)> =
             d.members.iter().filter(|(_, m)| matches!(m.class, Class::Agent { .. })).collect();
         let shape_of = |m: &Member| match &m.class {
@@ -677,13 +794,13 @@ impl Pool<'_> {
                 if newest { found.max_by_key(|(_, m)| m.released) } else { found.min_by_key(|(_, m)| m.released) };
             found.map(|(k, _)| (*k).clone())
         };
-        let running =
-            agents.iter().filter(|(_, m)| m.status != Status::Free || kind_of(list, m) == Some(Kind::Running)).count()
-                as u64;
         let members = agents.len() as u64;
         let (plan, status) = if let Some(key) = pick(Kind::Running, true, true) {
             (Plan::Reuse(key), Status::Starting)
-        } else if running >= cfg.max_running {
+        } else if load.halves - load.idle_halves + size > room {
+            let used = shape::sizes(load.halves - load.idle_halves);
+            return Plan::Wait(format!("pool sandboxes in use add up to {used} of size {}", shape::sizes(room)));
+        } else if load.running >= cfg.max_running || load.halves + size > room {
             match pick(Kind::Running, false, false) {
                 Some(key) => (Plan::Evict(key), Status::Stopping),
                 None => return Plan::Wait(format!("all {} pool sandboxes are in use", cfg.max_running)),
@@ -701,7 +818,8 @@ impl Pool<'_> {
             let name =
                 (1..).map(|n| names::agent(&req.id, n)).find(|n| !taken.contains(n.as_str())).unwrap_or_default();
             let class = Class::Agent { shape: req.id.clone(), options: shape::redacted(&req.options) };
-            let member = Member::pending(name, class, self.me, None);
+            let mut member = Member::pending(name, class, self.me, None);
+            member.group = group.map(str::to_owned);
             let key = member.key();
             d.members.insert(key.clone(), member);
             return Plan::Create(key);
@@ -712,6 +830,7 @@ impl Pool<'_> {
         };
         if let Some(m) = d.members.get_mut(&key) {
             m.take(status, self.me);
+            m.group = group.filter(|_| status == Status::Starting).map(str::to_owned);
         }
         plan
     }
@@ -907,7 +1026,7 @@ impl Pool<'_> {
         for key in &stopped {
             let Some(claim) = self.claim_if_free(key) else { continue };
             still_held(holder)?;
-            let ticket = match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
+            let ticket = match self.begin_start(Policy::Cargo, None, 1, Some(self.me)) {
                 Ok(ticket) => ticket,
                 Err(why) => return Ok(Err((why, held))),
             };
@@ -984,7 +1103,7 @@ impl Pool<'_> {
             if let Err(refusal) = still_held(holder) {
                 return Slot::Failed(refusal);
             }
-            let ticket = match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
+            let ticket = match self.begin_start(Policy::Cargo, None, 1, Some(self.me)) {
                 Ok(ticket) => ticket,
                 Err(why) => return Slot::Nothing(why),
             };
@@ -1044,7 +1163,7 @@ impl Pool<'_> {
                 if let Err(refusal) = still_held(holder) {
                     return Slot::Failed(refusal);
                 }
-                match self.begin_start(Policy::Cargo, 1, Some(self.me)) {
+                match self.begin_start(Policy::Cargo, None, 1, Some(self.me)) {
                     Ok(ticket) => ticket,
                     Err(why) => return Slot::Nothing(why),
                 }
@@ -1223,7 +1342,7 @@ impl Pool<'_> {
                 let drawn = self.store.with(|d| d.draw(batch, self.me)).map_err(Refusal::now)?;
                 Ticket::new(self.store, drawn.map_err(Refusal::now)?)
             }
-            None => self.begin_start(Policy::Cargo, 1, Some(self.me)).map_err(Refusal::now)?,
+            None => self.begin_start(Policy::Cargo, None, 1, Some(self.me)).map_err(Refusal::now)?,
         };
         let ttl = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
         let ttl_text = ttl.to_string();
@@ -1367,8 +1486,11 @@ fn oneshot_grant(m: &Member) -> Grant {
 /// Runs `drawbar pool acquire`.
 pub fn run(pool: &Pool<'_>, request: &Request) -> ExitCode {
     let answer = match request {
-        Request::Agent { args, ttl, wait, holder } => hold_for(*holder)
-            .and_then(|h| pool.agent(args, *ttl, wait.unwrap_or(pool.cfg.agent.wait_secs), h, &Lessee::default()))
+        Request::Agent { args, ttl, wait, holder, group } => hold_for(*holder)
+            .and_then(|h| {
+                let lessee = Lessee { group: group.clone(), ..Lessee::default() };
+                pool.agent(args, *ttl, wait.unwrap_or(pool.cfg.agent.wait_secs), h, &lessee)
+            })
             .map(|g| g.to_json()),
         Request::Cargo(req) => hold_for(req.holder)
             .and_then(|h| pool.cargo(req, req.wait.unwrap_or(pool.cfg.cargo.wait_secs), h))
@@ -1442,12 +1564,24 @@ mod tests {
     #[test]
     fn parses_each_class() {
         assert_eq!(
-            parse(&["agent", "--ttl=600", "--holder-pid", "42", "--", "--type", "large", "--wait"]),
+            parse(&[
+                "agent",
+                "--group",
+                "browser",
+                "--ttl=600",
+                "--holder-pid",
+                "42",
+                "--",
+                "--type",
+                "large",
+                "--wait"
+            ]),
             Ok(Request::Agent {
                 args: vec!["--type".into(), "large".into(), "--wait".into()],
                 ttl: Some(600),
                 wait: None,
-                holder: Some(42)
+                holder: Some(42),
+                group: Some("browser".into()),
             })
         );
         assert_eq!(

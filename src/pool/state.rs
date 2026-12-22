@@ -38,6 +38,8 @@ const LEFT_MS: u64 = 600_000;
 const STATE: &str = "pool.json";
 const STATE_LOCK: &str = "pool.lock";
 const START_LOCK: &str = "starts.lock";
+/// How long a growth reading counts: a few runs of the reaper, which takes one every minute.
+const GROWTH_SECS: u64 = 300;
 const REAP_LOCK: &str = "reap.lock";
 
 /// The state directory for an environment lookup: `$XDG_STATE_HOME/drawbar/pool`, else
@@ -316,6 +318,8 @@ pub struct Member {
     pub owner: Option<String>,
     /// The `--name` its lessee gave `boat new`, which the shim takes for its id from that lessee.
     pub alias: Option<String>,
+    /// The group its lessee acquired it for (`--group`), which counts it against that group's limits.
+    pub group: Option<String>,
     /// The processes running a boat command in it through the `boat` shim, which keep its lease
     /// from ending while they run.
     pub users: Vec<Holder>,
@@ -353,6 +357,7 @@ impl Member {
             lease: None,
             owner: None,
             alias: None,
+            group: None,
             users: Vec::new(),
             retire: false,
             from,
@@ -399,6 +404,7 @@ impl Member {
         self.lease = None;
         self.owner = None;
         self.alias = None;
+        self.group = None;
         self.users.clear();
         self.since = now();
     }
@@ -461,6 +467,9 @@ impl Member {
         if let Some(alias) = &self.alias {
             map.insert("alias".into(), json!(alias));
         }
+        if let Some(group) = &self.group {
+            map.insert("group".into(), json!(group));
+        }
         if !self.users.is_empty() {
             map.insert("users".into(), json!(self.users.iter().map(Holder::to_json).collect::<Vec<_>>()));
         }
@@ -514,6 +523,7 @@ impl Member {
             lease: text("lease"),
             owner: text("owner"),
             alias: text("alias"),
+            group: text("group"),
             users: match o.get("users") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(v) => v.as_array()?.iter().map(Holder::from_json).collect::<Option<_>>()?,
@@ -600,6 +610,15 @@ pub struct Left {
     pub count: u64,
 }
 
+/// How far the agent class's limits had grown when a process last read `boat limits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Growth {
+    /// The percentage of each limit.
+    pub percent: u64,
+    /// When it was read.
+    pub at: u64,
+}
+
 /// Everything in the state file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Data {
@@ -611,6 +630,8 @@ pub struct Data {
     pub left: Vec<Left>,
     /// Acquires waiting.
     pub waiters: Vec<Waiter>,
+    /// The last growth recorded.
+    pub growth: Option<Growth>,
 }
 
 impl Data {
@@ -649,6 +670,13 @@ impl Data {
             }
             m.retire |= m.status == Status::Free && m.single_use();
         }
+    }
+
+    /// The percentage the agent class's limits have grown to, 100 once the last reading is older
+    /// than [`GROWTH_SECS`].
+    #[must_use]
+    pub fn grown(&self, t: u64) -> u64 {
+        self.growth.filter(|g| t.saturating_sub(g.at) < GROWTH_SECS).map_or(100, |g| g.percent)
     }
 
     /// Starts in flight, all classes together.
@@ -746,6 +774,7 @@ impl Data {
         let left: Vec<Value> = self.left.iter().map(|l| json!({ "atMs": l.at_ms, "count": l.count })).collect();
         json!({
             "version": 1, "members": members, "oneshots": oneshots, "starts": starts, "left": left, "waiters": waiters,
+            "growth": self.growth.map(|g| json!({ "percent": g.percent, "at": g.at })),
         })
     }
 
@@ -801,7 +830,10 @@ impl Data {
                 .collect::<Option<_>>()
                 .ok_or("a start that left is malformed")?,
         };
-        Ok(Self { members, starts, left, waiters })
+        let growth = value
+            .get("growth")
+            .and_then(|g| Some(Growth { percent: g.get("percent")?.as_u64()?, at: g.get("at")?.as_u64()? }));
+        Ok(Self { members, starts, left, waiters, growth })
     }
 }
 

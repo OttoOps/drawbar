@@ -464,6 +464,14 @@ pub struct Limits {
     pub minute_remaining: Option<u64>,
     /// `planIncluded.vmHoursRemaining`.
     pub plan_hours: Option<f64>,
+    /// `starts.day.limit`.
+    pub day_limit: Option<u64>,
+    /// `starts.hour.limit`.
+    pub hour_limit: Option<u64>,
+    /// `planIncluded.vmHours`.
+    pub plan_total: Option<f64>,
+    /// `planIncluded.periodEnd`.
+    pub plan_ends: Option<u64>,
 }
 
 impl Limits {
@@ -483,6 +491,10 @@ impl Limits {
             hour_remaining: count(&["starts", "hour", "remaining"]),
             minute_remaining: count(&["starts", "minute", "remaining"]),
             plan_hours: at(&["planIncluded", "vmHoursRemaining"]).and_then(Value::as_f64),
+            day_limit: count(&["starts", "day", "limit"]),
+            hour_limit: count(&["starts", "hour", "limit"]),
+            plan_total: at(&["planIncluded", "vmHours"]).and_then(Value::as_f64),
+            plan_ends: at(&["planIncluded", "periodEnd"]).and_then(Value::as_str).and_then(parse_rfc3339),
         }
     }
 }
@@ -589,9 +601,12 @@ mod tests {
     #[test]
     fn reads_the_limits_the_budget_needs() {
         let lim = Limits::from_json(&json!({
-            "canStart": true, "startWindowFull": null, "planIncluded": {"vmHoursRemaining": 412.5},
-            "starts": {"day": {"used": 40, "remaining": 460}, "hour": {"remaining": 30}, "minute": {"remaining": 5}}
+            "canStart": true, "startWindowFull": null,
+            "planIncluded": {"vmHoursRemaining": 412.5, "vmHours": 555.5, "periodEnd": "2026-12-04T10:00:00Z"},
+            "starts": {"day": {"used": 40, "remaining": 460, "limit": 500}, "hour": {"remaining": 30, "limit": 60}, "minute": {"remaining": 5}}
         }));
+        assert_eq!((lim.day_limit, lim.hour_limit), (Some(500), Some(60)));
+        assert_eq!((lim.plan_total, lim.plan_ends), (Some(555.5), Some(1_796_378_400)));
         assert_eq!(lim.can_start, Some(true));
         assert_eq!(lim.window_full, None);
         assert_eq!((lim.day_used, lim.day_remaining), (Some(40), Some(460)));

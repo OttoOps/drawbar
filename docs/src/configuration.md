@@ -37,12 +37,24 @@ min_plan_hours = 40        # no class starts a sandbox with fewer included boat 
 
 [pool.agent]
 start_reserve = 150        # boat starts left today below which agent sandboxes stop starting
+hour_reserve = 0           # the same for the starts left this hour
 max_running = 12           # agent sandboxes running at once
+# max_running_size = 24    # what those may add up to: small 0.5, default 1, large 2, xlarge 6;
+                           # unset, only their number counts
+ease_below = 50            # percent of the day's or hour's starts below which the running limits
+                           # shrink with what is left; 0 keeps them fixed
+max_growth = 1             # how many times over these limits and hot_idle_secs may grow while the
+                           # plan's hours would be left over at the end of the month, 1 to 10
 max_members = 24           # agent sandboxes kept, running or stopped
 lease_secs = 3600          # lease of a sandbox no process holds, unless the acquire sets --ttl
 lease_max_secs = 14400     # the longest lease an acquire gets
 lease_idle_secs = 1800     # a lease no process holds ends after this long unused
 wait_secs = 900            # how long an acquire waits for a sandbox to come free
+
+# [pool.agent.groups.browser]  # limits of the acquires with --group browser, as browser-lane's
+# max_held = 9             # sandboxes the group holds at once; unset, only the class's limits count
+# start_reserve = 300      # used when higher than the class's
+# hour_reserve = 60        # used when higher than the class's
 
 [pool.cargo]
 start_reserve = 60         # boat starts left today below which cargo-lane slots and one-shot

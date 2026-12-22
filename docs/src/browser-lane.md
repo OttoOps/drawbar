@@ -103,7 +103,9 @@ The files of shard `I` come back to a `shard-I/` in each directory, such as
 report.
 
 All agent sandboxes on the machine share `pool.agent.max_running` (12), so more
-shards than that wait for one another.
+shards than that wait for one another. Set `max_held` under
+`[pool.agent.groups.browser]` to keep some for other agents
+([the boat pool](boat-pool.md#limits-of-the-agent-class)).
 
 ## Exit codes
 
