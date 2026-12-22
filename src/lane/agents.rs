@@ -46,6 +46,8 @@ fn npm(dir: &Path, args: &[&str]) -> Result<String, String> {
         .arg("config")
         .args(args)
         .env("npm_config_update_notifier", "false")
+        .env("npm_config_logs_max", "0")
+        .env("npm_config_offline", "true")
         .output()
         .map_err(|e| format!("cannot run npm ({e})"))?;
     if !out.status.success() {
@@ -243,14 +245,17 @@ fn on_path(name: &str, binary: &Path) -> bool {
         == Some(binary)
 }
 
+pub(crate) fn npm_active(home: &Path, project: &Path) -> bool {
+    let launcher = home.join(LAUNCHER);
+    script_matches(&launcher) && npm(project, &["get", "script-shell"]).is_ok_and(|v| Path::new(&v) == launcher)
+}
+
 fn status(home: &Path, cfg: &Config, as_json: bool) {
     let policy = Policy::current();
     let agent = policy::agent();
     let repo = origin();
     let (cargo, browser) = repo.as_deref().map_or((false, false), |r| approved(cfg, r));
-    let launcher = home.join(LAUNCHER);
-    let npm_ok = script_matches(&launcher)
-        && npm(Path::new("."), &["get", "script-shell"]).is_ok_and(|v| Path::new(&v) == launcher);
+    let npm_ok = npm_active(home, Path::new("."));
     let binary = home.join(install::INSTALL_DIR).join("drawbar");
     let missing: Vec<&str> =
         ["cargo", "browser-lane", "boat"].into_iter().filter(|name| !on_path(name, &binary)).collect();
@@ -269,6 +274,7 @@ fn status(home: &Path, cfg: &Config, as_json: bool) {
                 "browser":browser, "npm":npm_ok, "missingShims":missing, "minPlanHours":reserve,
                 "growthPercent":percent, "maxRunning":active.max_running, "baseRunning":base.max_running,
                 "maxBrowser":browsers(&active), "baseBrowser":browsers(base),
+                "maxSize":active.max_running_size, "baseSize":base.max_running_size, "maxGrowth":base.max_growth,
             })
         );
         return;
@@ -302,10 +308,20 @@ fn status(home: &Path, cfg: &Config, as_json: bool) {
         "Pool       Up to {} agent slots (base {}, {}% of base), {} VM-hours reserved",
         active.max_running, base.max_running, percent, reserve
     );
-    if let (Some(max), Some(normal)) = (browsers(&active), browsers(base)) {
-        println!("Browser    Up to {max} leases (base {normal})");
+    if let Some(size) = active.max_running_size {
+        println!("Size       Combined limit of {size} default-size machines");
     }
-    println!("Local      Interactive previews and dev servers");
+    if let (Some(max), Some(normal)) = (browsers(&active), browsers(base)) {
+        let unit = if max == 1 { "lease" } else { "leases" };
+        println!("Browser    Up to {max} {unit} (base {normal})");
+    }
+    if base.max_growth > 1 {
+        println!("Growth     Up to {}x base when included hours and starts allow", base.max_growth);
+    }
+    if reserve == 0 {
+        println!("Credits    No included-hours reserve. Check paid overages on Boat.");
+    }
+    println!("Local      Vite development servers and interactive previews");
     if repo.is_some() && !(cargo && browser) {
         let kind = if cargo {
             "browser"

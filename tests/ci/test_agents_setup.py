@@ -179,7 +179,7 @@ class AgentsSetupTest(unittest.TestCase):
         expected = {"policy": "standard", "agent": True, "repository": "acme/widgets", "cargo": True,
                     "browser": False, "npm": False, "missingShims": [], "offloadDisabled": False,
                     "minPlanHours": 75, "growthPercent": 100, "maxRunning": 2, "baseRunning": 2,
-                    "maxBrowser": 1, "baseBrowser": 1}
+                    "maxBrowser": 1, "baseBrowser": 1, "maxSize": 2, "baseSize": 2, "maxGrowth": 1}
         self.assertEqual(before, expected)
         self.assertEqual(self.agents().stdout, self.agents("status").stdout)
         self.agents("enable")
@@ -190,7 +190,7 @@ class AgentsSetupTest(unittest.TestCase):
         text = self.agents("status").stdout
         for phrase in ("Session    agent", "Repository acme/widgets", "Cargo approved", "browser blocked",
                        "Drawbar script shell active", "Up to 2 agent slots", "75 VM-hours reserved",
-                       "Up to 1 leases", "drawbar agents allow browser"):
+                       "Up to 1 lease (base 1)", "Combined limit of 2", "drawbar agents allow browser"):
             self.assertIn(phrase, text)
         self.assertEqual(self.agents("local").stdout, self.agents("local", "status").stdout)
         self.assertFalse((self.fake / "calls").exists())
@@ -241,6 +241,21 @@ class AgentsSetupTest(unittest.TestCase):
         self.assertIn("custom script-shell", self.agents("enable", code=1, env=env).stderr)
         self.assertEqual(self.unchanged_files(*paths), before)
         self.assertFalse(self.rule.exists() or self.launcher.exists())
+
+    def test_doctor_checks_project_routing_only_after_enable(self) -> None:
+        def checks() -> dict[str, dict[str, str]]:
+            result = subprocess.run(["drawbar", "doctor", "--json"], cwd=self.work, env=self.env(),
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            return {c["id"]: c for c in json.loads(result.stdout)["checks"]}
+
+        self.assertNotIn("lane.agents", checks())
+        self.agents("enable")
+        self.assertEqual(checks()["lane.agents"]["level"], "ok")
+        (self.work / ".npmrc").write_text("script-shell=/bin/bash\n")
+        conflict = checks()["lane.agents"]
+        self.assertEqual(conflict["level"], "fail")
+        self.assertIn("project .npmrc", conflict["fix"])
+        self.assertFalse(self.boat_calls("new"))
 
     def test_project_npm_shell_conflict_is_reported_without_overwriting(self) -> None:
         project_npmrc = self.work / ".npmrc"
