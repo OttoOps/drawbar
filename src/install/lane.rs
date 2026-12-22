@@ -1137,3 +1137,41 @@ fn config_file(layout: &Layout) -> String {
 fn switched_off(layout: &Layout) -> String {
     format!("enabled = false under [lane] in {}", config_file(layout))
 }
+
+impl Plan {
+    pub(super) fn describe(&self, layout: &Layout, refresh: bool, changes: &mut Vec<String>) -> Result<(), String> {
+        if self.moving.is_some() || !self.missing.is_empty() {
+            return Err("a lane migration or new links need a standalone install".into());
+        }
+        if self.linked {
+            changes.push("Prepare the bundled build lane and preserve its policy".into());
+        }
+        match &self.step {
+            Step::Leave(_) => {
+                if !self.linked {
+                    changes.push("Leave Cargo and browser routing unchanged".into());
+                }
+            }
+            Step::Remove => return Err("a lane removal needs a standalone install".into()),
+            Step::Install(lane) => {
+                if lane.legacy.is_some()
+                    || !lane.retired.is_empty()
+                    || lane.files.iter().any(|file| file.aside.is_some())
+                    || lane.links.iter().any(|(_, slot)| *slot != Slot::Missing)
+                    || (refresh && !lane.carry)
+                {
+                    return Err("lane takeover or retirement needs a standalone install".into());
+                }
+                for (name, _) in &lane.links {
+                    changes.push(format!("Link ~/.local/bin/{name} to Drawbar"));
+                }
+                for file in &lane.files {
+                    let name = file.path.strip_prefix(&layout.units).map_err(|_| "unexpected lane unit")?;
+                    changes.push(format!("Write user unit {}", name.display()));
+                }
+                changes.push("Reload user services for the build lane".into());
+            }
+        }
+        Ok(())
+    }
+}

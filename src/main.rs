@@ -32,6 +32,17 @@ fn main() -> ExitCode {
         Some("status") => drawbar::status::run(args),
         Some("update" | "upgrade") => drawbar::update::run(args),
         Some("worktree") => drawbar::worktree::run(args),
+        Some("components") if args.next().as_deref() == Some(OsStr::new("--json")) && args.next().is_none() => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": 1,
+                    "version": drawbar::version(),
+                    "capabilities": ["install-plan", "strict-update", "bound-source", "doctor"],
+                })
+            );
+            ExitCode::SUCCESS
+        }
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
             ExitCode::SUCCESS

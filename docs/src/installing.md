@@ -226,3 +226,41 @@ network wait, and it says nothing about updates when the cache is missing,
 unreadable, a week old or more, or in a directory another user could change.
 See
 [ADR 0018](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0018-update-in-place-from-a-verified-release.md).
+
+## Using Drawbar from a settings panel
+
+Run `drawbar components --json` for the protocol version and capabilities.
+An unknown command means the caller should offer version information only.
+This probe performs no installation or network access.
+
+After verifying the downloaded Drawbar archive, run its binary with
+`install --plan --json`. Show the returned `changes` to the host owner.
+On approval run **the same binary** with `install --apply-plan ID --json`.
+An ID identifies a plan. The caller obtains host approval separately.
+A stale ID, takeover flag, changed config, unsupported migration or foreign
+Git link stops the install. Inspect `status` for `planned`, `installed`,
+`blocked` or `incomplete`. For an incomplete install, run the installed
+copy's `doctor` and review the reported steps before retrying.
+
+To update an existing installation, call the installed executable directly.
+
+```sh
+~/.local/opt/drawbar/drawbar update --version "$tag" --require-attestation \
+  --from-sha256 "$approved_digest" --json
+```
+
+Use a version such as `vX.Y.Z` and the digest of the installation that was
+approved. This mode refuses downgrades. It verifies the checksum, signed
+release workflow and tag before executing the proposed binary. It can
+refresh existing user units and lane scripts. It cannot take over an old
+lane or add a missing shim. Use `drawbar install` directly to review those
+changes. Standalone `update` also accepts `--require-attestation`.
+
+Stdout carries one JSON object for a completed operation. Human diagnostics
+go to stderr. Check the exit code, `schema`, `target`, `installedVersion`,
+`attestationVerified` and `status`. Only `installed` reports a new version
+that passed doctor. `unchanged` did no work. `blocked` stopped the operation.
+For `pending`, run `~/.local/opt/drawbar/drawbar update` to finish interrupted
+work. For `unhealthy`, the new copy is installed and needs attention from
+`~/.local/opt/drawbar/drawbar doctor`. A missing report means an unknown
+outcome. Read the installed version and recovery state before retrying.
