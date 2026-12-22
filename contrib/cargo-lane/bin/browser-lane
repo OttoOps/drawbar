@@ -85,6 +85,7 @@ fonts_tar() {
 
 golden() {
   local slug=$1 repo=${1##*/} name st saved
+  cl_valid_slug "$slug" || { cl_say "golden takes repositories as OWNER/REPO, not $slug"; return 2; }
   name=$(snapshot_name "$slug")
   cl_boat_ready || { cl_say "no browser snapshot of $slug: $CL_WHY"; return 75; }
   id="" lease=""
@@ -346,6 +347,7 @@ done
 [ "$shards" = 1 ] || is_playwright_test "$@" || { cl_say "--shards needs a \`playwright test\` command"; exit 2; }
 if [ "$1" = golden ]; then
   shift
+  case ${1:-} in -h|--help) usage; exit 0 ;; esac
   # shellcheck disable=SC2086
   [ $# -gt 0 ] || set -- $browser_repos
   [ $# -gt 0 ] || { cl_say "no repository given, and lane.browser.repos is empty"; exit 2; }

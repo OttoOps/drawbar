@@ -3588,6 +3588,13 @@ class CargoLanePoolTest(LaneHarness):
         self.assertEqual((self.log / "snapshots.saved").read_text(), "golden-drawbar\n")
         self.assertEqual((self.boxes(), self.pool_state()["members"]), ({}, {}))
 
+    def test_golden_refuses_a_name_that_is_no_repository_before_it_starts_a_sandbox(self) -> None:
+        for name in ("--help", "drawbar", "OttoOps/..", "OttoOps/drawbar; exit"):
+            r = self.cargo_lane("golden", name)
+            self.assertEqual(r.returncode, 2, (name, r.stderr))
+            self.assertIn(f"golden takes repositories as OWNER/REPO, not {name}", r.stderr)
+        self.assertEqual(self.boat_calls("new"), [])
+
     def test_a_golden_build_that_cannot_be_saved_still_deletes_its_sandbox(self) -> None:
         r, box = self.golden_build(FAKE_SNAPSHOT_FAILS="1")
         self.assertNotEqual(r.returncode, 0, r.stderr)

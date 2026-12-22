@@ -481,6 +481,15 @@ class BrowserLaneTest(LaneHarness):
         self.set_config(browser_repos="")
         self.assertEqual(self.browser("golden").returncode, 2)
 
+    def test_golden_refuses_a_name_that_is_no_repository_before_it_starts_a_sandbox(self) -> None:
+        for name in ("--hepl", "drawbar", "OttoOps/", "OttoOps/..", "OttoOps/drawbar/x", "OttoOps/draw bar"):
+            r = self.browser("golden", name)
+            self.assertEqual(r.returncode, 2, (name, r.stderr))
+            self.assertIn(f"golden takes repositories as OWNER/REPO, not {name}", r.stderr)
+        r = self.browser("golden", "--help")
+        self.assertEqual((r.returncode, r.stdout[:19]), (0, "usage: browser-lane"))
+        self.assertEqual(self.calls("boat"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
