@@ -246,6 +246,27 @@ class BrowserLaneTest(LaneHarness):
         self.assertNotIn("copied", r.stderr)
         self.assertEqual((self.web / "test-results" / "trace.zip").read_text(), "mine\n")
 
+    def test_a_link_never_leads_a_copy_out_of_its_directory(self) -> None:
+        shots, elsewhere = self.tmp / "shots", self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        r = self.browser("--out", str(shots), "--", "bash", "-c", f"echo a > $0/a.txt; ln -s {elsewhere} $0/shard-1", "@out")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("left 1 links out of", r.stderr)
+        self.assertEqual([p.name for p in shots.iterdir()], ["a.txt"])
+        r = self.browser("--out", str(shots), "--", "bash", "-c", f"rmdir $0; ln -s {elsewhere} $0", "@out")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("could not copy the output", r.stderr)
+
+        (self.web / "fail.spec.ts").write_text("fails\n")
+        (self.web / "test-results").mkdir()
+        (self.web / "test-results" / "shard-1").symlink_to(elsewhere)
+        r = self.browser("--shards", "2", "--", "npx", "playwright", "test")
+        self.assertIn("did not bring test-results/ back", r.stdout)
+        (shots / "shard-2").symlink_to(elsewhere)
+        r = self.browser("--shards", "2", "--out", str(shots), "--", "npx", "playwright", "test")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_test_results_git_does_not_ignore_or_that_are_a_link_here_are_not_touched(self) -> None:
         results, kept = self.web / "test-results", self.tmp / "kept"
         results.mkdir()

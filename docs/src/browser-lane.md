@@ -79,7 +79,8 @@ stays in the sandbox until the next run there.
 
 When a copy fails, which includes a directory that the command made a link, the
 lane says so and deletes the sandbox. A command that passed then exits `75`. One
-that failed keeps its own code.
+that failed keeps its own code. Links inside a directory are left out of every
+copy, and the lane says how many.
 
 ## Files in and out
 
