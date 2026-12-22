@@ -92,6 +92,11 @@ class TestMacosScope(unittest.TestCase):
         self.commit()
         self.assertTrue(self.scope())
 
+    def test_install_smoke_action_needs_macos(self) -> None:
+        self.write(".github/actions/install-smoke/action.yml", "name: smoke\n")
+        self.commit()
+        self.assertTrue(self.scope())
+
     def test_download_retry_needs_macos(self) -> None:
         self.write(".github/scripts/retry.sh", "#!/usr/bin/env bash\n")
         self.commit()

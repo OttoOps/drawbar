@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/actions/install-smoke/**
       - .github/actions/macos-cross/**
       - .github/scripts/check_macho.py
       - Cargo.toml
@@ -39,8 +40,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.scope.outputs.build }}
-      targets: ${{ steps.scope.outputs.targets }}
-      installs: ${{ steps.scope.outputs.installs }}
+      macos: ${{ steps.scope.outputs.macos }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,10 +66,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          linux_targets='[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm"},{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest"},{"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"}]'
-          mac_targets='[{"target":"aarch64-apple-darwin","os":"ubuntu-24.04-arm"},{"target":"x86_64-apple-darwin","os":"ubuntu-24.04-arm"}]'
-          linux_installs='[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl"}]'
-          mac_installs='[{"os":"macos-15","target":"aarch64-apple-darwin"}]'
           macos=true
           build=true
           if [ "$EVENT" = "pull_request" ] && [ -n "$BASE" ]; then
@@ -80,15 +76,9 @@ jobs:
             macos=$(python3 .github/scripts/macos_scope.py "$BASE")
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
-          if [ "$macos" = true ]; then
-            echo "targets=$(jq -c -n --argjson a "$linux_targets" --argjson b "$mac_targets" '$a + $b')" >> "$GITHUB_OUTPUT"
-            echo "installs=$(jq -c -n --argjson a "$linux_installs" --argjson b "$mac_installs" '$a + $b')" >> "$GITHUB_OUTPUT"
-          else
-            echo "targets=$linux_targets" >> "$GITHUB_OUTPUT"
-            echo "installs=$linux_installs" >> "$GITHUB_OUTPUT"
-          fi
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
 
-  build:
+  build-linux:
     name: build (${{ matrix.target }})
     needs: version
     if: needs.version.outputs.build == 'true'
@@ -97,7 +87,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.version.outputs.targets) }}
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -114,75 +112,166 @@ jobs:
         run: |
           .github/scripts/retry.sh rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
           rustup default stable
-      - name: Install Linux build tools
-        if: contains(matrix.target, '-linux-')
+      - name: Install mold
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+        with:
+          make-default: false
+      - name: Link with mold
         run: |
-          pkgs=(mold)
-          if [[ "$TARGET" == *-musl ]]; then
-            pkgs+=(musl-tools)
-          fi
-          .github/scripts/retry.sh bash -c 'sudo apt-get update && sudo apt-get install -y "$@"' apt "${pkgs[@]}"
           mold --version
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Install the macOS build tools
-        if: endsWith(matrix.target, '-apple-darwin')
-        uses: ./.github/actions/macos-cross
-        with:
-          target: ${{ matrix.target }}
       - name: Build
-        env:
-          BUILD: ${{ endsWith(matrix.target, '-apple-darwin') && 'cargo-zigbuild zigbuild' || 'cargo build' }}
-        run: $BUILD --profile dist --locked --target "$TARGET" --bin drawbar
+        run: cargo build --profile dist --locked --target "$TARGET" --bin drawbar
       - name: Locate the binary
         run: echo "BIN=target/$TARGET/dist/drawbar" >> "$GITHUB_ENV"
       - name: Verify mold linked the binary
-        if: contains(matrix.target, '-linux-')
         run: |
           readelf -p .comment "$BIN"
           readelf -p .comment "$BIN" | grep -q 'mold '
       - name: The binary runs and reports the version
-        if: contains(matrix.target, '-linux-')
         run: test "$("$BIN" --version)" = "drawbar $VERSION"
-      - name: Check what Linux compiled for macOS
-        if: endsWith(matrix.target, '-apple-darwin')
-        run: python3 .github/scripts/check_macho.py "$BIN" "$TARGET"
-      - name: macOS signing happens on tags
-        if: endsWith(matrix.target, '-apple-darwin') && !startsWith(github.ref, 'refs/tags/v')
-        run: echo "::notice title=macOS signing skipped::$ARCHIVE holds an unsigned binary. The sign-macos job signs and notarizes the macOS builds on v* tags only, in the release environment."
       - name: Package
         run: |
           mkdir -p "dist/$ARCHIVE"
-          cp "$BIN" README.md LICENSE "dist/$ARCHIVE/"
-          case "$TARGET" in
-            *-linux-*) cp deploy/drawbar-*.service deploy/drawbar-*.timer deploy/drawbard.service "dist/$ARCHIVE/" ;;
-          esac
+          cp "$BIN" README.md LICENSE deploy/drawbar-*.service deploy/drawbar-*.timer deploy/drawbard.service "dist/$ARCHIVE/"
           cd dist
           tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
           tar -tzvf "$ARCHIVE.tar.gz"
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ (endsWith(matrix.target, '-apple-darwin') && startsWith(github.ref, 'refs/tags/v')) && 'unsigned-' || '' }}${{ env.ARCHIVE }}
+          name: ${{ env.ARCHIVE }}
           path: dist/${{ env.ARCHIVE }}.tar.gz
           if-no-files-found: error
 
+  build-macos:
+    name: build (${{ matrix.target }})
+    needs: version
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.macos == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCHIVE: drawbar-${{ needs.version.outputs.version }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          .github/scripts/retry.sh rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
+          rustup default stable
+      - name: Install the macOS build tools
+        uses: ./.github/actions/macos-cross
+        with:
+          target: ${{ matrix.target }}
+      - name: Build
+        run: cargo-zigbuild zigbuild --profile dist --locked --target "$TARGET" --bin drawbar
+      - name: Locate the binary
+        run: echo "BIN=target/$TARGET/dist/drawbar" >> "$GITHUB_ENV"
+      - name: Check what Linux compiled for macOS
+        run: python3 .github/scripts/check_macho.py "$BIN" "$TARGET"
+      - name: macOS signing happens on tags
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: echo "::notice title=macOS signing skipped::$ARCHIVE holds an unsigned binary. The sign-macos job signs and notarizes the macOS builds on v* tags only, in the release environment."
+      - name: Package
+        run: |
+          mkdir -p "dist/$ARCHIVE"
+          cp "$BIN" README.md LICENSE "dist/$ARCHIVE/"
+          cd dist
+          tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
+          tar -tzvf "$ARCHIVE.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && 'unsigned-' || '' }}${{ env.ARCHIVE }}
+          path: dist/${{ env.ARCHIVE }}.tar.gz
+          if-no-files-found: error
+
+  install-linux:
+    name: install (ubuntu-latest)
+    needs: [version, build-linux]
+    if: needs.version.outputs.build == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            deploy
+            .github/scripts
+            .github/actions/install-smoke
+      - uses: actions/download-artifact@v8
+        with:
+          name: drawbar-${{ needs.version.outputs.version }}-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/dist
+      - uses: ./.github/actions/install-smoke
+        with:
+          version: ${{ needs.version.outputs.version }}
+          target: x86_64-unknown-linux-musl
+          dist-dir: ${{ runner.temp }}/dist
+          is-tag: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+  install-macos:
+    name: install (macos-15)
+    needs: [version, build-macos]
+    if: >-
+      needs.version.outputs.build == 'true'
+      && needs.version.outputs.macos == 'true'
+      && !startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            deploy
+            .github/scripts
+            .github/actions/install-smoke
+      - uses: actions/download-artifact@v8
+        with:
+          name: drawbar-${{ needs.version.outputs.version }}-aarch64-apple-darwin
+          path: ${{ runner.temp }}/dist
+      - uses: ./.github/actions/install-smoke
+        with:
+          version: ${{ needs.version.outputs.version }}
+          target: aarch64-apple-darwin
+          dist-dir: ${{ runner.temp }}/dist
+          is-tag: "false"
+
   sign-macos:
-    name: sign (macOS)
+    name: sign and install (macOS)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [version, build]
+    needs: [version, build-macos]
     environment: release
-    permissions: {}
+    permissions:
+      contents: read
     runs-on: macos-15
     env:
       TARGETS: aarch64-apple-darwin x86_64-apple-darwin
       VERSION: ${{ needs.version.outputs.version }}
+      DIST_DIR: ${{ runner.temp }}/dist
     steps:
       - uses: actions/download-artifact@v8
         with:
           pattern: unsigned-*
-          path: dist
+          path: ${{ runner.temp }}/dist
           merge-multiple: true
       - name: Unpack the archives
-        working-directory: dist
+        working-directory: ${{ runner.temp }}/dist
         run: |
           for target in $TARGETS; do
             archive="drawbar-$VERSION-$target.tar.gz"
@@ -245,7 +334,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           for target in $TARGETS; do
-            bin="dist/drawbar-$VERSION-$target/drawbar"
+            bin="$DIST_DIR/drawbar-$VERSION-$target/drawbar"
             codesign --force --timestamp --options runtime \
               --identifier com.ottoops.drawbar \
               --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
@@ -267,7 +356,7 @@ jobs:
           (umask 077 && printf '%s\n' "$APPSTORE_PRIVATE_KEY" > "$key")
           for target in $TARGETS; do
             mkdir -p "$RUNNER_TEMP/notarize/$target"
-            cp "dist/drawbar-$VERSION-$target/drawbar" "$RUNNER_TEMP/notarize/$target/drawbar"
+            cp "$DIST_DIR/drawbar-$VERSION-$target/drawbar" "$RUNNER_TEMP/notarize/$target/drawbar"
           done
           ditto -c -k "$RUNNER_TEMP/notarize" "$zip"
           set +e
@@ -306,16 +395,8 @@ jobs:
             return 1
           }
           for target in $TARGETS; do
-            accepted "dist/drawbar-$VERSION-$target/drawbar"
+            accepted "$DIST_DIR/drawbar-$VERSION-$target/drawbar"
           done
-      - name: A quarantined copy runs
-        run: |
-          copy="$RUNNER_TEMP/quarantined/drawbar"
-          mkdir -p "$(dirname "$copy")"
-          cp "dist/drawbar-$VERSION-aarch64-apple-darwin/drawbar" "$copy"
-          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$copy"
-          got=$(perl -e 'alarm 60; exec @ARGV' "$copy" --version)
-          test "$got" = "drawbar $VERSION"
       - name: Delete the temporary keychain
         if: always()
         run: |
@@ -323,8 +404,16 @@ jobs:
           if [ -e "$KEYCHAIN" ]; then
             security delete-keychain "$KEYCHAIN"
           fi
+      - name: A quarantined copy runs
+        run: |
+          copy="$RUNNER_TEMP/quarantined/drawbar"
+          mkdir -p "$(dirname "$copy")"
+          cp "$DIST_DIR/drawbar-$VERSION-aarch64-apple-darwin/drawbar" "$copy"
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$copy"
+          got=$(perl -e 'alarm 60; exec @ARGV' "$copy" --version)
+          test "$got" = "drawbar $VERSION"
       - name: Repackage the signed binaries
-        working-directory: dist
+        working-directory: ${{ runner.temp }}/dist
         env:
           COPYFILE_DISABLE: "1"
         run: |
@@ -333,25 +422,42 @@ jobs:
           done
       - uses: actions/upload-artifact@v7
         with:
-          name: drawbar-${{ env.VERSION }}-aarch64-apple-darwin
-          path: dist/drawbar-${{ env.VERSION }}-aarch64-apple-darwin.tar.gz
+          name: drawbar-${{ env.VERSION }}-macos
+          path: |
+            ${{ runner.temp }}/dist/drawbar-${{ env.VERSION }}-aarch64-apple-darwin.tar.gz
+            ${{ runner.temp }}/dist/drawbar-${{ env.VERSION }}-x86_64-apple-darwin.tar.gz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - uses: actions/checkout@v7
         with:
-          name: drawbar-${{ env.VERSION }}-x86_64-apple-darwin
-          path: dist/drawbar-${{ env.VERSION }}-x86_64-apple-darwin.tar.gz
-          if-no-files-found: error
+          persist-credentials: false
+          sparse-checkout: |
+            deploy
+            .github/scripts
+            .github/actions/install-smoke
+      - uses: ./.github/actions/install-smoke
+        with:
+          version: ${{ env.VERSION }}
+          target: aarch64-apple-darwin
+          dist-dir: ${{ runner.temp }}/dist
+          is-tag: "true"
 
-  checksums:
-    name: checksums
-    if: >-
-      ${{ !cancelled() && needs.build.result == 'success'
-      && (needs.sign-macos.result == 'success'
-      || (needs.sign-macos.result == 'skipped' && !startsWith(github.ref, 'refs/tags/v'))) }}
-    needs: [build, sign-macos]
+  publish:
+    name: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, build-linux, build-macos, install-linux, sign-macos]
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
       - uses: actions/download-artifact@v8
         with:
           pattern: drawbar-*
@@ -360,226 +466,42 @@ jobs:
       - name: Write SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum drawbar-*.tar.gz > SHA256SUMS
+          expected=(
+            "drawbar-$VERSION-aarch64-apple-darwin.tar.gz"
+            "drawbar-$VERSION-aarch64-unknown-linux-gnu.tar.gz"
+            "drawbar-$VERSION-aarch64-unknown-linux-musl.tar.gz"
+            "drawbar-$VERSION-x86_64-apple-darwin.tar.gz"
+            "drawbar-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+            "drawbar-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::missing release archive $f"
+              exit 1
+            fi
+          done
+          actual=$(printf '%s\n' drawbar-*.tar.gz | wc -l)
+          if [ "$actual" -ne "${#expected[@]}" ]; then
+            echo "::error::expected ${#expected[@]} release archives, found $actual"
+            ls -la
+            exit 1
+          fi
+          sha256sum "${expected[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
           name: SHA256SUMS
           path: dist/SHA256SUMS
           if-no-files-found: error
-
-  install:
-    name: install (${{ matrix.os }})
-    if: ${{ !cancelled() && needs.checksums.result == 'success' }}
-    needs: [version, checksums]
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.version.outputs.installs) }}
-    runs-on: ${{ matrix.os }}
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      ARCHIVE: drawbar-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
-      DRAWBAR_RELEASES_URL: http://127.0.0.1:8765
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: drawbar-${{ needs.version.outputs.version }}-${{ matrix.target }}
-          path: dist
-      - uses: actions/download-artifact@v8
-        with:
-          name: SHA256SUMS
-          path: dist
-      - name: Serve the archives the way a GitHub Release does
-        run: |
-          mkdir -p "srv/download/v$VERSION"
-          cp dist/* "srv/download/v$VERSION/"
-      - name: Start a systemd user manager
-        if: runner.os == 'Linux'
-        run: |
-          sudo loginctl enable-linger "$USER"
-          runtime="/run/user/$(id -u)"
-          for _ in $(seq 30); do
-            [ -S "$runtime/bus" ] && break
-            sleep 1
-          done
-          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
-      - name: Install the latest release
-        run: |
-          python3 .github/scripts/fake_releases.py 8765 srv "v$VERSION" &
-          trap 'kill $!' EXIT
-          ready=false
-          for _ in $(seq 30); do
-            if curl -fsSI -o /dev/null http://127.0.0.1:8765/latest; then ready=true; break; fi
-            sleep 1
-          done
-          if [ "$ready" != true ]; then
-            echo "::error::the fake release host did not answer on :8765 after 30 tries"
-            exit 1
-          fi
-          deploy/install.sh
-      - name: The installed binary runs
-        run: test "$("$HOME/.local/bin/drawbar" --version)" = "drawbar $VERSION"
-      - name: The installed binary's signature (macOS)
-        if: runner.os == 'macOS'
-        env:
-          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        run: |
-          bin="$HOME/.local/opt/drawbar/drawbar"
-          codesign --verify --strict --verbose=2 "$bin"
-          details=$(codesign --display --verbose=2 "$bin" 2>&1)
-          echo "$details"
-          if grep -q '^Authority=Developer ID Application: ' <<< "$details"; then
-            spctl --assess --type open --context context:primary-signature --verbose=2 "$bin"
-          elif [ "$IS_TAG" = true ]; then
-            echo "::error::a release install must hold a Developer ID signed binary"
-            exit 1
-          else
-            echo "::notice::the installed binary is not Developer ID signed; this run had no signing secrets"
-          fi
-      - name: git runs through the ~/.local/bin/git shim
-        run: |
-          export PATH="$HOME/.local/bin:$PATH"
-          hash -r
-          test "$(command -v git)" = "$HOME/.local/bin/git"
-          test "$HOME/.local/bin/git" -ef "$HOME/.local/opt/drawbar/drawbar"
-          rm -f "$HOME/.cache/drawbar/real-git.cache"
-          git --version | tee git-version.txt
-          grep -Eq '^git version [0-9]' git-version.txt
-          drawbar status --json | tee status.json
-          python3 - <<'EOF'
-          import json
-          status = json.load(open("status.json"))
-          links = {link["name"]: link for link in status["install"]["links"]}
-          assert links["git"]["drawbar"], links["git"]
-          assert links["drawbar"]["drawbar"], links["drawbar"]
-          assert status["cache"]["state"] == "fresh", status["cache"]
-          EOF
-      - name: Reinstall from the local archive
-        run: |
-          timers=()
-          if [ "$RUNNER_OS" = Linux ]; then
-            timers=(--timers --drawbard)
-          fi
-          deploy/install.sh --archive "dist/$ARCHIVE" --sums dist/SHA256SUMS ${timers[@]+"${timers[@]}"}
-          test "$("$HOME/.local/bin/drawbar" --version)" = "drawbar $VERSION"
-      - name: The systemd units verify
-        if: runner.os == 'Linux'
-        run: |
-          units="$HOME/.config/systemd/user"
-          systemd-analyze --user verify "$units"/drawbar-*.service "$units"/drawbar-*.timer "$units"/drawbard.service
-          systemctl --user is-enabled drawbar-maintenance.timer drawbar-gc-daemons.timer drawbard.service
-          systemd-analyze --user verify "$units"/cargo-lane.slice "$units"/cargo-lane-*.service "$units"/cargo-lane-*.timer
-      - name: cargo builds in the cargo lane's slice
-        if: runner.os == 'Linux'
-        run: |
-          export PATH="$HOME/.local/bin:$PATH"
-          hash -r
-          test "$(command -v cargo)" = "$HOME/.local/bin/cargo"
-          test "$HOME/.local/bin/cargo" -ef "$HOME/.local/opt/drawbar/drawbar"
-          cargo --version | grep -Eq '^cargo [0-9]'
-          project="$RUNNER_TEMP/lane-check"
-          cargo new --quiet --vcs none "$project"
-          cat > "$project/build.rs" <<'EOF'
-          fn main() {
-              let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-              assert!(cgroup.contains("/cargo-lane.slice/"), "built outside cargo-lane.slice: {cgroup}");
-          }
-          EOF
-          (cd "$project" && cargo build)
-      - name: drawbard answers
-        if: runner.os == 'Linux'
-        run: |
-          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-          for _ in $(seq 50); do
-            state=$("$HOME/.local/bin/drawbar" status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["drawbard"]["state"])')
-            [ "$state" = running ] && break
-            sleep 0.2
-          done
-          if [ "$state" != running ]; then
-            echo "::error::drawbard is $state after drawbar install --drawbard"
-            systemctl --user status drawbard.service || true
-            exit 1
-          fi
-      - name: Uninstall
-        run: |
-          deploy/install.sh --uninstall
-          test ! -e "$HOME/.local/bin/drawbar"
-          test ! -e "$HOME/.local/bin/git"
-          test ! -e "$HOME/.local/opt/drawbar/drawbar"
-          test ! -e "$HOME/.local/bin/cargo"
-          test ! -e "$HOME/.local/opt/drawbar/lane"
-          if compgen -G "$HOME/.config/systemd/user/drawbar*" > /dev/null || compgen -G "$HOME/.config/systemd/user/cargo-lane*" > /dev/null; then
-            echo "::error::drawbar units are still installed"
-            ls -l "$HOME/.config/systemd/user"
-            exit 1
-          fi
-      - name: System git is back
-        run: |
-          export PATH="$HOME/.local/bin:$PATH"
-          hash -r
-          real=$(command -v git)
-          echo "git is $real"
-          test "$real" != "$HOME/.local/bin/git"
-          git --version | grep -Eq '^git version [0-9]'
-      - name: The real cargo is back
-        if: runner.os == 'Linux'
-        run: |
-          export PATH="$HOME/.local/bin:$PATH"
-          hash -r
-          real=$(command -v cargo)
-          echo "cargo is $real"
-          test "$real" != "$HOME/.local/bin/cargo"
-          cargo --version | grep -Eq '^cargo [0-9]'
-
-  attest:
-    name: attest
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: checksums
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: SHA256SUMS
-          path: dist
       - uses: actions/attest-build-provenance@v4
         with:
           subject-checksums: dist/SHA256SUMS
-
-  publish:
-    name: publish
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [version, attest, install]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: drawbar-*
-          path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: SHA256SUMS
-          path: dist
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.version.outputs.version }}
         run: |
           notes="$RUNNER_TEMP/release-notes.md"
           if python3 .github/scripts/changelog_notes.py CHANGELOG.md "$VERSION" > "$notes"; then

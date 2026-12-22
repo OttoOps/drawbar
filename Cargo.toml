@@ -25,6 +25,10 @@ unsafe_code = "deny"
 
 [profile.dist]
 inherits = "release"
+opt-level = "s"
 strip = true
-lto = "thin"
-codegen-units = 4
+lto = "off"
+codegen-units = 16
+
+[profile.dist.package."*"]
+opt-level = 3
