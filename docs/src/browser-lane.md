@@ -71,10 +71,10 @@ the command, with `env NAME=value`. A service on this machine cannot be reached
 from there.
 
 When the command fails, `test-results/` and `playwright-report/` come back to
-the same directory here, if git ignores them. They replace files of the same name
-from an earlier run and leave the others. A local Playwright run deletes all of
-`test-results/` when it starts. A directory that the command made a link does not
-come back.
+the same directory here. They replace files of the same name from an earlier run
+and leave the others. A local Playwright run deletes all of `test-results/` when
+it starts. A directory does not come back, and the lane says so, when git does
+not ignore it here or tracks a file in it, or when it is a link on either side.
 
 When files cannot be copied back, the lane says so and deletes the sandbox. A
 command that passed then exits `75`. One that failed keeps its own code.
