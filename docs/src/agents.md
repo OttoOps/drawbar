@@ -87,8 +87,10 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
 - With the npm shell active, ordinary `npx playwright test`, `npm exec` and npm
   scripts that call `playwright test`, `vitest run`, `tsc --noEmit` or
   `vite build` also use Boat. Vite builds replace a Git-ignored `dist/` once the
-  new files have arrived. A build that sets `emptyOutDir` to `false` on its command
-  line or literally in its Vite config adds to `dist/` instead.
+  transfer succeeds and the new files pass validation. A build that sets
+  `emptyOutDir` to `false` on its command line or literally in its Vite config
+  adds to `dist/`. A failed transfer leaves the last build in place. Automatic
+  output refuses links, special files and nested repositories.
   Use the explicit lane for custom output paths or an entire multi-step script.
   Custom browser commands such as an `e2e` script that starts a Node helper
   can stop with exit 77. Use `browser-lane -- npm run e2e` for the entire

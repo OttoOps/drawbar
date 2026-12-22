@@ -28,6 +28,9 @@ case $1 in
     id=$2; shift 3
     [[ -z ${FAKE_LIST_LOST:-} || "$*" != *"; echo end; }" ]] || { in_sandbox "$id" "${*%% && *}"; exit 255; }
     [[ -z ${FAKE_COPY_LOST:-} || "$*" != *"tar cf - -C $FAKE_COPY_LOST ."* ]] || { head -c 700 /dev/zero; exit 255; }
+    if [[ -n ${FAKE_COPY_LATE:-} && "$*" == *"tar cf - -C ~/.browser-lane/out ."* ]]; then
+      in_sandbox "$id" "$*; exit 255"
+    fi
     in_sandbox "$id" "$*" ;;
   exec)
     printf 'exec %s\n' "$2" >> "$FAKE_LOG/boat.calls"
@@ -55,7 +58,9 @@ printf '%s\n' "$*" >> "$FAKE_LOG/npx.calls"
 if [ "$1 $2" = "vite build" ]; then
   [ ! -e fail.build ] || exit 1
   [ ! -e empty.build ] || exit 0
-  mkdir -p "${!#}/assets" && printf 'remote assets' > "${!#}/index.html" && touch "${!#}/assets/$(cat asset.name 2>/dev/null || echo index.js)"
+  mkdir -p "${!#}/assets" && printf 'remote assets' > "${!#}/index.html" || exit 1
+  touch "${!#}/assets/$(cat asset.name 2>/dev/null || echo index.js)" || exit 1
+  [ ! -e linked.build ] || ln -s /tmp "${!#}/linked"
   exit $?
 fi
 [ "$1 $2" = "playwright test" ] || exit 0
@@ -118,6 +123,58 @@ class BrowserLaneTest(LaneHarness):
     def browser(self, *args: str, cwd: Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["browser-lane", *args], cwd=cwd or self.web, env=self.lane_env(**extra),
                               capture_output=True, text=True, check=False, timeout=60)
+
+    def vite(self, **extra: str) -> subprocess.CompletedProcess[str]:
+        return self.browser("--npm-command", "vite", "build", cwd=self.web, T3CODE_THREAD_ID="agent",
+                            DRAWBAR_AGENT_POLICY="boat", DRAWBAR_NPM_PATH=os.environ["PATH"], **extra)
+
+    def test_automatic_vite_replaces_only_a_complete_ignored_tree(self) -> None:
+        dist = self.web / "dist"
+        (dist / "assets").mkdir(parents=True)
+        stale = dist / "assets/index-old.js"
+        stale.write_text("old")
+        (dist / "index.html").write_text("previous")
+        for env in ({"FAKE_COPY_LOST": "~/.browser-lane/out"}, {"FAKE_COPY_LATE": "yes"}):
+            with self.subTest(env=env):
+                r = self.vite(**env)
+                self.assertEqual(r.returncode, 75, r.stderr)
+                self.assertEqual((dist / "index.html").read_text(), "previous")
+                self.assertEqual(stale.read_text(), "old")
+        write_exe(self.fake / "mv", """#!/bin/sh
+if [ "$1" = --help ]; then echo 'mv OLD NEW'; exit 0; fi
+case "$*" in */new*) exit 1 ;; esac
+exec /usr/bin/mv "$@"
+""")
+        self.assertEqual(self.vite().returncode, 75)
+        self.assertEqual((dist / "index.html").read_text(), "previous")
+        self.assertEqual(stale.read_text(), "old")
+        (self.fake / "mv").unlink()
+        r = self.vite()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((dist / "index.html").read_text(), "remote assets")
+        self.assertEqual([f.name for f in stale.parent.iterdir()], ["index.js"])
+        self.assertEqual(list(self.web.glob(".browser-lane.*")), [])
+
+    def test_vite_refuses_an_unsafe_destination_or_archive(self) -> None:
+        dist = self.web / "dist"
+        other = self.tmp / "other"
+        other.mkdir()
+        dist.symlink_to(other, target_is_directory=True)
+        self.assertEqual(self.vite().returncode, 77)
+        dist.unlink()
+        dist.mkdir()
+        saved = dist / "kept"
+        saved.write_text("safe")
+        self.git("add", "-f", "web/dist/kept")
+        self.assertEqual(self.vite().returncode, 77)
+        self.assertFalse(self.calls("boat"))
+        self.git("rm", "--cached", "web/dist/kept")
+        (self.web / "linked.build").touch()
+        r = self.vite()
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(saved.read_text(), "safe")
+        self.assertFalse((dist / "index.html").exists())
+        self.assertEqual(list(other.iterdir()), [])
 
     def verbs(self) -> list[str]:
         return [c.split(" ", 1)[0] for c in self.calls("boat")]
