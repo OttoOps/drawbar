@@ -308,6 +308,10 @@ pub struct Member {
     pub holder: Option<Holder>,
     /// When a lease no process holds ends.
     pub lease_until: Option<u64>,
+    /// Charged through the remote auto-stop, even between leases.
+    pub budget_until: Option<u64>,
+    /// The sandbox size at admission, in half-units.
+    pub budget_halves: Option<u64>,
     /// When the lease was last used.
     pub last_active: Option<u64>,
     /// The token of the lease it is under, which `drawbar pool release` names to end that lease
@@ -353,6 +357,8 @@ impl Member {
             since: t,
             holder: Some(holder),
             lease_until: None,
+            budget_until: None,
+            budget_halves: None,
             last_active: None,
             lease: None,
             owner: None,
@@ -449,6 +455,12 @@ impl Member {
         if let Some(until) = self.lease_until {
             map.insert("leaseUntil".into(), json!(until));
         }
+        if let Some(until) = self.budget_until {
+            map.insert("budgetUntil".into(), json!(until));
+        }
+        if let Some(halves) = self.budget_halves {
+            map.insert("budgetHalves".into(), json!(halves));
+        }
         if let Some(active) = self.last_active {
             map.insert("lastActive".into(), json!(active));
         }
@@ -519,6 +531,8 @@ impl Member {
                 Some(v) => Some(Holder::from_json(v)?),
             },
             lease_until: opt_number("leaseUntil")?,
+            budget_until: opt_number("budgetUntil")?,
+            budget_halves: opt_number("budgetHalves")?,
             last_active: opt_number("lastActive")?,
             lease: text("lease"),
             owner: text("owner"),

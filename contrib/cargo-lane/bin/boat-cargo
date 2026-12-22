@@ -90,6 +90,7 @@ pool_run() {
   pool_acquire "$ttl"
   rc=$?
   if [ "$rc" != 0 ]; then
+    [ "$rc" != 77 ] || { cl_say "$PL_WHY"; cl_run_note outcome '"refused"'; exit 77; }
     [ "$rc" = 1 ] || infra_retry=1 infra_box=$PL_FAILED_ID infra_slot=$PL_FAILED_SLOT
     infra "no pool sandbox for $slug: $PL_WHY"
   fi

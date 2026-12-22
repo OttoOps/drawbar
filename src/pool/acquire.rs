@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::boat::{self, Kind, Sandbox, limit};
-use super::budget;
+use super::budget::{self, Runtime};
 use super::holder::Holder;
 use super::names;
 use super::shape;
@@ -387,7 +387,8 @@ fn lease(m: &mut Member, holder: Option<Holder>, ttl: u64) {
     let t = now();
     m.status = Status::Leased;
     m.holder = holder;
-    m.lease_until = Some(t + ttl);
+    m.lease_until = Some(t.saturating_add(ttl));
+    m.budget_until = m.budget_until.map(|until| until.saturating_add(t.saturating_sub(m.since)));
     m.last_active = Some(t);
     m.lease = Some(token("lease"));
     m.since = t;
@@ -415,6 +416,13 @@ pub fn observe(d: &mut Data, list: &BTreeMap<String, Sandbox>, listed_at: u64) -
         }
         if let Some(sb) = listed(list, m) {
             m.running = sb.kind() == Kind::Running;
+            if m.status != Status::Starting && m.since <= listed_at {
+                if sb.kind() == Kind::Stopped {
+                    m.budget_until = None;
+                } else {
+                    m.budget_until = m.budget_until.max(sb.archive_after);
+                }
+            }
             return true;
         }
         let settled = matches!(m.status, Status::Free | Status::Leased);
@@ -472,12 +480,13 @@ impl Pool<'_> {
     /// # Errors
     ///
     /// Why the budget refuses them, or why it could not be read.
-    pub fn begin_start(
+    fn begin_start(
         &self,
         policy: Policy,
         group: Option<&str>,
         count: u64,
         holder: Option<Holder>,
+        runtime: Option<Runtime<'_>>,
     ) -> Result<Ticket<'_>, String> {
         let _lock = self.store.start_lock(START_LOCK_WAIT)?;
         let read_ms = now_ms();
@@ -491,10 +500,35 @@ impl Pool<'_> {
             if policy == Policy::Agent {
                 self.within_current_limits(d, &lim, group, in_flight, percent)?;
             }
+            if let Some(runtime) = runtime {
+                runtime.reserve(d, self.cfg, &lim, now())?;
+            } else {
+                budget::check_hours(&lim, self.cfg, budget::committed(d, self.cfg, now(), None))?;
+            }
             d.starts.push(Start { token: token.clone(), policy, count, holder, at: now() });
             Ok::<_, String>(())
         })??;
         Ok(Ticket::new(self.store, token))
+    }
+
+    fn reserve_runtime(&self, runtime: Runtime<'_>, ticket: Option<Policy>) -> Result<(), String> {
+        if self.cfg.min_plan_hours == 0 && ticket.is_none() {
+            return Ok(());
+        }
+        let read_ms = now_ms();
+        let lim = boat::limits(self.boat)?;
+        self.store.with(|d| {
+            if let Some(policy) = ticket {
+                let others = d.in_flight_since(read_ms).saturating_sub(1);
+                budget::verdict(&lim, self.cfg, policy, None, 1, others, false)?;
+            }
+            runtime.reserve(d, self.cfg, &lim, now())
+        })?
+    }
+
+    fn cargo_runtime<'a>(&self, key: &'a str, seconds: u64, machine: Option<&str>) -> Runtime<'a> {
+        let halves = shape::machine_halves(machine.or(Some(&self.cfg.cargo.machine_type)));
+        Runtime { key, seconds, halves }
     }
 
     /// Whether the agent sandboxes that run, with the one this process is starting, stay within
@@ -538,7 +572,7 @@ impl Pool<'_> {
     ///
     /// Why the batch may not start.
     pub fn mutants(&self, count: u64, holder: Option<Holder>) -> Result<Batch, Refusal> {
-        let ticket = self.begin_start(Policy::Mutants, None, count, holder).map_err(Refusal::now)?;
+        let ticket = self.begin_start(Policy::Mutants, None, count, holder, None).map_err(Refusal::now)?;
         Ok(Batch { token: ticket.keep(), count })
     }
 
@@ -615,6 +649,8 @@ impl Pool<'_> {
                 self.plan_agent(d, req, &list, group)
             })
             .map_err(Refusal::now)?;
+        let seconds = backstop;
+        let halves = shape::half_sizes(&req.options);
         let backstop = backstop.to_string();
         match plan {
             Plan::Wait(why) => Ok(Agent::Wait(why, Duration::from_secs(5))),
@@ -636,6 +672,9 @@ impl Pool<'_> {
             }
             Plan::Reuse(key) => {
                 let claim = Claim::new(self.store, key.clone(), self.me);
+                if let Err(why) = self.reserve_runtime(Runtime { key: &key, seconds, halves }, None) {
+                    return Ok(Agent::Wait(why, Duration::from_secs(15)));
+                }
                 let extended = self.boat.call(&["extend", &key, "--ttl", &backstop, "--json"], limit::CHANGE).ok;
                 if extended {
                     let grant = claim.finish(|m| {
@@ -664,7 +703,8 @@ impl Pool<'_> {
             }
             Plan::Resume(key) => {
                 let claim = Claim::new(self.store, key.clone(), self.me);
-                let ticket = match self.begin_start(Policy::Agent, group, 1, Some(self.me)) {
+                let runtime = Runtime { key: claim.key(), seconds, halves };
+                let ticket = match self.begin_start(Policy::Agent, group, 1, Some(self.me), Some(runtime)) {
                     Ok(ticket) => ticket,
                     Err(why) => {
                         return Ok(Agent::Wait(format!("cannot start a sandbox: {why}"), Duration::from_secs(15)));
@@ -689,7 +729,8 @@ impl Pool<'_> {
             }
             Plan::Create(key) => {
                 let mut claim = Claim::new(self.store, key, self.me);
-                let ticket = match self.begin_start(Policy::Agent, group, 1, Some(self.me)) {
+                let runtime = Runtime { key: claim.key(), seconds, halves };
+                let ticket = match self.begin_start(Policy::Agent, group, 1, Some(self.me), Some(runtime)) {
                     Ok(ticket) => ticket,
                     Err(why) => {
                         return Ok(Agent::Wait(format!("cannot start a sandbox: {why}"), Duration::from_secs(15)));
@@ -967,6 +1008,7 @@ impl Pool<'_> {
         if let Some(key) = take {
             let hydrated = list.get(&key).and_then(|s| s.hydrated);
             let claim = Claim::new(self.store, key.clone(), self.me);
+            self.reserve_runtime(self.cargo_runtime(&key, ttl, None), None).map_err(Refusal::now)?;
             if !self.boat.call(&["extend", &key, "--ttl", &ttl.to_string(), "--json"], limit::CHANGE).ok {
                 let name = self
                     .store
@@ -1026,7 +1068,8 @@ impl Pool<'_> {
         for key in &stopped {
             let Some(claim) = self.claim_if_free(key) else { continue };
             still_held(holder)?;
-            let ticket = match self.begin_start(Policy::Cargo, None, 1, Some(self.me)) {
+            let runtime = self.cargo_runtime(key, ttl, None);
+            let ticket = match self.begin_start(Policy::Cargo, None, 1, Some(self.me), Some(runtime)) {
                 Ok(ticket) => ticket,
                 Err(why) => return Ok(Err((why, held))),
             };
@@ -1103,7 +1146,8 @@ impl Pool<'_> {
             if let Err(refusal) = still_held(holder) {
                 return Slot::Failed(refusal);
             }
-            let ticket = match self.begin_start(Policy::Cargo, None, 1, Some(self.me)) {
+            let runtime = self.cargo_runtime(key, req.ttl.unwrap_or(self.cfg.cargo.ttl_secs), None);
+            let ticket = match self.begin_start(Policy::Cargo, None, 1, Some(self.me), Some(runtime)) {
                 Ok(ticket) => ticket,
                 Err(why) => return Slot::Nothing(why),
             };
@@ -1157,20 +1201,26 @@ impl Pool<'_> {
             Err(why) => return Slot::Failed(Refusal::now(why)),
         };
         let mut claim = Claim::new(self.store, key, self.me);
+        let ttl_secs = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
+        let runtime = self.cargo_runtime(claim.key(), ttl_secs, None);
         let ticket = match ticket {
-            Some(ticket) => ticket,
+            Some(ticket) => {
+                if let Err(why) = self.reserve_runtime(runtime, Some(Policy::Cargo)) {
+                    return Slot::Nothing(why);
+                }
+                ticket
+            }
             None => {
                 if let Err(refusal) = still_held(holder) {
                     return Slot::Failed(refusal);
                 }
-                match self.begin_start(Policy::Cargo, None, 1, Some(self.me)) {
+                match self.begin_start(Policy::Cargo, None, 1, Some(self.me), Some(runtime)) {
                     Ok(ticket) => ticket,
                     Err(why) => return Slot::Nothing(why),
                 }
             }
         };
         let name = claim.key().trim_start_matches("pending-").to_owned();
-        let ttl_secs = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
         let ttl = ttl_secs.to_string();
         let args = [
             "new",
@@ -1337,14 +1387,16 @@ impl Pool<'_> {
         }
         let mut claim = Claim::new(self.store, key, self.me);
         still_held(holder)?;
+        let ttl = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
+        let runtime = self.cargo_runtime(claim.key(), ttl, req.machine_type.as_deref());
         let ticket = match &req.batch {
             Some(batch) => {
+                self.reserve_runtime(runtime, Some(Policy::Mutants)).map_err(Refusal::now)?;
                 let drawn = self.store.with(|d| d.draw(batch, self.me)).map_err(Refusal::now)?;
                 Ticket::new(self.store, drawn.map_err(Refusal::now)?)
             }
-            None => self.begin_start(Policy::Cargo, None, 1, Some(self.me)).map_err(Refusal::now)?,
+            None => self.begin_start(Policy::Cargo, None, 1, Some(self.me), Some(runtime)).map_err(Refusal::now)?,
         };
-        let ttl = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
         let ttl_text = ttl.to_string();
         let machine_type = req.machine_type.as_deref().unwrap_or(&self.cfg.cargo.machine_type);
         let args = [

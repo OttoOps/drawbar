@@ -585,7 +585,17 @@ pub struct Run {
 /// takes the settings past [`MAX_SETTINGS_BYTES`], which leaves the config file in force, and a config
 /// file that does, which leaves the lane on the defaults. A refused key's line names the value the
 /// override asked for, never the one it keeps, which can hold private repository names.
-pub fn for_run(location: &Location, env: impl Fn(&str) -> Option<OsString>, mut warn: impl FnMut(&str)) -> Run {
+pub fn for_run(location: &Location, env: impl Fn(&str) -> Option<OsString>, warn: impl FnMut(&str)) -> Run {
+    let agent = AGENT_ENV.iter().any(|name| env(name).is_some_and(|value| !value.is_empty()));
+    for_session(location, env, agent, warn)
+}
+
+pub(crate) fn for_session(
+    location: &Location,
+    env: impl Fn(&str) -> Option<OsString>,
+    agent: bool,
+    mut warn: impl FnMut(&str),
+) -> Run {
     let home = location.home.as_deref();
     let file = location.file.as_deref();
     let shown = file.map_or_else(|| "no config file".to_owned(), |file| file.display().to_string());
@@ -606,7 +616,6 @@ pub fn for_run(location: &Location, env: impl Fn(&str) -> Option<OsString>, mut 
     if let Some(path) = &path {
         match read_table(path, home) {
             Ok(Some((table, over))) => {
-                let agent = AGENT_ENV.iter().any(|name| env(name).is_some_and(|value| !value.is_empty()));
                 if agent {
                     for (old, new) in settings(&base).iter().zip(settings(&over)) {
                         let set: Vec<(&str, &Value)> =

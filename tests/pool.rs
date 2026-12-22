@@ -35,7 +35,7 @@ case $1 in
   limits)
     used=$(cat "$D/used" 2>/dev/null || echo 0)
     left=$(cat "$D/starts_left" 2>/dev/null || echo 500)
-    printf '{"canStart":true,"startWindowFull":null,"planIncluded":%s,"starts":{"day":{"used":%s,"remaining":%s,"limit":%s},"hour":%s,"minute":{"remaining":10}}}\n' "$(cat "$D/plan" 2>/dev/null || echo '{"vmHoursRemaining":500}')" "$used" $((left - used)) "$(cat "$D/day_limit" 2>/dev/null || echo null)" "$(cat "$D/hour" 2>/dev/null || echo '{"remaining":100}')" ;;
+    printf '{"canStart":true,"startWindowFull":null,"planIncluded":%s,"starts":{"day":{"used":%s,"remaining":%s,"limit":%s},"hour":%s,"minute":{"remaining":%s}}}\n' "$(cat "$D/plan" 2>/dev/null || echo '{"vmHoursRemaining":500}')" "$used" $((left - used)) "$(cat "$D/day_limit" 2>/dev/null || echo null)" "$(cat "$D/hour" 2>/dev/null || echo '{"remaining":100}')" "$(cat "$D/minute" 2>/dev/null || echo 10)" ;;
   list)
     printf '{"sandboxes":['
     sep=""
@@ -247,6 +247,117 @@ impl Drop for Sleeper {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn invalid_settings_do_not_start_a_different_pool() {
+    let env = Env::new("[pool.agent]\nmax_running=1\n[lane.browser]\nworkres=2\n");
+    let (code, why) = env.json(&["acquire", "agent"]);
+    assert_eq!(code, 75, "{why}");
+    assert!(why["error"].as_str().unwrap().contains("workres"), "{why}");
+    assert_eq!(env.used(), 0);
+    let shim = env.at("bin/shim/boat");
+    fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(DRAWBAR, &shim).unwrap();
+    let out = Command::new(shim)
+        .env_clear()
+        .env("HOME", env.at("home"))
+        .env("XDG_CONFIG_HOME", env.at("config"))
+        .env("FAKE_BOAT_DIR", env.at("boat"))
+        .env("PATH", format!("{}:/usr/bin:/bin", env.at("bin").display()))
+        .arg("new")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("workres"));
+    assert_eq!(env.used(), 0);
+}
+
+#[test]
+fn the_plan_reserve_blocks_a_warm_extension_without_spending_a_start() {
+    let env = Env::new(QUICK);
+    let agent = env.ok(&["acquire", "agent", "--", "--type", "large"]);
+    let rust = env.ok(&cargo("acme/widgets"));
+    for lease in [agent, rust] {
+        env.ok(&["release", lease["id"].as_str().unwrap()]);
+    }
+    fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":39.9}"#).unwrap();
+    for args in [vec!["acquire", "agent", "--", "--type", "large"], cargo("acme/widgets")] {
+        let (code, why) = env.json(&args);
+        assert_eq!(code, 75, "{args:?}: {why}");
+        assert!(why["error"].as_str().unwrap().contains("min_plan_hours"), "{why}");
+    }
+    assert!(env.calls("extend").is_empty());
+    assert_eq!(env.used(), 2);
+    let status = env.status();
+    assert!(!class_may_start(&status, "agent"));
+    assert_eq!(status["plan"]["minPlanHours"], 40);
+    assert!(status["plan"]["hoursCommitted"].as_f64().unwrap() > 4.0);
+    fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":500}"#).unwrap();
+    assert_eq!(env.ok(&cargo("acme/widgets"))["via"], "running");
+    assert_eq!(env.used(), 2);
+}
+
+#[test]
+fn the_plan_reserve_counts_outstanding_runtime_across_classes() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":46}"#).unwrap();
+    let first = env.ok(&cargo("acme/widgets"));
+    let (code, why) = env.json(&["acquire", "agent", "--ttl", "7200", "--", "--type", "large"]);
+    assert_eq!(code, 75, "{why}");
+    assert!(why["error"].as_str().unwrap().contains("min_plan_hours"), "{why}");
+    assert_eq!(env.used(), 1);
+    env.ok(&["release", first["id"].as_str().unwrap()]);
+    assert_eq!(env.ok(&cargo("acme/widgets"))["via"], "running");
+    assert_eq!(env.used(), 1);
+}
+
+#[test]
+fn simultaneous_acquires_cannot_spend_the_same_included_hours() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":46}"#).unwrap();
+    let children: Vec<_> = (0..6)
+        .map(|i| {
+            env.command(&cargo(&format!("acme/repo-{i}")))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut granted = 0;
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        match out.status.code() {
+            Some(0) => granted += 1,
+            Some(75) => assert!(String::from_utf8_lossy(&out.stdout).contains("min_plan_hours"), "{out:?}"),
+            _ => panic!("{out:?}"),
+        }
+    }
+    assert_eq!(granted, 1);
+    assert_eq!(env.used(), 1);
+}
+
+#[test]
+fn an_expensive_one_shot_cannot_cross_the_plan_floor() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":43}"#).unwrap();
+    let (code, why) = env.json(&[
+        "acquire",
+        "oneshot",
+        "--name",
+        "cargo-lane-run-widgets-12-1",
+        "--from",
+        "base",
+        "--type",
+        "xlarge",
+        "--ttl",
+        "3600",
+    ]);
+    assert_eq!(code, 75, "{why}");
+    assert!(why["error"].as_str().unwrap().contains("min_plan_hours"), "{why}");
+    assert_eq!(env.used(), 0);
+    assert!(env.calls("new").is_empty());
 }
 
 #[test]
@@ -745,6 +856,10 @@ fn a_group_holds_and_starts_no_more_than_its_own_limits() {
 fn a_mutants_batch_counts_every_start_first_and_yields_to_a_waiting_agent() {
     let env = Env::new("[pool.agent]\nmax_running = 1\nwait_secs = 30\n");
     env.starts_left(300);
+    let (code, short) = env.json(&["acquire", "mutants", "--count", "11"]);
+    assert_eq!(code, 75);
+    assert!(short["error"].as_str().unwrap().contains("this minute"), "{short}");
+    fs::write(env.at("boat/minute"), "100").unwrap();
     let (code, refused) = env.json(&["acquire", "mutants", "--count", "60"]);
     assert_eq!(code, 75);
     assert!(refused["error"].as_str().unwrap().contains("more than 250 remain, and needs 60"), "{refused}");
@@ -930,7 +1045,7 @@ fn refuses_what_the_pool_never_serves_and_bad_usage() {
 }
 
 #[test]
-fn a_broken_config_warns_and_keeps_the_default_reserves() {
+fn a_broken_pool_config_fails_before_using_any_defaults() {
     let env = Env::new("[pool.cargo]\nstart_reserve = \"none\"\n");
     env.starts_left(100);
     fs::write(
@@ -941,7 +1056,7 @@ fn a_broken_config_warns_and_keeps_the_default_reserves() {
     let out = env.pool(&["acquire", "agent", "--wait", "0", "--", "--type", "large"]);
     assert_eq!(out.status.code(), Some(75));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("drawbar: ignoring") && stderr.contains("unknown key `pool.start_reserve`"), "{stderr}");
+    assert!(stderr.contains("Fix the config") && stderr.contains("unknown key `pool.start_reserve`"), "{stderr}");
     assert!(env.calls("new").is_empty());
 }
 

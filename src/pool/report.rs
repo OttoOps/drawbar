@@ -27,11 +27,17 @@ pub fn run(pool: &Pool<'_>, json: bool) -> ExitCode {
     let limits = boat::limits(pool.boat);
     let list = boat::list(pool.boat);
     let t = now();
+    let mut seen = data.clone();
+    if let Ok(list) = &list {
+        observe(&mut seen, list, t);
+    }
+    let reserved = budget::committed(&seen, pool.cfg, t, None);
     let classes: Vec<(Policy, Result<(), String>)> = [Policy::Cargo, Policy::Agent, Policy::Mutants]
         .into_iter()
         .map(|policy| {
             let verdict = limits.as_ref().map_err(Clone::clone).and_then(|lim| {
-                budget::verdict(lim, pool.cfg, policy, None, 1, data.in_flight(), data.interactive_waiting())
+                budget::verdict(lim, pool.cfg, policy, None, 1, data.in_flight(), data.interactive_waiting())?;
+                budget::check_hours(lim, pool.cfg, reserved)
             });
             (policy, verdict)
         })
@@ -45,11 +51,7 @@ pub fn run(pool: &Pool<'_>, json: bool) -> ExitCode {
     members.sort_by(|a, b| (a.class.name(), &a.name).cmp(&(b.class.name(), &b.name)));
     let grown = data.grown(t);
     let cfg = &pool.cfg.agent.grown(grown);
-    let load = list.as_ref().ok().map(|list| {
-        let mut seen = data.clone();
-        observe(&mut seen, list, t);
-        Load::of(&seen)
-    });
+    let load = list.as_ref().ok().map(|_| Load::of(&seen));
     let ease = limits.as_ref().ok().and_then(|lim| {
         budget::ease(lim, pool.cfg, budget::reserve(pool.cfg, Policy::Agent, None), data.in_flight(), t)
     });
@@ -95,6 +97,9 @@ pub fn run(pool: &Pool<'_>, json: bool) -> ExitCode {
             })
             .collect();
         output::print_json(&json!({
+            "plan": {"hoursRemaining": limits.as_ref().ok().and_then(|l| l.plan_hours),
+                     "hoursCommitted": budget::hours(reserved), "minPlanHours": pool.cfg.min_plan_hours,
+                     "paidStart": limits.as_ref().ok().map(|l| l.paid_start)},
             "starts": limits_json, "inFlight": data.in_flight(), "waiting": data.waiters.len(),
             "classes": classes_json, "members": members_json,
             "agents": {
@@ -114,6 +119,15 @@ pub fn run(pool: &Pool<'_>, json: bool) -> ExitCode {
                 data.in_flight()
             ),
             Err(why) => println!("boat starts today: unknown ({why})"),
+        }
+        if let Ok(lim) = &limits {
+            println!(
+                "included VM-hours: {} left, {:.2} through auto-stop, {} reserved{}",
+                lim.plan_hours.map_or("?".to_owned(), |n| format!("{n:.2}")),
+                budget::hours(reserved),
+                pool.cfg.min_plan_hours,
+                if lim.paid_start { ", next start costs extra" } else { "" }
+            );
         }
         for (policy, verdict) in &classes {
             let reserve = budget::reserve(pool.cfg, *policy, None).day;

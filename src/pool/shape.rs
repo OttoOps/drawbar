@@ -32,8 +32,19 @@ const VALUE_OPTIONS: [&str; 19] = [
 ];
 
 /// Options that do not change what sandbox `boat new` makes.
-const NOT_SHAPE: [&str; 10] =
-    ["--name", "--ttl", "--json", "--no-update", "--fail-fast", "--no-auto-stop", "--count", "--wait", "--yes", "-y"];
+const NOT_SHAPE: [&str; 11] = [
+    "--name",
+    "--ttl",
+    "--hours",
+    "--json",
+    "--no-update",
+    "--fail-fast",
+    "--no-auto-stop",
+    "--count",
+    "--wait",
+    "--yes",
+    "-y",
+];
 
 /// Options that pick another boat account or server, which every boat call of the pool would have
 /// to use too, or another machine.
@@ -86,7 +97,12 @@ pub fn parse(args: &[String]) -> Result<Request, Refused> {
         (None, Some(hours)) => parse_secs(hours).map(|h| (h * 3600.0) as u64),
         (None, None) => None,
     };
-    let mut items: Vec<Opt> = pairs.into_iter().filter(|(k, _)| !NOT_SHAPE.contains(&k.as_str())).collect();
+    let machine = last("--type").map(str::to_owned);
+    let mut items: Vec<Opt> =
+        pairs.into_iter().filter(|(k, _)| k != "--type" && !NOT_SHAPE.contains(&k.as_str())).collect();
+    if let Some(machine) = machine {
+        items.push(("--type".into(), Some(machine)));
+    }
     items.sort_by(|a, b| (&a.0, a.1.as_deref().unwrap_or("")).cmp(&(&b.0, b.1.as_deref().unwrap_or(""))));
     let keyed: Vec<Value> = items
         .iter()
@@ -107,7 +123,11 @@ pub fn parse(args: &[String]) -> Result<Request, Refused> {
 /// not know counts as the largest one it does.
 #[must_use]
 pub fn half_sizes(options: &[Opt]) -> u64 {
-    match options.iter().rev().find(|(k, _)| k == "--type").and_then(|(_, v)| v.as_deref()) {
+    machine_halves(options.iter().rev().find(|(k, _)| k == "--type").and_then(|(_, v)| v.as_deref()))
+}
+
+pub(super) fn machine_halves(machine: Option<&str>) -> u64 {
+    match machine {
         Some("small") => 1,
         None | Some("default") => 2,
         Some("large") => 4,
@@ -253,7 +273,10 @@ mod tests {
 
     #[test]
     fn hours_become_a_ttl_and_bad_numbers_none() {
-        assert_eq!(req(&["--hours", "1.5"]).unwrap().ttl, Some(5400));
+        let request = req(&["--hours", "1.5", "--type", "large", "--type=default"]).unwrap();
+        assert_eq!(request.ttl, Some(5400));
+        assert_eq!(to_args(&request.options), ["--type", "default"]);
+        assert_eq!(half_sizes(&request.options), 2);
         assert_eq!(req(&["--ttl", "soon"]).unwrap().ttl, None);
         assert_eq!(req(&[]).unwrap().ttl, None);
     }
