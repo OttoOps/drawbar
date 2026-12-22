@@ -86,6 +86,9 @@ fonts_tar() {
 golden() {
   local slug=$1 repo=${1##*/} name st saved
   cl_valid_slug "$slug" || { cl_say "golden takes repositories as OWNER/REPO, not $slug"; return 2; }
+  if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] && [[ " $browser_repos " != *" $slug "* ]]; then
+    cl_refuse_local browser "This repository is not approved for the browser lane. Check drawbar agents status"
+  fi
   name=$(snapshot_name "$slug")
   cl_boat_ready || { cl_say "no browser snapshot of $slug: $CL_WHY"; return 75; }
   id="" lease=""
@@ -174,6 +177,7 @@ run_local() {
       cl_scope_runner
       runner=("${CL_SCOPE[@]}" --slice="$scope_slice" --unit="cargo-lane-browser-$$" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null)
     else
+      [ "${DRAWBAR_AGENT_POLICY:-standard}" = standard ] || cl_refuse_local browser "The local resource limits are unavailable. Check drawbar doctor"
       cl_log_unscoped browser
     fi
   fi

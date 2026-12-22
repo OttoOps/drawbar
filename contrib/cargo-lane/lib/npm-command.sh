@@ -19,8 +19,8 @@ for arg in "$@"; do
 done
 export DRAWBAR_NPM_PATH=$PATH
 IFS=: read -ra dirs <<<"$PATH"
-PATH=""
+lane_path=""
 for dir in "${dirs[@]}"; do
-  case $dir in */node_modules/.bin|*/node-gyp-bin) continue ;; /*) PATH=${PATH:+$PATH:}$dir ;; esac
+  case $dir in */node_modules/.bin|*/node-gyp-bin) continue ;; /*) lane_path=${lane_path:+$lane_path:}$dir ;; esac
 done
-exec -a browser-lane "$lane" --npm-command "$command" "$@"
+PATH=$lane_path exec -a browser-lane "$lane" --npm-command "$command" "$@"

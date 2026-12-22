@@ -27,6 +27,10 @@ case $shards in ''|*[!0-9]*|0) cl_say "--shards needs a positive integer, not '$
 wt=$(cd "$wt" && pwd -P) || exit 2
 top=$(cd "$wt" && git rev-parse --show-toplevel) || exit 2
 slug=$(cl_repo_slug "$top") || slug=local/$(basename "$top")
+cl_require_cargo_repo "$slug" mutants
+if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] && ! cl_run_joined; then
+  cl_refuse_local mutants "Use cargo mutants to check the mutation budget before requesting shards"
+fi
 repo=${slug##*/}
 infra() {
   [ -z "$1" ] || cl_say "$1"
