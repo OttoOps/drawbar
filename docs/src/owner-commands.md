@@ -37,7 +37,9 @@ XDG_CONFIG_HOME=<pool.boat_config_home> \
 
 ## Delete a saved snapshot
 
-1. List the snapshots with `boat snapshots`.
+1. List the snapshots with `drawbar pool snapshots`. It asks boat with the
+   pool's key, as the deletion below does. `boat snapshots` uses your own login,
+   which may be another account.
 2. Keep each one that something still starts sandboxes from:
    - the one `lane.cargo.snapshot_base` names;
    - `golden-<repo>` of every repository that uses cargo-lane, which takes it
@@ -45,14 +47,15 @@ XDG_CONFIG_HOME=<pool.boat_config_home> \
    - `web-golden-<owner>--<repo>` of every repository that uses browser-lane;
    - one that an agent or a command named itself with `--from`. The pool's state
      records the snapshot of every sandbox it holds, cargo slots included. When
-     this prints nothing, none of them started from it. A match can also be a
-     sandbox that an agent gave the same name:
+     this prints `0`, none of them started from it:
 
      ```sh
-     grep -oF '"<name>"' \
-       "${XDG_STATE_HOME:-$HOME/.local/state}/drawbar/pool/pool.json"
+     grep -cF '"<name>"' ~/.local/state/drawbar/pool/pool.json
      ```
 
+     Any other number can also be a sandbox that an agent gave the same name. An
+     error means that the file is somewhere else, not that nothing matched: see
+     [The boat pool](boat-pool.md) for where the pool keeps it.
 3. Delete it. Boat does not ask first. `cargo-lane golden OWNER/REPO` and
    `browser-lane golden OWNER/REPO` build a golden snapshot again, but nothing
    in drawbar rebuilds the base:
@@ -67,7 +70,8 @@ XDG_CONFIG_HOME=<pool.boat_config_home> \
 Do not use the real boat to stop, delete, resume or rename a sandbox that
 `drawbar pool status` lists: the pool keeps its own record of each one.
 `drawbar pool release <name> --retire` ends its lease and deletes it, with the
-work of whoever holds it.
+work of whoever holds it. It prints `"retired":true` once the sandbox is gone.
+With `false`, boat did not delete it, and the reaper tries again.
 
 ## Why no other page links here
 
