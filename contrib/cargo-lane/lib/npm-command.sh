@@ -1,0 +1,26 @@
+#!/bin/bash
+set -u
+here=${0%/*}
+command=${0##*/}
+lane=$DRAWBAR_NPM_LANE
+unset DRAWBAR_NPM_LANE
+while [[ :$PATH: == *":$here:"* ]]; do
+  PATH=:$PATH:
+  PATH=${PATH//":$here:"/:}
+  PATH=${PATH#:}
+  PATH=${PATH%:}
+done
+case "$command ${1:-}" in
+  "playwright test"|"vitest "*|"vite build"|"tsc "*) ;;
+  *) exec "$command" "$@" ;;
+esac
+for arg in "$@"; do
+  case $arg in -h|--help|--list|--version|-V) exec "$command" "$@" ;; esac
+done
+export DRAWBAR_NPM_PATH=$PATH
+IFS=: read -ra dirs <<<"$PATH"
+PATH=""
+for dir in "${dirs[@]}"; do
+  case $dir in */node_modules/.bin|*/node-gyp-bin) continue ;; /*) PATH=${PATH:+$PATH:}$dir ;; esac
+done
+exec -a browser-lane "$lane" --npm-command "$command" "$@"

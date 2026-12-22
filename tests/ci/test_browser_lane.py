@@ -52,6 +52,12 @@ mkdir -p node_modules/playwright-core
 
 SANDBOX_NPX = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG/npx.calls"
+if [ "$1 $2" = "vite build" ]; then
+  [ ! -e fail.build ] || exit 1
+  [ ! -e empty.build ] || exit 0
+  mkdir -p "${!#}" && printf 'remote assets' > "${!#}/index.html"
+  exit $?
+fi
 [ "$1 $2" = "playwright test" ] || exit 0
 echo "playwright ran $*"
 mkdir -p test-results && echo trace > test-results/trace.zip
@@ -157,6 +163,56 @@ class BrowserLaneTest(LaneHarness):
                 self.assertIn("playwright ran playwright test a.spec.ts -g one & two --workers=2", r.stdout)
                 self.assertNotIn("local test", r.stdout)
         self.assertEqual([d["decision"] for d in self.decisions()], ["offload"] * 3)
+
+    @unittest.skipUnless(shutil.which("npm"), "needs npm")
+    def test_managed_frontend_checks_and_builds_use_boat_and_dev_stays_here(self) -> None:
+        binary = self.tmp / "managed/drawbar"
+        binary.parent.mkdir()
+        shutil.copy2(DRAWBAR, binary)
+        (binary.parent / "boat-only").touch(mode=0o600)
+        shell = self.tmp / ".local/bin/browser-lane"
+        shell.parent.mkdir(parents=True, exist_ok=True)
+        shell.symlink_to(binary)
+        with (self.tmp / ".config/drawbar/config.toml").open("a") as config:
+            config.write('[lane.browser]\nrepos = ["OttoOps/drawbar"]\n')
+        launcher = self.tmp / ".config/drawbar/npm-shell"
+        shutil.copy2(self.lane / "npm-shell", launcher)
+        env = self.lane_env(T3CODE_THREAD_ID="agent", npm_config_script_shell=str(launcher),
+                            npm_config_offline="true", npm_config_update_notifier="false")
+        env["PATH"] += ":" + os.environ["PATH"]
+        scripts = {"test": "vitest run", "build": "vite build", "dev": "vite", "preview": "vite preview",
+                   "path": "./node_modules/.bin/playwright test", "test:watch": "vitest",
+                   "typecheck": "tsc --noEmit -p tsconfig.json", "update": "playwright test -u",
+                   "write": "tsc --build", "interactive": "playwright test --ui", "e2e": "playwright test"}
+        (self.web / "package.json").write_text(json.dumps({"name": "app", "scripts": scripts}))
+        tools = self.web / "node_modules/.bin"
+        tools.mkdir(parents=True, exist_ok=True)
+        for name in ["vite", "vitest", "tsc", "playwright"]:
+            write_exe(tools / name, '#!/bin/sh\necho local "$@" >> "$FAKE_LOG/stub.calls"\nexit 42\n')
+
+        def run(script: str, expected: int) -> None:
+            result = subprocess.run(["npm", "run", script], env=env, cwd=self.web,
+                                    capture_output=True, text=True, timeout=45)
+            self.assertEqual(result.returncode, expected, (script, result.stderr, result.stdout))
+
+        for script in ("dev", "preview"):
+            run(script, 42)
+        for script in ("update", "write", "interactive", "path", "test:watch"):
+            run(script, 77)
+        self.assertFalse(self.calls("boat"))
+        for script in ("test", "build", "typecheck", "e2e"):
+            run(script, 0)
+        self.assertEqual((self.web / "dist/index.html").read_text(), "remote assets")
+        self.assertEqual(self.calls("stub"), ["local", "local preview"])
+        self.assertIn("vitest run", self.calls("npx"))
+        self.assertIn("tsc --noEmit -p tsconfig.json", self.calls("npx"))
+        self.assertIn("playwright test --workers=4", self.calls("npx"))
+        self.assertEqual([d["decision"] for d in self.decisions()].count("offload"), 4)
+        for marker, status in [("fail.build", 1), ("empty.build", 75)]:
+            (self.web / marker).touch()
+            run("build", status)
+            self.assertEqual((self.web / "dist/index.html").read_text(), "remote assets")
+            (self.web / marker).unlink()
 
     @unittest.skipUnless(shutil.which("npm"), "needs npm")
     def test_npm_preserves_unrelated_commands_and_local_playwright(self) -> None:
@@ -391,6 +447,7 @@ class BrowserLaneTest(LaneHarness):
         r = self.browser("--", "true")
         self.assertEqual(r.returncode, 77, r.stderr)
         self.assertIn("lane.browser.repos", r.stderr)
+        self.assertEqual(self.decisions()[-1]["decision"], "upload-refused")
         self.assertEqual(self.calls("boat"), [])
 
     def test_no_snapshot_or_sandbox_exits_75(self) -> None:

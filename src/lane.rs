@@ -98,13 +98,17 @@ const fn library(path: &'static str, contents: &'static str) -> LaneFile {
 }
 
 /// Every file the binary writes into a lane directory, from `contrib/cargo-lane`.
-pub const FILES: [LaneFile; 11] = [
+pub const FILES: [LaneFile; 15] = [
     script("cargo-lane/bin/cargo", include_str!("../contrib/cargo-lane/bin/cargo")),
     script("cargo-lane/bin/cargo-lane", include_str!("../contrib/cargo-lane/bin/cargo-lane")),
     script("cargo-lane/bin/boat-cargo", include_str!("../contrib/cargo-lane/bin/boat-cargo")),
     script("cargo-lane/bin/mutants-remote", include_str!("../contrib/cargo-lane/bin/mutants-remote")),
     script("cargo-lane/bin/browser-lane", include_str!("../contrib/cargo-lane/bin/browser-lane")),
     script("cargo-lane/npm/playwright", include_str!("../contrib/cargo-lane/npm/playwright")),
+    script("cargo-lane/npm/vitest", include_str!("../contrib/cargo-lane/npm/vitest")),
+    script("cargo-lane/npm/vite", include_str!("../contrib/cargo-lane/npm/vite")),
+    script("cargo-lane/npm/tsc", include_str!("../contrib/cargo-lane/npm/tsc")),
+    library("cargo-lane/lib/npm-command.sh", include_str!("../contrib/cargo-lane/lib/npm-command.sh")),
     library("cargo-lane/lib/artifacts.py", include_str!("../contrib/cargo-lane/lib/artifacts.py")),
     library("cargo-lane/lib/browser-remote.sh", include_str!("../contrib/cargo-lane/lib/browser-remote.sh")),
     library("cargo-lane/lib/common.sh", include_str!("../contrib/cargo-lane/lib/common.sh")),
@@ -162,7 +166,10 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let agent = policy::agent();
     let set = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
     let npm = name == "browser-lane" && args.peek().is_some_and(|arg| arg == "-c") && set("npm_lifecycle_event");
-    if npm && (!agent || (set("BROWSER_LANE_RUN") && policy != policy::Policy::Boat)) {
+    let local_browser = policy == policy::Policy::Standard
+        || (policy == policy::Policy::Permit
+            && std::env::var_os("BROWSER_LANE").as_deref() == Some(OsStr::new("local")));
+    if npm && (!agent || (set("BROWSER_LANE_RUN") && local_browser)) {
         return fail(format!("cannot run npm's shell: {}", Command::new("/bin/sh").args(args).exec()));
     }
     let depth = std::env::var(DEPTH_ENV).ok().and_then(|depth| depth.parse::<u32>().ok()).unwrap_or(0);
@@ -190,7 +197,20 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     if npm {
         let mut shell = Command::new("/bin/sh");
         shell.args(args);
-        if shell.get_args().nth(1).is_some_and(|cmd| cmd.to_string_lossy().contains("playwright")) {
+        let cmd = shell.get_args().nth(1).unwrap_or_default().to_string_lossy();
+        if !local_browser
+            && ["/playwright test", "/playwright/cli.js", "/vitest run", "/vite build", "/tsc "]
+                .iter()
+                .any(|pattern| cmd.contains(pattern))
+        {
+            eprintln!(
+                "browser-lane: npm script uses a tool path. Use browser-lane -- npm run <script> to run the whole script on Boat."
+            );
+            return ExitCode::from(77);
+        }
+        if cmd.contains("playwright")
+            || (policy != policy::Policy::Standard && (cmd.contains("vite") || cmd.contains("tsc")))
+        {
             let path = std::env::var_os("PATH").unwrap_or_default();
             let paths = std::iter::once(dir.join("cargo-lane/npm")).chain(std::env::split_paths(&path));
             let Ok(path) = std::env::join_paths(paths) else {
@@ -422,7 +442,9 @@ fn is_lane_dir(dir: &Path) -> bool {
         let path = dir.join("cargo-lane").join(name);
         kind.is_dir()
             && if name == "npm" {
-                only(&path, &|name, kind| name == "playwright" && kind.is_file())
+                only(&path, &|name, kind| {
+                    matches!(name.to_str(), Some("playwright" | "vitest" | "vite" | "tsc")) && kind.is_file()
+                })
             } else {
                 (name == "bin" || name == "lib") && only(&path, &files)
             }

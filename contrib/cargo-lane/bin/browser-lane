@@ -236,6 +236,10 @@ unpack() {
   t=$(mktemp -d "$work/unpack.XXXXXX") && tar xf - --no-same-owner -C "$t" \
     && links=$(find "$t" -type l | wc -l) || return 1
   [ "$links" = 0 ] || cl_say "left $links links out of $1"
+  if [ -n "$vite_build" ] && [ "$1" = "$out" ]; then
+    [ -n "$(find "$t" -type f -print -quit)" ] || { cl_say "Vite produced no files"; return 1; }
+    if [ -L dist ] || [ -n "$(git ls-files -co --exclude-standard -- dist)" ]; then return 1; fi
+  fi
   mkdir -p "$1" && (cd "$t" && find . ! -type l -print0) | tar cf - -C "$t" --null --no-recursion -T - | tar xf - --no-same-owner -C "$1"
 }
 
@@ -246,7 +250,10 @@ run_on_boat() {
   slug=$(cl_repo_slug "$top") || infra "no GitHub origin for $top"
   case " $browser_repos " in
     *" $slug "*) ;;
-    *) cl_say "$slug is not in lane.browser.repos. No upload. Check drawbar agents status."; exit 77 ;;
+    *)
+      cl_log "\"cmd\":\"browser\",\"decision\":\"upload-refused\",\"reason\":\"repository not approved\""
+      cl_say "$slug is not in lane.browser.repos. No upload. Check drawbar agents status."
+      exit 77 ;;
   esac
   repo=${slug##*/}
   rel=$(realpath --relative-to="$top" "$PWD")
@@ -299,7 +306,7 @@ run_on_boat() {
     infra "sandbox $id was lost, with exit $code and no result"
   fi
   running="" code=${res[0]}
-  if [ -n "$out" ]; then
+  if [ -n "$out" ] && { [ -z "$vite_build" ] || [ "$code" = 0 ]; }; then
     if timeout -k 10 600 boat ssh "$id" -- '[ ! -L ~/.browser-lane/out ] && tar cf - -C ~/.browser-lane/out .' | unpack "$out"; then
       cl_say "copied $(find "$out" -type f | wc -l) files to $out"
     else
@@ -335,19 +342,45 @@ run_on_boat() {
 }
 
 cl_load_config
-if [ "${1:-}" = --npm-playwright ] && [ -n "${DRAWBAR_NPM_PATH:-}" ]; then
-  shift
+vite_build=""
+if [ "${1:-}" = --npm-command ] && [ -n "${DRAWBAR_NPM_PATH:-}" ]; then
+  tool=$2
+  shift 2
   npm_path=$DRAWBAR_NPM_PATH
   unset DRAWBAR_NPM_PATH
   slug=$(cl_repo_slug .) || slug=""
   if ! cl_agent_session || ! cl_valid_slug "$slug" || [[ " $browser_repos " != *" $slug "* ]]; then
     cl_boat_only && cl_refuse_local browser "This repository is not approved for browser uploads"
     unset CARGO_LANE_SETTINGS CARGO_LANE_SOURCE CARGO_LANE_SHIM CARGO_LANE_DEPTH CARGO_LANE_RELEASE
-    PATH=$npm_path exec playwright "$@"
+    PATH=$npm_path exec "$tool" "$@"
   fi
   case ${BROWSER_LANE:-} in
-    local|off) set -- -- env "PATH=$npm_path" playwright "$@" ;;
-    *) set -- -- npx playwright "$@" ;;
+    local|off) set -- -- env "PATH=$npm_path" "$tool" "$@" ;;
+    *)
+      emit=1
+      for a in "$@"; do
+        case $a in
+          --noEmit|--noEmit=true) emit="" ;;
+          --ui|--ui=*|--debug|--headed|--update-snapshots*|-u|--update|--watch|-w|--outDir*|--out-dir*|--output*|--coverage*)
+            cl_refuse_local browser "$a needs interactive access or explicit output handling. Use browser-lane --out DIR with @out for generated files" ;;
+        esac
+      done
+      case $tool in
+        vite)
+          if [ -L dist ] || ! git check-ignore -q -- dist/x || [ -n "$(git ls-files -co --exclude-standard -- dist)" ]; then
+            cl_refuse_local browser "Automatic Vite output needs a Git-ignored dist directory"
+          fi
+          vite_build=1
+          set -- --out dist -- npx vite "$@" --outDir @out ;;
+        tsc)
+          [ -z "$emit" ] || cl_refuse_local browser "Use tsc --noEmit to check types or browser-lane --out DIR with @out for generated files"
+          set -- -- npx tsc "$@" ;;
+        vitest)
+          [ "${npm_lifecycle_event:-}" != test:watch ] || cl_refuse_local browser "Use vitest run for a one-shot test"
+          set -- -- npx vitest "$@" ;;
+        playwright) set -- -- npx playwright "$@" ;;
+        *) exit 2 ;;
+      esac ;;
   esac
 fi
 out="" with="" shards=1
