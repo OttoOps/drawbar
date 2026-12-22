@@ -337,6 +337,12 @@ fn a_release_that_cannot_be_the_boat_shim_is_refused_while_the_shim_is_installed
     assert_eq!(fs::read(&installed).unwrap(), before);
 
     fs::remove_file(sandbox.home(".local/bin/boat")).unwrap();
+    let marker = sandbox.home(".local/opt/drawbar/boat-only");
+    fs::write(&marker, "").unwrap();
+    let err = sandbox.refused(&args, &[]);
+    assert!(err.contains("cannot preserve Boat-only agent routing"), "{err}");
+    assert_eq!(fs::read(&installed).unwrap(), before);
+    fs::remove_file(marker).unwrap();
     sandbox.ok(&args, &[]);
 }
 

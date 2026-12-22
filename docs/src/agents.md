@@ -23,6 +23,10 @@ installed binary. Running it again checks the same setup. It preserves
 repository permissions and spending settings. If you use a different npm script
 shell, the command reports the conflict and leaves it intact.
 
+While this mode is enabled, `drawbar update` and the current installer refuse
+a release that cannot keep it. Run an uninstall or disable the shims only
+from an owner's terminal outside an agent.
+
 ## Check a project
 
 Run `drawbar agents status` from the directory you plan to work in. It shows

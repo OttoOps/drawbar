@@ -28,6 +28,7 @@ pub const GH_ENV: &str = "DRAWBAR_GH";
 /// What `drawbar install --help` says in a release that can run as the `boat` shim, which an update
 /// needs while `~/.local/bin/boat` links to drawbar (ADR 0041).
 pub const BOAT_SHIM_HELP: &str = "~/.local/bin/boat";
+pub(super) const AGENT_HELP: &str = "drawbar agents enable";
 
 /// The first release whose `drawbar install` has `--refresh-units`, so the oldest `--version`
 /// update can install.
@@ -608,6 +609,15 @@ impl Update<'_> {
                 "drawbar {} cannot refresh units during an update; run deploy/install.sh --version {} for it",
                 release.version,
                 release.version.tag()
+            )));
+        }
+        if !help.contains(AGENT_HELP)
+            && !fs::symlink_metadata(self.layout.opt.join("boat-only"))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(Stop::Error(format!(
+                "drawbar {} cannot preserve Boat-only agent routing. Kept the installed version",
+                release.version
             )));
         }
         if install::lane_installed(&self.layout) && !help.contains(LANE_HELP) {

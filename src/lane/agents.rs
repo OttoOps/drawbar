@@ -123,6 +123,24 @@ fn enable(home: &Path, cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn check_install(layout: &install::Layout, remove: bool) -> Result<(), String> {
+    let marker = layout.opt.join("boat-only");
+    if fs::symlink_metadata(marker).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) || !policy::agent() {
+        return Ok(());
+    }
+    if !remove {
+        let cfg = config::load_file(
+            layout.config.file.as_deref().ok_or("cannot locate the Drawbar config")?,
+            Some(&layout.home),
+        )
+        .map_err(|err| format!("cannot check agent routing ({err})"))?;
+        if cfg.lane.enabled && cfg.pool.enabled {
+            return Ok(());
+        }
+    }
+    Err("only the owner outside an agent can remove Boat routing or its shims".into())
+}
+
 pub(crate) fn uninstall(layout: &install::Layout) -> Result<(), String> {
     let rule = layout.opt.join("boat-only");
     let launcher = layout.home.join(LAUNCHER);
