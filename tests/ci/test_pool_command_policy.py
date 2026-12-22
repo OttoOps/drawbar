@@ -123,12 +123,14 @@ class PoolCommandPolicyTest(unittest.TestCase):
 
     def call(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(args, env=env or self.env(), cwd=self.root / "work", stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, check=False, timeout=30)
 
     def pool(self, *args: str, code: int = 0) -> dict[str, Any]:
         result = self.call("drawbar", "pool", *args)
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
-        return json.loads(result.stdout)
+        report = json.loads(result.stdout)
+        assert isinstance(report, dict)
+        return report
 
     def calls(self, verb: str) -> list[dict[str, Any]]:
         path = self.root / "fake/calls"
@@ -185,8 +187,8 @@ class PoolCommandPolicyTest(unittest.TestCase):
     def test_account_reads_pass_and_account_changes_refuse(self) -> None:
         for args in (("billing",), ("env", "list"), ("api-key", "usage")):
             self.assertEqual(self.call("boat", *args).returncode, 0)
-        for args in (("billing", "upgrade"), ("env", "set", "EXAMPLE=value"), ("api-key", "create")):
-            self.assertEqual(self.call("boat", *args).returncode, 77)
+        for change in (("billing", "upgrade"), ("env", "set", "EXAMPLE=value"), ("api-key", "create")):
+            self.assertEqual(self.call("boat", *change).returncode, 77)
         self.assertEqual([len(self.calls(v)) for v in ("billing", "env", "api-key")], [1, 1, 1])
 
     def test_group_limits_also_apply_to_warm_reuse(self) -> None:

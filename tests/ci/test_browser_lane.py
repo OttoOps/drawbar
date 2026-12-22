@@ -117,7 +117,7 @@ class BrowserLaneTest(LaneHarness):
 
     def browser(self, *args: str, cwd: Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["browser-lane", *args], cwd=cwd or self.web, env=self.lane_env(**extra),
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, check=False, timeout=60)
 
     def verbs(self) -> list[str]:
         return [c.split(" ", 1)[0] for c in self.calls("boat")]
@@ -126,6 +126,7 @@ class BrowserLaneTest(LaneHarness):
         members = self.pool_state()["members"]
         assert isinstance(members, dict)
         (only,) = members.values()
+        assert isinstance(only, dict)
         return only
 
     def sandbox_home(self) -> Path:
@@ -151,7 +152,7 @@ class BrowserLaneTest(LaneHarness):
         bin_dir = self.web / "node_modules" / ".bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         write_exe(bin_dir / "playwright", '#!/bin/sh\nprintf "local %s %s\\n" "$*" "${BROWSER_LANE_RUN:-}"\nexit 42\n')
-        return subprocess.run(args, cwd=self.web, env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run(args, cwd=self.web, env=env, capture_output=True, text=True, check=False, timeout=60)
 
     @unittest.skipUnless(shutil.which("npm") and shutil.which("npx"), "needs npm and npx")
     def test_npm_and_npx_agent_tests_use_the_browser_lane(self) -> None:
@@ -194,7 +195,7 @@ class BrowserLaneTest(LaneHarness):
 
         def run(script: str, expected: int) -> None:
             result = subprocess.run(["npm", "run", script], env=env, cwd=self.web,
-                                    capture_output=True, text=True, timeout=45)
+                                    capture_output=True, text=True, check=False, timeout=45)
             self.assertEqual(result.returncode, expected, (script, result.stderr, result.stdout))
 
         for script in ("dev", "dev:vite", "preview"):
@@ -470,7 +471,7 @@ class BrowserLaneTest(LaneHarness):
     def test_boat_only_rejects_manual_and_nested_local_browser_runs(self) -> None:
         for request in [{"BROWSER_LANE": "local"}, {"BROWSER_LANE": "off"}, {"BROWSER_LANE_RUN": "local"}]:
             r = self.browser("--", "echo", "should not run", DRAWBAR_AGENT_POLICY="boat",
-                             CODEX_THREAD_ID="thread", **request)
+                             CODEX_THREAD_ID="thread", cwd=self.web, **request)
             self.assertEqual(r.returncode, 77, r.stderr)
             self.assertIn("owner", r.stderr)
             self.assertEqual(r.stdout, "")
@@ -600,7 +601,7 @@ class BrowserLaneTest(LaneHarness):
         self.git("add", ".")
         self.git("commit", "-q", "-m", "docs")
         self.set_config(browser_repos="OttoOps/drawbar", golden_repos="", snapshot_base="rust-base")
-        r = subprocess.run(["cargo-lane", "golden"], cwd=self.repo, env=self.lane_env(), capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["cargo-lane", "golden"], cwd=self.repo, env=self.lane_env(), capture_output=True, text=True, check=False, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.log / "snapshots.saved").read_text(), "web-golden-ottoops--drawbar\n")
         self.assertEqual(self.calls("npm"), ["web ci --no-audit --no-fund --silent"])

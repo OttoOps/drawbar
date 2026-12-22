@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import shutil
-import unittest
 import subprocess
+import unittest
 
 from test_cargo_lane import LaneHarness
 
@@ -32,7 +32,7 @@ class AgentRoutingTest(LaneHarness):
             env = dict(env, DRAWBAR_AGENT_POLICY="boat", T3CODE_THREAD_ID=f"agent-{index}")
             if sub == "browser":
                 r = subprocess.run(["browser-lane", "--", "cargo", "test"], cwd=self.repo, env=self.env(**env),
-                                   capture_output=True, text=True, timeout=60)
+                                   capture_output=True, text=True, check=False, timeout=60)
             else:
                 r = self.cargo(sub, *args, **env)
             return index, expected, r.returncode
