@@ -84,8 +84,9 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
   Check status in each package because project npm settings can override the
   user setting.
 - Formatting, metadata and interactive previews stay local. `npm run dev`
-  with Vite serves the site here. A Rust development server started with
-  `cargo run` stays in the local resource-limited slice.
+  with Vite serves the site here. An agent's `cargo run` can compile and link,
+  so it uses Boat. To run a Rust server on localhost, use a local exception
+  for that command. Spell out Cargo aliases so Drawbar can route them.
 
 ## When a job stops
 

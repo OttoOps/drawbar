@@ -14,8 +14,9 @@ with the git shim, as [Installing](#installing) says
 With [agent routing](agents.md) enabled, heavy agent commands use Boat even
 while idle. This includes `build`, `check`, `test --no-run` and commands with
 JSON output. `cargo build` and `cargo rustc` return top-level build products.
-`cargo run` stays in the local slice for development servers. A variable alone
-cannot authorize local work. A busy pool or failed sandbox never causes local
+Agents also use Boat for `cargo run`. An owner-approved local exception
+runs a development server in the local slice. A variable alone cannot
+authorize local work. A busy pool or failed sandbox never causes local
 fallback. Check `drawbar agents status` from the working directory.
 
 The table and local fallback rules below describe **standard mode**.
