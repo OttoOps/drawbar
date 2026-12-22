@@ -13,6 +13,8 @@
 //! scripts skip when they look for the real cargo on `PATH`, and hands the script the settings it
 //! read from the config file ([`config::lane::for_run`]), so the scripts parse no config file.
 
+#[cfg(target_os = "linux")]
+pub mod agents;
 mod policy;
 
 pub(crate) fn managed_home() -> Option<PathBuf> {
@@ -158,9 +160,6 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter().peekable();
     let policy = policy::Policy::current();
     let agent = policy::agent();
-    if name == "cargo-lane" && args.peek().is_some_and(|arg| arg == "local") {
-        return policy.local(args.skip(1), agent);
-    }
     let set = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
     let npm = name == "browser-lane" && args.peek().is_some_and(|arg| arg == "-c") && set("npm_lifecycle_event");
     if npm && (!agent || (set("BROWSER_LANE_RUN") && policy != policy::Policy::Boat)) {

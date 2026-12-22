@@ -18,6 +18,8 @@ fn main() -> ExitCode {
 
     let command = args.next();
     match command.as_deref().map(OsStr::to_string_lossy).as_deref() {
+        #[cfg(target_os = "linux")]
+        Some("agents") => drawbar::lane::agents::run(args),
         Some("bench") => drawbar::bench::run(args),
         Some("build-git") => drawbar::build_git::run(args),
         Some("daemon") => drawbar::daemon::run(args),
@@ -39,6 +41,7 @@ fn main() -> ExitCode {
                 "drawbar {} - system-wide Git shim and maintenance toolkit for concurrent coding agents\n\n\
                  Usage: drawbar <command>\n\n\
                  Commands:\n  \
+                   agents      Show or enable Boat routing for agent builds and browser tests on Linux\n  \
                    bench       Time git run through the shim against the real git, and report the overhead\n  \
                    build-git   Build Git from the official source tarball into ~/.local/opt\n  \
                    daemon      Run drawbard, which shares one git fetch among equivalent concurrent fetches\n  \
