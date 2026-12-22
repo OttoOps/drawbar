@@ -33,7 +33,7 @@ enabled = true             # false: `drawbar install` takes the boat shim and th
 hot_idle_secs = 180        # seconds a free sandbox runs before the reaper stops it
 retire_age_secs = 86400    # a stopped sandbox created longer ago than this is deleted
 stopped_retire_secs = 600  # a sandbox stopped longer than this is deleted
-min_plan_hours = 40        # no class starts a sandbox with fewer included boat hours left
+min_plan_hours = 40        # included VM-hours to keep after projected runtime through auto-stop
 
 [pool.agent]
 start_reserve = 150        # boat starts left today below which agent sandboxes stop starting
@@ -202,7 +202,12 @@ caller that passes no TTL.
 commands on boat for the repositories in `repos`; see
 [browser-lane](browser-lane.md).
 
-The defaults run every build, test and lint the lane routes in
+[Agent routing](agents.md) can require Boat for heavy work without changing
+upload permissions. `drawbar agents allow cargo` and `drawbar agents allow
+browser` add the current origin to the respective lists from an operator
+terminal. Use `drawbar agents status` to check a new working copy.
+
+In standard mode the defaults run every build, test and lint the lane routes in
 `cargo-lane.slice` and send nothing to boat: `offload_repos` and
 `golden_repos` are empty, and `mutants_remote` is `"off"`, where cargo-lane's
 default was `auto`. A repository gets `pool.cargo.slots` slots unless
@@ -214,8 +219,7 @@ The lane's scripts never read a config file. Run as `cargo` or another lane
 script, the binary reads this file and hands the script every setting it uses.
 `CARGO_LANE_CONFIG` names a second file in this format that overrides this one
 for the lane, as cargo-lane's override did: outside an agent session it
-replaces this file; in an agent session (`CLAUDECODE`, `T3CODE_THREAD_ID` or
-`CODEX_THREAD_ID` set) it can only tighten this file, or the defaults when this
+replaces this file; in a detected agent session it can only tighten this file, or the defaults when this
 file is missing or ignored, as [cargo-lane](cargo-lane.md#configuration) lists. Only the
 settings above apply from it. An override that cannot be read, or that holds an
 unknown key or a bad value, is ignored whole and this file stays in force, with

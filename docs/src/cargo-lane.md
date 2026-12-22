@@ -11,6 +11,15 @@ with the git shim, as [Installing](#installing) says
 
 ## Where each run goes
 
+With [agent routing](agents.md) enabled, heavy agent commands use Boat even
+while idle. This includes `build`, `check`, `test --no-run` and commands with
+JSON output. `cargo build` and `cargo rustc` return top-level build products.
+`cargo run` stays in the local slice for development servers. A variable alone
+cannot authorize local work. A busy pool or failed sandbox never causes local
+fallback. Check `drawbar agents status` from the working directory.
+
+The table and local fallback rules below describe **standard mode**.
+
 | Run | Goes to | Why |
 |---|---|---|
 | `cargo build`, `check`, `doc`, `bench`, `install` and friends | local, in the slice | An editor or agent is waiting on them, and their output is needed here. |
@@ -72,6 +81,10 @@ hold a slot.
 
 ### Keeping a run here, and the bypass
 
+An agent on a Boat-only installation must follow the
+[owner exception procedure](agents.md#make-one-local-exception). The rest of
+this section applies to standard mode.
+
 A test that needs a local service, or a file outside the worktree, fails on
 boat. `CARGO_LANE=local` keeps it on this machine. The run never goes to boat,
 and otherwise routes as any local run:
@@ -97,6 +110,10 @@ directly, outside the slice, with no CPU quota or memory cap, and records a
 `CARGO_LANE` routes as if it were unset.
 
 ### When boat cannot serve a run
+
+In Boat-only mode a temporary refusal ends with exit 75 after any wait and
+eligible retry. A permanent refusal returns 77. Local fallback below applies
+to standard mode.
 
 Boat can fail before cargo starts: no slot or start is free, a sandbox does
 not start, hydrate or take the worktree, or `boat exec` never starts cargo.

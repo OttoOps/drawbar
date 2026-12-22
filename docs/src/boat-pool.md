@@ -56,10 +56,27 @@ off that number first, so two acquires never spend the same start
 batch counts all of its starts against its reserve before its first one, and
 stops starting while an agent is waiting for a sandbox.
 
-Every class also stops when boat says no sandbox can start, when boat's start
-window is full, when no start is left this hour or this minute, or when fewer
-than `pool.min_plan_hours` included boat hours are left. When `boat limits` gives no
-answer, or no daily count, no class starts a sandbox.
+Every class also stops when Boat says no sandbox can start, when the start
+window is full or when the hour or minute has too few starts after other
+requests in flight. Missing limits, a missing daily count or an invalid
+configuration stop new work.
+
+With `pool.min_plan_hours` above zero, Drawbar reserves included runtime for
+each sandbox through auto-stop. It counts machine size, running sandboxes,
+starts already in progress and the proposed job. It checks the combined
+estimate under the shared lock before a start, resume or extension. It
+refuses a paid start, a missing balance or a projected balance below the
+reserve. For example, with 41 hours left and a 40-hour reserve, one
+`default` sandbox can get an hour. A second concurrent request for the same
+hour must wait. A `large` sandbox needs two hours of credit for that lease.
+
+`drawbar pool status --json` reports `plan.hoursRemaining`, `plan.hoursCommitted`,
+`plan.minPlanHours` and `plan.paidStart`. The estimate covers this pool.
+Keep provider overages disabled for an account-wide spending limit.
+Setting `min_plan_hours = 0` opts out of this included-hours protection.
+
+[Agent routing](agents.md) uses the installed home for configuration and
+state. Independent project XDG directories therefore share leases and quotas.
 
 ### Limits of the agent class
 

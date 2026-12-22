@@ -52,3 +52,4 @@ them all and has the template.
 - [ADR 0049: Run browser commands on boat, in sandboxes of the agent class](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0049-run-browser-commands-on-boat-from-the-agent-class.md)
 - [ADR 0051: Limit agent sandboxes by size and group, and follow the usage that is left](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0051-limit-agent-sandboxes-by-size-and-group-and-follow-usage.md)
 - [ADR 0052: Speed up release builds by dropping ThinLTO, apt-get, and serial release hops](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0052-speed-up-release-builds.md)
+- [ADR 0053 - Require Boat for agent builds and tests on an opted-in workstation](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0053-require-boat-for-agent-work.md)
