@@ -112,11 +112,27 @@ class TestReleasePipelineInvariants(unittest.TestCase):
         ):
             self.assertIn(f"drawbar-$VERSION-{target}.tar.gz", publish)
 
+    def test_no_job_level_env_uses_runner_context(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for match in re.finditer(r"^    env:\n((?:      .*\n)+)", text, re.MULTILINE):
+            self.assertNotIn("runner.", match.group(1))
+
     def test_install_smoke_action_exists_and_uses_bash(self) -> None:
         text = INSTALL_ACTION.read_text(encoding="utf-8")
         self.assertIn("deploy/install.sh", text)
         self.assertIn("codesign --verify --strict", text)
         self.assertIn("cargo-lane.slice", text)
+        steps_section = text.split("\n  steps:\n", 1)[1]
+        step_blocks = re.split(r"(?m)^    - ", steps_section)
+        run_steps = [b for b in step_blocks[1:] if re.search(r"(?m)^      run:", b)]
+        self.assertGreaterEqual(len(run_steps), 10)
+        for block in run_steps:
+            name = block.splitlines()[0]
+            self.assertRegex(
+                block,
+                r"(?m)^      shell: bash$",
+                f"step {name!r} must declare shell: bash",
+            )
 
 
 if __name__ == "__main__":
