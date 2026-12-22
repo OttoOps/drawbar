@@ -162,7 +162,18 @@ fn harness(path: &str) -> bool {
     matches!(
         path.file_name().and_then(|s| s.to_str()),
         Some(
-            "claude" | "codex" | "gemini" | "opencode" | "aider" | "goose" | "amp" | "cursor-agent" | "qwen" | "droid"
+            "claude"
+                | "codex"
+                | "gemini"
+                | "agy"
+                | "antigravity"
+                | "opencode"
+                | "aider"
+                | "goose"
+                | "amp"
+                | "cursor-agent"
+                | "qwen"
+                | "droid"
         )
     ) || [
         "@anthropic-ai/claude-code/cli.js",

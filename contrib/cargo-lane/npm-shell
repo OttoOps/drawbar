@@ -1,0 +1,9 @@
+#!/bin/sh
+case ${2-} in
+  *playwright*|*vitest*|*vite*|*tsc*)
+    lane=${0%/.config/drawbar/npm-shell}/.local/bin/browser-lane
+    if [ "${1-}" = -c ] && [ -n "${npm_lifecycle_event-}" ] && [ -x "$lane" ]; then
+      exec "$lane" "$@"
+    fi ;;
+esac
+exec /bin/sh "$@"

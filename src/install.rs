@@ -1350,6 +1350,8 @@ fn held_by_parent(lock: &Path, holder: &std::ffi::OsStr) -> bool {
 fn remove_install_dir(layout: &Layout) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     boat::forget(layout)?;
+    #[cfg(target_os = "linux")]
+    crate::lane::agents::uninstall(layout)?;
     match fs::remove_file(&layout.binary) {
         Ok(()) => println!("drawbar: removed {}", layout.binary.display()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
