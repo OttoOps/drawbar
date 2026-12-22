@@ -798,7 +798,7 @@ class CargoLaneTest(LaneHarness):
         env = self.env(T3CODE_THREAD_ID="agent", DRAWBAR_AGENT_POLICY="boat")
         for args in [("boat-cargo", "--", "test"), ("cargo-lane", "golden", "OttoOps/drawbar"),
                      ("mutants-remote", "--", "--file", "src/lib.rs")]:
-            r = subprocess.run(args, cwd=self.repo, env=env, capture_output=True, text=True, timeout=10)
+            r = subprocess.run(args, cwd=self.repo, env=env, capture_output=True, text=True, timeout=10, check=False)
             self.assertEqual(r.returncode, 77, (args, r.stderr))
             self.assertIn("not approved", r.stderr)
         self.assertEqual(self.calls("boat"), [])
