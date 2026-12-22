@@ -172,7 +172,7 @@ run_local() {
     export BROWSER_LANE_RUN=local
     if cl_scope_ok; then
       cl_scope_runner
-      runner=("${CL_SCOPE[@]}" --slice="$scope_slice" --unit="cargo-lane-browser-$$" --)
+      runner=("${CL_SCOPE[@]}" --slice="$scope_slice" --unit="cargo-lane-browser-$$" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null)
     else
       cl_log_unscoped browser
     fi
@@ -331,6 +331,21 @@ run_on_boat() {
 }
 
 cl_load_config
+if [ "${1:-}" = --npm-playwright ] && [ -n "${DRAWBAR_NPM_PATH:-}" ]; then
+  shift
+  npm_path=$DRAWBAR_NPM_PATH
+  unset DRAWBAR_NPM_PATH
+  slug=$(cl_repo_slug .) || slug=""
+  if ! cl_agent_session || ! cl_valid_slug "$slug" || [[ " $browser_repos " != *" $slug "* ]]; then
+    cl_boat_only && cl_refuse_local browser "This repository is not approved for browser uploads"
+    unset CARGO_LANE_SETTINGS CARGO_LANE_SOURCE CARGO_LANE_SHIM CARGO_LANE_DEPTH CARGO_LANE_RELEASE
+    PATH=$npm_path exec playwright "$@"
+  fi
+  case ${BROWSER_LANE:-} in
+    local|off) set -- -- env "PATH=$npm_path" playwright "$@" ;;
+    *) set -- -- npx playwright "$@" ;;
+  esac
+fi
 out="" with="" shards=1
 while [ $# -gt 0 ]; do
   case $1 in
@@ -356,6 +371,10 @@ if [ "$1" = golden ]; then
   exit "$rc"
 fi
 if is_playwright_test "$@" && ! names_workers "$@"; then set -- "$@" "--workers=$browser_workers"; fi
+if cl_boat_only; then
+  case ${BROWSER_LANE:-} in local|off) cl_refuse_local browser "Remove the browser override and use browser-lane" ;; esac
+  [ -z "${BROWSER_LANE_RUN:-}" ] || cl_refuse_local browser "Remove the nested browser marker"
+fi
 [ -z "${BROWSER_LANE_RUN:-}" ] || run_local "$@"
 case ${BROWSER_LANE:-} in local|off) run_local "$@" ;; esac
 [ "$shards" = 1 ] || run_shards "$shards" "$@"

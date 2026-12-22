@@ -21,6 +21,13 @@ for a in "$@"; do
   esac
 done
 
+case $sub in
+  test|t|clippy|nextest|mutants|build|b|check|c|bench|doc|d|rustc|rustdoc|install|fix|llvm-cov|udeps|miri)
+    if cl_boat_only; then
+      exec "$(dirname "$self")/cargo-lane" route "$real" "$sub" "$@"
+    fi ;;
+esac
+
 if [ "${CARGO_LANE:-}" = bypass ] || [ -n "${CARGO_LANE_ACTIVE:-}" ]; then
   reason=""
   case ${CARGO_LANE:-} in off|local|bypass) reason="CARGO_LANE=$CARGO_LANE" ;; esac

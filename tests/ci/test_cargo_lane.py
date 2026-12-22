@@ -435,7 +435,7 @@ class LaneHarness(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_SHIM", "CARGO_LANE_RELEASE", "CARGO_LANE_DEPTH", "CARGO_LANE_OVERRIDE_REPORTED", "CARGO_LANE_SETTINGS", "CARGO_LANE_REFUSED", "CARGO_LANE_SOURCE",
+            if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "DRAWBAR_AGENT_POLICY", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_SHIM", "CARGO_LANE_RELEASE", "CARGO_LANE_DEPTH", "CARGO_LANE_OVERRIDE_REPORTED", "CARGO_LANE_SETTINGS", "CARGO_LANE_REFUSED", "CARGO_LANE_SOURCE",
                          "CARGO_LANE_RUN_ID", "CARGO_LANE_RUN_PID", "CARGO_LANE_RUN_T0", "CARGO_LANE_RUN_CMD",
                          "CARGO_HOME", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         }
@@ -650,6 +650,90 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual((entry["cmd"], entry["decision"], entry["reason"]), ("test", "local", f"CARGO_LANE={mode}"))
         (run,) = self.assert_runs_complete()
         self.assertEqual((run["cmd"], run["outcome"], run["where"]), ("test", "ok", "local"))
+
+    def boat_only(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return self.cargo(*args, T3CODE_THREAD_ID="thread", DRAWBAR_AGENT_POLICY="boat", **extra)
+
+    def test_boat_only_refuses_local_modes_and_markers_without_running_or_uploading(self) -> None:
+        self.set_config(offload_repos="OttoOps/drawbar:0:0", local_slots="0", local_slot_wait="0")
+        for sub in ("test", "t", "nextest", "clippy", "mutants", "build", "check", "rustc"):
+            for flags in [{"CARGO_LANE": m} for m in ("local", "off", "bypass")] + [{"CARGO_LANE_ACTIVE": "1"}]:
+                with self.subTest(sub=sub, flags=flags):
+                    r = self.boat_only(sub, **flags)
+                    self.assertEqual(r.returncode, 77, r.stderr)
+                    self.assertIn("owner", r.stderr)
+                    self.assertEqual(self.decisions()[-1]["decision"], "local-refused")
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.calls("boat"), [])
+        self.assertEqual(self.calls("systemd-run"), [])
+        self.assertEqual({run["outcome"] for run in self.assert_runs_complete()}, {"refused"})
+
+    def test_boat_only_sends_tests_and_compiles_even_while_idle(self) -> None:
+        self.contended()
+        for sub in ("test", "t", "nextest", "clippy", "check", "c", "build", "b", "rustc", "bench"):
+            with self.subTest(sub=sub):
+                r = self.boat_only(sub, FAKE_RUSTC="0")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("ran on boat", r.stdout)
+                self.assertEqual(self.decisions()[-1]["decision"], "offload")
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_boat_only_never_uses_a_local_slot_after_failure(self) -> None:
+        for mode in ("auto", "always"):
+            self.set_config(offload=mode, offload_repos="OttoOps/drawbar:100000:100000",
+                            offload_min_rustc="100000", offload_min_mem_avail_gib="0")
+            for error in ("FAKE_BOAT_NO_STARTS", "FAKE_BOAT_NEW_FAILS"):
+                r = self.boat_only("test", **{error: "1"})
+                self.assertEqual(r.returncode, 75, r.stderr)
+                self.assertIn("retry later", r.stderr)
+                self.assertEqual(self.decisions()[-1]["decision"], "busy")
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.calls("systemd-run"), [])
+
+    def test_boat_only_stops_unsupported_invocations_without_uploading(self) -> None:
+        self.set_config(offload_repos="OttoOps/drawbar")
+        for args in (("clippy", "--fix"), ("test", "--manifest-path", "../other/Cargo.toml"),
+                     ("install", "--path", "."), ("fix",), ("doc", "--open")):
+            with self.subTest(args=args):
+                r = self.boat_only(*args)
+                self.assertEqual(r.returncode, 77, r.stderr)
+        self.set_config(offload_repos="acme/unrelated")
+        for sub in ("test", "check", "mutants"):
+            self.assertEqual(self.boat_only(sub).returncode, 77)
+        self.set_config(offload="off", offload_repos="OttoOps/drawbar")
+        self.assertEqual(self.boat_only("test").returncode, 77)
+        self.assertEqual(self.calls("cargo"), [])
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_boat_only_does_not_treat_test_arguments_as_an_ide(self) -> None:
+        self.set_config(offload_repos="OttoOps/drawbar")
+        for args in [("test", "--no-run"), ("test", "--", "--list"), ("clippy", "--message-format=json")]:
+            r = self.boat_only(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("ran on boat", r.stdout)
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_boat_only_keeps_light_commands_and_the_development_server_here(self) -> None:
+        for sub in ("fmt", "metadata", "run"):
+            self.assertEqual(self.boat_only(sub).returncode, 0)
+        self.assertEqual(self.calls("cargo"), ["fmt", "metadata", "run"])
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_boat_only_never_grades_mutants_locally_on_failure(self) -> None:
+        self.set_config(offload_repos="OttoOps/drawbar", mutants_remote="auto")
+        r = self.boat_only("mutants", "--file", "src/lib.rs", FAKE_BOAT_DOWN="1")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertTrue(all("--list" in call for call in self.calls("cargo")))
+        self.assertNotIn("local-lane", [d["decision"] for d in self.decisions()])
+
+    def test_owner_permit_keeps_explicit_exceptions_in_the_slice(self) -> None:
+        self.set_config(offload_repos="OttoOps/drawbar:0:0")
+        r = self.cargo("test", "needs_socket", CODEX_THREAD_ID="thread", CARGO_LANE="local",
+                       DRAWBAR_AGENT_POLICY="permit")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["test needs_socket"])
+        self.assertIn("--slice=cargo-lane.slice", self.calls("systemd-run")[0])
+        self.assertEqual(self.calls("boat"), [])
 
     def test_local_mode_runs_a_test_in_the_slice(self) -> None:
         self.assert_local_mode_test_in_the_slice("local")

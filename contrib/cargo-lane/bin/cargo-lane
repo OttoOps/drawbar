@@ -175,6 +175,11 @@ route_mutants() {
     fi
   done
   if mutants_info_only "${m[@]}"; then cl_run_exec "$real" "$@"; fi
+  if cl_boat_only; then
+    local project
+    project=$(cl_repo_slug .) && repo_thresholds "$project" >/dev/null || cl_refuse_local mutants "This repository is not approved for cargo uploads"
+    [ "$mutants_remote" = auto ] && [ "${#pre[@]}" = 0 ] || cl_refuse_local mutants "This mutation run needs the local lane"
+  fi
   local top root count key="" code source
   top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
   root=$(mutants_output_root "${m[@]}")
@@ -193,6 +198,11 @@ route_mutants() {
   count=$(CARGO_LANE_ACTIVE=1 timeout 300 "$real" "${pre[@]}" mutants "${largs[@]}" --list 2>/dev/null | grep -c .) || count=""
   [ -n "$count" ] || count=-1
 
+  if cl_boat_only && [ "$count" -lt 0 ]; then
+    cl_run_note outcome '"refused"'
+    cl_say "could not count mutants for the boat budget"
+    exit 75
+  fi
   local shards=$(( (count + mutants_remote_per_shard - 1) / mutants_remote_per_shard ))
   [ "$shards" -gt "$mutants_remote_shards" ] && shards=$mutants_remote_shards
   [ "$shards" -lt 1 ] && shards=1
@@ -201,8 +211,8 @@ route_mutants() {
   repo=${slug##*/}
   est=$(awk -v c="$count" -v s="$(cl_spm "${repo:-default}")" -v n="$shards" -v r="$(cl_rate "$mutants_remote_type")" \
         'BEGIN{printf "%.2f", (c*s + n*90)/3600*r}')
-  if [ "$count" -gt "$mutants_local_max" ] && awk -v e="$est" -v m="$mutants_remote_max_dollars" 'BEGIN{exit !(e > m)}'; then
-    if [ "$count" -gt "$mutants_local_hard_max" ]; then
+  if { cl_boat_only || [ "$count" -gt "$mutants_local_max" ]; } && awk -v e="$est" -v m="$mutants_remote_max_dollars" 'BEGIN{exit !(e > m)}'; then
+    if cl_boat_only || [ "$count" -gt "$mutants_local_hard_max" ]; then
       cl_say "$count mutants would cost about \$$est of boat time (cap \$$mutants_remote_max_dollars) and are too many for the local lane (mutants_local_hard_max=$mutants_local_hard_max)"
       cl_say "grade them on GitHub Actions instead, which is free for public repos:"
       if [ -n "$slug" ] && gh workflow view mutants-nightly.yml -R "$slug" >/dev/null 2>&1; then
@@ -223,11 +233,11 @@ route_mutants() {
   if cl_lane_local; then
     why="CARGO_LANE=$CARGO_LANE"
     field=",\"reason\":$(cl_json "$why")"
-  elif [ -n "$top" ] && [ ${#pre[@]} = 0 ] && [ "$count" -gt "$mutants_local_max" ] && [ "$mutants_remote" = auto ]; then
+  elif [ -n "$top" ] && [ ${#pre[@]} = 0 ] && { cl_boat_only || [ "$count" -gt "$mutants_local_max" ]; } && [ "$mutants_remote" = auto ]; then
     if cl_boat_ready mutants; then remote=1; else cl_run_note boat_failure "$(cl_json "$CL_WHY")"; fi
   fi
   if [ -n "$remote" ]; then
-    cl_say "$count mutants is more than mutants_local_max=$mutants_local_max: grading on boat, $shards x $mutants_remote_type (about \$$est)"
+    cl_say "grading $count mutants on boat, $shards x $mutants_remote_type (about \$$est)"
     cl_log "\"cmd\":\"mutants\",\"decision\":\"remote\",\"mutants\":$count,\"shards\":$shards,\"est_dollars\":$est"
     cl_run_note where '"boat"'
     cl_run_note path '"shards"'
@@ -235,6 +245,7 @@ route_mutants() {
     code=$?
     source="boat, $shards shards"
     if [ "$code" = 75 ]; then
+      cl_boat_only && busy_on_boat mutants "boat run failed before grading"
       cl_say "boat run failed before grading; falling back to the local lane"
       cl_run_reset
       cl_run_has boat_failure || cl_run_note boat_failure '"boat run failed before grading"'
@@ -245,6 +256,7 @@ route_mutants() {
     fi
   fi
 
+  cl_boat_only && busy_on_boat mutants "${CL_WHY:-no sandbox for grading}"
   cl_log "\"cmd\":\"mutants\",\"decision\":\"local-lane\",\"mutants\":$count$field"
   [ "$count" -gt "$mutants_local_max" ] && cl_say "$count mutants on the local lane (${why:-boat unavailable or mutants_remote=$mutants_remote}); this will take a while"
   run_mutants_lane "$real" "$@"
@@ -277,16 +289,26 @@ repo_thresholds() {
   return 1
 }
 
+busy_on_boat() {
+  cl_log "\"cmd\":$(cl_json "$1"),\"decision\":\"busy\",\"reason\":$(cl_json "$2")"
+  cl_run_reset
+  cl_run_note outcome '"busy"'
+  cl_say "boat could not run cargo $1 ($2). Local fallback is locked by the owner. Please retry later."
+  exit 75
+}
+
 route_offload() {
   local real=$1 sub=$2; shift 2
   local a slug drop="" rest=""
   local -a args=()
   local_run() {
+    cl_boat_only && cl_refuse_local "$sub" "$1"
     cl_log "\"cmd\":\"$sub\",\"decision\":\"local\",\"reason\":$(cl_json "$1")"
     shift
     cl_scope_exec "$sub" "$real" "$@"
   }
   queued_run() {
+    cl_boat_only && cl_refuse_local "$sub" "$1"
     local why=$1; shift
     if ! cl_local_slot "$sub"; then
       cl_log "\"cmd\":\"$sub\",\"decision\":\"lane-busy\",\"reason\":$(cl_json "$why")"
@@ -302,11 +324,21 @@ route_offload() {
   if [ "$offload" != always ]; then
     cl_agent_session || local_run "not an agent session" "$@"
   fi
-  for a in "$@"; do
-    case $a in
-      --message-format*|--no-run|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) local_run "$a stays local" "$@" ;;
-    esac
-  done
+  if cl_boat_only; then
+    case $sub in install|fix) cl_refuse_local "$sub" "cargo $sub changes files on this machine" ;; esac
+    for a in "$@"; do
+      case $a in
+        --) break ;;
+        --manifest-path*|--fix|--archive-file*|--open) cl_refuse_local "$sub" "$a needs a local path or changes local files" ;;
+      esac
+    done
+  else
+    for a in "$@"; do
+      case $a in
+        --message-format*|--no-run|--manifest-path*|-h|--help|--list|--version|-V|--fix|--archive-file*) local_run "$a stays local" "$@" ;;
+      esac
+    done
+  fi
   cl_lane_local && queued_run "CARGO_LANE=$CARGO_LANE" "$@"
   for a in "$@"; do
     if [ -n "$rest" ]; then args+=("$a"); continue; fi
@@ -323,17 +355,24 @@ route_offload() {
   local th min_load min_runs
   th=$(repo_thresholds "$slug") || queued_run "$slug is not in offload_repos" "$@"
   read -r min_load min_runs <<<"$th"
-  if [ "$offload" != always ] && ! contention "$min_load" "$min_runs"; then queued_run "below the offload thresholds" "$@"; fi
-  [ "$offload" = always ] && reason="offload=always"
+  local notice
+  if cl_boat_only; then
+    reason="owner requires boat"
+    notice="owner policy: running 'cargo $sub' on boat"
+  else
+    if [ "$offload" != always ] && ! contention "$min_load" "$min_runs"; then queued_run "below the offload thresholds" "$@"; fi
+    [ "$offload" = always ] && reason="offload=always"
+    notice="this machine is busy ($reason): running 'cargo $sub' on boat"
+  fi
   local code why box slot retry extra k infra=${CL_STATE}/boat-cargo.infra.$$
   local -A first=()
   boat_run() {
     if [ "$pool" = off ]; then
-      cl_say "this machine is busy ($reason): running 'cargo $sub' on boat ($offload_type) instead (CARGO_LANE=local for a test that needs this machine)"
+      cl_say "$notice ($offload_type)"
       cl_log "\"cmd\":\"$sub\",\"decision\":\"offload\",\"reason\":$(cl_json "$reason"),\"repo\":\"$slug\""
       cl_run_child env CARGO_LANE_BOAT_READY=1 "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
     else
-      cl_say "this machine is busy ($reason): running 'cargo $sub' on boat instead (CARGO_LANE=local for a test that needs this machine)"
+      cl_say "$notice"
       cl_run_note where '"boat"'
       cl_run_child env CARGO_LANE_SUB="$sub" CARGO_LANE_REASON="$reason" CARGO_LANE_AVOID_SANDBOX="${1:-}" CARGO_LANE_AVOID_SLOT="${2:-}" \
         "$here/boat-cargo" --type "$offload_type" --ttl "$offload_ttl" -- "${args[@]}"
@@ -352,6 +391,7 @@ route_offload() {
   }
   unserved() {
     local failed=${1:-boat run failed before cargo started}; shift
+    cl_boat_only && busy_on_boat "$sub" "$failed"
     if contention "$min_load" "$min_runs"; then
       cl_log "\"cmd\":\"$sub\",\"decision\":\"busy\",\"reason\":$(cl_json "$reason"),\"boat_failure\":$(cl_json "$failed"),\"repo\":\"$slug\""
       cl_run_reset
@@ -366,13 +406,13 @@ route_offload() {
 
   if [ "$pool" = off ] && ! cl_boat_ready; then
     cl_run_note boat_failure "$(cl_json "$CL_WHY")"
-    [ "$offload" != always ] || queued_run "boat cannot start a sandbox" "$@"
+    cl_boat_only || [ "$offload" != always ] || queued_run "boat cannot start a sandbox" "$@"
     unserved "boat cannot start a sandbox: $CL_WHY" "$@"
   fi
   boat_run
   code=$?
   boat_failed "$code" || exit "$code"
-  if [ "$offload" = always ]; then
+  if ! cl_boat_only && [ "$offload" = always ]; then
     [ "$pool" != off ] || why="boat run failed before cargo started"
     cl_say "boat run failed before cargo started; running locally"
     cl_run_reset
@@ -468,6 +508,7 @@ status() {
   echo "state:  $CL_STATE"
   echo "real cargo: $(cl_find_real_cargo "$(readlink -f "$here/cargo")" || echo 'NOT FOUND')"
   echo "lane: $( [ -s "$CL_STATE/mutants.holder" ] && cat "$CL_STATE/mutants.holder" || echo idle)"
+  echo "agent policy: ${DRAWBAR_LOCAL_POLICY:-standard}"
   echo "offload: $offload repos=[$offload_repos] type=$offload_type pool=$pool"
   if cl_scope_ok; then
     echo "slice: $scope_slice $(systemctl --user show "$scope_slice" -p MemoryCurrent -p MemoryHigh -p MemoryMax -p CPUWeight 2>/dev/null | tr '\n' ' ')"
@@ -668,6 +709,9 @@ runs() {
 case ${1:-} in
   route)
     real=$2 sub=$3; shift 3
+    if cl_boat_only && { cl_lane_local || [ "${CARGO_LANE:-}" = bypass ] || [ -n "${CARGO_LANE_ACTIVE:-}" ]; }; then
+      cl_refuse_local "$sub" "Remove the local override and run plain cargo $sub"
+    fi
     if [ "$sub" = mutants ]; then
       route_mutants "$real" "$@"
     else

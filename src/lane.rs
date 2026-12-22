@@ -2,8 +2,8 @@
 //!
 //! The binary writes the scripts into a directory below `~/.local/opt/drawbar/lane` named for its
 //! version and a digest of the files it carries ([`dir_name`]), through a temporary directory and a
-//! rename, and nothing changes that directory afterwards. The scripts sit in its `cargo-lane/bin`
-//! and `cargo-lane/lib`, where they find each other as they do in `contrib/cargo-lane`.
+//! rename, and nothing changes that directory afterwards. The scripts sit in its `cargo-lane/bin`,
+//! `cargo-lane/npm` and `cargo-lane/lib`, where they find each other as they do in `contrib/cargo-lane`.
 //!
 //! Linked as one of [`SCRIPTS`], the binary runs the lane script of that name from the directory by
 //! absolute path, writing the directory first when it is missing. The run holds a shared `flock` on
@@ -12,6 +12,8 @@
 //! exclusively without waiting. The binary also adds its own path to [`SHIM_ENV`], which the
 //! scripts skip when they look for the real cargo on `PATH`, and hands the script the settings it
 //! read from the config file ([`config::lane::for_run`]), so the scripts parse no config file.
+
+mod policy;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
@@ -79,12 +81,13 @@ const fn library(path: &'static str, contents: &'static str) -> LaneFile {
 }
 
 /// Every file the binary writes into a lane directory, from `contrib/cargo-lane`.
-pub const FILES: [LaneFile; 9] = [
+pub const FILES: [LaneFile; 10] = [
     script("cargo-lane/bin/cargo", include_str!("../contrib/cargo-lane/bin/cargo")),
     script("cargo-lane/bin/cargo-lane", include_str!("../contrib/cargo-lane/bin/cargo-lane")),
     script("cargo-lane/bin/boat-cargo", include_str!("../contrib/cargo-lane/bin/boat-cargo")),
     script("cargo-lane/bin/mutants-remote", include_str!("../contrib/cargo-lane/bin/mutants-remote")),
     script("cargo-lane/bin/browser-lane", include_str!("../contrib/cargo-lane/bin/browser-lane")),
+    script("cargo-lane/npm/playwright", include_str!("../contrib/cargo-lane/npm/playwright")),
     library("cargo-lane/lib/browser-remote.sh", include_str!("../contrib/cargo-lane/lib/browser-remote.sh")),
     library("cargo-lane/lib/common.sh", include_str!("../contrib/cargo-lane/lib/common.sh")),
     library("cargo-lane/lib/pool.sh", include_str!("../contrib/cargo-lane/lib/pool.sh")),
@@ -136,6 +139,17 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
         eprintln!("drawbar: {message}");
         ExitCode::from(RUN_FAILED)
     };
+    let mut args = args.into_iter().peekable();
+    let policy = policy::Policy::current();
+    let agent = policy::agent();
+    if name == "cargo-lane" && args.peek().is_some_and(|arg| arg == "local") {
+        return policy.local(args.skip(1), agent);
+    }
+    let set = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+    let npm = name == "browser-lane" && args.peek().is_some_and(|arg| arg == "-c") && set("npm_lifecycle_event");
+    if npm && (!agent || (set("BROWSER_LANE_RUN") && policy != policy::Policy::Boat)) {
+        return fail(format!("cannot run npm's shell: {}", Command::new("/bin/sh").args(args).exec()));
+    }
     let depth = std::env::var(DEPTH_ENV).ok().and_then(|depth| depth.parse::<u32>().ok()).unwrap_or(0);
     if depth >= MAX_DEPTH {
         return fail(format!(
@@ -158,13 +172,31 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     if let Err(err) = rustix::io::fcntl_setfd(&lock, FdFlags::empty()) {
         return fail(format!("cannot keep the cargo lane in {} locked for its run: {err}", dir.display()));
     }
+    if npm {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(args);
+        if shell.get_args().nth(1).is_some_and(|cmd| cmd.to_string_lossy().contains("playwright")) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let paths = std::iter::once(dir.join("cargo-lane/npm")).chain(std::env::split_paths(&path));
+            let Ok(path) = std::env::join_paths(paths) else {
+                return fail("cannot put npm's browser lane on PATH".to_owned());
+            };
+            let Ok(exe) = std::env::current_exe() else {
+                return fail("cannot find drawbar for npm's browser lane".to_owned());
+            };
+            shell.env("PATH", path).env("DRAWBAR_NPM_LANE", exe);
+        }
+        return fail(format!("cannot run npm's shell: {}", shell.exec()));
+    }
     let path = dir.join("cargo-lane/bin").join(name);
     let location = config::Location::from_env();
     let mut command = Command::new(&path);
+    command.env("DRAWBAR_AGENT_POLICY", if agent { policy.name() } else { "standard" });
+    command.env("DRAWBAR_LOCAL_POLICY", policy.name());
     command.args(args).env(DEPTH_ENV, (depth + 1).to_string()).env(RELEASE_ENV, env!("CARGO_PKG_VERSION"));
     let settings = config::lane::for_run(
         &location,
-        |name| std::env::var_os(name),
+        |name| if agent && name == "CLAUDECODE" { Some("1".into()) } else { std::env::var_os(name) },
         |line| {
             eprintln!("{line}");
         },
@@ -357,7 +389,7 @@ pub fn remove_unused(root: &Path, keep: Option<&str>) -> Result<Vec<Removal>, St
 }
 
 /// Whether `dir` is a lane directory drawbar wrote: it holds [`MARKER`] with [`MARKER_TEXT`], and
-/// besides it only a `cargo-lane` directory whose `bin` and `lib` directories hold only regular
+/// besides it only a `cargo-lane` directory whose `bin`, `npm` and `lib` directories hold only regular
 /// files. Anything else in it is not drawbar's, so the directory stays.
 fn is_lane_dir(dir: &Path) -> bool {
     let only = |dir: &Path, allowed: &dyn Fn(&OsStr, fs::FileType) -> bool| {
@@ -369,7 +401,13 @@ fn is_lane_dir(dir: &Path) -> bool {
     };
     let files = |_: &OsStr, kind: fs::FileType| kind.is_file();
     let parts = |name: &OsStr, kind: fs::FileType| {
-        kind.is_dir() && (name == "bin" || name == "lib") && only(&dir.join("cargo-lane").join(name), &files)
+        let path = dir.join("cargo-lane").join(name);
+        kind.is_dir()
+            && if name == "npm" {
+                only(&path, &|name, kind| name == "playwright" && kind.is_file())
+            } else {
+                (name == "bin" || name == "lib") && only(&path, &files)
+            }
     };
     let marked = fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|meta| meta.is_file())
         && fs::read(dir.join(MARKER)).is_ok_and(|text| text == MARKER_TEXT.as_bytes());
@@ -410,9 +448,9 @@ pub fn differences(dir: &Path) -> io::Result<Vec<String>> {
     for file in FILES {
         compare(file.path, file.contents.as_bytes(), file.executable);
     }
-    let mut known: Vec<&str> = vec![MARKER, "cargo-lane", "cargo-lane/bin", "cargo-lane/lib"];
+    let mut known: Vec<&str> = vec![MARKER, "cargo-lane", "cargo-lane/bin", "cargo-lane/lib", "cargo-lane/npm"];
     known.extend(FILES.iter().map(|file| file.path));
-    for parent in ["", "cargo-lane", "cargo-lane/bin", "cargo-lane/lib"] {
+    for parent in ["", "cargo-lane", "cargo-lane/bin", "cargo-lane/lib", "cargo-lane/npm"] {
         let Ok(entries) = fs::read_dir(dir.join(parent)) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name();

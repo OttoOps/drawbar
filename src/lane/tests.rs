@@ -1,10 +1,10 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let name = format!("drawbar-lane-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
         let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
@@ -27,7 +27,7 @@ fn contrib() -> PathBuf {
 #[test]
 fn carries_every_script_and_library_in_contrib() {
     let mut want = Vec::new();
-    for dir in ["bin", "lib"] {
+    for dir in ["bin", "lib", "npm"] {
         for entry in fs::read_dir(contrib().join(dir)).unwrap() {
             want.push(format!("cargo-lane/{dir}/{}", entry.unwrap().file_name().to_string_lossy()));
         }
@@ -42,7 +42,8 @@ fn carries_every_script_and_library_in_contrib() {
         let executable = on_disk.metadata().unwrap().permissions().mode() & 0o111 != 0;
         assert_eq!(file.executable, executable, "{}", file.path);
     }
-    let scripts: Vec<&str> = FILES.iter().filter(|f| f.executable).filter_map(|f| f.path.rsplit('/').next()).collect();
+    let scripts: Vec<&str> =
+        FILES.iter().filter(|f| f.executable).filter_map(|f| f.path.strip_prefix("cargo-lane/bin/")).collect();
     assert_eq!(scripts, SCRIPTS);
 }
 
@@ -209,6 +210,9 @@ fn remove_unused_removes_only_directories_drawbar_names() {
     fs::create_dir_all(tmp.0.join("0.3.0-0123456789abcdef/cargo-lane/bin/sub")).unwrap();
     lane("0.4.0-0123456789abcdef");
     std::os::unix::fs::symlink("/", tmp.0.join("0.4.0-0123456789abcdef/cargo-lane/lib/root")).unwrap();
+    lane("0.5.0-0123456789abcdef");
+    fs::create_dir_all(tmp.0.join("0.5.0-0123456789abcdef/cargo-lane/npm")).unwrap();
+    fs::write(tmp.0.join("0.5.0-0123456789abcdef/cargo-lane/npm/notes"), "").unwrap();
     let mut removed = remove_unused(&tmp.0, None).unwrap();
     removed.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     let mut want: Vec<Removal> = ours.iter().map(|name| Removal::Removed(tmp.0.join(name))).collect();
@@ -221,6 +225,7 @@ fn remove_unused_removes_only_directories_drawbar_names() {
         "0.2.0-0123456789abcdef",
         "0.3.0-0123456789abcdef",
         "0.4.0-0123456789abcdef",
+        "0.5.0-0123456789abcdef",
     ];
     for name in theirs.iter().chain(&kept) {
         assert!(tmp.0.join(name).is_dir(), "{name}");

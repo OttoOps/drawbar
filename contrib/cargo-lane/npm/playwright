@@ -1,0 +1,22 @@
+#!/bin/bash
+set -u
+here=${BASH_SOURCE[0]%/*}
+lane=$DRAWBAR_NPM_LANE
+unset DRAWBAR_NPM_LANE
+while [[ :$PATH: == *":$here:"* ]]; do
+  PATH=:$PATH:
+  PATH=${PATH//":$here:"/:}
+  PATH=${PATH#:}
+  PATH=${PATH%:}
+done
+[ "${1:-}" = test ] || exec playwright "$@"
+for arg in "$@"; do
+  case $arg in -h|--help|--list|--version|-V) exec playwright "$@" ;; esac
+done
+export DRAWBAR_NPM_PATH=$PATH
+IFS=: read -ra dirs <<<"$PATH"
+PATH=""
+for dir in "${dirs[@]}"; do
+  case $dir in */node_modules/.bin|*/node-gyp-bin) continue ;; /*) PATH=${PATH:+$PATH:}$dir ;; esac
+done
+exec -a browser-lane "$lane" --npm-playwright "$@"
