@@ -233,9 +233,9 @@ broken() { running=1; infra "$*"; }
 unpack() {
   local t links
   t=$(mktemp -d "$work/unpack.XXXXXX") && tar xf - --no-same-owner -C "$t" \
-    && links=$(find "$t" -type l -print -delete | wc -l) || return 1
+    && links=$(find "$t" -type l | wc -l) || return 1
   [ "$links" = 0 ] || cl_say "left $links links out of $1"
-  mkdir -p "$1" && tar cf - -C "$t" . | tar xf - --no-same-owner -C "$1"
+  mkdir -p "$1" && (cd "$t" && find . ! -type l -print0) | tar cf - -C "$t" --null --no-recursion -T - | tar xf - --no-same-owner -C "$1"
 }
 
 run_on_boat() {
