@@ -81,8 +81,10 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
   scripts that call `playwright test`, `vitest run`, `tsc --noEmit` or
   `vite build` also use Boat. Vite builds return files to a Git-ignored `dist/`.
   Use the explicit lane for custom output paths or an entire multi-step script.
-  Check status in each package because project npm settings can override the
-  user setting.
+  Custom browser commands such as an `e2e` script that starts a Node helper
+  can stop with exit 77. Use `browser-lane -- npm run e2e` for the entire
+  script. For screenshots, use `--out` and `@out`. Check `drawbar doctor` in
+  each package because project npm settings can override the user setting.
 - Formatting, metadata and interactive previews stay local. `npm run dev`
   with Vite serves the site here. An agent's `cargo run` can compile and link,
   so it uses Boat. To run a Rust server on localhost, use a local exception

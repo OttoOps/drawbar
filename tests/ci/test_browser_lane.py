@@ -166,8 +166,8 @@ class BrowserLaneTest(LaneHarness):
 
     @unittest.skipUnless(shutil.which("npm"), "needs npm")
     def test_managed_frontend_checks_and_builds_use_boat_and_dev_stays_here(self) -> None:
-        binary = self.tmp / "managed/drawbar"
-        binary.parent.mkdir()
+        binary = self.tmp / ".local/opt/drawbar/drawbar"
+        binary.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(DRAWBAR, binary)
         (binary.parent / "boat-only").touch(mode=0o600)
         shell = self.tmp / ".local/bin/browser-lane"
@@ -183,6 +183,8 @@ class BrowserLaneTest(LaneHarness):
         scripts = {"test": "vitest run", "build": "vite build", "dev": "vite", "preview": "vite preview",
                    "path": "./node_modules/.bin/playwright test", "test:watch": "vitest",
                    "typecheck": "tsc --noEmit -p tsconfig.json", "update": "playwright test -u",
+                   "dev:vite": "vite", "shots": "playwright screenshot https://example.test shot.png",
+                   "test:browser": "node scripts/test.js", "screenshots": "node scripts/capture.js",
                    "write": "tsc --build", "interactive": "playwright test --ui", "e2e": "playwright test"}
         (self.web / "package.json").write_text(json.dumps({"name": "app", "scripts": scripts}))
         tools = self.web / "node_modules/.bin"
@@ -195,15 +197,15 @@ class BrowserLaneTest(LaneHarness):
                                     capture_output=True, text=True, timeout=45)
             self.assertEqual(result.returncode, expected, (script, result.stderr, result.stdout))
 
-        for script in ("dev", "preview"):
+        for script in ("dev", "dev:vite", "preview"):
             run(script, 42)
-        for script in ("update", "write", "interactive", "path", "test:watch"):
+        for script in ("update", "write", "interactive", "path", "test:watch", "shots", "test:browser", "screenshots"):
             run(script, 77)
         self.assertFalse(self.calls("boat"))
         for script in ("test", "build", "typecheck", "e2e"):
             run(script, 0)
         self.assertEqual((self.web / "dist/index.html").read_text(), "remote assets")
-        self.assertEqual(self.calls("stub"), ["local", "local preview"])
+        self.assertEqual(self.calls("stub"), ["local", "local", "local preview"])
         self.assertIn("vitest run", self.calls("npx"))
         self.assertIn("tsc --noEmit -p tsconfig.json", self.calls("npx"))
         self.assertIn("playwright test --workers=4", self.calls("npx"))
@@ -213,6 +215,12 @@ class BrowserLaneTest(LaneHarness):
             run("build", status)
             self.assertEqual((self.web / "dist/index.html").read_text(), "remote assets")
             (self.web / marker).unlink()
+
+        shell.unlink()
+        run("e2e", 77)
+        shell.symlink_to(tools / "playwright")
+        run("e2e", 77)
+        self.assertEqual(self.calls("stub"), ["local", "local", "local preview"])
 
     @unittest.skipUnless(shutil.which("npm"), "needs npm")
     def test_npm_preserves_unrelated_commands_and_local_playwright(self) -> None:
