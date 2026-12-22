@@ -1,0 +1,199 @@
+name: Release install smoke test
+description: Verify deploy/install.sh, the installed binary, shims, units and uninstall against a built archive
+
+inputs:
+  version:
+    description: Release version without leading v (e.g. 0.36.2)
+    required: true
+  target:
+    description: Target triple of the archive to test
+    required: true
+  dist-dir:
+    description: Directory containing drawbar-<version>-<target>.tar.gz
+    required: true
+  is-tag:
+    description: "'true' when testing a tagged release that must carry a Developer ID signature on macOS"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Serve the archive the way a GitHub Release does
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        ARCHIVE: drawbar-${{ inputs.version }}-${{ inputs.target }}.tar.gz
+        DIST_DIR: ${{ inputs.dist-dir }}
+      run: |
+        srv="$RUNNER_TEMP/install-srv/download/v$VERSION"
+        rm -rf "$RUNNER_TEMP/install-srv"
+        mkdir -p "$srv"
+        cp "$DIST_DIR/$ARCHIVE" "$srv/"
+        (
+          cd "$srv"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ARCHIVE" > SHA256SUMS
+          else
+            shasum -a 256 "$ARCHIVE" > SHA256SUMS
+          fi
+        )
+    - name: Start a systemd user manager
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo loginctl enable-linger "$USER"
+        runtime="/run/user/$(id -u)"
+        for _ in $(seq 30); do
+          [ -S "$runtime/bus" ] && break
+          sleep 1
+        done
+        echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+    - name: Install the latest release
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        DRAWBAR_RELEASES_URL: http://127.0.0.1:8765
+      run: |
+        python3 .github/scripts/fake_releases.py 8765 "$RUNNER_TEMP/install-srv" "v$VERSION" &
+        trap 'kill $!' EXIT
+        ready=false
+        for _ in $(seq 300); do
+          if curl -fsSI -o /dev/null http://127.0.0.1:8765/latest; then ready=true; break; fi
+          sleep 0.1
+        done
+        if [ "$ready" != true ]; then
+          echo "::error::the fake release host did not answer on :8765 after 30s"
+          exit 1
+        fi
+        deploy/install.sh
+    - name: The installed binary runs
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: test "$("$HOME/.local/bin/drawbar" --version)" = "drawbar $VERSION"
+    - name: The installed binary's signature (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        IS_TAG: ${{ inputs.is-tag }}
+      run: |
+        bin="$HOME/.local/opt/drawbar/drawbar"
+        codesign --verify --strict --verbose=2 "$bin"
+        details=$(codesign --display --verbose=2 "$bin" 2>&1)
+        echo "$details"
+        if grep -q '^Authority=Developer ID Application: ' <<< "$details"; then
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$bin"
+        elif [ "$IS_TAG" = true ]; then
+          echo "::error::a release install must hold a Developer ID signed binary"
+          exit 1
+        else
+          echo "::notice::the installed binary is not Developer ID signed; this run had no signing secrets"
+        fi
+    - name: git runs through the ~/.local/bin/git shim
+      shell: bash
+      run: |
+        export PATH="$HOME/.local/bin:$PATH"
+        hash -r
+        test "$(command -v git)" = "$HOME/.local/bin/git"
+        test "$HOME/.local/bin/git" -ef "$HOME/.local/opt/drawbar/drawbar"
+        rm -f "$HOME/.cache/drawbar/real-git.cache"
+        git --version | tee "$RUNNER_TEMP/git-version.txt"
+        grep -Eq '^git version [0-9]' "$RUNNER_TEMP/git-version.txt"
+        drawbar status --json | tee "$RUNNER_TEMP/status.json"
+        python3 - "$RUNNER_TEMP/status.json" <<'EOF'
+        import json, sys
+        status = json.load(open(sys.argv[1]))
+        links = {link["name"]: link for link in status["install"]["links"]}
+        assert links["git"]["drawbar"], links["git"]
+        assert links["drawbar"]["drawbar"], links["drawbar"]
+        assert status["cache"]["state"] == "fresh", status["cache"]
+        EOF
+    - name: Reinstall from the local archive
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        ARCHIVE: drawbar-${{ inputs.version }}-${{ inputs.target }}.tar.gz
+      run: |
+        srv="$RUNNER_TEMP/install-srv/download/v$VERSION"
+        timers=()
+        if [ "$RUNNER_OS" = Linux ]; then
+          timers=(--timers --drawbard)
+        fi
+        deploy/install.sh --archive "$srv/$ARCHIVE" --sums "$srv/SHA256SUMS" ${timers[@]+"${timers[@]}"}
+        test "$("$HOME/.local/bin/drawbar" --version)" = "drawbar $VERSION"
+    - name: The systemd units verify
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        units="$HOME/.config/systemd/user"
+        systemd-analyze --user verify "$units"/drawbar-*.service "$units"/drawbar-*.timer "$units"/drawbard.service
+        systemctl --user is-enabled drawbar-maintenance.timer drawbar-gc-daemons.timer drawbard.service
+        systemd-analyze --user verify "$units"/cargo-lane.slice "$units"/cargo-lane-*.service "$units"/cargo-lane-*.timer
+    - name: cargo builds in the cargo lane's slice
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        export PATH="$HOME/.local/bin:$PATH"
+        hash -r
+        test "$(command -v cargo)" = "$HOME/.local/bin/cargo"
+        test "$HOME/.local/bin/cargo" -ef "$HOME/.local/opt/drawbar/drawbar"
+        cargo --version | grep -Eq '^cargo [0-9]'
+        project="$RUNNER_TEMP/lane-check"
+        rm -rf "$project"
+        cargo new --quiet --vcs none "$project"
+        cat > "$project/build.rs" <<'EOF'
+        fn main() {
+            let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+            assert!(cgroup.contains("/cargo-lane.slice/"), "built outside cargo-lane.slice: {cgroup}");
+        }
+        EOF
+        (cd "$project" && cargo build)
+    - name: drawbard answers
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+        for _ in $(seq 50); do
+          state=$("$HOME/.local/bin/drawbar" status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["drawbard"]["state"])')
+          [ "$state" = running ] && break
+          sleep 0.2
+        done
+        if [ "$state" != running ]; then
+          echo "::error::drawbard is $state after drawbar install --drawbard"
+          systemctl --user status drawbard.service || true
+          exit 1
+        fi
+    - name: Uninstall
+      shell: bash
+      run: |
+        deploy/install.sh --uninstall
+        test ! -e "$HOME/.local/bin/drawbar"
+        test ! -e "$HOME/.local/bin/git"
+        test ! -e "$HOME/.local/opt/drawbar/drawbar"
+        test ! -e "$HOME/.local/bin/cargo"
+        test ! -e "$HOME/.local/opt/drawbar/lane"
+        if compgen -G "$HOME/.config/systemd/user/drawbar*" > /dev/null || compgen -G "$HOME/.config/systemd/user/cargo-lane*" > /dev/null; then
+          echo "::error::drawbar units are still installed"
+          ls -l "$HOME/.config/systemd/user"
+          exit 1
+        fi
+    - name: System git is back
+      shell: bash
+      run: |
+        export PATH="$HOME/.local/bin:$PATH"
+        hash -r
+        real=$(command -v git)
+        echo "git is $real"
+        test "$real" != "$HOME/.local/bin/git"
+        git --version | grep -Eq '^git version [0-9]'
+    - name: The real cargo is back
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        export PATH="$HOME/.local/bin:$PATH"
+        hash -r
+        real=$(command -v cargo)
+        echo "cargo is $real"
+        test "$real" != "$HOME/.local/bin/cargo"
+        cargo --version | grep -Eq '^cargo [0-9]'
