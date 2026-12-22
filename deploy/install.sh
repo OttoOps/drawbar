@@ -210,8 +210,15 @@ install_release() {
       fi
     fi
   done
-  if [ "$BIN_DIR/boat" -ef "$INSTALLED" ] || [ "$BIN_DIR/cargo" -ef "$INSTALLED" ] || [ -n "$taken" ]; then
+  local policy=${INSTALLED%/*}/boat-only
+  if [ "$BIN_DIR/boat" -ef "$INSTALLED" ] || [ "$BIN_DIR/cargo" -ef "$INSTALLED" ] || [ -n "$taken" ] || [ -e "$policy" ] || [ -L "$policy" ]; then
     help="$("$dir/drawbar" install --help 2>/dev/null || true)"
+  fi
+  if [ -e "$policy" ] || [ -L "$policy" ]; then
+    case "$help" in
+      *"drawbar agents enable"*) ;;
+      *) die "the drawbar in $name cannot preserve Boat-only agent routing. Kept the installed version" ;;
+    esac
   fi
   if [ "$BIN_DIR/cargo" -ef "$INSTALLED" ]; then
     release="$("$dir/drawbar" --version 2>/dev/null || true)"

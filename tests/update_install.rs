@@ -693,6 +693,26 @@ fn a_failure_after_the_swap_is_finished_offline_from_the_marker_it_wrote() {
 }
 
 #[test]
+fn update_cannot_silently_drop_boat_only_routing() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    fs::write(sandbox.home(".local/opt/drawbar/boat-only"), "").unwrap();
+    let old = sandbox.root.join("drawbar-old");
+    script(
+        &old,
+        &format!(
+            "case \"$1\" in --version) echo 'drawbar {NEWER}' ;; install) echo 'drawbar install [--refresh-units] ~/.local/bin/cargo ~/.local/bin/boat' ;; esac\n"
+        ),
+    );
+    sandbox.releases.release(NEWER, &[&host_target()], &old);
+    sandbox.releases.set_latest(&format!("v{NEWER}"));
+    let before = sandbox.snapshot();
+    let (_, stderr) = expect(&sandbox.update(&[]), 1);
+    assert!(stderr.contains("cannot preserve Boat-only agent routing"), "{stderr}");
+    assert_eq!(sandbox.snapshot(), before);
+}
+
+#[test]
 fn a_release_that_cannot_be_the_boat_shim_is_refused_while_the_shim_is_installed() {
     let sandbox = Sandbox::new();
     sandbox.install(&[]);

@@ -207,6 +207,22 @@ class AgentsSetupTest(unittest.TestCase):
         self.assertIn("no supported GitHub origin", text)
         self.assertIn("Put ~/.local/bin first for browser-lane", text)
 
+    def test_agent_cannot_remove_the_policy_or_install_without_either_shim(self) -> None:
+        self.agents("enable")
+        original = self.config.read_text()
+        for action, section in [("uninstall", None), ("install", "pool"), ("install", "lane")]:
+            with self.subTest(action=action, section=section):
+                if section:
+                    self.config.write_text(original.replace(f"[{section}]\nenabled = true", f"[{section}]\nenabled = false"))
+                paths = (self.rule, self.binary, self.config, self.launcher, self.npmrc)
+                before = self.unchanged_files(*paths)
+                error = self.call("drawbar", action, code=1)
+                self.assertIn("only the owner outside an agent", error.stderr)
+                self.assertEqual(self.unchanged_files(*paths), before)
+                for name in ("cargo", "boat", "browser-lane"):
+                    self.assertEqual((self.bin / name).resolve(), self.binary)
+        self.assertFalse((self.fake / "calls").exists())
+
     def test_custom_user_npm_shell_is_preserved(self) -> None:
         self.npmrc.write_text("fund=false\nscript-shell=/bin/bash\n")
         paths = (self.config, self.npmrc)

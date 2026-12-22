@@ -302,6 +302,8 @@ fn this_release_can_run_as_the_cargo_lane_and_the_boat_shim() {
     assert!(deploy.contains(&format!("*\"{}\"*)", apply::TAKEOVER_HELP)));
     assert!(deploy.contains(&format!("older_than \"${{release%%[-+]*}}\" {}", apply::LANE_FLOOR)));
     assert!(crate::install::INSTALL_USAGE.contains(apply::BOAT_SHIM_HELP));
+    assert!(crate::install::INSTALL_USAGE.contains(apply::AGENT_HELP));
+    assert!(deploy.contains(&format!("*\"{}\"*)", apply::AGENT_HELP)));
 }
 
 #[test]

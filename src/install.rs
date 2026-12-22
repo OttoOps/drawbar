@@ -145,6 +145,7 @@ On Linux, when it finds the real boat CLI (pool.boat, else the first boat on
 PATH outside ~/.local/bin), it also links ~/.local/bin/boat, the boat shim, and
 installs and enables the drawbar-pool-reap systemd user timer. Set
 enabled = false under [pool] in that file to leave them off, or to remove them.
+With both installed, drawbar agents enable requires Boat for heavy agent jobs.
 
 Options:
   --force         Replace a ~/.local/bin/git, drawbar, boat or cargo lane link
@@ -503,6 +504,8 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
         check_slot(layout, name, slot, options)?;
         slots.push((name, slot));
     }
+    #[cfg(target_os = "linux")]
+    crate::lane::agents::check_install(layout, false)?;
     let config = plan_config(layout)?;
     #[cfg(target_os = "linux")]
     let pool = boat::plan(layout, options)?;
@@ -1064,6 +1067,10 @@ pub fn uninstall(layout: &Layout) -> Vec<Result<(), String>> {
         Ok(lock) => lock,
         Err(message) => return vec![Err(message)],
     };
+    #[cfg(target_os = "linux")]
+    if let Err(message) = crate::lane::agents::check_install(layout, true) {
+        return vec![Err(message)];
+    }
     let mut results = vec![remove_units(layout), remove_socket_dir(layout), lane::remove_units(layout)];
     let units_left = lane::units_left(layout)
         || ENABLED
