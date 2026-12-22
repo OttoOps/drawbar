@@ -37,7 +37,7 @@ USAGE
 
 infra() { cl_say "$*"; exit 75; }
 plain_count() { [[ $1 =~ ^[1-9][0-9]?$ ]]; }
-snapshot_name() { local s=${1,,}; printf 'golden-web-%s' "${s/\//--}"; }
+snapshot_name() { local s=${1,,}; printf 'web-golden-%s' "${s/\//--}"; }
 
 is_playwright_test() {
   local a prev=""

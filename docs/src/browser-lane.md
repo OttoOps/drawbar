@@ -38,7 +38,7 @@ browser-lane --shards 6 -- npx playwright test
    Playwright's headless Chromium. It also copies the fonts this machine uses for
    `system-ui`, `sans-serif`, `serif` and `monospace`, so text in screenshots
    looks as it does here. It saves the sandbox as
-   `golden-web-<owner>--<repo>`, in lowercase.
+   `web-golden-<owner>--<repo>`, in lowercase.
 
    `cargo-lane golden` with no repository does the same after the cargo
    snapshots, so `cargo-lane-golden.timer` refreshes both every day.
