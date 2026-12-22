@@ -131,8 +131,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
         ExitCode::from(code)
     };
-    let location = Location::from_env();
-    let cfg = config::load_at(&location, |line| eprintln!("{line}")).pool;
+    let (location, cfg) = match settings() {
+        Ok(settings) => settings,
+        Err(why) => return fail(why, TEMPFAIL),
+    };
     let boat = match real_boat(&cfg, &location) {
         Ok(boat) => boat,
         Err(why) => return fail(why, TEMPFAIL),
@@ -170,6 +172,14 @@ enum Command {
     Snapshots,
 }
 
+fn settings() -> Result<(Location, config::pool::Pool), String> {
+    let location = crate::lane::location();
+    let file = location.file.as_deref().ok_or("cannot locate the pool config")?;
+    let cfg = config::load_file(file, location.home.as_deref())
+        .map_err(|e| format!("cannot use {} ({e}). Fix the config before using Boat", file.display()))?;
+    Ok((location, cfg.pool))
+}
+
 /// Where the real boat CLI is, as `[pool]`, install's record and `PATH` name it.
 ///
 /// # Errors
@@ -194,8 +204,13 @@ pub fn real_boat(cfg: &config::pool::Pool, location: &Location) -> Result<boat::
 ///
 /// When there is no state directory, or it cannot be made private.
 pub fn open_store() -> Result<Store, String> {
-    let dir = state::dir_from_lookup(|name| std::env::var_os(name))
-        .ok_or("neither XDG_STATE_HOME nor HOME is an absolute path")?;
+    let home = crate::lane::managed_home();
+    let dir = state::dir_from_lookup(|name| match (&home, name) {
+        (Some(path), "HOME") => Some(path.as_os_str().to_owned()),
+        (Some(_), "XDG_STATE_HOME") => None,
+        _ => std::env::var_os(name),
+    })
+    .ok_or("neither XDG_STATE_HOME nor HOME is an absolute path")?;
     Store::open(dir)
 }
 

@@ -24,7 +24,7 @@ use super::names::{self, Named};
 use super::state::{Data, Status};
 use super::time::now;
 use super::{Pool, REFUSED, TEMPFAIL, USAGE_ERROR, boat_path, open_store, say};
-use crate::config::{self, Location};
+use crate::config;
 
 /// Commands that change billing, keys, the account or an agent's session, which exit 77.
 pub const REFUSED_COMMANDS: [&str; 26] = [
@@ -136,8 +136,10 @@ pub const SESSION_VARS: [&str; 3] = ["T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID
 /// Runs the shim with the arguments after `boat`.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let args: Vec<OsString> = args.into_iter().collect();
-    let location = Location::from_env();
-    let cfg = config::load_at(&location, |line| eprintln!("{line}")).pool;
+    let (location, cfg) = match super::settings() {
+        Ok(settings) => settings,
+        Err(why) => return unavailable(&why),
+    };
     let boat = match boat_path(&cfg, &location) {
         Ok(boat) => boat,
         Err(why) => return unavailable(&why),

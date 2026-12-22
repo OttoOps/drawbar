@@ -31,7 +31,7 @@ output such as dist/ is built there.
 A `playwright test` without --workers gets the lane's own count (lane.browser.workers). Failed tests'
 test-results/ and playwright-report/ come back to the same place here when git ignores them.
 BROWSER_LANE=local runs COMMAND on this machine, one of a few at a time, inside cargo-lane.slice.
-Exit 75 means boat cannot serve the run now: run it again later, or here with BROWSER_LANE=local.
+Exit 75 means boat cannot serve the run now. Retry later. Exit 77 needs the owner.
 USAGE
 }
 
@@ -246,7 +246,7 @@ run_on_boat() {
   slug=$(cl_repo_slug "$top") || infra "no GitHub origin for $top"
   case " $browser_repos " in
     *" $slug "*) ;;
-    *) cl_say "$slug is not in lane.browser.repos, so its files may not leave this machine; BROWSER_LANE=local runs it here"; exit 77 ;;
+    *) cl_say "$slug is not in lane.browser.repos. No upload. Check drawbar agents status."; exit 77 ;;
   esac
   repo=${slug##*/}
   rel=$(realpath --relative-to="$top" "$PWD")
@@ -261,6 +261,10 @@ run_on_boat() {
   cl_pool_call "$drawbar" acquire agent --group browser --ttl "$browser_ttl" --holder-pid "$$" -- --from "$from" --type "$browser_type"
   rc=$?
   out_json=$CL_OUT
+  if [ "$rc" = 77 ]; then
+    cl_say "$(jq -r '.error // "the pool refused the browser request"' <<<"$out_json")"
+    exit 77
+  fi
   [ "$rc" = 0 ] || infra "the pool has no sandbox: $(jq -r '.error // empty' <<<"$out_json" 2>/dev/null)"
   lease=$(jq -r '.lease // empty' <<<"$out_json") id=$(jq -r '.id // empty' <<<"$out_json")
   [ -n "$lease" ] && [ -n "$id" ] || infra "drawbar pool acquire gave JSON browser-lane cannot read"

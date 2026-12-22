@@ -15,6 +15,21 @@
 
 mod policy;
 
+pub(crate) fn managed_home() -> Option<PathBuf> {
+    if policy::Policy::current() == policy::Policy::Standard {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let home = exe.ancestors().nth(4)?;
+    (home.join(".local/opt/drawbar/drawbar") == exe).then(|| home.to_owned())
+}
+
+pub(crate) fn location() -> config::Location {
+    managed_home().map_or_else(config::Location::from_env, |home| {
+        config::Location::from_lookup(|key| (key == "HOME").then(|| home.as_os_str().to_owned()))
+    })
+}
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -189,18 +204,21 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
         return fail(format!("cannot run npm's shell: {}", shell.exec()));
     }
     let path = dir.join("cargo-lane/bin").join(name);
-    let location = config::Location::from_env();
+    let location = location();
     let mut command = Command::new(&path);
-    command.env("DRAWBAR_AGENT_POLICY", if agent { policy.name() } else { "standard" });
+    let local = if name == "browser-lane" { "BROWSER_LANE" } else { "CARGO_LANE" };
+    let active = match policy {
+        _ if !agent => policy::Policy::Standard,
+        policy::Policy::Permit if std::env::var_os(local).as_deref() != Some(OsStr::new("local")) => {
+            policy::Policy::Boat
+        }
+        other => other,
+    };
+    command.env("DRAWBAR_AGENT_POLICY", active.name());
     command.env("DRAWBAR_LOCAL_POLICY", policy.name());
     command.args(args).env(DEPTH_ENV, (depth + 1).to_string()).env(RELEASE_ENV, env!("CARGO_PKG_VERSION"));
-    let settings = config::lane::for_run(
-        &location,
-        |name| if agent && name == "CLAUDECODE" { Some("1".into()) } else { std::env::var_os(name) },
-        |line| {
-            eprintln!("{line}");
-        },
-    );
+    let settings =
+        config::lane::for_session(&location, |name| std::env::var_os(name), agent, |line| eprintln!("{line}"));
     command.env(SETTINGS_ENV, settings.settings).env(SOURCE_ENV, settings.source);
     if settings.refused.is_empty() {
         command.env_remove(REFUSED_ENV);

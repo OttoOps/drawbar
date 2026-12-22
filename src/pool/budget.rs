@@ -11,7 +11,8 @@
 //! ([`growth`]) while the plan has more hours left than its month can use.
 
 use super::boat::Limits;
-use super::state::Policy;
+use super::shape;
+use super::state::{Class, Data, Member, Policy, Status};
 use crate::config::pool::Pool;
 
 /// The boat starts a caller leaves for others.
@@ -134,6 +135,74 @@ pub fn growth(lim: &Limits, cfg: &Pool, in_flight: u64, t: u64) -> u64 {
     Pace::of(lim, t).map_or(100, |p| ((100.0 * p.ratio()) as u64).clamp(100, most))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Runtime<'a> {
+    pub key: &'a str,
+    pub seconds: u64,
+    pub halves: u64,
+}
+
+fn outstanding(m: &Member, cfg: &Pool, t: u64) -> u64 {
+    if !m.running && !matches!(m.status, Status::Starting | Status::Leased) {
+        return 0;
+    }
+    let halves = m.budget_halves.unwrap_or_else(|| match &m.class {
+        Class::Agent { options, .. } => shape::half_sizes(options),
+        Class::Cargo { .. } => shape::machine_halves(Some(&cfg.cargo.machine_type)),
+        Class::OneShot => shape::machine_halves(Some("xlarge")),
+    });
+    let from = if m.status == Status::Starting { m.since.min(t) } else { t };
+    let until = m
+        .budget_until
+        .or(m.lease_until)
+        .unwrap_or_else(|| if m.running { t.saturating_add(cfg.cargo.ttl_secs) } else { t });
+    until.saturating_sub(from).saturating_mul(halves)
+}
+
+pub(super) fn committed(d: &Data, cfg: &Pool, t: u64, except: Option<&str>) -> u64 {
+    d.members
+        .iter()
+        .filter(|(k, _)| Some(k.as_str()) != except)
+        .map(|(_, m)| outstanding(m, cfg, t))
+        .fold(0, u64::saturating_add)
+}
+
+pub(super) fn hours(half_seconds: u64) -> f64 {
+    shape::sizes(half_seconds) / 3600.0
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn check_hours(lim: &Limits, cfg: &Pool, reserved: u64) -> Result<(), String> {
+    let left = lim.plan_hours.unwrap_or(0.0);
+    let needed = hours(reserved);
+    if cfg.min_plan_hours > 0 && left < cfg.min_plan_hours as f64 + needed {
+        return Err(format!(
+            "only {left} included boat hours are left, {needed:.3} needed through auto-stop (pool.min_plan_hours={})",
+            cfg.min_plan_hours
+        ));
+    }
+    Ok(())
+}
+
+impl Runtime<'_> {
+    pub(super) fn reserve(self, d: &mut Data, cfg: &Pool, lim: &Limits, t: u64) -> Result<(), String> {
+        let held = committed(d, cfg, t, Some(self.key));
+        let m = d
+            .members
+            .get_mut(self.key)
+            .filter(|m| m.status == Status::Starting)
+            .ok_or_else(|| format!("the pool lost track of {}", self.key))?;
+        let halves = self.halves.max(m.budget_halves.unwrap_or(0));
+        let until = t.saturating_add(self.seconds).max(m.budget_until.unwrap_or(0));
+        let cost = until.saturating_sub(t).saturating_mul(halves);
+        check_hours(lim, cfg, held.saturating_add(cost))?;
+        m.budget_until = Some(until);
+        m.budget_halves = Some(halves);
+        m.since = t;
+        Ok(())
+    }
+}
+
 /// Whether `policy`, or its group `group`, may start `count` sandboxes now, with `in_flight` starts
 /// boat may not count yet and `waiting` true while an acquire an agent waits on is waiting.
 ///
@@ -152,6 +221,9 @@ pub fn verdict(
     if lim.can_start != Some(true) {
         return Err("boat says no sandbox can start now".to_owned());
     }
+    if lim.paid_start && cfg.min_plan_hours > 0 {
+        return Err("boat quotes a paid start and the pool requires included credits".into());
+    }
     if let Some(frees) = &lim.window_full {
         return Err(format!("boat's start window is full until {frees}"));
     }
@@ -163,30 +235,27 @@ pub fn verdict(
     if lim.hour_remaining == Some(0) {
         return Err("no boat start is left this hour".to_owned());
     }
-    if keep.hour > 0 {
-        let Some(left) = lim.hour_remaining.map(|n| n.saturating_sub(in_flight)) else {
-            return Err(format!("boat limits gave no hourly start count, and the {who} has an hour_reserve"));
-        };
-        if left <= keep.hour {
+    if let Some(left) = lim.hour_remaining.map(|n| n.saturating_sub(in_flight)) {
+        if left.saturating_sub(keep.hour) < count {
             return Err(format!(
-                "{left} boat starts are left this hour; the {who} starts a sandbox only while more than {} remain",
+                "{left} boat starts are left this hour; the {who} needs {count} above its reserve of {}",
                 keep.hour
             ));
         }
+    } else if keep.hour > 0 {
+        return Err(format!("boat limits gave no hourly start count, and the {who} has an hour_reserve"));
     }
-    if lim.minute_remaining == Some(0) {
-        return Err("no boat start is left this minute".to_owned());
+    if let Some(left) = lim.minute_remaining.map(|n| n.saturating_sub(in_flight)) {
+        if left < count {
+            return Err(format!("{left} boat starts are left this minute, and the {who} needs {count}"));
+        }
     }
-    let hours = lim.plan_hours.unwrap_or(0.0);
-    #[allow(clippy::cast_precision_loss)]
-    if cfg.min_plan_hours > 0 && hours < cfg.min_plan_hours as f64 {
-        return Err(format!("only {hours} included boat hours are left (pool.min_plan_hours={})", cfg.min_plan_hours));
-    }
+    check_hours(lim, cfg, 0)?;
     if policy.can_wait() && waiting {
         return Err(format!("an agent is waiting for a sandbox, so the {who} does not start one"));
     }
     let left = remaining.saturating_sub(in_flight);
-    if left < keep.day.saturating_add(count) {
+    if left.saturating_sub(keep.day) < count {
         let need = if count > 1 { format!(", and needs {count}") } else { String::new() };
         return Err(format!(
             "{left} boat starts are left today; the {who} starts a sandbox only while more than {} remain{need}",
@@ -206,7 +275,7 @@ mod tests {
             can_start: Some(true),
             day_remaining: Some(remaining),
             hour_remaining: Some(10),
-            minute_remaining: Some(2),
+            minute_remaining: Some(10),
             plan_hours: Some(500.0),
             ..Limits::default()
         }
@@ -253,7 +322,19 @@ mod tests {
         assert!(try_one(&uncounted, None, 0).unwrap_err().contains("no hourly start count"));
         assert!(verdict(&uncounted, &Pool::default(), Policy::Agent, None, 1, 0, false).is_ok());
         assert!(try_one(&Limits { hour_remaining: Some(100), ..lim(300) }, Some("browser"), 0).is_err());
-        assert!(verdict(&hour(1), &cfg, Policy::Cargo, None, 1, 5, false).is_ok());
+        assert!(verdict(&hour(1), &cfg, Policy::Cargo, None, 1, 5, false).is_err());
+    }
+
+    #[test]
+    fn starts_keep_short_window_reserves_including_batches_and_existing_tickets() {
+        let cfg = Pool::default();
+        let check = |limits: Limits, count, flight| verdict(&limits, &cfg, Policy::Mutants, None, count, flight, false);
+        assert!(check(lim(500), 8, 2).is_ok());
+        assert!(check(lim(500), 9, 2).unwrap_err().contains("this hour"));
+        let short = Limits { minute_remaining: Some(3), ..lim(500) };
+        assert!(check(short.clone(), 3, 1).unwrap_err().contains("this minute"));
+        assert!(check(short, 1, 3).unwrap_err().contains("this minute"));
+        assert!(check(Limits { paid_start: true, ..lim(500) }, 1, 0).unwrap_err().contains("paid start"));
     }
 
     #[test]

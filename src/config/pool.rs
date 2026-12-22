@@ -39,7 +39,7 @@ pub struct Pool {
     pub retire_age_secs: u64,
     /// `pool.stopped_retire_secs`: a sandbox stopped longer than this is deleted (ADR 0033).
     pub stopped_retire_secs: u64,
-    /// `pool.min_plan_hours`: no class starts a sandbox while boat reports fewer included hours left.
+    /// `pool.min_plan_hours`: included hours to keep after current and requested auto-stops.
     pub min_plan_hours: u64,
     /// `[pool.agent]`.
     pub agent: AgentClass,

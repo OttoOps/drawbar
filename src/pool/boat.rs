@@ -358,6 +358,8 @@ pub struct Sandbox {
     pub stopped: Option<u64>,
     /// When its auto-stop last reset: `archiveAfter` less `ttlSeconds`.
     pub touched: Option<u64>,
+    /// The auto-stop Boat reports, including resets after the lease was granted.
+    pub archive_after: Option<u64>,
 }
 
 impl Sandbox {
@@ -378,6 +380,7 @@ impl Sandbox {
             created: stamp("createdAt"),
             stopped: stamp("stoppedAt"),
             touched,
+            archive_after: stamp("archiveAfter"),
         })
     }
 
@@ -464,6 +467,8 @@ pub struct Limits {
     pub minute_remaining: Option<u64>,
     /// `planIncluded.vmHoursRemaining`.
     pub plan_hours: Option<f64>,
+    /// Whether Boat quotes a charge for the next start.
+    pub paid_start: bool,
     /// `starts.day.limit`.
     pub day_limit: Option<u64>,
     /// `starts.hour.limit`.
@@ -490,7 +495,10 @@ impl Limits {
             day_remaining: count(&["starts", "day", "remaining"]),
             hour_remaining: count(&["starts", "hour", "remaining"]),
             minute_remaining: count(&["starts", "minute", "remaining"]),
-            plan_hours: at(&["planIncluded", "vmHoursRemaining"]).and_then(Value::as_f64),
+            plan_hours: at(&["planIncluded", "vmHoursRemaining"]).and_then(Value::as_f64).map(|hours| {
+                at(&["subscriptionRemainingSeconds"]).and_then(Value::as_f64).map_or(hours, |s| hours.min(s / 3600.0))
+            }),
+            paid_start: at(&["nextStartDollars"]).is_some_and(|v| v.as_f64().is_none_or(|n| n != 0.0)),
             day_limit: count(&["starts", "day", "limit"]),
             hour_limit: count(&["starts", "hour", "limit"]),
             plan_total: at(&["planIncluded", "vmHours"]).and_then(Value::as_f64),
@@ -612,6 +620,10 @@ mod tests {
         assert_eq!((lim.day_used, lim.day_remaining), (Some(40), Some(460)));
         assert_eq!((lim.hour_remaining, lim.minute_remaining), (Some(30), Some(5)));
         assert_eq!(lim.plan_hours, Some(412.5));
+        let paid = Limits::from_json(&json!({"planIncluded":{"vmHoursRemaining":1.0},
+            "subscriptionRemainingSeconds": 1800, "nextStartDollars":0.03}));
+        assert!(paid.paid_start);
+        assert_eq!(paid.plan_hours, Some(0.5));
         let full = Limits::from_json(&json!({"startWindowFull": {"freesAt": "2026-12-04T22:56:19Z"}}));
         assert_eq!(full.window_full.as_deref(), Some("2026-12-04T22:56:19Z"));
         assert_eq!(full.day_remaining, None);

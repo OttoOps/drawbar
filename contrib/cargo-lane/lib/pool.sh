@@ -76,6 +76,7 @@ pool_acquire() {
   if [ "$rc" != 0 ]; then
     PL_WHY=$(jq -r '.error // empty' <<<"$out" 2>/dev/null)
     [ -n "$PL_WHY" ] || PL_WHY="drawbar pool acquire failed with exit $rc"
+    [ "$rc" != 77 ] || return 77
     [ "$rc" = 75 ] && [ "$(jq -r .retry <<<"$out" 2>/dev/null)" = true ] || return 1
     PL_FAILED_ID=$(jq -r '.sandbox // empty' <<<"$out" 2>/dev/null)
     PL_FAILED_SLOT=$(jq -r '.slot // empty' <<<"$out" 2>/dev/null)
