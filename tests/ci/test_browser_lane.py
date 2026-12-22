@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_cargo_lane import POOL_BOAT, LaneHarness, write_exe
+from test_cargo_lane import DRAWBAR, POOL_BOAT, LaneHarness, write_exe
 
 SANDBOX_BOAT = r"""#!/usr/bin/env bash
 in_sandbox() {
@@ -125,6 +125,64 @@ class BrowserLaneTest(LaneHarness):
     def sandbox_home(self) -> Path:
         (home,) = self.log.glob("home-*")
         return home
+
+    def npm(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        env = self.lane_env(**extra)
+        env["PATH"] += ":" + os.environ["PATH"]
+        shell = self.tmp / ".local/bin/browser-lane"
+        if not shell.exists():
+            shell.parent.mkdir(parents=True, exist_ok=True)
+            shell.symlink_to(DRAWBAR)
+            with (self.tmp / ".config/drawbar/config.toml").open("a") as config:
+                config.write('[lane.browser]\nrepos = ["OttoOps/drawbar"]\n')
+        env["npm_config_script_shell"] = str(shell)
+        env["npm_config_offline"] = "true"
+        env["npm_config_update_notifier"] = "false"
+        (self.web / "package.json").write_text(json.dumps({
+            "name": "sample", "version": "1.0.0", "private": True,
+            "scripts": {"e2e": "playwright test", "other": "printf '%s' 'playwright test'"},
+        }))
+        bin_dir = self.web / "node_modules" / ".bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        write_exe(bin_dir / "playwright", '#!/bin/sh\nprintf "local %s %s\\n" "$*" "${BROWSER_LANE_RUN:-}"\nexit 42\n')
+        return subprocess.run(args, cwd=self.web, env=env, capture_output=True, text=True, timeout=60)
+
+    @unittest.skipUnless(shutil.which("npm") and shutil.which("npx"), "needs npm and npx")
+    def test_npm_and_npx_agent_tests_use_the_browser_lane(self) -> None:
+        for cmd in [("npx", "playwright", "test"), ("npm", "exec", "--", "playwright", "test"),
+                    ("npm", "run", "e2e", "--")]:
+            with self.subTest(cmd=cmd):
+                r = self.npm(*cmd, "a.spec.ts", "-g", "one & two", "--workers=2", T3CODE_THREAD_ID="agent")
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                self.assertIn("playwright ran playwright test a.spec.ts -g one & two --workers=2", r.stdout)
+                self.assertNotIn("local test", r.stdout)
+        self.assertEqual([d["decision"] for d in self.decisions()], ["offload"] * 3)
+
+    @unittest.skipUnless(shutil.which("npm"), "needs npm")
+    def test_npm_preserves_unrelated_commands_and_local_playwright(self) -> None:
+        r = self.npm("npm", "run", "other", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.endswith("playwright test"), r.stdout)
+        for env in [{}, {"CODEX_THREAD_ID": "agent", "BROWSER_LANE_RUN": "local"}]:
+            r = self.npm("npm", "run", "e2e", **env)
+            self.assertEqual(r.returncode, 42, r.stderr)
+            self.assertIn("local test", r.stdout)
+        r = self.npm("npm", "run", "e2e", "--", "--list", CODEX_THREAD_ID="agent")
+        self.assertEqual(r.returncode, 42, r.stderr)
+        r = self.npm("npm", "run", "e2e", BROWSER_LANE="local", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 42, r.stderr)
+        self.assertIn("local test --workers=4 local", r.stdout)
+        self.assertEqual(self.decisions()[-1]["decision"], "local")
+        self.git("remote", "set-url", "origin", "https://github.com/acme/unlisted.git")
+        r = self.npm("npm", "run", "e2e", CLAUDECODE="1")
+        self.assertEqual(r.returncode, 42, r.stderr)
+        self.assertEqual(self.calls("boat"), [])
+
+    @unittest.skipUnless(shutil.which("npm"), "needs npm")
+    def test_npm_does_not_start_playwright_here_when_boat_is_unavailable(self) -> None:
+        r = self.npm("npm", "run", "e2e", CLAUDECODE="1", FAKE_NO_GOLDEN="1")
+        self.assertEqual(r.returncode, 75, r.stderr + r.stdout)
+        self.assertNotIn("local test", r.stdout)
 
     def test_the_sandbox_gets_the_worktree_as_it_is_without_ignored_files_and_secrets(self) -> None:
         (self.web / "a.spec.ts").write_text("edited\n")
@@ -343,6 +401,23 @@ class BrowserLaneTest(LaneHarness):
         r = self.browser("--", "true", FAKE_NEW_ERROR="limit_reached")
         self.assertEqual(r.returncode, 75, r.stderr)
         self.assertIn("the pool has no sandbox", r.stderr)
+
+    def test_boat_only_rejects_manual_and_nested_local_browser_runs(self) -> None:
+        for request in [{"BROWSER_LANE": "local"}, {"BROWSER_LANE": "off"}, {"BROWSER_LANE_RUN": "local"}]:
+            r = self.browser("--", "echo", "should not run", DRAWBAR_AGENT_POLICY="boat",
+                             CODEX_THREAD_ID="thread", **request)
+            self.assertEqual(r.returncode, 77, r.stderr)
+            self.assertIn("owner", r.stderr)
+            self.assertEqual(r.stdout, "")
+            self.assertEqual(self.decisions()[-1]["decision"], "local-refused")
+        self.assertEqual(self.calls("boat"), [])
+        self.assertEqual(self.calls("systemd-run"), [])
+
+    def test_local_browser_does_not_join_the_desktop_bus_outside_the_slice(self) -> None:
+        r = self.browser("--", "printenv", "DBUS_SESSION_BUS_ADDRESS", BROWSER_LANE="local",
+                         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/example/bus")
+        self.assertEqual((r.returncode, r.stdout), (0, "unix:path=/dev/null\n"), r.stderr)
+        self.assertIn("--slice=cargo-lane.slice", self.calls("systemd-run")[-1])
 
     def test_local_runs_the_command_here_in_the_slice(self) -> None:
         self.set_config(browser_repos="", scope="off")

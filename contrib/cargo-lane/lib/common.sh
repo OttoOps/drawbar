@@ -50,7 +50,16 @@ cl_defaults() {
 }
 
 cl_agent_session() {
-  [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ]
+  [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] || [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ]
+}
+
+cl_boat_only() { [ "${DRAWBAR_AGENT_POLICY:-}" = boat ]; }
+
+cl_refuse_local() {
+  cl_log "\"cmd\":$(cl_json "$1"),\"decision\":\"local-refused\",\"reason\":$(cl_json "$2")"
+  cl_run_note outcome '"refused"'
+  cl_say "$2. The owner requires boat for agent work. Nothing ran locally or was uploaded."
+  exit 77
 }
 
 cl_load_config() {
