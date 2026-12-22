@@ -82,7 +82,7 @@ cached `~/.local/bin/git` path.
 On Linux, `drawbar install` also installs the cargo lane, which runs agents'
 cargo builds, tests and lints in one capped systemd slice. It writes the lane's
 scripts under `~/.local/opt/drawbar/lane`, links `~/.local/bin/cargo`,
-`cargo-lane`, `mutants-remote` and `boat-cargo` to the copy, and writes
+`cargo-lane`, `mutants-remote`, `boat-cargo` and `browser-lane` to the copy, and writes
 `cargo-lane.slice` and the lane's services and timers in
 `~/.config/systemd/user` without enabling a timer. It stops and removes
 `cargo-lane-pool.service` and `.timer`, an earlier lane's own pool reaper,

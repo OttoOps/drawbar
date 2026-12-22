@@ -644,7 +644,9 @@ one-shot sandbox from the pool, which saves it as `golden-<repo>` with
 worked. The installer
 adds a daily `cargo-lane-golden.timer` for the repositories in
 `golden_repos`; enable it with
-`systemctl --user enable --now cargo-lane-golden.timer`.
+`systemctl --user enable --now cargo-lane-golden.timer`. With no repository
+named, it then runs `browser-lane golden` for the repositories in
+`lane.browser.repos` (see [browser-lane](browser-lane.md)).
 
 A repository whose build needs system packages that `rust-base` lacks (such as
 `-dev` libraries a `build.rs` finds with `pkg-config`) commits
@@ -681,8 +683,8 @@ cargo-lane status
 It writes the scripts the binary carries to
 `~/.local/opt/drawbar/lane/<version>-<digest>/cargo-lane`, a directory named
 for the release and a digest of those files, which nothing changes once it is
-written. It links `cargo`, `cargo-lane`, `mutants-remote` and `boat-cargo` in
-`~/.local/bin` to the drawbar binary, as it links `git`, and installs
+written. It links `cargo`, `cargo-lane`, `mutants-remote`, `boat-cargo` and
+[`browser-lane`](browser-lane.md) in `~/.local/bin` to the drawbar binary, as it links `git`, and installs
 `cargo-lane.slice` with its CPU drop-in, the golden refresh's service and
 timer, and the sccache server's service in `~/.config/systemd/user`, each
 with drawbar's `# drawbar unit:` header first. It enables no timer. It stops
@@ -716,7 +718,8 @@ directory before it swaps the binary, so `cargo` runs the old lane or the new
 one at every moment. It rewrites each lane unit drawbar wrote that differs from
 the binary's copy, and runs `systemctl --user daemon-reload` when it rewrote one
 or systemd reports that a unit changed since it last loaded it. It enables,
-disables, starts and stops nothing. It then removes the older lane directories
+disables, starts and stops nothing. It links a lane script that has no link yet,
+as one new in that release. It then removes the older lane directories
 no run holds, and `cargo-lane status` reports the new release on its first
 line. It takes over an older lane as install does. On a machine with no lane it
 adds none, and says to run `drawbar install` to add one, as `drawbar doctor`
@@ -931,7 +934,7 @@ local); `local_slots`, `offload_min_rustc`, `offload_min_scopes`,
 `mutants_local_max`/`mutants_local_hard_max` can only go down;
 `offload_min_mem_avail_gib` can only go up; `seed_target` can only be turned
 `off`; `seed_timeout` can only go down, and not below 1; and `offload_repos`,
-`scope_slice` and `mutants_lane_memory_max` cannot change. Each refused key is
+`lane.browser.repos`, `scope_slice` and `mutants_lane_memory_max` cannot change. Each refused key is
 reported once per run on stderr and in `decisions.jsonl` as
 `override-refused`. Other keys apply as written. An override that does not
 exist, cannot be read, or holds an unknown key or a bad value is ignored whole

@@ -78,6 +78,7 @@ clone:
 - [Measuring shim overhead](bench.md): time what the shim adds to each git call.
 - [Exit codes and auto-GC guard](exit-codes-and-auto-gc.md): when the shim exits with a status of its own.
 - [cargo-lane](cargo-lane.md): the build lane for cargo, its slice, routing and sandbox pool.
+- [browser-lane](browser-lane.md): Playwright and other browser commands on boat.
 - [The boat pool](boat-pool.md): the machine-wide sandbox pool and the `boat` shim.
 - [Troubleshooting](troubleshooting.md): the usual refusals and failed checks, and their fixes.
 - [Security model](security.md): the trust boundary, how the shim finds the real git, and what install, build and the units check.

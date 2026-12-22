@@ -57,6 +57,8 @@ Reports about these components belong here:
 - drawbar's `boat` shim, `~/.local/bin/boat`: the commands it refuses, which
   sandbox a `boat stop` or `boat delete` hands back, the boat config each call
   uses, and the `drawbar-pool-reap` units `drawbar install` writes with it.
+- `browser-lane`: which repositories' files it sends to boat, which files it
+  leaves out, and where it unpacks what comes back.
 - `deploy/install.sh` and `drawbar update`: their checksum and attestation
   checks and what they unpack and install.
 
@@ -86,6 +88,9 @@ In scope, for example:
   refuses reach boat, handing back, stopping or deleting a sandbox another
   agent's lease holds, or running any caller's command, cargo-lane's
   included, with the pool's boat config.
+- `browser-lane` sending a file of a repository that `lane.browser.repos` does
+  not list, a file it says it leaves out, or any file to a sandbox that holds
+  the account's logins.
 
 Out of scope here:
 

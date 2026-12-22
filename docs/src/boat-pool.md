@@ -42,7 +42,7 @@ of starts that `boat limits` reports:
 | Class | What it holds | Reserve |
 | --- | --- | --- |
 | `cargo` | cargo-lane's slots, `pool-cargo-<owner>--<repo>-NN`, per repository, so each keeps its warm `target/` (ADR 0019), and the one-shot sandboxes of its other runs and golden builds | 60 |
-| `agent` | every other agent's sandboxes, `pool-any-<shape>-NN`, pooled by the shape of their `boat new` | 150 |
+| `agent` | every other agent's sandboxes, `pool-any-<shape>-NN`, pooled by the shape of their `boat new`, and those of [browser-lane](browser-lane.md) | 150 |
 | `mutants` | no sandbox, only a share of the starts for a mutants batch's one-shot sandboxes | 250 |
 
 A one-shot sandbox, `cargo-lane-run-*`, `cargo-lane-mutants-*` or

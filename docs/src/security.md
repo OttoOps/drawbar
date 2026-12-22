@@ -283,6 +283,19 @@ process that sets out to get around them. See
 [The boat shim](boat-pool.md#the-boat-shim) and
 [ADR 0044](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0044-hand-a-pooled-sandbox-back-only-for-the-agent-that-leased-it.md).
 
+### browser-lane
+
+[`browser-lane`](browser-lane.md) sends a worktree to a boat sandbox only for a
+repository in `lane.browser.repos`, which is empty by default and which an agent
+session's override cannot change. It leaves out files git ignores, `.env*`,
+`*.pem` and `credentials*`, and a directory given with `--with` goes without the
+last three. The sandbox starts from a snapshot built with
+`--no-env`, so it holds none of the account's logins, and each run checks that
+before it sends a file. A handed-back sandbox still holds the worktree until the
+next run replaces it or the pool deletes it. What comes back is unpacked only
+into the `--out` directory, and, after a failed run, into `test-results/` and
+`playwright-report/` when git ignores them.
+
 ## Building Git
 
 `drawbar build-git` downloads source and compiles it, so it checks the source
