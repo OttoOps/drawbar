@@ -131,17 +131,19 @@ cl_scope_runner() {
 }
 
 cl_scope_exec() {
-  local name=$1; shift
+  local name=$1 scoped=""; shift
+  if cl_scope_ok; then
+    scoped=1
+    cl_sccache_server
+  elif [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ]; then
+    cl_refuse_local "$name" "The local resource limits are unavailable. Check drawbar doctor"
+  fi
   cl_seed_target "$name" "$@"
   export CARGO_LANE_ACTIVE=1
-  if cl_scope_ok; then
-    cl_sccache_server
+  if [ -n "$scoped" ]; then
     cl_run_marker
     cl_scope_runner
     cl_run_exec "${CL_SCOPE[@]}" --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "${CL_RUN_MARK[@]}" "$@"
-  fi
-  if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ]; then
-    cl_refuse_local "$name" "The local resource limits are unavailable. Check drawbar doctor"
   fi
   cl_log_unscoped "$name"
   cl_run_exec "$@"

@@ -37,6 +37,7 @@ def slot_name(nn: str) -> str:
 FAKE_CARGO = r"""#!/usr/bin/env bash
 if [[ " $* " == *" metadata --format-version 1 --offline --locked "* ]]; then
   echo $$ > "$FAKE_LOG/metadata.pid"
+  echo metadata >> "$FAKE_LOG/events"
   printf '%s\n' "$*" >> "$FAKE_LOG/metadata.calls"
   [ -z "${FAKE_META_SLEEP:-}" ] || sleep "$FAKE_META_SLEEP"
   d=$PWD
@@ -1711,6 +1712,19 @@ class CargoLaneSccacheTest(LaneHarness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.events(), ["start-sccache", "systemd-run", "cargo"])
         self.assertIn("--user start cargo-lane-sccache.service", self.calls("systemctl"))
+
+    def test_the_server_starts_before_cargo_probes_a_fresh_worktree(self) -> None:
+        (self.repo / "Cargo.toml").touch()
+        r = self.cargo("test", RUSTC_WRAPPER="sccache")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events(), ["start-sccache", "metadata", "systemd-run", "cargo"])
+
+    def test_a_missing_required_scope_stops_before_probing_a_fresh_worktree(self) -> None:
+        (self.repo / "Cargo.toml").touch()
+        r = self.cargo("test", RUSTC_WRAPPER="sccache", DRAWBAR_AGENT_POLICY="permit",
+                       CARGO_LANE="local", CARGO_LANE_SYSTEMD="off")
+        self.assertEqual(r.returncode, 77, r.stderr)
+        self.assertEqual(self.events(), [])
 
     def test_the_wrapper_is_read_from_cargo_config(self) -> None:
         cargo_home = self.tmp / ".cargo"
