@@ -74,9 +74,10 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
 
 - Cargo builds, checks, links, tests, Clippy and Nextest use Boat. Build and
   `rustc` runs return top-level executables and libraries under the requested
-  target directory, from `--target-dir`, Cargo's environment variables or its
-  config files. A target directory given through `--config` is refused. Returning
-  outputs needs Python 3 locally. Dependencies and incremental
+  target directory. Without `--target-dir`, Drawbar asks local `cargo metadata`
+  for the path, including Cargo's environment and config settings. This runs
+  offline without resolving dependencies. If it fails, specify `--target-dir`.
+  Returning artifacts needs Python 3 locally. Dependencies and incremental
   build caches stay in the sandbox. Out-of-tree manifests, local installs and
   automatic source fixes need a local exception. Mutant grading still has to
   pass its cost check. Enable `mutants_remote = "auto"` to use it.
