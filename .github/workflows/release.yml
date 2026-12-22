@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/actions/macos-cross/**
+      - .github/scripts/check_macho.py
       - Cargo.toml
       - Cargo.lock
       - src/**
@@ -65,7 +67,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           linux_targets='[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm"},{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest"},{"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"}]'
-          mac_targets='[{"target":"aarch64-apple-darwin","os":"macos-15"},{"target":"x86_64-apple-darwin","os":"macos-15"}]'
+          mac_targets='[{"target":"aarch64-apple-darwin","os":"ubuntu-24.04-arm"},{"target":"x86_64-apple-darwin","os":"ubuntu-24.04-arm"}]'
           linux_installs='[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl"}]'
           mac_installs='[{"os":"macos-15","target":"aarch64-apple-darwin"}]'
           macos=true
@@ -113,7 +115,7 @@ jobs:
           .github/scripts/retry.sh rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
           rustup default stable
       - name: Install Linux build tools
-        if: runner.os == 'Linux'
+        if: contains(matrix.target, '-linux-')
         run: |
           pkgs=(mold)
           if [[ "$TARGET" == *-musl ]]; then
@@ -122,26 +124,32 @@ jobs:
           .github/scripts/retry.sh bash -c 'sudo apt-get update && sudo apt-get install -y "$@"' apt "${pkgs[@]}"
           mold --version
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - run: cargo build --profile dist --locked --target "$TARGET" --bin drawbar
+      - name: Install the macOS build tools
+        if: endsWith(matrix.target, '-apple-darwin')
+        uses: ./.github/actions/macos-cross
+        with:
+          target: ${{ matrix.target }}
+      - name: Build
+        env:
+          BUILD: ${{ endsWith(matrix.target, '-apple-darwin') && 'cargo-zigbuild zigbuild' || 'cargo build' }}
+        run: $BUILD --profile dist --locked --target "$TARGET" --bin drawbar
       - name: Locate the binary
         run: echo "BIN=target/$TARGET/dist/drawbar" >> "$GITHUB_ENV"
       - name: Verify mold linked the binary
-        if: runner.os == 'Linux'
+        if: contains(matrix.target, '-linux-')
         run: |
           readelf -p .comment "$BIN"
           readelf -p .comment "$BIN" | grep -q 'mold '
       - name: The binary runs and reports the version
-        if: matrix.target != 'x86_64-apple-darwin'
+        if: contains(matrix.target, '-linux-')
         run: test "$("$BIN" --version)" = "drawbar $VERSION"
-      - name: The cross-built binary is x86_64
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: test "$(lipo -archs "$BIN")" = x86_64
+      - name: Check what Linux compiled for macOS
+        if: endsWith(matrix.target, '-apple-darwin')
+        run: python3 .github/scripts/check_macho.py "$BIN" "$TARGET"
       - name: macOS signing happens on tags
-        if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/v')
+        if: endsWith(matrix.target, '-apple-darwin') && !startsWith(github.ref, 'refs/tags/v')
         run: echo "::notice title=macOS signing skipped::$ARCHIVE holds an unsigned binary. The sign-macos job signs and notarizes the macOS builds on v* tags only, in the release environment."
       - name: Package
-        env:
-          COPYFILE_DISABLE: "1"
         run: |
           mkdir -p "dist/$ARCHIVE"
           cp "$BIN" README.md LICENSE "dist/$ARCHIVE/"
