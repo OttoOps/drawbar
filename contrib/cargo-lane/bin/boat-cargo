@@ -232,7 +232,7 @@ pool_run() {
 
 gitless=""
 if top=$(git rev-parse --show-toplevel 2>/dev/null); then
-  slug=$(cl_repo_slug "$top") || infra "no GitHub origin for $top"
+  slug=$(cl_repo_slug "$top") || slug=""
 else
   [ "${DRAWBAR_AGENT_POLICY:-standard}" = standard ] || cl_refuse_local boat-cargo "Approval covers a GitHub origin, and this directory is not in a Git worktree"
   gitless=1
@@ -240,6 +240,7 @@ else
   slug=$(cl_manifest_repo "$top") || infra "no GitHub repository in $top/Cargo.toml"
 fi
 cl_require_cargo_repo "$slug" boat-cargo
+[ -n "$slug" ] || infra "no GitHub origin for $top"
 repo=${slug##*/}
 rel=$(realpath --relative-to="$top" "$PWD")
 printf -v qrel '%q' "$rel"
