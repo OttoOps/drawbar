@@ -37,7 +37,8 @@ browser-lane --shards 6 -- npx playwright test
    `package-lock.json` that holds Playwright, it runs `npm ci` and installs
    Playwright's headless Chromium. It also copies the fonts this machine uses for
    `system-ui`, `sans-serif`, `serif` and `monospace`, so text in screenshots
-   looks as it does here. It saves the sandbox as `golden-web-<repo>`.
+   looks as it does here. It saves the sandbox as
+   `golden-web-<owner>--<repo>`, in lowercase.
 
    `cargo-lane golden` with no repository does the same after the cargo
    snapshots, so `cargo-lane-golden.timer` refreshes both every day.
@@ -49,8 +50,8 @@ The project needs a `package-lock.json`: the lane installs with `npm ci`.
 
 ## What a run does
 
-1. It gets a sandbox started from `golden-web-<repo>` from the pool's `agent`
-   class, which prefers one that is still running from an earlier run.
+1. It gets a sandbox started from that snapshot from the pool's `agent` class,
+   which prefers one that is still running from an earlier run.
 2. It sends the worktree as it is now, with uncommitted and untracked files, as
    a git bundle of what the sandbox lacks. Files git ignores stay here, and so
    do `.env*`, `*.pem` and `credentials*`, and a `node_modules` that is a
@@ -70,7 +71,13 @@ the command, with `env NAME=value`. A service on this machine cannot be reached
 from there.
 
 When the command fails, `test-results/` and `playwright-report/` come back to
-the same directory here, if git ignores them.
+the same directory here, if git ignores them. They replace files of the same name
+from an earlier run and leave the others. A local Playwright run deletes all of
+`test-results/` when it starts. A directory that the command made a link does not
+come back.
+
+When files cannot be copied back, the lane says so and deletes the sandbox. A
+command that passed then exits `75`. One that failed keeps its own code.
 
 ## Files in and out
 
@@ -86,7 +93,11 @@ the same directory here, if git ignores them.
 `--shards N` splits one `playwright test` over `N` sandboxes with Playwright's
 `--shard`. Each shard's output is printed when that shard finishes, and a list
 of the failed tests of all shards comes last. The exit code is that of the first
-shard to fail, or `75` when none failed and one got no sandbox.
+shard to fail, or `75` when none failed and one exited `75`.
+
+The files of shard `I` come back to a `shard-I/` in each directory, such as
+`shots/shard-2/` or `test-results/shard-2/`, so no shard overwrites another's
+report.
 
 All agent sandboxes on the machine share `pool.agent.max_running` (12), so more
 shards than that wait for one another.
@@ -96,7 +107,7 @@ shards than that wait for one another.
 | Code | Meaning |
 | --- | --- |
 | the command's own | It ran, on boat or here. |
-| `75` | boat cannot serve the run now: no snapshot yet, no sandbox within `pool.agent.wait_secs`, or a sandbox that was lost. Run it again later, or here. The lane deletes a sandbox that failed. |
+| `75` | boat cannot serve the run now: no snapshot yet, no sandbox within `pool.agent.wait_secs`, a sandbox that was lost, or files that did not come back. Run it again later, or here. The lane deletes a sandbox that failed. |
 | `77` | The repository is not in `lane.browser.repos`. |
 | `130` | It was interrupted. The lane deletes the sandbox. |
 | `2` | A usage error. |
@@ -107,7 +118,7 @@ shards than that wait for one another.
 needs it. It takes one of the lane's `local_slots`, which it shares with cargo
 runs, and runs in `cargo-lane.slice`, so its browsers count against the
 slice's CPU and memory caps. `@out` and `@with` then name the directories
-themselves.
+themselves, and `--shards` does nothing: the command runs once, with every test.
 
 A `browser-lane` inside another run runs its command directly. The lane sets
 `BROWSER_LANE_RUN` for every command it runs, which a Playwright config can test
