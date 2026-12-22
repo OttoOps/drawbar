@@ -299,7 +299,7 @@ busy_on_boat() {
 
 route_offload() {
   local real=$1 sub=$2; shift 2
-  local a slug drop="" rest=""
+  local a slug drop="" rest="" target_dir=${CARGO_TARGET_DIR:-} format="" value=""
   local -a args=()
   local_run() {
     cl_boat_only && cl_refuse_local "$sub" "$1"
@@ -342,16 +342,46 @@ route_offload() {
   cl_lane_local && queued_run "CARGO_LANE=$CARGO_LANE" "$@"
   for a in "$@"; do
     if [ -n "$rest" ]; then args+=("$a"); continue; fi
-    if [ -n "$drop" ]; then drop=""; continue; fi
+    if [ -n "$drop" ]; then drop=""; target_dir=$a; continue; fi
+    if [ -n "$value" ]; then format=$a; value=""; args+=("$a"); continue; fi
     case $a in
       --) rest=1; args+=("$a") ;;
       --target-dir) drop=1 ;;
-      --target-dir=*) ;;
+      --target-dir=*) target_dir=${a#*=} ;;
+      --message-format) value=1; args+=("$a") ;;
+      --message-format=*) format=${a#*=}; args+=("$a") ;;
       *) args+=("$a") ;;
     esac
   done
   if cl_in_git .; then slug=$(cl_repo_slug .); else slug=$(cl_manifest_repo .); fi \
     || queued_run "no GitHub repository for this directory" "$@"
+  unset DRAWBAR_BUILD_TO DRAWBAR_HIDE_JSON
+  if cl_boat_only; then
+    case $sub in
+      build|b|rustc)
+        [ -z "$drop$value" ] || { cl_say "missing cargo option value"; exit 2; }
+        command -v python3 >/dev/null || cl_refuse_local "$sub" "Returning build outputs needs python3"
+        if [ -z "$target_dir" ]; then
+          target_dir=$(cl_cargo_root . || git rev-parse --show-toplevel) || cl_refuse_local "$sub" "No workspace root"
+          target_dir=$target_dir/target
+        fi
+        case $format in
+          json*) ;;
+          "")
+            local -a original=("${args[@]}")
+            args=()
+            for a in "${original[@]}"; do
+              args+=("$a")
+              if [ "$a" = "$sub" ] && [ -z "${DRAWBAR_HIDE_JSON:-}" ]; then
+                args+=(--message-format=json-render-diagnostics)
+                export DRAWBAR_HIDE_JSON=1
+              fi
+            done ;;
+          *) cl_refuse_local "$sub" "Returning build outputs needs JSON or the default message format" ;;
+        esac
+        export DRAWBAR_BUILD_TO=$target_dir ;;
+    esac
+  fi
   local th min_load min_runs
   th=$(repo_thresholds "$slug") || queued_run "$slug is not in offload_repos" "$@"
   read -r min_load min_runs <<<"$th"

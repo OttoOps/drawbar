@@ -96,13 +96,14 @@ const fn library(path: &'static str, contents: &'static str) -> LaneFile {
 }
 
 /// Every file the binary writes into a lane directory, from `contrib/cargo-lane`.
-pub const FILES: [LaneFile; 10] = [
+pub const FILES: [LaneFile; 11] = [
     script("cargo-lane/bin/cargo", include_str!("../contrib/cargo-lane/bin/cargo")),
     script("cargo-lane/bin/cargo-lane", include_str!("../contrib/cargo-lane/bin/cargo-lane")),
     script("cargo-lane/bin/boat-cargo", include_str!("../contrib/cargo-lane/bin/boat-cargo")),
     script("cargo-lane/bin/mutants-remote", include_str!("../contrib/cargo-lane/bin/mutants-remote")),
     script("cargo-lane/bin/browser-lane", include_str!("../contrib/cargo-lane/bin/browser-lane")),
     script("cargo-lane/npm/playwright", include_str!("../contrib/cargo-lane/npm/playwright")),
+    library("cargo-lane/lib/artifacts.py", include_str!("../contrib/cargo-lane/lib/artifacts.py")),
     library("cargo-lane/lib/browser-remote.sh", include_str!("../contrib/cargo-lane/lib/browser-remote.sh")),
     library("cargo-lane/lib/common.sh", include_str!("../contrib/cargo-lane/lib/common.sh")),
     library("cargo-lane/lib/pool.sh", include_str!("../contrib/cargo-lane/lib/pool.sh")),
