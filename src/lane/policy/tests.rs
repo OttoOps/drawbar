@@ -109,6 +109,26 @@ fn operator_changes_are_idempotent_and_runtime_cleanup_revokes_the_permit() {
 }
 
 #[test]
+fn local_permission_belongs_to_one_installation_and_expires_with_its_marker() {
+    let tmp = fixture();
+    let rule = tmp.0.join("boat-only");
+    let other = tmp.0.join("another-rule");
+    let legacy = tmp.0.join("drawbar-local");
+    write_marker(&legacy);
+    write_marker(&rule);
+    write_marker(&other);
+    assert_eq!(installed(&rule, &tmp.0, uid()), Policy::Boat);
+    let permit = permit_path(&rule, &tmp.0).unwrap();
+    change_local(&rule, &permit, uid(), true).unwrap();
+    assert_eq!(installed(&rule, &tmp.0, uid()), Policy::Permit);
+    assert_eq!(installed(&other, &tmp.0, uid()), Policy::Boat);
+    fs::rename(&rule, tmp.0.join("old-rule")).unwrap();
+    write_marker(&rule);
+    assert_eq!(installed(&rule, &tmp.0, uid()), Policy::Boat);
+    assert!(permit.exists() && legacy.exists());
+}
+
+#[test]
 fn enabling_local_access_preserves_malformed_existing_state() {
     let tmp = fixture();
     let rule = tmp.0.join("boat-only");
