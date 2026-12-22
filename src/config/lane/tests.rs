@@ -98,7 +98,7 @@ fn every_setting_but_the_pools_own_is_one_the_lane_scripts_read() {
     theirs.sort_unstable();
     theirs.dedup();
     assert_eq!(ours, theirs);
-    assert_eq!(all.len(), 44);
+    assert_eq!(all.len(), 48);
 }
 
 #[test]
@@ -107,6 +107,7 @@ fn defaults_offload_nothing_and_keep_the_slice() {
     let value = |name: &str| all.iter().find(|s| s.name == name).unwrap().value.clone();
     assert_eq!(value("offload_repos"), "");
     assert_eq!(value("golden_repos"), "");
+    assert_eq!(value("browser_repos"), "");
     assert_eq!(value("mutants_remote"), "off");
     assert_eq!(value("scope"), "auto");
     assert_eq!(value("scope_slice"), "cargo-lane.slice");
@@ -195,6 +196,41 @@ seed_timeout = 1
     let all = settings(&config);
     let spm = all.iter().find(|s| s.name == "mutants_seconds_per_mutant").unwrap();
     assert_eq!(spm.value, "default=12 widgets=0.25");
+}
+
+#[test]
+fn parses_every_browser_key() {
+    let text = "[lane.browser]\nrepos = [\"acme/widgets\", \"acme/gears\"]\ntype = \"xlarge\"\nttl = 60\nworkers = 2\n";
+    let config = parse(text, None).unwrap();
+    let want = BrowserLane {
+        repos: vec!["acme/widgets".to_owned(), "acme/gears".to_owned()],
+        machine_type: "xlarge".to_owned(),
+        ttl: 60,
+        workers: 2,
+    };
+    assert_eq!(config.lane.browser, want);
+    let all = settings(&config);
+    let value = |name: &str| all.iter().find(|s| s.name == name).unwrap().value.clone();
+    assert_eq!(value("browser_repos"), "acme/widgets acme/gears");
+    assert_eq!(value("browser_type"), "xlarge");
+    assert_eq!(value("browser_ttl"), "60");
+    assert_eq!(value("browser_workers"), "2");
+}
+
+#[test]
+fn rejects_browser_values_the_lane_cannot_use() {
+    for (text, key, problem) in [
+        ("repos = [\"acme\"]", "lane.browser.repos", "OWNER/REPO"),
+        ("repos = \"acme/widgets\"", "lane.browser.repos", "OWNER/REPO"),
+        ("type = \"--large\"", "lane.browser.type", "machine type"),
+        ("ttl = 0", "lane.browser.ttl", "from 1"),
+        ("workers = 0", "lane.browser.workers", "from 1 to 99"),
+        ("workers = 100", "lane.browser.workers", "from 1 to 99"),
+    ] {
+        assert_invalid(&format!("[lane.browser]\n{text}"), key, problem);
+    }
+    let unknown = parse("[lane.browser]\nshards = 2", None);
+    assert!(matches!(unknown, Err(ConfigError::UnknownKey(key)) if key == "lane.browser.shards"));
 }
 
 #[test]
@@ -480,6 +516,8 @@ fn tightening_follows_cargo_lanes_rules() {
         ("seed_target", "auto", "off", false),
         ("scope_slice", "x.slice", "cargo-lane.slice", false),
         ("offload_repos", "", "acme/widgets", false),
+        ("browser_repos", "acme/widgets", "", false),
+        ("browser_workers", "2", "4", true),
         ("mutants_lane_memory_max", "1G", "12G", false),
         ("pool_wait", "1", "600", true),
         ("offload_ttl", "1", "3600", true),

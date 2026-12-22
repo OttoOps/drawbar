@@ -61,6 +61,7 @@ fn names_the_script_for_each_lane_link() {
     assert_eq!(named("/home/acme/.local/bin/cargo-lane"), Some("cargo-lane"));
     assert_eq!(named("boat-cargo"), Some("boat-cargo"));
     assert_eq!(named("./mutants-remote"), Some("mutants-remote"));
+    assert_eq!(named("browser-lane"), Some("browser-lane"));
     for other in ["git", "drawbar", "cargo-clippy", "Cargo", "cargo.exe", ""] {
         assert_eq!(named(other), None, "{other}");
     }

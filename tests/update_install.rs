@@ -919,11 +919,12 @@ fn an_update_carries_the_lane_to_the_new_release() {
     assert!(lane_release(&sandbox).starts_with(&format!("release: drawbar {VERSION} ({}/{VERSION}-", lane.display())));
     sandbox.releases.release(&high, &[&host_target()], &rebuilt(&sandbox.root, Path::new(DRAWBAR), &high));
     sandbox.releases.set_latest(&format!("v{high}"));
+    fs::remove_file(sandbox.home(".local/bin/browser-lane")).unwrap();
 
     let (stdout, _) = expect(&sandbox.update(&[]), 0);
     assert!(stdout.contains(&format!("drawbar: wrote the cargo lane to {}/{high}-", lane.display())), "{stdout}");
     assert_eq!(sandbox.systemctl_calls(), Vec::<String>::new());
-    for name in ["cargo", "cargo-lane", "boat-cargo", "mutants-remote"] {
+    for name in drawbar::lane::SCRIPTS {
         assert_eq!(fs::read_link(sandbox.home(&format!(".local/bin/{name}"))).unwrap(), sandbox.installed(), "{name}");
     }
     assert!(lane_release(&sandbox).starts_with(&format!("release: drawbar {high} ({}/{high}-", lane.display())));

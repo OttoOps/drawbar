@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154
+set -uo pipefail
+self=$(readlink -f "${BASH_SOURCE[0]}")
+here=$(dirname "$self")
+# shellcheck source=../lib/common.sh
+. "$here/../lib/common.sh"
+cl_say() { printf 'browser-lane: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<'USAGE'
+usage: browser-lane [--out DIR] [--with DIR] [--shards N] [--] COMMAND...
+       browser-lane golden [OWNER/REPO...]
+
+Runs COMMAND, such as `npx playwright test e2e/queue.spec.ts`, for the current worktree in a boat
+sandbox from drawbar's pool, prints its output and exits with its code. The sandbox gets the
+worktree as it is now, with uncommitted and untracked files and without ignored ones, so a build
+output such as dist/ is built there.
+
+  --out DIR    Copy what COMMAND writes below @out into DIR. An argument that is @out or starts with
+               @out/, alone or after a `=`, becomes a directory in the sandbox:
+               browser-lane --out shots -- env SHOTS=@out npx playwright test e2e/shots.spec.ts
+  --with DIR   Send DIR, which may lie outside the worktree, as @with. Its scripts can import from
+               the project's node_modules:
+               browser-lane --with ~/kit --out shots -- node @with/shoot.cjs @out
+  --shards N   Split one `playwright test` over N sandboxes. Prints each one's output when it
+               finishes, then the failed tests of all of them
+  golden       Build and save the snapshot the runs of a repository start from
+
+A `playwright test` without --workers gets the lane's own count (lane.browser.workers). Failed tests'
+test-results/ and playwright-report/ come back to the same place here when git ignores them.
+BROWSER_LANE=local runs COMMAND on this machine, one of a few at a time, inside cargo-lane.slice.
+Exit 75 means boat cannot serve the run now: run it again later, or here with BROWSER_LANE=local.
+USAGE
+}
+
+infra() { cl_say "$*"; exit 75; }
+plain_count() { [[ $1 =~ ^[1-9][0-9]?$ ]]; }
+
+is_playwright_test() {
+  local a prev=""
+  for a in "$@"; do
+    [ "$a" != test ] || case ${prev##*/} in playwright|cli.js) return 0 ;; esac
+    prev=$a
+  done
+  return 1
+}
+
+names_workers() {
+  local a
+  for a in "$@"; do case $a in --workers|--workers=*|-j*) return 0 ;; esac; done
+  return 1
+}
+
+snapshot_listed() {
+  local drawbar
+  drawbar=$(cl_drawbar) || return 1
+  cl_pool_call --limit 30 "$drawbar" snapshots 2>/dev/null || return 1
+  jq -e --arg n "$1" '.snapshots | index($n)' >/dev/null 2>&1 <<<"$CL_OUT"
+}
+
+fonts_tar() {
+  local d f family style
+  command -v fc-match >/dev/null 2>&1 || return 1
+  d=$(mktemp -d) || return 1
+  mkdir "$d/files"
+  {
+    printf '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n<fontconfig>\n'
+    for family in system-ui sans-serif serif monospace; do
+      for style in regular bold italic bold:italic; do
+        f=$(fc-match -f '%{file}' "$family:$style" 2>/dev/null)
+        [ ! -f "$f" ] || cp -n "$f" "$d/files/" 2>/dev/null
+      done
+      f=$(fc-match -f '%{family[0]}' "$family" 2>/dev/null)
+      f=${f//&/&amp;}; f=${f//</&lt;}
+      [ -z "$f" ] || printf '  <match target="pattern"><test name="family"><string>%s</string></test><edit name="family" mode="prepend" binding="strong"><string>%s</string></edit></match>\n' "$family" "$f"
+    done
+    printf '</fontconfig>\n'
+  } > "$d/fonts.conf"
+  tar czf - -C "$d" files fonts.conf
+  rm -rf "$d"
+}
+
+golden() {
+  local slug=$1 repo=${1##*/} st saved
+  cl_boat_ready || { cl_say "no browser snapshot of $slug: $CL_WHY"; return 75; }
+  id="" lease=""
+  trap 'cl_release "$lease" --retire' EXIT
+  if ! cl_oneshot "cargo-lane-golden-web-$repo-$(date +%s)-$BASHPID" "$snapshot_base" "$browser_type" 3600; then
+    cl_say "no sandbox for the browser snapshot of $slug: $CL_WHY"
+    return 75
+  fi
+  lease=$CL_LEASE id=$CL_ID
+  cl_wait_hydrated "$id" >/dev/null || return 75
+  cl_say "building golden-web-$repo on $id"
+  fonts_tar | boat ssh "$id" -- "$(remote_script) fonts" >&2 \
+    || cl_say "could not copy this machine's fonts; screenshots will use the sandbox's own"
+  boat exec "$id" --timeout 0 -- "$(remote_script) prepare_golden $(printf '%q %q' "$slug" "$repo")" \
+    | jq -j --unbuffered 'select(.type == "stdout" or .type == "stderr") | .data' >&2
+  st=${PIPESTATUS[0]}
+  [ "$st" = 0 ] || { cl_say "the browser snapshot of $slug failed with exit $st"; return 1; }
+  saved=$lease
+  lease=""
+  cl_release "$saved" --snapshot "golden-web-$repo" && cl_say "saved snapshot golden-web-$repo"
+}
+
+remote_script() { printf 'bash -c "$(echo %s | base64 -d)" browser-lane' "$(base64 -w0 < "$here/../lib/browser-remote.sh")"; }
+
+# Writes a git bundle of the worktree at TOP, as it is now, to OUT and prints its commit. It holds
+# only what differs from the first commit in KNOWN that this repository has, and nothing is written
+# to the repository.
+bundle_worktree() {
+  local top=$1 out=$2 dir=$3 known base="" c tree commit
+  shift 3
+  for c in "$@"; do
+    if [[ $c =~ ^[0-9a-f]{40,64}$ ]] && git -C "$top" cat-file -e "$c^{commit}" 2>/dev/null; then base=$c; break; fi
+  done
+  local common
+  common=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir) || return 1
+  mkdir -p "$dir/objects" && git init -q --bare "$dir/repo" || return 1
+  (
+    cd "$top" || exit 1
+    unset GIT_DIR GIT_WORK_TREE
+    index=$(git rev-parse --path-format=absolute --git-path index)
+    export GIT_INDEX_FILE=$dir/index
+    if ! grep -rqs 'filter=lfs' .gitattributes "$common/info/attributes"; then cp -- "$index" "$dir/index" 2>/dev/null || true; fi
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES=$common/objects${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}
+    export GIT_OBJECT_DIRECTORY=$dir/objects
+    export GIT_AUTHOR_NAME=browser-lane GIT_AUTHOR_EMAIL=browser-lane@localhost GIT_COMMITTER_NAME=browser-lane GIT_COMMITTER_EMAIL=browser-lane@localhost
+    g=(git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c commit.gpgSign=false -c filter.lfs.clean= -c filter.lfs.process= -c filter.lfs.required=false)
+    "${g[@]}" add -A -- . >/dev/null 2>&1 || exit 1
+    links=()
+    while IFS= read -r -d '' c; do
+      [[ $c != 120000\ * ]] || links+=(":(literal)${c#*$'\t'}")
+    done < <("${g[@]}" ls-files -s -z -- ':(glob)**/node_modules')
+    [ "${#links[@]}" = 0 ] || "${g[@]}" rm -q --cached -- "${links[@]}" >/dev/null || exit 1
+    "${g[@]}" rm -r -q --cached --ignore-unmatch -- ':(glob)**/.env*' ':(glob)**/*.pem' ':(glob)**/credentials*' >/dev/null || exit 1
+    tree=$("${g[@]}" write-tree) || exit 1
+    commit=$("${g[@]}" commit-tree "$tree" ${base:+-p "$base"} -m browser-lane) || exit 1
+    unset GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES=$dir/objects:$GIT_ALTERNATE_OBJECT_DIRECTORIES
+    git --git-dir="$dir/repo" update-ref refs/lane/run "$commit" || exit 1
+    git --git-dir="$dir/repo" bundle create -q "$out" refs/lane/run ${base:+"^$base"} || exit 1
+    printf '%s\n' "$commit"
+  )
+}
+
+run_local() {
+  local a
+  local -a args=() runner=()
+  here_dir=$(mktemp -d) || exit 1
+  trap 'rm -rf "$here_dir"' EXIT
+  mkdir "$here_dir/out" "$here_dir/with"
+  for a in "$@"; do
+    case $a in
+      @out|@out/*) a=${out:-$here_dir/out}${a#@out} ;;
+      @with|@with/*) a=${with:-$here_dir/with}${a#@with} ;;
+      *=@out|*=@out/*) a=${a%%=@*}=${out:-$here_dir/out}${a#*=@out} ;;
+      *=@with|*=@with/*) a=${a%%=@*}=${with:-$here_dir/with}${a#*=@with} ;;
+    esac
+    args+=("$a")
+  done
+  [ -z "$out" ] || mkdir -p "$out" || exit 2
+  if [ -z "${BROWSER_LANE_RUN:-}" ]; then
+    cl_local_slot browser || { cl_say "no local slot came free"; exit 75; }
+    cl_log "\"cmd\":\"browser\",\"decision\":\"local\",\"reason\":\"BROWSER_LANE=local\""
+    export BROWSER_LANE_RUN=local
+    if cl_scope_ok; then
+      cl_scope_runner
+      runner=("${CL_SCOPE[@]}" --slice="$scope_slice" --unit="cargo-lane-browser-$$" --)
+    else
+      cl_log_unscoped browser
+    fi
+  fi
+  ${runner[@]+"${runner[@]}"} "${args[@]}" 8>&-
+  exit $?
+}
+
+run_shards() {
+  local n=$1 i rc pid worst=0 busy=0
+  shift
+  local -a pids=()
+  local -A shard=()
+  logs=$(mktemp -d)
+  trap 'rm -rf "$logs"' EXIT
+  trap 'trap "" INT TERM HUP; kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 130' INT TERM HUP
+  for ((i = 1; i <= n; i++)); do
+    "$self" ${out:+--out "$out"} ${with:+--with "$with"} -- "$@" "--shard=$i/$n" > "$logs/$i" 2>&1 &
+    pids+=($!)
+    shard[$!]=$i
+  done
+  cl_say "running $n shards; each prints its output when it finishes"
+  while [ "${#shard[@]}" -gt 0 ]; do
+    pid=""
+    wait -n -p pid "${!shard[@]}"
+    rc=$?
+    i=${shard[$pid]}
+    unset "shard[$pid]"
+    printf '\n== shard %d/%d, exit %d\n' "$i" "$n" "$rc"
+    cat "$logs/$i"
+    case $rc in 0) ;; 75) busy=1 ;; *) [ "$worst" != 0 ] || worst=$rc ;; esac
+  done
+  [ "$worst" != 0 ] || [ "$busy" = 0 ] || worst=75
+  if [ "$worst" != 0 ]; then
+    printf '\n== failed tests of all %d shards\n' "$n"
+    awk '/^ +[0-9]+ [a-z]/ { on = ($2 == "failed"); next } on && /^    [^ ]/ { sub(/ (─)+$/, ""); print }' "$logs"/*
+  fi
+  exit "$worst"
+}
+
+lease="" id="" work="" running="" child=""
+finish() {
+  if [ -n "$running" ]; then cl_release "$lease" --retire; else cl_release "$lease"; fi
+  [ -z "$work" ] || rm -rf "$work"
+}
+interrupted() {
+  trap '' INT TERM HUP
+  if [ -n "$child" ]; then pkill -TERM -P "$child" 2>/dev/null; kill -TERM "$child" 2>/dev/null; fi
+  finish
+  trap - EXIT
+  exit 130
+}
+broken() { running=1; infra "$*"; }
+
+run_on_boat() {
+  local top slug repo rel from out_json rc t0 t1 t2 known sha token a cmd="" code res drawbar
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || infra "not in a git worktree"
+  slug=$(cl_repo_slug "$top") || infra "no GitHub origin for $top"
+  case " $browser_repos " in
+    *" $slug "*) ;;
+    *) cl_say "$slug is not in lane.browser.repos, so its files may not leave this machine; BROWSER_LANE=local runs it here"; exit 77 ;;
+  esac
+  repo=${slug##*/}
+  rel=$(realpath --relative-to="$top" "$PWD")
+  command -v boat >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || infra "boat or jq not found"
+  drawbar=$(cl_drawbar) || infra "drawbar is not installed, and the pool hands out every sandbox"
+  [ "$out" = "" ] || mkdir -p "$out" || exit 2
+  from=golden-web-$repo
+  snapshot_listed "$from" || infra "no snapshot $from yet; run: browser-lane golden $slug"
+  trap finish EXIT
+  trap interrupted INT TERM HUP
+  t0=$(cl_ms)
+  cl_pool_call "$drawbar" acquire agent --ttl "$browser_ttl" --holder-pid "$$" -- --from "$from" --type "$browser_type"
+  rc=$?
+  out_json=$CL_OUT
+  [ "$rc" = 0 ] || infra "the pool has no sandbox: $(jq -r '.error // empty' <<<"$out_json" 2>/dev/null)"
+  lease=$(jq -r '.lease // empty' <<<"$out_json") id=$(jq -r '.id // empty' <<<"$out_json")
+  [ -n "$lease" ] && [ -n "$id" ] || infra "drawbar pool acquire gave JSON browser-lane cannot read"
+  t1=$(cl_ms)
+  work=$(mktemp -d "${TMPDIR:-/tmp}/browser-lane.XXXXXX")
+  token=$$-$t0
+  known=$(timeout -k 10 120 boat ssh "$id" -- "$(remote_script) begin $(printf '%q' "$repo")") || broken "could not prepare sandbox $id"
+  mapfile -t known <<<"$known"
+  sha=$(bundle_worktree "$top" "$work/tree.bundle" "$work" "${known[@]}") || infra "could not pack $top"
+  timeout -k 10 600 boat ssh "$id" -- "$(remote_script) sync $(printf '%q ' "$repo" "$rel" "$sha")" < "$work/tree.bundle" >&2 \
+    || broken "could not copy the worktree into $id"
+  if [ -n "$with" ]; then
+    tar cf - --exclude='.env*' --exclude='*.pem' --exclude='credentials*' -C "$with" . \
+      | timeout -k 10 600 boat ssh "$id" -- "$(remote_script) with" >&2 || broken "could not copy $with into $id"
+  fi
+  t2=$(cl_ms)
+  cl_say "sandbox $id ($(jq -r .via <<<"$out_json")) ready in $(((t2 - t0) / 1000)) s; running $*"
+  running=1
+  printf -v cmd '%q ' "$@"
+  (
+    boat exec "$id" --timeout 0 -- "$(remote_script) run $(printf '%q ' "$repo" "$rel" "$token") $cmd" 2>"$work/boat.stderr" \
+      | jq -j --unbuffered 'select(.type == "stdout" or .type == "stderr") | .data'
+    exit "${PIPESTATUS[0]}"
+  ) &
+  child=$!
+  wait "$child"
+  code=$?
+  child=""
+  res=$(timeout -k 10 30 boat ssh "$id" -- "cat ~/.browser-lane/result.$token" 2>/dev/null)
+  if ! [[ $res =~ ^[0-9]+$ ]]; then
+    cat "$work/boat.stderr" >&2
+    infra "sandbox $id was lost, with exit $code and no result"
+  fi
+  running="" code=$res
+  if [ -n "$out" ]; then
+    boat ssh "$id" -- 'tar cf - -C ~/.browser-lane/out .' | tar xf - --no-same-owner -C "$out" \
+      || cl_say "could not copy the output to $out"
+    cl_say "copied $(find "$out" -type f | wc -l) files to $out"
+  fi
+  if [ "$code" != 0 ]; then
+    for a in test-results playwright-report; do
+      git -C "$top" check-ignore -q "$rel/$a/x" || continue
+      boat ssh "$id" -- "cd ~/$(printf '%q' "$repo/$rel") && [ -d $a ] && tar cf - $a" 2>/dev/null | tar xf - --no-same-owner -C "$PWD" "$a" 2>/dev/null \
+        && cl_say "copied $a/ back"
+    done
+  fi
+  cl_log "\"cmd\":\"browser\",\"decision\":\"offload\",\"repo\":$(cl_json "$slug"),\"sandbox\":$(cl_json "$id"),\"via\":$(jq -c .via <<<"$out_json"),\"acquire_ms\":$((t1 - t0)),\"sync_ms\":$((t2 - t1)),\"run_ms\":$(($(cl_ms) - t2)),\"exit\":$code"
+  cl_say "finished on boat with exit $code after $((($(cl_ms) - t0) / 1000)) s"
+  exit "$code"
+}
+
+cl_load_config
+out="" with="" shards=1
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --out) [ -n "${2:-}" ] || { usage >&2; exit 2; }; out=$(realpath -m -- "$2"); shift 2 ;;
+    --with) [ -d "${2:-}" ] || { cl_say "--with takes a directory"; exit 2; }; with=$(realpath -- "$2"); shift 2 ;;
+    --shards) plain_count "${2:-}" || { cl_say "--shards takes a number from 1 to 99"; exit 2; }; shards=$2; shift 2 ;;
+    --) shift; break ;;
+    -*) cl_say "unknown option $1"; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || { usage >&2; exit 2; }
+if [ "$1" = golden ]; then
+  shift
+  # shellcheck disable=SC2086
+  [ $# -gt 0 ] || set -- $browser_repos
+  [ $# -gt 0 ] || { cl_say "no repository given, and lane.browser.repos is empty"; exit 2; }
+  rc=0
+  for s in "$@"; do ( golden "$s" ) || rc=$?; done
+  exit "$rc"
+fi
+if is_playwright_test "$@" && ! names_workers "$@"; then set -- "$@" "--workers=$browser_workers"; fi
+[ -z "${BROWSER_LANE_RUN:-}" ] || run_local "$@"
+case ${BROWSER_LANE:-} in local|off) run_local "$@" ;; esac
+if [ "$shards" -gt 1 ]; then
+  is_playwright_test "$@" || { cl_say "--shards needs a \`playwright test\` command"; exit 2; }
+  run_shards "$shards" "$@"
+fi
+run_on_boat "$@"

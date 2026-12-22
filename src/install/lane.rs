@@ -81,6 +81,8 @@ pub(super) struct Plan {
     moving: Option<Move>,
     /// Whether the lane's links are drawbar's after install, so the new binary runs as `cargo`.
     linked: bool,
+    /// The lane's scripts an update links because the release it came from had none of the name.
+    missing: Vec<&'static str>,
 }
 
 enum Step {
@@ -128,12 +130,13 @@ struct Retired {
 /// The error from reading an entry install would replace, or why cargo-lane's old config cannot
 /// move.
 pub(super) fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
-    let nothing = Plan { step: Step::Leave(None), moving: None, linked: false };
+    let nothing = Plan { step: Step::Leave(None), moving: None, linked: false, missing: Vec::new() };
     if !cfg!(target_os = "linux") {
         return Ok(nothing);
     }
     let settings = config::load_at(&layout.config, |line| eprintln!("{line}"));
     let linked = linked(layout)?;
+    let mut missing = Vec::new();
     let step =
         if !settings.lane.enabled {
             if options.refresh_units {
@@ -147,7 +150,16 @@ pub(super) fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
             }
         } else {
             match legacy_install(layout) {
-                None if options.refresh_units => carry(layout, linked)?,
+                None if options.refresh_units => {
+                    if linked {
+                        missing.extend(
+                            embedded::SCRIPTS
+                                .into_iter()
+                                .filter(|name| matches!(classify(layout, name), Ok(Slot::Missing))),
+                        );
+                    }
+                    carry(layout, linked)?
+                }
                 legacy => put(layout, options, legacy.as_deref())?,
             }
         };
@@ -158,11 +170,11 @@ pub(super) fn plan(layout: &Layout, options: &Options) -> Result<Plan, String> {
     };
     let retry = if options.refresh_units { "drawbar update" } else { "drawbar install" };
     let moving = if linked { pending_move(layout, retry)? } else { None };
-    Ok(Plan { step, moving, linked })
+    Ok(Plan { step, moving, linked, missing })
 }
 
 /// [`Step`] for `--refresh-units` where `contrib/cargo-lane/install.sh` installed no lane: rewrite
-/// each lane unit drawbar wrote that differs from this binary's, and add nothing. systemd reloads
+/// each lane unit drawbar wrote that differs from this binary's, and add no unit. systemd reloads
 /// when a unit was rewritten, or when it reports that a unit changed since it last loaded it, as
 /// after a reload that failed.
 fn carry(layout: &Layout, linked: bool) -> Result<Step, String> {
@@ -387,7 +399,7 @@ pub(super) fn prepare(layout: &Layout, plan: &Plan) -> Result<(), String> {
 ///
 /// A message naming the step that failed.
 pub(super) fn apply(layout: &Layout, plan: Plan) -> Result<(), String> {
-    let Plan { step, moving, linked } = plan;
+    let Plan { step, moving, linked, missing } = plan;
     match step {
         Step::Leave(None) => {}
         Step::Leave(Some(line)) => println!("drawbar: {line}"),
@@ -407,6 +419,9 @@ pub(super) fn apply(layout: &Layout, plan: Plan) -> Result<(), String> {
     }
     if !linked {
         return Ok(());
+    }
+    for name in missing {
+        super::link(layout, name, Slot::Missing)?;
     }
     report(embedded::remove_unused(&layout.lane, Some(&embedded::dir_name()))?);
     rename_config(layout, moving)
