@@ -263,7 +263,6 @@ jobs:
     env:
       TARGETS: aarch64-apple-darwin x86_64-apple-darwin
       VERSION: ${{ needs.version.outputs.version }}
-      DIST_DIR: ${{ runner.temp }}/dist
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -278,7 +277,10 @@ jobs:
             tar -xzf "$archive"
             rm "$archive"
           done
-          echo "KEYCHAIN=$RUNNER_TEMP/signing.keychain-db" >> "$GITHUB_ENV"
+          {
+            echo "DIST_DIR=$RUNNER_TEMP/dist"
+            echo "KEYCHAIN=$RUNNER_TEMP/signing.keychain-db"
+          } >> "$GITHUB_ENV"
       - name: Check for the macOS signing secrets
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
