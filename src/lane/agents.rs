@@ -127,7 +127,9 @@ fn enable(home: &Path, cfg: &Config) -> Result<(), String> {
 
 pub(crate) fn check_install(layout: &install::Layout, remove: bool) -> Result<(), String> {
     let marker = layout.opt.join("boat-only");
-    if fs::symlink_metadata(marker).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) || !policy::agent() {
+    if fs::symlink_metadata(marker).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        || !policy::agent(Policy::Boat)
+    {
         return Ok(());
     }
     if !remove {
@@ -252,7 +254,7 @@ pub(crate) fn npm_active(home: &Path, project: &Path) -> bool {
 
 fn status(home: &Path, cfg: &Config, as_json: bool) {
     let policy = Policy::current();
-    let agent = policy::agent();
+    let agent = policy::agent(policy);
     let repo = origin();
     let (cargo, browser) = repo.as_deref().map_or((false, false), |r| approved(cfg, r));
     let npm_ok = npm_active(home, Path::new("."));
@@ -368,7 +370,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter();
     let action = args.next().unwrap_or_else(|| "status".into());
     if action == "local" {
-        return Policy::current().local(args, policy::agent());
+        let policy = Policy::current();
+        return policy.local(args, policy::agent(policy));
     }
     let value = args.next();
     let action = action.to_str().unwrap_or_default();

@@ -43,7 +43,7 @@ impl Policy {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn agent() -> bool {
+fn agent(_policy: Policy) -> bool {
     config::lane::AGENT_ENV.iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
 }
 
@@ -205,7 +205,7 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     let mut args = args.into_iter().peekable();
     let policy = Policy::current();
-    let agent = agent();
+    let agent = agent(policy);
     let set = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
     let npm = name == "browser-lane" && args.peek().is_some_and(|arg| arg == "-c") && set("npm_lifecycle_event");
     let local_browser = policy == Policy::Standard

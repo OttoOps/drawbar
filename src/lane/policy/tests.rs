@@ -142,7 +142,7 @@ fn terminal() -> TempDir {
 #[test]
 fn ordinary_terminal_and_dev_server_ancestry_are_not_agents() {
     let tmp = terminal();
-    assert_eq!(session(&tmp.0, 30, |_| None), Some(false));
+    assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), Some(false));
     for args in [
         vec!["node", "/work/app/server.js", "claude"],
         vec!["node", "-e", "console.log('codex')"],
@@ -151,8 +151,19 @@ fn ordinary_terminal_and_dev_server_ancestry_are_not_agents() {
         vec!["npm", "run", "dev"],
     ] {
         process(&tmp.0, 20, 10, args[0], &args);
-        assert_eq!(session(&tmp.0, 30, |_| None), Some(false), "{args:?}");
+        assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), Some(false), "{args:?}");
     }
+}
+
+#[test]
+fn detached_user_services_use_agent_routing_even_without_an_agent_parent() {
+    let tmp = terminal();
+    process(&tmp.0, 20, 1, "systemd", &["/usr/lib/systemd/systemd", "--user"]);
+    let stat = tmp.0.join("30/stat");
+    fs::write(&stat, fs::read_to_string(&stat).unwrap().replace("34816", "0")).unwrap();
+    assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), Some(true));
+    assert_eq!(session(&tmp.0, 30, Policy::Permit, |_| None), Some(true));
+    assert_eq!(session(&tmp.0, 30, Policy::Standard, |_| None), Some(false));
 }
 
 #[test]
@@ -171,10 +182,10 @@ fn common_harness_ancestors_are_recognized_without_environment_markers() {
         vec!["python3", "-m", "aider"],
     ] {
         process(&tmp.0, 20, 10, "launcher", &args);
-        assert_eq!(session(&tmp.0, 30, |_| None), Some(true), "{args:?}");
+        assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), Some(true), "{args:?}");
     }
     process(&tmp.0, 20, 10, "claude", &["/opt/versions/1.2.3"]);
-    assert_eq!(session(&tmp.0, 30, |_| None), Some(true));
+    assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), Some(true));
 }
 
 #[test]
@@ -190,10 +201,10 @@ fn environment_markers_identify_agents_but_empty_or_unrelated_values_do_not() {
         "GEMINI_CLI",
         "CURSOR_AGENT",
     ] {
-        assert_eq!(session(&tmp.0, 30, |key| (key == marker).then(|| "active".into())), Some(true));
-        assert_eq!(session(&tmp.0, 30, |key| (key == marker).then(OsString::new)), Some(false));
+        assert_eq!(session(&tmp.0, 30, Policy::Boat, |key| (key == marker).then(|| "active".into())), Some(true));
+        assert_eq!(session(&tmp.0, 30, Policy::Boat, |key| (key == marker).then(OsString::new)), Some(false));
     }
-    assert_eq!(session(&tmp.0, 30, |key| (key == "TERM").then(|| "xterm".into())), Some(false));
+    assert_eq!(session(&tmp.0, 30, Policy::Boat, |key| (key == "TERM").then(|| "xterm".into())), Some(false));
 }
 
 #[test]
@@ -205,7 +216,7 @@ fn agent_slice_is_recognized_as_a_component_in_v1_and_v2_cgroups() {
         "5:cpu,cpuacct:/user.slice/app-t3code-agents.slice/worker.scope\n1:name=systemd:/user.slice\n",
     ] {
         fs::write(tmp.0.join("30/cgroup"), cgroup).unwrap();
-        assert_eq!(session(&tmp.0, 30, |_| None), Some(true));
+        assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), Some(true));
     }
     assert_eq!(cgroup_is_agent("0::/app-t3code-agents.slice-backup/work\n"), Some(false));
 }
@@ -215,15 +226,15 @@ fn missing_or_malformed_session_records_are_unknown() {
     for file in ["30/stat", "30/cgroup", "20/stat", "20/cmdline"] {
         let tmp = terminal();
         fs::write(tmp.0.join(file), "malformed").unwrap();
-        assert_eq!(session(&tmp.0, 30, |_| None), None, "{file}");
+        assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), None, "{file}");
         fs::remove_file(tmp.0.join(file)).unwrap();
-        assert_eq!(session(&tmp.0, 30, |_| None), None, "{file}");
+        assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), None, "{file}");
     }
     let tmp = terminal();
     process(&tmp.0, 20, 20, "zsh", &["zsh"]);
-    assert_eq!(session(&tmp.0, 30, |_| None), None);
+    assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), None);
     process(&tmp.0, 20, 0, "zsh", &["zsh"]);
-    assert_eq!(session(&tmp.0, 30, |_| None), None);
+    assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), None);
 }
 
 #[test]
