@@ -61,6 +61,42 @@ window is full, when no start is left this hour or this minute, or when fewer
 than `pool.min_plan_hours` included boat hours are left. When `boat limits` gives no
 answer, or no daily count, no class starts a sandbox.
 
+### Limits of the agent class
+
+`pool.agent.max_running` limits how many agent sandboxes run.
+`pool.agent.max_running_size` also limits what they add up to, in boat's
+`default` size: `small` counts 0.5, `default` 1, `large` 2, and `xlarge` or a
+type drawbar does not know 6. So `max_running = 48` with `max_running_size = 48`
+allows 48 `default`, 24 `large`, or a mix. An acquire for a sandbox bigger than
+the whole limit, grown as far as `max_growth` lets it, exits `77`.
+
+An acquire with `--group NAME` also counts against `[pool.agent.groups.NAME]`,
+so one kind of work cannot take everything. `max_held` limits how many sandboxes
+the group's callers hold at once; an idle one does not count. `start_reserve`
+and `hour_reserve` replace the class's when they are higher.
+[browser-lane](browser-lane.md) uses the group `browser`.
+
+The pool asks `boat limits` right before every start. It does not wait for a
+cutoff: while less than `pool.agent.ease_below` percent (50) of the day's or the
+hour's starts is left, `max_running`, `max_running_size` and `max_held` shrink in
+a straight line, down to nothing at the reserve. With 231 starts an hour and no
+`hour_reserve`, all are in force down to 115 left, half of each at 58, and a
+quarter at 29. They also shrink when a smaller part of the plan's hours is left
+than of its last 30 days. The lowest of these applies, one sandbox may always
+run, and the limits grow back as boat frees starts. An acquire that gets a
+running sandbox spends no start and is never held back by this, and no running
+sandbox is stopped because of it.
+
+boat's included hours are lost at the end of the plan's month. With
+`pool.agent.max_growth` above 1, the pool uses more of them: while a larger part
+of the hours is left than of the month, and at least half of the day's and the
+hour's starts, `max_running`, `max_running_size`, `max_members`, `max_held` and,
+for agent sandboxes, `pool.hot_idle_secs` grow by that ratio, up to `max_growth`
+times. With 73% of the hours left for 44% of the month, each is 1.65 times its
+setting. The reaper reads `boat limits` every minute for this, and a reading
+older than 5 minutes no longer counts
+([ADR 0051](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0051-limit-agent-sandboxes-by-size-and-group-and-follow-usage.md)).
+
 ## Handing out and taking back
 
 cargo-lane's scripts call `drawbar pool acquire` and `drawbar pool release`
@@ -68,7 +104,8 @@ for every sandbox they use, and the `boat` shim does the same in its own
 process. Each prints one JSON object on stdout and its progress on stderr.
 
 ```text
-drawbar pool acquire agent [--ttl SECS] [--wait SECS] [--holder-pid PID] [-- BOAT-NEW-ARGS...]
+drawbar pool acquire agent [--group NAME] [--ttl SECS] [--wait SECS] [--holder-pid PID]
+                           [-- BOAT-NEW-ARGS...]
 drawbar pool acquire cargo --repo OWNER/REPO --from SNAPSHOT [--prefer-create]
                            [--avoid-id ID] [--avoid-slot NAME] [--wait SECS] [--ttl SECS]
                            [--holder-pid PID]
@@ -126,7 +163,8 @@ machine, account or server the pool's own boat calls would not use, or a cargo
 acquire for a repository with no slots, exits 77. A usage error exits 2.
 
 An agent acquire reuses a running sandbox of the same shape first. When
-`pool.agent.max_running` sandboxes run, it stops the one idle longest. It then
+`pool.agent.max_running` sandboxes run, or one more would pass
+`pool.agent.max_running_size`, it stops the one idle longest. It then
 resumes a stopped sandbox of the shape. Once the pool holds
 `pool.agent.max_members`, it deletes the stopped sandbox unused longest to make
 room, and then creates one. It waits up to
@@ -292,7 +330,8 @@ nobody holds:
 - ends a lease whose sandbox stopped, and an agent lease no process holds that
   went unused for `pool.agent.lease_idle_secs`, unless a command the boat shim
   started still runs in the sandbox;
-- stops a running sandbox idle for more than `pool.hot_idle_secs`;
+- stops a running sandbox idle for more than `pool.hot_idle_secs`, or longer for
+  an agent sandbox while [the agent limits have grown](#limits-of-the-agent-class);
 - deletes a stopped sandbox created more than `pool.retire_age_secs` ago or
   stopped more than `pool.stopped_retire_secs` ago, and one the pool
   marked for deletion, such as one whose earlier delete failed;
@@ -313,6 +352,8 @@ one reap runs at a time: a second one exits 0 at once.
 ## Status
 
 `drawbar pool status` shows today's starts, each class's reserve and whether it
-may start a sandbox now, the acquires waiting, and every sandbox in the pool
-with its state. `--json` prints the same as one object. It exits 1 when the
-pool's state, boat's limits or boat's list cannot be read.
+may start a sandbox now, how much of the agent class's limits is in use and
+whether they have grown or are eased, what each group holds, the acquires
+waiting, and every sandbox in the pool with its state. `--json` prints the same
+as one object. It exits 1 when the pool's state, boat's limits or boat's list
+cannot be read.

@@ -35,7 +35,7 @@ case $1 in
   limits)
     used=$(cat "$D/used" 2>/dev/null || echo 0)
     left=$(cat "$D/starts_left" 2>/dev/null || echo 500)
-    printf '{"canStart":true,"startWindowFull":null,"planIncluded":{"vmHoursRemaining":500},"starts":{"day":{"used":%s,"remaining":%s},"hour":{"remaining":100},"minute":{"remaining":10}}}\n' "$used" $((left - used)) ;;
+    printf '{"canStart":true,"startWindowFull":null,"planIncluded":%s,"starts":{"day":{"used":%s,"remaining":%s,"limit":%s},"hour":%s,"minute":{"remaining":10}}}\n' "$(cat "$D/plan" 2>/dev/null || echo '{"vmHoursRemaining":500}')" "$used" $((left - used)) "$(cat "$D/day_limit" 2>/dev/null || echo null)" "$(cat "$D/hour" 2>/dev/null || echo '{"remaining":100}')" ;;
   list)
     printf '{"sandboxes":['
     sep=""
@@ -560,6 +560,185 @@ fn boat_failures_say_whether_another_sandbox_may_serve_a_retry() {
     assert_eq!(code, 75);
     assert_eq!(soft["retry"], false, "{soft}");
     assert!(env.status()["members"].as_array().unwrap().is_empty(), "a failed create left a member behind");
+}
+
+#[test]
+fn running_agent_sandboxes_add_up_to_the_size_limit() {
+    let env = Env::new("[pool.agent]\nwait_secs = 0\nmax_running_size = 4\n");
+    let holder = Sleeper::new();
+    let acquire = |size: &str| env.json(&["acquire", "agent", "--holder-pid", &holder.pid(), "--", "--type", size]);
+    assert_eq!(acquire("large").0, 0);
+    let (code, first) = acquire("default");
+    assert_eq!(code, 0, "{first}");
+    assert_eq!(acquire("small").0, 0);
+    let (code, full) = acquire("default");
+    assert_eq!(code, 75, "{full}");
+    assert!(full["error"].as_str().unwrap().contains("in use add up to 3.5 of size 4"), "{full}");
+    assert_eq!(acquire("small").0, 0);
+    let agents = &env.status()["agents"];
+    assert_eq!((agents["running"].as_u64(), agents["size"].as_f64()), (Some(4), Some(4.0)), "{agents}");
+
+    env.ok(&["release", first["id"].as_str().unwrap()]);
+    let (code, large) = acquire("large");
+    assert_eq!(code, 75, "{large}");
+    assert!(env.calls("stop").is_empty(), "stopped a sandbox without making enough room");
+    let (code, small) = acquire("small");
+    assert_eq!((code, small["via"].as_str()), (0, Some("created")), "{small}");
+    assert_eq!(env.calls("stop"), [format!("stop {} --json", first["id"].as_str().unwrap())]);
+
+    let (code, never) = acquire("xlarge");
+    assert_eq!(code, 77, "{never}");
+    assert!(never["error"].as_str().unwrap().contains("counts as 6, over pool.agent.max_running_size=4"), "{never}");
+    holder.end();
+}
+
+#[test]
+fn running_limits_follow_the_starts_boat_has_left() {
+    let env = Env::new(
+        "[pool.agent]\nwait_secs = 0\nmax_running = 4\nmax_running_size = 8\n[pool.agent.groups.browser]\nmax_held = 2\n",
+    );
+    let left = |n: u64| fs::write(env.at("boat/hour"), format!("{{\"limit\":100,\"remaining\":{n}}}")).unwrap();
+    let holder = Sleeper::new();
+    let acquire = |group: &str, size: &str| {
+        env.json(&["acquire", "agent", "--group", group, "--holder-pid", &holder.pid(), "--", "--type", size])
+    };
+    left(25);
+    let (code, first) = acquire("browser", "default");
+    assert_eq!(code, 0, "{first}");
+    let (code, group) = acquire("browser", "default");
+    assert_eq!(code, 75, "{group}");
+    assert!(
+        group["error"].as_str().unwrap().contains("only 1 of 2 sandboxes of the browser group may run now"),
+        "{group}"
+    );
+    let (code, size) = acquire("other", "xlarge");
+    assert_eq!(code, 75, "{size}");
+    assert!(size["error"].as_str().unwrap().contains("only size 4 of 8 may run now"), "{size}");
+    assert_eq!(acquire("other", "default").0, 0);
+    let (code, third) = acquire("other", "small");
+    assert_eq!(code, 75, "{third}");
+    let why = "only 2 of 4 agent sandboxes may run now, because 25 of boat's 100 starts this hour are left";
+    assert!(third["error"].as_str().unwrap().contains(why), "{third}");
+    assert_eq!(env.status()["agents"]["eased"]["share"], 0.5);
+
+    env.ok(&["release", first["lease"].as_str().unwrap()]);
+    let (code, warm) = acquire("browser", "default");
+    assert_eq!((code, warm["via"].as_str()), (0, Some("running")), "{warm}");
+    left(60);
+    assert_eq!(acquire("other", "small").0, 0);
+    assert!(env.status()["agents"]["eased"].is_null());
+    holder.end();
+}
+
+#[test]
+fn limits_and_idle_time_grow_while_plan_hours_would_be_left_over() {
+    let env =
+        Env::new("hot_idle_secs = 1\n[pool.agent]\nwait_secs = 0\nmax_running = 1\nmax_members = 1\nmax_growth = 10\n");
+    let plan = |left: u64| {
+        let plan = format!("{{\"vmHours\":100,\"vmHoursRemaining\":{left},\"periodEnd\":\"2099-01-01T00:00:00Z\"}}");
+        fs::write(env.at("boat/plan"), plan).unwrap();
+    };
+    fs::write(env.at("boat/hour"), "{\"limit\":100,\"remaining\":90}").unwrap();
+    fs::write(env.at("boat/day_limit"), "500").unwrap();
+    let holder = Sleeper::new();
+    let acquire = || env.json(&["acquire", "agent", "--holder-pid", &holder.pid(), "--", "--type", "default"]);
+
+    plan(100);
+    assert_eq!(acquire().0, 0);
+    let (code, full) = acquire();
+    assert_eq!(code, 75, "{full}");
+    plan(390);
+    assert!(env.pool(&["reap"]).status.success());
+    assert_eq!(env.status()["agents"]["maxRunning"], 3, "{}", env.status()["agents"]);
+    let (_, second) = acquire();
+    plan(100);
+    let (code, full) = acquire();
+    assert_eq!(code, 75, "{full}");
+    assert_eq!(env.status()["agents"]["maxRunning"], 1);
+    plan(390);
+    assert!(env.pool(&["reap"]).status.success());
+    assert_eq!(acquire().0, 0);
+    let (code, full) = acquire();
+    assert_eq!(code, 75, "{full}");
+
+    env.ok(&["release", second["lease"].as_str().unwrap()]);
+    thread::sleep(Duration::from_millis(1100));
+    assert!(env.pool(&["reap"]).status.success());
+    assert!(env.calls("stop").is_empty(), "the reaper stopped a sandbox before its idle time grew to an end");
+    fs::write(env.at("boat/hour"), "{\"limit\":100,\"remaining\":40}").unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    assert!(env.pool(&["reap"]).status.success());
+    assert_eq!(env.calls("stop").len(), 1);
+    let agents = &env.status()["agents"];
+    assert_eq!((agents["grown"].as_u64(), agents["maxRunning"].as_u64()), (Some(100), Some(1)), "{agents}");
+    holder.end();
+}
+
+#[test]
+fn a_size_only_grown_limits_allow_does_not_start_once_they_shrink() {
+    let env = Env::new("[pool.agent]\nwait_secs = 0\nmax_running_size = 4\nmax_growth = 2\n");
+    let plan = |left: u64| {
+        let plan = format!("{{\"vmHours\":100,\"vmHoursRemaining\":{left},\"periodEnd\":\"2099-01-01T00:00:00Z\"}}");
+        fs::write(env.at("boat/plan"), plan).unwrap();
+    };
+    fs::write(env.at("boat/hour"), "{\"limit\":100,\"remaining\":90}").unwrap();
+    fs::write(env.at("boat/day_limit"), "500").unwrap();
+    let holder = Sleeper::new();
+    let acquire = || env.json(&["acquire", "agent", "--holder-pid", &holder.pid(), "--", "--type", "xlarge"]);
+
+    plan(200);
+    assert!(env.pool(&["reap"]).status.success());
+    plan(100);
+    let (code, full) = acquire();
+    assert_eq!(code, 75, "{full}");
+    assert!(env.calls("new").is_empty());
+    plan(200);
+    assert!(env.pool(&["reap"]).status.success());
+    assert_eq!(acquire().0, 0);
+    holder.end();
+}
+
+#[test]
+fn a_group_holds_and_starts_no_more_than_its_own_limits() {
+    let env = Env::new(
+        "[pool.agent]\nwait_secs = 0\n[pool.agent.groups.browser]\nmax_held = 2\nstart_reserve = 300\nhour_reserve = 60\n",
+    );
+    let holder = Sleeper::new();
+    let acquire = |group: &[&str], size: &str| {
+        let mut args = vec!["acquire", "agent"];
+        args.extend(group);
+        let pid = holder.pid();
+        args.extend(["--holder-pid", &pid, "--", "--type", size]);
+        env.json(&args)
+    };
+    let browser: &[&str] = &["--group", "browser"];
+    let (code, first) = acquire(browser, "default");
+    assert_eq!(code, 0, "{first}");
+    assert_eq!(acquire(browser, "default").0, 0);
+    let (code, full) = acquire(browser, "default");
+    assert_eq!(code, 75, "{full}");
+    assert!(full["error"].as_str().unwrap().contains("browser group holds its limit of 2"), "{full}");
+    assert_eq!(acquire(&[], "default").0, 0);
+    let status = env.status();
+    assert_eq!(status["agents"]["groups"]["browser"], serde_json::json!({ "held": 2, "maxHeld": 2 }));
+    assert_eq!(status["members"].as_array().unwrap().iter().filter(|m| m["group"] == "browser").count(), 2);
+
+    env.ok(&["release", first["lease"].as_str().unwrap()]);
+    assert_eq!(env.status()["agents"]["groups"]["browser"]["held"], 1);
+    env.starts_left(303);
+    let (code, short) = acquire(browser, "large");
+    assert_eq!(code, 75, "{short}");
+    assert!(
+        short["error"].as_str().unwrap().contains("the browser group starts a sandbox only while more than 300"),
+        "{short}"
+    );
+    assert_eq!(env.status()["agents"]["groups"]["browser"]["held"], 1, "a refused start still counts");
+    let (code, warm) = acquire(browser, "default");
+    assert_eq!((code, warm["via"].as_str()), (0, Some("running")), "{warm}");
+    assert_eq!(acquire(&[], "large").0, 0);
+    let bad = env.pool(&["acquire", "agent", "--group", "a b"]);
+    assert_eq!(bad.status.code(), Some(2));
+    holder.end();
 }
 
 #[test]

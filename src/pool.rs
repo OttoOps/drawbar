@@ -49,8 +49,10 @@ const USAGE: &str = "Usage: drawbar pool <command>
 Commands:
   status [--json]           Report today's boat starts, each class's reserve, and every pooled sandbox
   reap [--json]             Stop idle sandboxes nobody holds and delete retired ones (ADR 0033)
-  acquire agent [--ttl SECS] [--wait SECS] [--holder-pid PID] [-- BOAT-NEW-ARGS...]
-                            Hand out a sandbox of the shape BOAT-NEW-ARGS give
+  acquire agent [--group NAME] [--ttl SECS] [--wait SECS] [--holder-pid PID]
+                [-- BOAT-NEW-ARGS...]
+                            Hand out a sandbox of the shape BOAT-NEW-ARGS give, within the limits
+                            of pool.agent and pool.agent.groups.NAME
   acquire cargo --repo OWNER/REPO --from SNAPSHOT [--prefer-create] [--avoid-id ID]
                 [--avoid-slot NAME] [--wait SECS] [--ttl SECS] [--holder-pid PID]
                             Hand out one of the repository's cargo-lane slots

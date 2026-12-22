@@ -191,7 +191,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         return refuse(&format!("{} {command}", option_name(flag)));
     }
     if command == "new" {
-        let lessee = Lessee { owner: Some(owner()), alias: last_value(rest, "--name") };
+        let lessee = Lessee { owner: Some(owner()), alias: last_value(rest, "--name"), group: None };
         return with_pool(&cfg, boat, |pool, _| new(pool, rest, &lessee, json_asked(&words)));
     }
     let Some(run) = Run::parse(rest) else { return passthrough(&boat, &args) };
@@ -501,7 +501,7 @@ fn stop(pool: &Pool<'_>, command: &str, target: &str, json: bool) -> ExitCode {
                 ));
             } else {
                 say(&format!(
-                    "{id} goes back to the pool for the next agent; it stops after {} min idle. Nothing is deleted.",
+                    "{id} goes back to the pool for the next agent; it stops once idle for {} min or more. Nothing is deleted.",
                     pool.cfg.hot_idle_secs / 60
                 ));
             }
@@ -627,7 +627,7 @@ impl Run {
 }
 
 fn run_in_pool(pool: &Pool<'_>, boat: &Cli, run: &Run, json: bool) -> ExitCode {
-    let lessee = Lessee { owner: Some(owner()), alias: None };
+    let lessee = Lessee { owner: Some(owner()), ..Lessee::default() };
     let grant = match pool.agent(
         &run.shape,
         Some(run.lease_secs(pool.cfg)),
