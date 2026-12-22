@@ -56,10 +56,9 @@ names_workers() {
 }
 
 snapshot_listed() {
-  local drawbar
-  drawbar=$(cl_drawbar) || return 1
-  cl_pool_call --limit 30 "$drawbar" snapshots 2>/dev/null || return 1
-  jq -e --arg n "$1" '.snapshots | index($n)' >/dev/null 2>&1 <<<"$CL_OUT"
+  cl_pool_call --limit 30 "$1" snapshots && jq -e '.snapshots | type == "array"' >/dev/null 2>&1 <<<"$CL_OUT" \
+    || infra "could not list Boat snapshots. Check drawbar pool status"
+  jq -e --arg n "$2" '.snapshots | index($n)' >/dev/null 2>&1 <<<"$CL_OUT"
 }
 
 fonts_tar() {
@@ -266,7 +265,7 @@ run_on_boat() {
   drawbar=$(cl_drawbar) || infra "drawbar is not installed, and the pool hands out every sandbox"
   [ "$out" = "" ] || mkdir -p "$out" || exit 2
   from=$(snapshot_name "$slug")
-  snapshot_listed "$from" || infra "no snapshot $from yet; run: browser-lane golden $slug"
+  snapshot_listed "$drawbar" "$from" || infra "no snapshot $from yet; run: browser-lane golden $slug"
   trap finish EXIT
   trap interrupted INT TERM HUP
   t0=$(cl_ms)

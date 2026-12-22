@@ -99,6 +99,7 @@ fn enable(home: &Path, cfg: &Config) -> Result<(), String> {
     {
         return Err("agent routing uses the installed home, ~/.config and ~/.local/state for one shared queue".into());
     }
+    pool::open_store().and_then(|store| store.read()).map_err(|e| format!("cannot use the shared queue ({e})"))?;
     let launcher = home.join(LAUNCHER);
     let configured = shell(home)?;
     if configured != "null" && Path::new(&configured) != launcher {
