@@ -297,8 +297,8 @@ run_on_boat() {
     fi
     for a in test-results playwright-report; do
       [[ " ${res[*]:1} " == *" $a "* ]] || continue
-      if ! git -C "$top" check-ignore -q "$rel/$a/x" 2>/dev/null || [ -n "$(git --literal-pathspecs -C "$top" ls-files -- "$rel/$a")" ]; then
-        cl_say "did not bring $a/ back: here git does not ignore it, tracks a file in it, or it is a link"
+      if ! git -C "$top" check-ignore -q "$rel/$a/x" 2>/dev/null || [ -n "$(git --literal-pathspecs -C "$top" ls-files -co --exclude-standard -- "$rel/$a")" ]; then
+        cl_say "did not bring $a/ back: here git does not ignore all of it, or it is a link"
         continue
       fi
       into=$PWD/$a${BROWSER_LANE_SHARD:+/shard-$BROWSER_LANE_SHARD}
