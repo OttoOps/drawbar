@@ -41,6 +41,7 @@ use crate::resolve::Resolver;
 use crate::{config, protocol, registry};
 
 mod lane;
+mod plan;
 
 pub use lane::{
     DISPLACED_UNITS, DROP_IN as LANE_DROP_IN, LEGACY_DIR, LEGACY_MARKER, RETIRED as LANE_RETIRED, UNITS as LANE_UNITS,
@@ -147,6 +148,9 @@ installs and enables the drawbar-pool-reap systemd user timer. Set
 enabled = false under [pool] in that file to leave them off, or to remove them.
 
 Options:
+  --plan --json   Preview a fresh install without writing files
+  --apply-plan ID --json
+                  Apply the same plan after checking all inputs again
   --force         Replace a ~/.local/bin/git, drawbar, boat or cargo lane link
                   that drawbar did not make; uninstall puts it back
   --adopt-legacy  Replace a ~/.local/bin/git symlink to the agent-git wrapper
@@ -195,6 +199,9 @@ purpose; 1 when a step failed; 2 for a bad argument.";
 /// Parsed `install` arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
+    pub plan: bool,
+    pub apply_plan: Option<String>,
+    pub json: bool,
     /// `--force`.
     pub force: bool,
     /// `--adopt-legacy`.
@@ -219,8 +226,19 @@ impl Options {
     /// A message naming the bad argument.
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut out = Self::default();
-        for arg in args {
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
             match arg.to_str() {
+                Some("--plan") => out.plan = true,
+                Some("--apply-plan") => {
+                    let value = args
+                        .next()
+                        .and_then(|arg| arg.into_string().ok())
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or("--apply-plan needs the ID from --plan --json")?;
+                    out.apply_plan = Some(value);
+                }
+                Some("--json") => out.json = true,
                 Some("--force") => out.force = true,
                 Some("--adopt-legacy") => out.adopt_legacy = true,
                 Some("--timers") => out.timers = true,
@@ -230,6 +248,18 @@ impl Options {
                 Some("-h" | "--help") => out.help = true,
                 _ => return Err(format!("unknown argument '{}'", arg.to_string_lossy())),
             }
+        }
+        let managed = out.json || out.apply_plan.is_some() || out.plan;
+        if managed
+            && (!out.json
+                || out.plan == out.apply_plan.is_some()
+                || out.force
+                || out.adopt_legacy
+                || out.timers
+                || out.prune_worktrees
+                || out.drawbard)
+        {
+            return Err("use --plan or --apply-plan ID with --json and no takeover or service flags".to_owned());
         }
         Ok(out)
     }
@@ -442,6 +472,9 @@ pub fn run_install(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         println!("{INSTALL_USAGE}");
         return ExitCode::SUCCESS;
     }
+    if options.json {
+        return plan::run(&options);
+    }
     let result = Layout::from_lookup(env).and_then(|layout| install(&layout, &options));
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -494,7 +527,24 @@ enum ConfigStep {
 ///
 /// A message naming the refusal or the step that failed.
 pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
+    if options.json || options.plan || options.apply_plan.is_some() {
+        return Err("use the managed install entry point for a plan".into());
+    }
     let _update = hold_update_lock(layout, "install", std::env::var_os(UPDATE_LOCK_ENV))?;
+    apply_install(layout, options, prepare_install(layout, options)?)
+}
+
+struct Prepared {
+    exe: PathBuf,
+    slots: Vec<(&'static str, Slot)>,
+    config: ConfigStep,
+    units: Vec<(&'static str, &'static str)>,
+    lane: lane::Plan,
+    #[cfg(target_os = "linux")]
+    pool: boat::Plan,
+}
+
+fn prepare_install(layout: &Layout, options: &Options) -> Result<Prepared, String> {
     let exe = std::env::current_exe().map_err(|err| format!("cannot find the running drawbar: {err}"))?;
     let mut slots = Vec::new();
     for name in LINKS {
@@ -512,6 +562,27 @@ pub fn install(layout: &Layout, options: &Options) -> Result<(), String> {
         check_units(layout, &units, &asked)?;
     }
     let lane = lane::plan(layout, options)?;
+    Ok(Prepared {
+        exe,
+        slots,
+        config,
+        units,
+        lane,
+        #[cfg(target_os = "linux")]
+        pool,
+    })
+}
+
+fn apply_install(layout: &Layout, options: &Options, prepared: Prepared) -> Result<(), String> {
+    let Prepared {
+        exe,
+        slots,
+        config,
+        units,
+        lane,
+        #[cfg(target_os = "linux")]
+        pool,
+    } = prepared;
 
     for dir in [&layout.opt, &layout.bin] {
         fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;

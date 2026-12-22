@@ -1006,3 +1006,186 @@ fn an_update_takes_over_a_lane_install_sh_installed() {
     assert_eq!(fs::read_to_string(units.join("cargo-lane.slice")).unwrap(), slice);
     assert_eq!(fs::read_to_string(&old).unwrap(), "local_slots=1\n");
 }
+
+fn result_json(output: &Output, code: i32) -> serde_json::Value {
+    let (stdout, stderr) = expect(output, code);
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{stdout}\n{stderr}"));
+    assert_eq!(value["schema"], 1);
+    value
+}
+
+impl Sandbox {
+    fn preview(&self) -> serde_json::Value {
+        let output = self.command(DRAWBAR).args(["install", "--plan", "--json"]).output().unwrap();
+        result_json(&output, 0)
+    }
+
+    fn approved(&self, plan: &serde_json::Value) -> Output {
+        self.command(DRAWBAR)
+            .args(["install", "--apply-plan", plan["id"].as_str().unwrap(), "--json"])
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signed_release(&self) {
+        let binary = rebuilt(&self.root, Path::new(DRAWBAR), NEWER);
+        self.releases.release(NEWER, &[&host_target()], &binary);
+        self.gh(r#"case "$1 $2" in
+  '--version ') echo 'gh version 2.76.0';;
+  'auth token') echo fixture;;
+  'attestation verify') case "$*" in
+    *"--source-ref refs/tags/v99.0.0 --signer-workflow OttoOps/drawbar/.github/workflows/release.yml") exit 0;;
+    *) exit 1;;
+  esac;;
+  *) exit 1;;
+esac
+"#);
+    }
+}
+
+const MANAGED: &[&str] = &["--version", NEWER, "--require-attestation", "--json"];
+
+#[test]
+fn managed_preview_is_read_only_and_apply_binds_the_configuration_and_binary() {
+    let s = Sandbox::new();
+    fs::write(s.home(".gitconfig"), "[user]\n  name = private-value\n").unwrap();
+    let before = s.snapshot();
+    let plan = s.preview();
+    assert_eq!(plan["operation"], "install");
+    assert_eq!(plan["status"], "planned");
+    assert_eq!(plan["id"].as_str().unwrap().len(), 64);
+    assert!(plan["installedSha256"].is_null());
+    assert!(!plan.to_string().contains("private-value"));
+    assert!(plan.to_string().contains("~/.local/bin/git"));
+    assert!(plan.to_string().contains("init.defaultRefFormat"));
+    #[cfg(target_os = "linux")]
+    assert!(plan.to_string().contains("browser-lane"));
+    assert_eq!(s.snapshot(), before);
+    assert_eq!(plan, s.preview());
+    fs::write(s.home(".gitconfig"), "[user]\n  name = changed\n").unwrap();
+    let changed = s.snapshot();
+    assert_eq!(result_json(&s.approved(&plan), 1)["status"], "blocked");
+    assert_eq!(s.snapshot(), changed);
+    let approved = s.preview();
+    assert_ne!(approved["id"], plan["id"]);
+    let applied = result_json(&s.approved(&approved), 0);
+    assert_eq!(applied["id"], approved["id"]);
+    assert_eq!(applied["status"], "installed");
+    assert_eq!(fs::canonicalize(s.home(".local/bin/git")).unwrap(), s.installed());
+    assert_eq!(drawbar::build_git::sha256_file(&s.installed()).unwrap(), applied["targetSha256"]);
+    assert_eq!(result_json(&s.approved(&approved), 1)["status"], "blocked");
+    expect(&s.command(s.installed()).arg("uninstall").output().unwrap(), 0);
+    assert!(!s.installed().exists());
+    assert_eq!(fs::read_to_string(s.home(".gitconfig")).unwrap(), "[user]\n  name = changed\n");
+}
+
+#[test]
+fn managed_install_refuses_a_link_created_after_preview_and_all_takeover_flags() {
+    let s = Sandbox::new();
+    let plan = s.preview();
+    fs::create_dir_all(s.home(".local/bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/false", s.home(".local/bin/git")).unwrap();
+    let before = s.snapshot();
+    assert_eq!(result_json(&s.approved(&plan), 1)["status"], "blocked");
+    for arg in ["--force", "--adopt-legacy", "--drawbard", "--timers", "--prune-worktrees"] {
+        expect(&s.command(DRAWBAR).args(["install", "--plan", "--json", arg]).output().unwrap(), 2);
+    }
+    assert_eq!(s.snapshot(), before);
+}
+
+#[test]
+fn managed_update_fails_closed_before_the_swap() {
+    let s = Sandbox::new();
+    s.install(&[]);
+    s.publish(NEWER);
+    let before = s.snapshot();
+    for out in [s.update(MANAGED), {
+        s.gh("case \"$1 $2\" in '--version ') echo 'gh version 2.76.0';; *) exit 1;; esac");
+        s.with_gh(MANAGED)
+    }] {
+        let report = result_json(&out, 1);
+        assert_eq!(report["attestationVerified"], false);
+        assert_eq!(report["installedVersion"], VERSION);
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(s.snapshot(), before);
+    }
+    let missing = "0".repeat(64);
+    let args = [MANAGED, &["--from-sha256", &missing]].concat();
+    let out = s.with_gh(&args);
+    assert_eq!(result_json(&out, 1)["status"], "blocked");
+    assert!(text(&out.stderr).contains("changed since approval"));
+    assert_eq!(s.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_update_installs_the_approved_release_with_doctor_and_preserves_policy() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.home(".config/drawbar")).unwrap();
+    let config = "[lane]\nenabled = false\n[pool]\nenabled = false\n";
+    fs::write(s.home(".config/drawbar/config.toml"), config).unwrap();
+    s.install(&[]);
+    s.signed_release();
+    let sha = drawbar::build_git::sha256_file(&s.installed()).unwrap();
+    let args = [MANAGED, &["--from-sha256", &sha]].concat();
+    let report = result_json(&s.with_gh(&args), 0);
+    assert_eq!(report["status"], "installed");
+    assert_eq!(report["attestationVerified"], true);
+    assert_eq!(report["installedVersion"], NEWER);
+    assert_eq!(s.installed_version(), format!("drawbar {NEWER}\n"));
+    assert!(!s.home(".local/bin/cargo").is_symlink() && !s.home(".local/bin/boat").is_symlink());
+    assert_eq!(fs::read_to_string(s.home(".config/drawbar/config.toml")).unwrap(), config);
+    assert_eq!(result_json(&s.with_gh(MANAGED), 0)["status"], "unchanged");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_update_reports_an_interrupted_refresh_and_finishes_offline() {
+    let s = Sandbox::new();
+    s.install(&["--timers"]);
+    s.signed_release();
+    s.flag("fail-daemon-reload");
+    let report = result_json(&s.with_gh(MANAGED), 1);
+    assert_eq!(report["status"], "pending");
+    assert_eq!(report["installedVersion"], NEWER);
+    assert!(s.pending().exists());
+    s.unflag("fail-daemon-reload");
+    expect(&s.update(&[]), 0);
+    assert!(!s.pending().exists());
+    assert_eq!(s.installed_version(), format!("drawbar {NEWER}\n"));
+}
+
+#[test]
+fn managed_capabilities_are_read_only() {
+    let s = Sandbox::new();
+    let state = s.snapshot();
+    let out = s.command(DRAWBAR).args(["components", "--json"]).output().unwrap();
+    let report = result_json(&out, 0);
+    assert_eq!(report["version"], VERSION);
+    assert!(report["capabilities"].as_array().unwrap().contains(&serde_json::json!("strict-update")));
+    assert_eq!(s.snapshot(), state);
+    assert!(s.downloads().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_update_keeps_a_distinct_post_swap_doctor_failure() {
+    let s = Sandbox::new();
+    s.install(&[]);
+    s.signed_release();
+    let out = s
+        .command(s.installed())
+        .env("DRAWBAR_GH", s.root.join("gh"))
+        .env("PATH", format!("/usr/bin:/bin:{}", s.home(".local/bin").display()))
+        .arg("update")
+        .args(MANAGED)
+        .output()
+        .unwrap();
+    let report = result_json(&out, 1);
+    assert_eq!(report["status"], "unhealthy");
+    assert_eq!(report["installedVersion"], NEWER);
+    assert_eq!(s.installed_version(), format!("drawbar {NEWER}\n"));
+    assert!(!s.pending().exists());
+    assert!(text(&out.stderr).contains("doctor reports"));
+}

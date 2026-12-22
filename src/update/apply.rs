@@ -314,7 +314,27 @@ pub fn remove_tree(dir: &Path) -> io::Result<()> {
 }
 
 /// One update run: the install layout, the running binary, the children's runner and the lock.
+#[derive(Default)]
+pub struct Outcome {
+    pub(super) installed: Option<Version>,
+    status: Option<&'static str>,
+    attested: bool,
+}
+
+impl Outcome {
+    pub(super) fn json(&self, target: Option<Version>) -> serde_json::Value {
+        serde_json::json!({
+            "schema": 1, "operation": "update", "status": self.status.unwrap_or("blocked"),
+            "target": target.map(|v| v.to_string()),
+            "installedVersion": self.installed.map(|v| v.to_string()),
+            "attestationVerified": self.attested,
+        })
+    }
+}
+
 pub struct Update<'a> {
+    pub options: &'a super::Options,
+    pub outcome: &'a mut Outcome,
     pub layout: Layout,
     pub exe: PathBuf,
     pub runner: Runner,
@@ -340,13 +360,21 @@ impl Update<'_> {
     /// # Errors
     ///
     /// Why the update stopped.
-    pub fn run(&self, version: Option<Version>, running: Version) -> Result<ExitCode, Stop> {
+    pub fn run(&mut self, version: Option<Version>, running: Version) -> Result<ExitCode, Stop> {
         if let Some(pending) = read_pending(&self.layout)? {
+            if self.options.json {
+                self.outcome.status = Some("pending");
+                return Err("finish the pending update with drawbar update first".to_owned().into());
+            }
             if pending.version == running {
                 return self.resume(pending);
             }
             remove_pending(&self.layout)?;
             println!("drawbar: removed the marker of an update to {} that never swapped", pending.version);
+        }
+        if self.options.json && version == Some(running) {
+            self.outcome.status = Some("unchanged");
+            return Ok(ExitCode::SUCCESS);
         }
         self.checkpoint()?;
         let (base, target) = super::release_host(self.env)?;
@@ -370,7 +398,7 @@ impl Update<'_> {
         if !stale.is_empty() {
             println!("drawbar: {} differ from this drawbar's; refreshing them", stale.join(" and "));
             write_pending(&self.layout, Pending { version: running, drawbard_active: self.drawbard_active()? })?;
-            let status = self.swap(&self.exe).inspect_err(|_| {
+            let status = self.swap(&self.exe, None).inspect_err(|_| {
                 let _ = remove_pending(&self.layout);
             })?;
             if !status.success() {
@@ -385,7 +413,7 @@ impl Update<'_> {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn install(&self, base: &str, release: &Release, running: Version) -> Result<ExitCode, Stop> {
+    fn install(&mut self, base: &str, release: &Release, running: Version) -> Result<ExitCode, Stop> {
         let scratch = Scratch::create(self.env)?;
         let archive = scratch.0.join(&release.archive);
         println!("drawbar: downloading {}", release.archive);
@@ -397,15 +425,48 @@ impl Update<'_> {
         })?;
         verify_sum(&archive, &release.sha256)?;
         println!("drawbar: {} matches SHA256SUMS", release.archive);
-        self.provenance(&archive)?;
+        self.provenance(&archive, release.version)?;
+        self.outcome.attested = self.options.require_attestation;
         let binary = self.unpack(&archive, &scratch.0, release)?;
         self.checkpoint()?;
 
+        let plan = if self.options.json {
+            let out = self.output(
+                Command::new(&binary).args(["install", "--refresh-units", "--plan", "--json"]),
+                "drawbar install --plan",
+            )?;
+            let parsed = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap_or_default();
+            if !out.status.success()
+                || parsed["schema"] != 1
+                || parsed["status"] != "planned"
+                || parsed["version"] != release.version.to_string()
+                || parsed["operation"] != "refresh"
+            {
+                return Err("the release cannot safely refresh this installation".to_owned().into());
+            }
+            let id = parsed["id"]
+                .as_str()
+                .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| "the refresh plan lacks an id".to_owned())?;
+            if let Some(expected) = &self.options.from_sha256 {
+                if parsed["installedSha256"].as_str() != Some(expected) {
+                    return Err("the installed copy changed while staging".to_owned().into());
+                }
+            }
+            Some(id.to_owned())
+        } else {
+            None
+        };
         let before = file_id(&self.layout.binary);
         let pending = Pending { version: release.version, drawbard_active: self.drawbard_active()? };
         write_pending(&self.layout, pending)?;
         println!("drawbar: installing {}", release.version);
-        let status = self.swap(&binary).inspect_err(|_| {
+        let status = self.swap(&binary, plan.as_deref());
+        if file_id(&self.layout.binary) != before {
+            self.outcome.status = Some("pending");
+            self.outcome.installed = Some(release.version);
+        }
+        let status = status.inspect_err(|_| {
             if file_id(&self.layout.binary) == before {
                 let _ = remove_pending(&self.layout);
             }
@@ -425,17 +486,24 @@ impl Update<'_> {
                 release.version
             )));
         }
+        self.outcome.installed = Some(release.version);
+        self.outcome.status = Some("pending");
         remove_pending(&self.layout)?;
+        self.outcome.status = Some("unhealthy");
         println!("drawbar: updated {running} -> {}", release.version);
         self.checkpoint()?;
-        self.health(release.version)
+        let status = self.health(release.version)?;
+        if status == ExitCode::SUCCESS {
+            self.outcome.status = Some("installed");
+        }
+        Ok(status)
     }
 
     /// Finishes an update whose marker names the running version: reruns this binary's install,
     /// restarts drawbard when it was active and is not now, and checks health, all offline.
     fn resume(&self, pending: Pending) -> Result<ExitCode, Stop> {
         println!("drawbar: finishing the update to {} that stopped before it was done", pending.version);
-        let status = self.swap(&self.exe)?;
+        let status = self.swap(&self.exe, None)?;
         if !status.success() {
             return Err(Stop::Error(format!(
                 "drawbar install --refresh-units failed ({status}); run `drawbar update` again once it is fixed"
@@ -478,7 +546,7 @@ impl Update<'_> {
 
     /// Runs `binary install --refresh-units` in its own process group, holding the update lock for
     /// it and holding stopping signals until it exits.
-    fn swap(&self, binary: &Path) -> Result<ExitStatus, Stop> {
+    fn swap(&self, binary: &Path, plan: Option<&str>) -> Result<ExitStatus, Stop> {
         let fd = self.lock.as_fd();
         rustix::io::fcntl_setfd(fd, FdFlags::empty())
             .map_err(|err| format!("cannot pass the update lock to install: {}", io::Error::from(err)))?;
@@ -486,6 +554,9 @@ impl Update<'_> {
         cmd.args(["install", "--refresh-units"])
             .env(install::UPDATE_LOCK_ENV, std::process::id().to_string())
             .stdin(Stdio::null());
+        if let Some(id) = plan {
+            cmd.args(["--apply-plan", id, "--json"]).stdout(Stdio::null());
+        }
         let status = self.runner.install(&mut cmd);
         let _ = rustix::io::fcntl_setfd(fd, FdFlags::CLOEXEC);
         status.map_err(|failed| match failed {
@@ -519,7 +590,7 @@ impl Update<'_> {
 
     /// Checks the archive's build attestation with gh when gh holds github.com credentials, as
     /// ADR 0018 item 4 defines signed in and signed out.
-    fn provenance(&self, archive: &Path) -> Result<(), Stop> {
+    fn provenance(&self, archive: &Path, target: Version) -> Result<(), Stop> {
         let gh = (self.env)(GH_ENV).unwrap_or_else(|| OsString::from("gh"));
         let gh_cmd = || {
             let mut cmd = Command::new(&gh);
@@ -528,6 +599,9 @@ impl Update<'_> {
         };
         let version = match self.runner.output(gh_cmd().arg("--version").stdin(Stdio::null())) {
             Err(Failed::Spawn(err)) if err.kind() == io::ErrorKind::NotFound => {
+                if self.options.require_attestation {
+                    return Err("the required gh attestation check is unavailable".to_owned().into());
+                }
                 println!("drawbar: gh is not installed, so the build attestation was not checked");
                 return Ok(());
             }
@@ -544,6 +618,9 @@ impl Update<'_> {
         }
         let token = self.output(gh_cmd().args(["auth", "token", "--hostname", "github.com"]), "gh")?;
         if !token.status.success() {
+            if self.options.require_attestation {
+                return Err("sign in to github.com to verify the required attestation".to_owned().into());
+            }
             let env_token = ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|name| (self.env)(name).is_some());
             let config = self.output(gh_cmd().args(["config", "get", "-h", "github.com", "user"]), "gh")?;
             let no_account = config.status.code() == Some(1)
@@ -560,6 +637,14 @@ impl Update<'_> {
         }
         let mut verify = gh_cmd();
         verify.env("GH_HOST", "github.com").args(["attestation", "verify"]).arg(archive).args(["-R", REPO]);
+        if self.options.require_attestation {
+            verify.args([
+                "--source-ref",
+                &format!("refs/tags/{}", target.tag()),
+                "--signer-workflow",
+                &format!("{REPO}/.github/workflows/release.yml"),
+            ]);
+        }
         let out = self.output(&mut verify, "gh")?;
         if !out.status.success() {
             return Err(Stop::Error(format!(
