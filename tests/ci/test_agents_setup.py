@@ -225,6 +225,15 @@ class AgentsSetupTest(unittest.TestCase):
                     self.assertEqual((self.bin / name).resolve(), self.binary)
         self.assertFalse((self.fake / "calls").exists())
 
+    def test_unusable_pool_state_stops_setup_before_registering_npm(self) -> None:
+        (self.home / ".local").chmod(0o775)
+        before = self.unchanged_files(self.npmrc, self.config)
+        failure = self.agents("enable", code=1)
+        self.assertIn("cannot use the shared queue", failure.stderr)
+        self.assertFalse(self.rule.exists() or self.launcher.exists())
+        self.assertEqual(self.unchanged_files(self.npmrc, self.config), before)
+        self.assertFalse(self.npm_calls())
+
     def test_custom_user_npm_shell_is_preserved(self) -> None:
         self.npmrc.write_text("fund=false\nscript-shell=/bin/bash\n")
         paths = (self.config, self.npmrc)

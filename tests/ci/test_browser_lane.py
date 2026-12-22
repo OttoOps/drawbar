@@ -167,6 +167,7 @@ class BrowserLaneTest(LaneHarness):
 
     @unittest.skipUnless(shutil.which("npm"), "needs npm")
     def test_managed_frontend_checks_and_builds_use_boat_and_dev_stays_here(self) -> None:
+        (self.tmp / ".local").mkdir(mode=0o700, exist_ok=True)
         binary = self.tmp / ".local/opt/drawbar/drawbar"
         binary.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(DRAWBAR, binary)
@@ -458,6 +459,15 @@ class BrowserLaneTest(LaneHarness):
         self.assertIn("lane.browser.repos", r.stderr)
         self.assertEqual(self.decisions()[-1]["decision"], "upload-refused")
         self.assertEqual(self.calls("boat"), [])
+
+    def test_a_pool_failure_does_not_recommend_rebuilding_the_snapshot(self) -> None:
+        (self.tmp / ".config/drawbar/config.toml").write_text("[pool]\ninvalid_setting = 1\n")
+        r = self.browser("--", "true")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("could not list Boat snapshots", r.stderr)
+        self.assertIn("invalid_setting", r.stderr)
+        self.assertNotIn("browser-lane golden", r.stderr)
+        self.assertFalse(self.calls("boat"))
 
     def test_no_snapshot_or_sandbox_exits_75(self) -> None:
         r = self.browser("--", "true", FAKE_NO_GOLDEN="1")
