@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.3](https://github.com/OttoOps/drawbar/compare/v0.36.2...v0.36.3) - 2026-12-22
+
+### Fixed
+
+- *(ci)* set DIST_DIR via GITHUB_ENV in sign-macos
+
+### Other
+
+- speed up release builds (ADR 0052)
+
 ## [0.36.2](https://github.com/OttoOps/drawbar/compare/v0.36.1...v0.36.2) - 2026-12-22
 
 ### Other
