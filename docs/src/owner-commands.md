@@ -45,7 +45,8 @@ XDG_CONFIG_HOME=<pool.boat_config_home> \
    - `web-golden-<owner>--<repo>` of every repository that uses browser-lane;
    - one that an agent or a command named itself with `--from`. The pool's state
      records the snapshot of every sandbox it holds, cargo slots included. When
-     this prints the name, a sandbox started from it:
+     this prints nothing, none of them started from it. A match can also be a
+     sandbox that an agent gave the same name:
 
      ```sh
      grep -oF '"<name>"' \
