@@ -87,8 +87,8 @@ drawbar pool status
 
 [Agent routing](docs/src/agents.md) sends builds, tests and supported npm
 browser commands to Boat, even on an idle machine. A full pool queues work or
-returns 75. A blocked upload or local override returns 77. Development servers
-and previews stay local. Only the owner can approve an origin or open local
+returns 75. A blocked upload or local override returns 77. Vite development
+servers and interactive previews stay local. Only the owner can approve an origin or open local
 exceptions from an interactive terminal outside an agent.
 
 ## Commands

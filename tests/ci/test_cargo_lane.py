@@ -690,7 +690,7 @@ class CargoLaneTest(LaneHarness):
 
     def test_boat_only_sends_tests_and_compiles_even_while_idle(self) -> None:
         self.contended()
-        for sub in ("test", "t", "nextest", "clippy", "check", "c", "build", "b", "rustc", "bench"):
+        for sub in ("test", "t", "nextest", "clippy", "check", "c", "build", "b", "rustc", "bench", "run", "r"):
             with self.subTest(sub=sub):
                 r = self.boat_only(sub, FAKE_RUSTC="0")
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -757,7 +757,7 @@ class CargoLaneTest(LaneHarness):
     def test_boat_only_stops_unsupported_invocations_without_uploading(self) -> None:
         self.set_config(offload_repos="OttoOps/drawbar")
         for args in (("clippy", "--fix"), ("test", "--manifest-path", "../other/Cargo.toml"),
-                     ("install", "--path", "."), ("fix",), ("doc", "--open")):
+                     ("install", "--path", "."), ("fix",), ("doc", "--open"), ("project-alias",)):
             with self.subTest(args=args):
                 r = self.boat_only(*args)
                 self.assertEqual(r.returncode, 77, r.stderr)
@@ -804,7 +804,8 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(self.calls("cargo"), [])
 
     def test_boat_only_refuses_unscoped_dev_and_local_exceptions(self) -> None:
-        r = self.boat_only("run", CARGO_LANE_SYSTEMD="off")
+        r = self.cargo("run", CARGO_LANE="local", CARGO_LANE_SYSTEMD="off",
+                       T3CODE_THREAD_ID="agent", DRAWBAR_AGENT_POLICY="permit")
         self.assertEqual(r.returncode, 77, r.stderr)
         r = self.cargo("test", CARGO_LANE="local", CARGO_LANE_SYSTEMD="off",
                        T3CODE_THREAD_ID="agent", DRAWBAR_AGENT_POLICY="permit")
@@ -819,10 +820,14 @@ class CargoLaneTest(LaneHarness):
             self.assertIn("ran on boat", r.stdout)
         self.assertEqual(self.calls("cargo"), [])
 
-    def test_boat_only_keeps_light_commands_and_the_development_server_here(self) -> None:
-        for sub in ("fmt", "metadata", "run"):
+    def test_boat_only_keeps_light_commands_and_permitted_dev_servers_here(self) -> None:
+        for sub in ("fmt", "metadata", "tree"):
             self.assertEqual(self.boat_only(sub).returncode, 0)
-        self.assertEqual(self.calls("cargo"), ["fmt", "metadata", "run"])
+        self.assertEqual(self.boat_only("run", CARGO_LANE="local").returncode, 77)
+        r = self.cargo("run", "--bin", "dev", CARGO_LANE="local", T3CODE_THREAD_ID="agent",
+                       DRAWBAR_AGENT_POLICY="permit")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("cargo"), ["fmt", "metadata", "tree", "run --bin dev"])
         self.assertIn("--slice=cargo-lane.slice", self.calls("systemd-run")[-1])
         self.assertEqual(self.calls("boat"), [])
 

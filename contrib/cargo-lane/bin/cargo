@@ -26,17 +26,21 @@ for a in "$@"; do
   esac
 done
 
-case $sub in
-  test|t|clippy|nextest|mutants|build|b|check|c|bench|doc|d|rustc|rustdoc|install|fix|llvm-cov|udeps|miri)
-    if cl_boat_only; then
-      exec "$(dirname "$self")/cargo-lane" route "$real" "$sub" "$@"
-    fi ;;
-esac
-
-if cl_boat_only && { [ "$sub" = run ] || [ "$sub" = r ]; }; then
-  cl_run_begin "$sub"
-  cl_load_config
-  cl_scope_exec "$sub" "$real" "$@"
+if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ]; then
+  case $sub in
+    ""|help|version|locate-project|metadata|tree|read-manifest|fmt|report|explain|config|fetch|search|info|\
+    add|remove|rm|update|generate-lockfile|new|init|clean|uninstall|vendor|login|logout|owner|yank|verify-project|\
+    audit|deny|machete|outdated|set-version|upgrade|sort|license) ;;
+    test|t|clippy|nextest|mutants|build|b|check|c|bench|doc|d|rustc|rustdoc|install|fix|\
+    llvm-cov|udeps|miri|run|r|hack|tarpaulin|criterion)
+      exec "$(dirname "$self")/cargo-lane" route "$real" "$sub" "$@" ;;
+    *)
+      if cl_boat_only; then
+        cl_run_begin cargo
+        cl_refuse_local cargo "Unknown cargo command or alias. Spell out the underlying cargo command"
+      fi
+      exec "$(dirname "$self")/cargo-lane" route "$real" cargo "$@" ;;
+  esac
 fi
 
 if [ "${CARGO_LANE:-}" = bypass ] || [ -n "${CARGO_LANE_ACTIVE:-}" ]; then
