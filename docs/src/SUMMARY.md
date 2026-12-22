@@ -27,6 +27,7 @@
 # Reference
 
 - [Architecture decisions](adr.md)
+- [Owner overrides](owner-commands.md)
 
 # Project
 
