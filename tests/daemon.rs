@@ -143,7 +143,7 @@ impl Sandbox {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let log = fs::read_to_string(self.at("home/.local/state/drawbar/events.jsonl")).unwrap_or_default();
-            if log.lines().count() >= count {
+            if log.ends_with('\n') && log.lines().count() >= count {
                 return log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
             }
             assert!(Instant::now() < deadline, "the event log has {} records, not {count}: {log}", log.lines().count());
