@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{self, lane::REFUSED_ENV, lane::SETTINGS_ENV, lane::SOURCE_ENV};
 
 /// The names the binary runs a lane script for, which install links in `~/.local/bin`.
-pub const SCRIPTS: [&str; 4] = ["cargo", "cargo-lane", "boat-cargo", "mutants-remote"];
+pub const SCRIPTS: [&str; 5] = ["cargo", "cargo-lane", "boat-cargo", "mutants-remote", "browser-lane"];
 /// The directory below `~/.local/opt/drawbar` that holds the lane directories.
 pub const DIR: &str = "lane";
 /// The environment variable holding the drawbar binaries that ran a lane script, separated by `:`,
@@ -79,11 +79,13 @@ const fn library(path: &'static str, contents: &'static str) -> LaneFile {
 }
 
 /// Every file the binary writes into a lane directory, from `contrib/cargo-lane`.
-pub const FILES: [LaneFile; 7] = [
+pub const FILES: [LaneFile; 9] = [
     script("cargo-lane/bin/cargo", include_str!("../contrib/cargo-lane/bin/cargo")),
     script("cargo-lane/bin/cargo-lane", include_str!("../contrib/cargo-lane/bin/cargo-lane")),
     script("cargo-lane/bin/boat-cargo", include_str!("../contrib/cargo-lane/bin/boat-cargo")),
     script("cargo-lane/bin/mutants-remote", include_str!("../contrib/cargo-lane/bin/mutants-remote")),
+    script("cargo-lane/bin/browser-lane", include_str!("../contrib/cargo-lane/bin/browser-lane")),
+    library("cargo-lane/lib/browser-remote.sh", include_str!("../contrib/cargo-lane/lib/browser-remote.sh")),
     library("cargo-lane/lib/common.sh", include_str!("../contrib/cargo-lane/lib/common.sh")),
     library("cargo-lane/lib/pool.sh", include_str!("../contrib/cargo-lane/lib/pool.sh")),
     library("cargo-lane/lib/pool-sync.sh", include_str!("../contrib/cargo-lane/lib/pool-sync.sh")),

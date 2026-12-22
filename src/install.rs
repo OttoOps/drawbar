@@ -131,8 +131,8 @@ Copies this drawbar binary to ~/.local/opt/drawbar/drawbar, links
 init.defaultRefFormat=files in git's global config when nothing sets it.
 
 On Linux, with the systemd user manager reachable, it also installs the cargo
-lane: it links ~/.local/bin/cargo, cargo-lane, boat-cargo and mutants-remote
-to the copy, and writes cargo-lane.slice with its CPU drop-in, the
+lane: it links ~/.local/bin/cargo, cargo-lane, boat-cargo, mutants-remote and
+browser-lane to the copy, and writes cargo-lane.slice with its CPU drop-in, the
 cargo-lane-sccache service and the cargo-lane golden service and timer,
 enabling no timer, and stops and removes the cargo-lane pool reaper an earlier
 lane had. Set enabled = false under [lane] in

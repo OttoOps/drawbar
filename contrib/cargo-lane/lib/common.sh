@@ -43,6 +43,10 @@ cl_defaults() {
   status_post=auto
   seed_target=auto
   seed_timeout=120
+  browser_repos=""
+  browser_type=large
+  browser_ttl=3600
+  browser_workers=4
 }
 
 cl_agent_session() {
@@ -62,7 +66,7 @@ cl_known_key() {
     mutants_local_hard_max|golden_repos|offload|offload_repos|offload_min_rustc|offload_min_load|\
     offload_min_mem_avail_gib|offload_min_scopes|offload_type|offload_ttl|snapshot_base|status_post|\
     local_slots|local_slot_wait|scope|scope_slice|pool|pool_disk_wipe_pct|pool_start_reserve|pool_resume_window_hours|\
-    pool_resume_min_runs|seed_target|seed_timeout) return 0 ;;
+    pool_resume_min_runs|seed_target|seed_timeout|browser_repos|browser_type|browser_ttl|browser_workers) return 0 ;;
   esac
   return 1
 }

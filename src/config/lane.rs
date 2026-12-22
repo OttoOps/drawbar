@@ -1,10 +1,10 @@
-//! The `[lane]` table: whether `drawbar install` installs the cargo lane, and `[lane.cargo]`, the
-//! settings of the cargo lane's scripts (ADR 0041).
+//! The `[lane]` table: whether `drawbar install` installs the cargo lane, and `[lane.cargo]` and
+//! `[lane.browser]`, the settings of the lane's scripts (ADR 0041, ADR 0049).
 //!
 //! The binary is the only parser. Linked as one of the lane's scripts, it reads the config file, and
 //! the agent session's override [`OVERRIDE_ENV`] names, and hands the script every setting it reads
 //! as `name=value` lines in [`SETTINGS_ENV`]: the `[lane.cargo]` keys under the names cargo-lane
-//! always gave them, and the [`pool`](super::pool) keys that ADR 0041 moved out of cargo-lane's
+//! always gave them, the `[lane.browser]` keys with `browser_` before them, and the [`pool`](super::pool) keys that ADR 0041 moved out of cargo-lane's
 //! config, under cargo-lane's names for them ([`settings`]).
 
 use std::collections::BTreeMap;
@@ -43,11 +43,13 @@ pub struct Lane {
     pub enabled: bool,
     /// `[lane.cargo]`.
     pub cargo: CargoLane,
+    /// `[lane.browser]`.
+    pub browser: BrowserLane,
 }
 
 impl Default for Lane {
     fn default() -> Self {
-        Self { enabled: true, cargo: CargoLane::default() }
+        Self { enabled: true, cargo: CargoLane::default(), browser: BrowserLane::default() }
     }
 }
 
@@ -219,12 +221,46 @@ impl Default for CargoLane {
     }
 }
 
+/// The `[lane.browser]` settings, which `browser-lane` reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserLane {
+    /// `lane.browser.repos`: the repositories whose worktrees may go to boat.
+    pub repos: Vec<String>,
+    /// `lane.browser.type`: the boat machine type of a sandbox.
+    pub machine_type: String,
+    /// `lane.browser.ttl`: the boat TTL each run sets, in seconds.
+    pub ttl: u64,
+    /// `lane.browser.workers`: `--workers` for a `playwright test` that names none.
+    pub workers: u64,
+}
+
+impl Default for BrowserLane {
+    fn default() -> Self {
+        Self { repos: Vec::new(), machine_type: "large".to_owned(), ttl: 3600, workers: 4 }
+    }
+}
+
 pub(super) fn parse_lane(table: &Table, out: &mut Lane) -> Result<(), ConfigError> {
     for (name, value) in table {
         let key = format!("lane.{name}");
         match name.as_str() {
             "enabled" => out.enabled = value.as_bool().ok_or_else(|| invalid(&key, "true or false", value))?,
             "cargo" => parse_cargo(section(&key, value)?, &mut out.cargo)?,
+            "browser" => parse_browser(section(&key, value)?, &mut out.browser)?,
+            _ => return Err(ConfigError::UnknownKey(key)),
+        }
+    }
+    Ok(())
+}
+
+fn parse_browser(table: &Table, out: &mut BrowserLane) -> Result<(), ConfigError> {
+    for (name, value) in table {
+        let key = format!("lane.browser.{name}");
+        match name.as_str() {
+            "repos" => out.repos = list(&key, value, GOLDEN_REPO, valid_slug)?,
+            "type" => out.machine_type = text(&key, value, BOAT_TYPE, boat_type)?,
+            "ttl" => out.ttl = whole(&key, value, 1, MAX_WHOLE)?,
+            "workers" => out.workers = whole(&key, value, 1, 99)?,
             _ => return Err(ConfigError::UnknownKey(key)),
         }
     }
@@ -430,9 +466,10 @@ macro_rules! lane {
 #[must_use]
 pub fn settings(config: &Config) -> Vec<Setting> {
     let c = &config.lane.cargo;
+    let browser = &config.lane.browser;
     let pool = &config.pool;
     let n = |n: u64| n.to_string();
-    let pool_setting = |name, keys, value| Setting { name, keys, value };
+    let named = |name, keys, value| Setting { name, keys, value };
     let spm: Vec<String> = c.mutants_seconds_per_mutant.iter().map(|(name, n)| format!("{name}={n}")).collect();
     let mut slots: Vec<String> = pool.cargo.repo_slots.iter().map(|(repo, n)| format!("{repo}:{n}")).collect();
     slots.push(pool.cargo.slots.to_string());
@@ -472,15 +509,19 @@ pub fn settings(config: &Config) -> Vec<Setting> {
         lane!(c.status_post, c.status_post.as_str().to_owned()),
         lane!(c.seed_target, c.seed_target.as_str().to_owned()),
         lane!(c.seed_timeout, n(c.seed_timeout)),
-        pool_setting("pool_hot_idle", &["pool.hot_idle_secs"], n(pool.hot_idle_secs)),
-        pool_setting("pool_retire_age", &["pool.retire_age_secs"], n(pool.retire_age_secs)),
-        pool_setting("pool_stopped_retire", &["pool.stopped_retire_secs"], n(pool.stopped_retire_secs)),
-        pool_setting("min_plan_hours", &["pool.min_plan_hours"], n(pool.min_plan_hours)),
-        pool_setting("pool_start_reserve", &["pool.cargo.start_reserve"], n(pool.cargo.start_reserve)),
-        pool_setting("pool_max", &["pool.cargo.slots", "pool.cargo.repo_slots"], slots.join(" ")),
-        pool_setting("pool_ttl", &["pool.cargo.ttl_secs"], n(pool.cargo.ttl_secs)),
-        pool_setting("pool_wait", &["pool.cargo.wait_secs"], n(pool.cargo.wait_secs)),
-        pool_setting("mutants_remote_start_reserve", &["pool.mutants.start_reserve"], n(pool.mutants.start_reserve)),
+        named("browser_repos", &["lane.browser.repos"], browser.repos.join(" ")),
+        named("browser_type", &["lane.browser.type"], browser.machine_type.clone()),
+        named("browser_ttl", &["lane.browser.ttl"], n(browser.ttl)),
+        named("browser_workers", &["lane.browser.workers"], n(browser.workers)),
+        named("pool_hot_idle", &["pool.hot_idle_secs"], n(pool.hot_idle_secs)),
+        named("pool_retire_age", &["pool.retire_age_secs"], n(pool.retire_age_secs)),
+        named("pool_stopped_retire", &["pool.stopped_retire_secs"], n(pool.stopped_retire_secs)),
+        named("min_plan_hours", &["pool.min_plan_hours"], n(pool.min_plan_hours)),
+        named("pool_start_reserve", &["pool.cargo.start_reserve"], n(pool.cargo.start_reserve)),
+        named("pool_max", &["pool.cargo.slots", "pool.cargo.repo_slots"], slots.join(" ")),
+        named("pool_ttl", &["pool.cargo.ttl_secs"], n(pool.cargo.ttl_secs)),
+        named("pool_wait", &["pool.cargo.wait_secs"], n(pool.cargo.wait_secs)),
+        named("mutants_remote_start_reserve", &["pool.mutants.start_reserve"], n(pool.mutants.start_reserve)),
     ]
 }
 
@@ -517,7 +558,7 @@ pub fn tightens(name: &str, new: &str, old: &str) -> bool {
         | "offload_min_load" => at_most(),
         "seed_timeout" => at_most() && number(new).is_some_and(|new| new >= 1.0),
         "offload_min_mem_avail_gib" => number(new).zip(number(old)).is_some_and(|(new, old)| new >= old),
-        "scope_slice" | "offload_repos" | "mutants_lane_memory_max" => false,
+        "scope_slice" | "offload_repos" | "browser_repos" | "mutants_lane_memory_max" => false,
         "seed_target" => new == "off",
         _ => true,
     }

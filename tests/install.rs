@@ -1416,6 +1416,19 @@ fn refresh_units_carries_the_lane_and_adds_none() {
     assert!(!out.contains("cargo lane"), "{out}");
     assert_eq!(reloads(), before);
 
+    let link = sandbox.home(".local/bin/browser-lane");
+    fs::remove_file(&link).unwrap();
+    let out = sandbox.ok(&["install", "--refresh-units"]);
+    assert!(out.contains(&format!("drawbar: linked {}", link.display())), "{out}");
+    assert_eq!(reloads(), before);
+    sandbox.assert_lane(true);
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "mine").unwrap();
+    sandbox.ok(&["install", "--refresh-units"]);
+    assert_eq!(fs::read_to_string(&link).unwrap(), "mine");
+    fs::remove_file(&link).unwrap();
+    sandbox.ok(&["install", "--refresh-units"]);
+
     let slice = sandbox.home(UNIT_DIR).join("cargo-lane.slice");
     let current = fs::read_to_string(&slice).unwrap();
     fs::write(&slice, "# drawbar unit: an older release wrote this\n[Slice]\n").unwrap();

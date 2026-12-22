@@ -676,9 +676,12 @@ case ${1:-} in
   doctor) shift; doctor "$@"; exit $? ;;
   runs) shift; runs "$@" ;;
   golden) shift
+    web=""
     # shellcheck disable=SC2086
-    [ $# -ge 1 ] || set -- $golden_repos
-    [ $# -ge 1 ] || { echo "usage: cargo-lane golden OWNER/REPO... (or set golden_repos in $(cl_config_source))" >&2; exit 2; }
-    rc=0; for s in "$@"; do ( golden "$s" ) || rc=$?; done; exit $rc ;;
+    [ $# -ge 1 ] || { set -- $golden_repos; web=$browser_repos; }
+    [ $# -ge 1 ] || [ -n "$web" ] || { echo "usage: cargo-lane golden OWNER/REPO... (or set golden_repos in $(cl_config_source))" >&2; exit 2; }
+    rc=0; for s in "$@"; do ( golden "$s" ) || rc=$?; done
+    [ -z "$web" ] || "$here/browser-lane" golden || rc=$?
+    exit $rc ;;
   *) echo "usage: cargo-lane route REAL SUB ARGS... | cargo-lane status | cargo-lane runs [--since DUR] [--failed] [--json] | cargo-lane golden OWNER/REPO..." >&2; exit 2 ;;
 esac
