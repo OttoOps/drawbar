@@ -43,9 +43,15 @@ XDG_CONFIG_HOME=<pool.boat_config_home> \
    - `golden-<repo>` of every repository that uses cargo-lane, which takes it
      whenever it exists, listed in `lane.cargo.golden_repos` or not;
    - `web-golden-<owner>--<repo>` of every repository that uses browser-lane;
-   - one an agent names itself. `drawbar pool status` shows the snapshot of each
-     agent and one-shot sandbox. For a cargo slot it shows only the repository,
-     which may have started from its `golden-<repo>` or from the base.
+   - one that an agent or a command named itself with `--from`. The pool's state
+     records the snapshot of every sandbox it holds, cargo slots included. When
+     this prints the name, a sandbox started from it:
+
+     ```sh
+     grep -oF '"<name>"' \
+       "${XDG_STATE_HOME:-$HOME/.local/state}/drawbar/pool/pool.json"
+     ```
+
 3. Delete it. Boat does not ask first. `cargo-lane golden OWNER/REPO` and
    `browser-lane golden OWNER/REPO` build a golden snapshot again, but nothing
    in drawbar rebuilds the base:
