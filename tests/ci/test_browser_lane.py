@@ -22,7 +22,7 @@ in_sandbox() {
 case $1 in
   snapshots)
     printf '%s\n' "$*" >> "$FAKE_LOG/boat.calls"
-    if [ -n "${FAKE_NO_GOLDEN:-}" ]; then echo '{"named":[],"saved":[]}'; else echo '{"named":[{"name":"golden-web-ottoops--drawbar"}],"saved":[]}'; fi ;;
+    if [ -n "${FAKE_NO_GOLDEN:-}" ]; then echo '{"named":[],"saved":[]}'; else echo '{"named":[{"name":"web-golden-ottoops--drawbar"}],"saved":[]}'; fi ;;
   ssh)
     printf 'ssh %s\n' "$2" >> "$FAKE_LOG/boat.calls"
     id=$2; shift 3
@@ -141,7 +141,7 @@ class BrowserLaneTest(LaneHarness):
         self.assertEqual(sorted(r.stdout.splitlines()), ["a.spec.ts new.spec.ts node_modules package-lock.json edited", "err"])
         self.assertEqual((self.git("status", "--porcelain"), self.git("count-objects")), before)
         (new,) = [c for c in self.calls("boat") if c.startswith("new ")]
-        self.assertIn("--from golden-web-ottoops--drawbar", new)
+        self.assertIn("--from web-golden-ottoops--drawbar", new)
         self.assertIn("--type default", new)
         self.assertEqual(self.member()["status"], "free")
         (entry,) = self.decisions()
@@ -406,7 +406,7 @@ class BrowserLaneTest(LaneHarness):
         self.set_config(browser_repos="OttoOps/drawbar", golden_repos="", snapshot_base="rust-base")
         r = subprocess.run(["cargo-lane", "golden"], cwd=self.repo, env=self.lane_env(), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.log / "snapshots.saved").read_text(), "golden-web-ottoops--drawbar\n")
+        self.assertEqual((self.log / "snapshots.saved").read_text(), "web-golden-ottoops--drawbar\n")
         self.assertEqual(self.calls("npm"), ["web ci --no-audit --no-fund --silent"])
         (new,) = [c for c in self.calls("boat") if c.startswith("new ")]
         self.assertIn("--no-env", new)
