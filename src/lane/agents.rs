@@ -147,6 +147,10 @@ pub(crate) fn check_install(layout: &install::Layout, remove: bool) -> Result<()
 }
 
 pub(crate) fn uninstall(layout: &install::Layout) -> Result<(), String> {
+    uninstall_with(layout, &policy::permit())
+}
+
+fn uninstall_with(layout: &install::Layout, permit: &Path) -> Result<(), String> {
     let rule = layout.opt.join("boat-only");
     let launcher = layout.home.join(LAUNCHER);
     if script_matches(&launcher) {
@@ -163,6 +167,7 @@ pub(crate) fn uninstall(layout: &install::Layout) -> Result<(), String> {
         }
     }
     if fs::symlink_metadata(&rule).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        policy::revoke(permit).map_err(|e| format!("cannot close local exceptions at {} ({e})", permit.display()))?;
         fs::remove_file(rule).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -424,6 +429,29 @@ mod tests {
         assert_eq!(cfg.pool.min_plan_hours, 75);
         approve(&path, &dir.0, "test/app", "both").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn uninstall_closes_local_exceptions_before_it_removes_the_policy() {
+        let dir = TempDir::new();
+        let home = dir.0.join("home");
+        let layout = install::Layout::from_lookup(|name| (name == "HOME").then(|| home.clone().into())).unwrap();
+        let permit = dir.0.join("drawbar-local");
+        let rule = layout.opt.join("boat-only");
+        fs::create_dir_all(&layout.opt).unwrap();
+
+        fs::write(&permit, "").unwrap();
+        uninstall_with(&layout, &permit).unwrap();
+        assert!(permit.exists(), "an install without the policy leaves another install's permit alone");
+
+        fs::write(&rule, "").unwrap();
+        uninstall_with(&layout, &permit).unwrap();
+        assert!(!permit.exists() && !rule.exists());
+
+        fs::write(&rule, "").unwrap();
+        fs::create_dir(&permit).unwrap();
+        assert!(uninstall_with(&layout, &permit).is_err());
+        assert!(rule.exists());
     }
 
     #[test]

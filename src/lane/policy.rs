@@ -13,8 +13,7 @@ use super::Policy;
 fn paths() -> io::Result<(PathBuf, PathBuf)> {
     let exe = env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| io::Error::other("cannot locate the installed executable"))?;
-    let uid = rustix::process::getuid().as_raw();
-    Ok((dir.join("boat-only"), format!("/run/user/{uid}/drawbar-local").into()))
+    Ok((dir.join("boat-only"), permit()))
 }
 
 fn marker(path: &Path, owner: u32) -> bool {
@@ -26,6 +25,17 @@ fn permit_directory(permit: &Path, owner: u32) -> bool {
         .parent()
         .and_then(|p| fs::symlink_metadata(p).ok())
         .is_some_and(|m| m.is_dir() && m.uid() == owner && m.mode() & 0o022 == 0)
+}
+
+pub(super) fn permit() -> PathBuf {
+    format!("/run/user/{}/drawbar-local", rustix::process::getuid().as_raw()).into()
+}
+
+pub(super) fn revoke(permit: &Path) -> io::Result<()> {
+    match fs::remove_file(permit) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn read(rule: &Path, permit: &Path, owner: u32) -> Policy {
@@ -51,11 +61,7 @@ fn change_local(rule: &Path, permit: &Path, owner: u32, on: bool) -> io::Result<
             Err(e) => return Err(e),
         }
     } else {
-        match fs::remove_file(permit) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        revoke(permit)?;
     }
     let expected = if on { Policy::Permit } else { Policy::Boat };
     if read(rule, permit, owner) != expected {
