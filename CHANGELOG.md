@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/OttoOps/drawbar/compare/v0.34.3...v0.35.0) - 2026-12-22
+
+### Added
+
+- run browser commands on boat
+
+### Other
+
+- build macOS releases on Linux
+- sign both macOS archives in one job
+- retry toolchain and package downloads
+- describe browser-lane and record ADR 0049
+
 ## [0.34.3](https://github.com/OttoOps/drawbar/compare/v0.34.2...v0.34.3) - 2026-12-22
 
 ### Other
