@@ -55,7 +55,8 @@ case $step in
   begin)
     no_logins
     stop_leftovers
-    rm -rf "$meta/out" "$meta/with" "$meta"/result.*
+    find "$meta" -type d ! -perm -u=rwx -exec chmod u+rwx {} \;
+    rm -rf "$meta/out" "$meta/with" "$meta"/result.* || fail "could not clear an earlier run's files"
     mkdir -p "$meta/out" "$meta/with"
     [ -d "$HOME/$1/.git" ] || git init -q "$HOME/$1"
     git -C "$HOME/$1" for-each-ref --format='%(objectname)' refs/lane refs/heads

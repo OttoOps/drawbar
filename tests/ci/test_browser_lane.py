@@ -198,6 +198,23 @@ class BrowserLaneTest(LaneHarness):
         self.assertEqual((shots / "ro" / "a.txt").read_text(), "a\n")
         self.assertEqual(list(temp.glob("browser-lane.*")), [])
 
+    def test_a_link_in_a_read_only_directory_does_not_stop_the_copy(self) -> None:
+        shots = self.tmp / "shots"
+        r = self.browser("--out", str(shots), "--", "bash", "-c",
+                         "mkdir $0/ro; echo a > $0/ro/a.txt; ln -s a.txt $0/ro/b.txt; chmod 555 $0/ro", "@out")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("left 1 links out of", r.stderr)
+        self.assertEqual([p.name for p in (shots / "ro").iterdir()], ["a.txt"])
+        self.assertEqual((shots / "ro").stat().st_mode & 0o777, 0o555)
+
+    def test_read_only_output_does_not_reach_the_next_run(self) -> None:
+        r = self.browser("--", "bash", "-c", "mkdir -p $0/ro/deep; echo a > $0/ro/deep/a.txt; chmod 555 $0/ro/deep $0/ro", "@out")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.browser("--out", str(self.tmp / "next"), "--", "true")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.verbs().count("new"), 1)
+        self.assertEqual(list((self.tmp / "next").iterdir()), [])
+
     def test_with_sends_a_directory_from_outside_the_worktree(self) -> None:
         kit = self.tmp / "my kit"
         kit.mkdir()
