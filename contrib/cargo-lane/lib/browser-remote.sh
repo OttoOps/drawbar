@@ -68,6 +68,7 @@ case $step in
     git fetch -q --no-tags "$meta/tree.bundle" refs/lane/run || fail "could not read the worktree"
     rm -f "$meta/tree.bundle"
     [ "$(git rev-parse FETCH_HEAD)" = "$sha" ] || fail "the sandbox got another commit than $sha"
+    find . -name node_modules -prune -o -type d ! -perm -u=rwx -exec chmod u+rwx {} \;
     git -c advice.detachedHead=false checkout -q -f --detach "$sha" || fail "could not check out the worktree"
     git clean -ffdxq -e node_modules || fail "could not clear old files"
     [ -z "$(git status --porcelain)" ] || fail "the sandbox's tree is not the worktree"

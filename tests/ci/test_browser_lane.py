@@ -215,6 +215,13 @@ class BrowserLaneTest(LaneHarness):
         self.assertEqual(self.verbs().count("new"), 1)
         self.assertEqual(list((self.tmp / "next").iterdir()), [])
 
+    def test_a_read_only_directory_in_the_project_does_not_stop_the_next_run(self) -> None:
+        r = self.browser("--", "bash", "-c", "mkdir -p test-results/ro; echo a > test-results/ro/a.txt; chmod 555 test-results/ro")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.browser("--", "bash", "-c", "ls test-results")
+        self.assertNotIn(r.returncode, (0, 75), r.stderr)
+        self.assertEqual(self.verbs().count("new"), 1)
+
     def test_with_sends_a_directory_from_outside_the_worktree(self) -> None:
         kit = self.tmp / "my kit"
         kit.mkdir()
