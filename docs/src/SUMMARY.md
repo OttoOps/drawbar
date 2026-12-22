@@ -5,6 +5,7 @@
 # Using drawbar
 
 - [Installing](installing.md)
+- [Keep agent builds and tests on Boat](agents.md)
 - [Configuration](configuration.md)
 - [Which repositories get fsmonitor](fsmonitor-scoping.md)
 - [Per-repo lease](per-repo-lease.md)

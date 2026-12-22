@@ -75,6 +75,22 @@ later with `drawbar update`, and undo it with `bash install.sh --uninstall`. See
 [Installing](https://ottoops.com/drawbar/installing.html) for the flags, what
 install touches and how uninstall puts it back.
 
+## Keep parallel agent jobs off the desktop
+
+On Linux with Boat and npm installed, opt in once and inspect each project.
+
+```sh
+drawbar agents enable
+drawbar agents status
+drawbar pool status
+```
+
+[Agent routing](docs/src/agents.md) sends builds, tests and supported npm
+browser commands to Boat, even on an idle machine. A full pool queues work or
+returns 75. A blocked upload or local override returns 77. Development servers
+and previews stay local. Only the owner can approve an origin or open local
+exceptions from an interactive terminal outside an agent.
+
 ## Commands
 
 | Command | What it does |
@@ -88,6 +104,9 @@ install touches and how uninstall puts it back.
 | `drawbar worktree prune` | [Remove the linked worktrees the audit finds clean](https://ottoops.com/drawbar/worktree-prune.html), after stopping their `fsmonitor` daemons, and with `--branches` the merged local branches whose upstream is gone. A dry run unless you pass `--apply`. |
 | `drawbar maintenance` | [Run `git maintenance run --auto`](https://ottoops.com/drawbar/scheduled-maintenance.html) in each registered repository, under its lease. |
 | `drawbar status`, `doctor` | [Report the install and check its health](https://ottoops.com/drawbar/status-and-doctor.html). |
+| `drawbar agents` | [Check agent routing, approve a repository or control local exceptions](docs/src/agents.md). Linux only. |
+| `drawbar pool status` | [Check running sandboxes, limits and included hours](docs/src/boat-pool.md). |
+| `browser-lane -- COMMAND...` | [Run a browser test or frontend script on Boat](docs/src/browser-lane.md). |
 | `drawbar bench` | [Time what the shim adds](https://ottoops.com/drawbar/bench.html) to each git call. |
 
 The config file is described in

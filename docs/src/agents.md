@@ -1,0 +1,127 @@
+# Keep agent builds and tests on Boat
+
+Use this mode on a Linux workstation that runs several coding agents. Drawbar
+sends heavy agent jobs to Boat even when the desktop is idle. When the pool is
+full, jobs wait for capacity or exit with a reason. Neither a queue timeout nor a
+failed remote job starts a local copy.
+
+## Set up once
+
+Install [Drawbar](installing.md) and sign in to the Boat account the
+[pool](boat-pool.md) uses. Put `~/.local/bin` first on `PATH`. Keep the Cargo
+lane and pool enabled. Use the normal home, config and state directories.
+The npm integration needs npm on `PATH`.
+
+```sh
+drawbar doctor
+drawbar pool status
+drawbar agents enable
+```
+
+`enable` registers an npm script shell and writes the policy beside the
+installed binary. Running it again checks the same setup. It preserves
+repository permissions and spending settings. If you use a different npm script
+shell, the command reports the conflict and leaves it intact.
+
+## Check a project
+
+Run `drawbar agents status` from the directory you plan to work in. It shows
+whether Drawbar recognizes the session as an agent, whether local exceptions are
+open, which uploads are approved, whether npm uses the launcher here and which
+shims are missing from `PATH`. Use `--json` in a setup check.
+
+An owner can approve the current GitHub origin from an interactive terminal
+outside the agent. Choose the command that matches the work.
+
+| Owner command | Working copies Boat may receive |
+| --- | --- |
+| `drawbar agents allow cargo` | This origin's Cargo projects |
+| `drawbar agents allow browser` | This origin's browser and frontend projects |
+| `drawbar agents allow both` | Both kinds of work from this origin |
+
+Approval covers other worktrees of that origin. It permits sending the current
+files, **including uncommitted changes and untracked files**. The lanes leave
+out Git-ignored untracked files and filter names such as `.env*`, `*.pem`
+and `credentials*`. Review the working copy before approving it. Filename
+filters cannot identify all sensitive data. The two lists live in
+`~/.config/drawbar/config.toml` under `lane.cargo.offload_repos` and
+`lane.browser.repos`. For an unlisted project Drawbar stops before an upload.
+
+For browser work, run `browser-lane golden OWNER/REPO` once to prepare a
+[snapshot](browser-lane.md#setting-it-up). This step needs a public clone and
+the project needs an npm lockfile. For Cargo, check the
+[base snapshot and toolchain](cargo-lane.md#installing) before the first run.
+
+## Work normally
+
+```sh
+cargo test --workspace
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+browser-lane -- npx playwright test e2e/queue.spec.ts
+browser-lane --shards 6 -- npx playwright test
+browser-lane --out shots -- env SHOTS=@out node capture.js
+```
+
+- Cargo builds, checks, links, tests, Clippy and Nextest use Boat. Build and
+  `rustc` runs return top-level executables and libraries under the requested
+  target directory. They need Python 3 locally. Dependencies and incremental
+  build caches stay in the sandbox. Out-of-tree manifests, local installs and
+  automatic source fixes need a local exception. Mutant grading still has to
+  pass its cost check. Enable `mutants_remote = "auto"` to use it.
+- Prefer `browser-lane -- COMMAND...` for whole npm scripts, Node helpers and
+  screenshots. Only the sandbox's environment travels with the run. Pass
+  required values explicitly with `env`. Use `--with` for a helper directory and
+  `--out` for files to bring back.
+- With the npm shell active, ordinary `npx playwright test`, `npm exec` and npm
+  scripts that call `playwright test`, `vitest run`, `tsc --noEmit` or
+  `vite build` also use Boat. Vite builds return files to a Git-ignored `dist/`.
+  Use the explicit lane for custom output paths or an entire multi-step script.
+  Check status in each package because project npm settings can override the
+  user setting.
+- Formatting, metadata and interactive previews stay local. `npm run dev`
+  with Vite serves the site here. A Rust development server started with
+  `cargo run` stays in the local resource-limited slice.
+
+## When a job stops
+
+| Result | What to do |
+| --- | --- |
+| `75` | Check `drawbar pool status`. Wait for a free slot, a refreshed allowance or the named setup issue to clear. Retry once when it makes sense. |
+| `77` | Check `drawbar agents status`. Remove an inherited override or ask the owner about the stated restriction. |
+| Test or compiler failure | Fix the reported cause. The original command's failure comes back from Boat. |
+
+`drawbar pool status` reports remaining included hours and estimated hours
+already committed through sandbox auto-stop. The pool counts starts in flight,
+machine sizes and browser leases. A positive `pool.min_plan_hours` keeps a
+reserve after projected use and refuses paid starts. Leave paid overages off at
+the provider as well. Drawbar cannot account in advance for work submitted
+through other machines or accounts.
+
+## Make one local exception
+
+For a test that needs a device, a service on localhost or a file that cannot
+travel, the owner runs `drawbar agents local on` in a foreground interactive
+terminal outside the agent. Then the agent can request just the command it needs.
+
+```sh
+CARGO_LANE=local cargo test needs_local_service
+BROWSER_LANE=local browser-lane -- npx playwright test e2e/device.spec.ts
+```
+
+The switch is shared by all agent sessions for that user. Keep it open only
+for the exception. The owner closes it with `drawbar agents local off` and
+checks `drawbar agents local status`. Removing the login runtime directory
+also closes it. Ordinary commands still use Boat while exceptions are open.
+An environment variable alone cannot open the switch.
+
+## Scope
+
+Drawbar recognizes common agent environments, the T3 agent slice and Linux
+process ancestry. An unreadable or ambiguous ancestry takes the agent path.
+This protects against accidental local execution through the installed shims
+and npm integration. A program calling an absolute compiler path, a custom
+Node script starting a browser directly, or a process able to replace
+same-user files is outside that guarantee. Use the explicit lane for custom
+runners. For isolation from untrusted programs, use a separate OS identity
+with its own permissions.

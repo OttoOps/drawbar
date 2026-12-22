@@ -43,8 +43,11 @@ browser-lane --shards 6 -- npx playwright test
    `cargo-lane golden` with no repository does the same after the cargo
    snapshots, so `cargo-lane-golden.timer` refreshes both every day.
 
-3. Tell your agents to run browser commands with `browser-lane`. drawbar does
-   not catch a plain `npx playwright test`.
+3. Use `browser-lane` for whole scripts and direct browser launches. With
+   [agent routing](agents.md) enabled, the npm script shell also catches
+   `npx playwright test`, npm scripts invoking Playwright, Vitest runs,
+   `tsc --noEmit` and `vite build`. Check `drawbar agents status` from the
+   package directory. A project npm shell can take precedence.
 
 The project needs a `package-lock.json`: the lane installs with `npm ci`.
 
@@ -112,14 +115,20 @@ shards than that wait for one another. Set `max_held` under
 | Code | Meaning |
 | --- | --- |
 | the command's own | It ran, on boat or here. |
-| `75` | boat cannot serve the run now: no snapshot yet, no sandbox within `pool.agent.wait_secs`, a sandbox that was lost, or files that did not come back. Run it again later, or here. The lane deletes a sandbox that failed. |
-| `77` | The repository is not in `lane.browser.repos`. |
+| `75` | boat cannot serve the run now: no snapshot yet, no sandbox within `pool.agent.wait_secs`, a sandbox that was lost, or files that did not come back. Check the reported cause and retry later. The lane retires a failed sandbox. |
+| `77` | The upload, local request or sandbox shape is disallowed. See `drawbar agents status`. |
 | `130` | It was interrupted. The lane deletes the sandbox. |
 | `2` | A usage error. |
 
 ## Running it here
 
-`BROWSER_LANE=local` (or `off`) runs the command on this machine, for a test that
+With [agent routing](agents.md) enabled, an agent needs the owner to open a
+local exception first. Only `BROWSER_LANE=local` requests it. An inherited
+nested-run marker or `off` cannot authorize a local run. A local browser
+runs with the desktop session bus disconnected to keep its child processes
+inside the slice.
+
+In standard mode, `BROWSER_LANE=local` (or `off`) runs the command on this machine, for a test that
 needs it. It takes one of the lane's `local_slots`, which it shares with cargo
 runs, and runs in `cargo-lane.slice`, so its browsers count against the
 slice's CPU and memory caps. `@out` and `@with` then name the directories

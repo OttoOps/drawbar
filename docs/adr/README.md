@@ -118,3 +118,4 @@ the code.
 | [0050](0050-build-macos-releases-on-linux.md) | Build the macOS release binaries on Linux | Accepted | 2026-12-22 |
 | [0051](0051-limit-agent-sandboxes-by-size-and-group-and-follow-usage.md) | Limit agent sandboxes by size and group, and follow the usage that is left | Accepted; adds to the agent limits of 0041 and the start checks of 0043 | 2026-12-22 |
 | [0052](0052-speed-up-release-builds.md) | Speed up release builds by dropping ThinLTO, apt-get, and serial release hops | Accepted | 2026-12-22 |
+| [0053](0053-require-boat-for-agent-work.md) | Require Boat for agent builds and tests on an opted-in workstation | Accepted, supersedes parts of 0012, 0040, 0042 and 0049 in this mode | 2026-12-22 |
