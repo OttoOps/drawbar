@@ -299,10 +299,28 @@ busy_on_boat() {
   exit 75
 }
 
+build_destination() {
+  local real=$1 a config="" meta
+  shift
+  local -a tc=() opts=()
+  [[ ${1:-} != +* ]] || tc=("$1")
+  for a in "$@"; do
+    if [ -n "$config" ]; then opts+=("--config=$a"); config=""; continue; fi
+    case $a in
+      --) break ;;
+      --config) config=1 ;;
+      --config=*|--manifest-path=*) opts+=("$a") ;;
+    esac
+  done
+  [ -z "$config" ] || return 1
+  meta=$(timeout -k 5 30 "$real" "${tc[@]}" metadata --format-version 1 --offline --locked --no-deps "${opts[@]}") || return 1
+  jq -er '.target_directory | strings | select(length > 0)' <<<"$meta"
+}
+
 route_offload() {
   local real=$1 sub=$2; shift 2
-  local a slug drop="" rest="" target_dir="" format="" value="" config=""
-  local manifest="" manifest_arg="" project=. top
+  local a slug drop="" rest="" target_dir="" format="" value=""
+  local manifest="" manifest_arg="" top
   local -a args=()
   local_run() {
     cl_boat_only && cl_refuse_local "$sub" "$1"
@@ -345,7 +363,10 @@ route_offload() {
   cl_lane_local && queued_run "CARGO_LANE=$CARGO_LANE" "$@"
   for a in "$@"; do
     if [ -n "$rest" ]; then args+=("$a"); continue; fi
-    if [ -n "$drop" ]; then drop=""; target_dir=$a; continue; fi
+    if [ -n "$drop" ]; then
+      [ -n "$a" ] || { cl_say "--target-dir needs a path"; exit 2; }
+      drop=""; target_dir=$a; continue
+    fi
     if [ -n "$value" ]; then format=$a; value=""; args+=("$a"); continue; fi
     if cl_boat_only; then
       if [ -n "$manifest_arg" ] || [[ $a == --manifest-path=* ]]; then
@@ -354,7 +375,6 @@ route_offload() {
         top=$(git rev-parse --show-toplevel 2>/dev/null || cl_cargo_root .) || cl_refuse_local "$sub" "No workspace root"
         manifest=$(realpath -e -- "$manifest") && [[ $manifest == "$top"/* ]] && [ -f "$manifest" ] \
           || cl_refuse_local "$sub" "The manifest must be a file inside this working copy"
-        project=$(dirname "$manifest")
         args+=("--manifest-path=$(realpath --relative-to=. -- "$manifest")")
         continue
       fi
@@ -363,6 +383,7 @@ route_offload() {
     case $a in
       --) rest=1; args+=("$a") ;;
       --target-dir) drop=1 ;;
+      --target-dir=) cl_say "--target-dir needs a path"; exit 2 ;;
       --target-dir=*) target_dir=${a#*=} ;;
       --message-format) value=1; args+=("$a") ;;
       --message-format=*) format=${a#*=}; args+=("$a") ;;
@@ -381,26 +402,9 @@ route_offload() {
       build|b|rustc)
         [ -z "$drop$value" ] || { cl_say "missing cargo option value"; exit 2; }
         command -v python3 >/dev/null || cl_refuse_local "$sub" "Returning build outputs needs python3"
-        if [ -z "$target_dir$drop" ] && [ -z "${CARGO_TARGET_DIR+x}" ]; then
-          for a in "${args[@]}"; do
-            case $a in
-              --) break ;;
-              --config) config=1; continue ;;
-              --config=*) a=${a#*=} ;;
-              *) [ -n "$config" ] || continue ;;
-            esac
-            config=""
-            if [[ $a == *target-dir* ]] || { [ -f "$a" ] && cl_cargo_config_key "$a" target-dir >/dev/null; }; then
-              cl_refuse_local "$sub" "Pass the target directory as --target-dir, not through --config"
-            fi
-          done
-        fi
-        if [ -z "$target_dir" ] && target_dir=$(cl_cargo_build_setting target-dir); then
-          [ -n "$target_dir" ] || cl_refuse_local "$sub" "The configured target directory is empty"
-        fi
         if [ -z "$target_dir" ]; then
-          target_dir=$(cl_cargo_root "$project" || git rev-parse --show-toplevel) || cl_refuse_local "$sub" "No workspace root"
-          target_dir=$target_dir/target
+          target_dir=$(build_destination "$real" "${args[@]}") \
+            || cl_refuse_local "$sub" "Could not resolve the local Cargo target directory. Set --target-dir explicitly"
         fi
         case $format in
           json*) ;;

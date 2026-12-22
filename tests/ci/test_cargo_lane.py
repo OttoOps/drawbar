@@ -40,6 +40,15 @@ if [[ " $* " == *" metadata --format-version 1 --offline --locked "* ]]; then
   echo metadata >> "$FAKE_LOG/events"
   printf '%s\n' "$*" >> "$FAKE_LOG/metadata.calls"
   [ -z "${FAKE_META_SLEEP:-}" ] || sleep "$FAKE_META_SLEEP"
+  if [[ " $* " == *" --no-deps "* ]]; then
+    if [ -n "${FAKE_METADATA_PATH:-}" ]; then PATH=$FAKE_METADATA_PATH exec cargo "$@"; fi
+    d=$PWD
+    for arg in "$@"; do
+      if [[ $arg == --manifest-path=* ]]; then d=$(dirname "$(realpath "${arg#*=}")"); fi
+    done
+    jq -nc --arg target "${CARGO_TARGET_DIR-$d/target}" '{target_directory:$target}'
+    exit 0
+  fi
   d=$PWD
   while [ ! -f "$d/Cargo.toml" ] && [ "$d" != / ]; do d=$(dirname "$d"); done
   deps=${FAKE_META_DEPS:-}
@@ -459,7 +468,7 @@ class LaneHarness(unittest.TestCase):
             for k, v in os.environ.items()
             if k not in ("CLAUDECODE", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CARGO_LANE", "DRAWBAR_AGENT_POLICY", "CARGO_LANE_ACTIVE", "CARGO_BUILD_JOBS", "CARGO_LANE_REAL", "CARGO_LANE_SHIM", "CARGO_LANE_RELEASE", "CARGO_LANE_DEPTH", "CARGO_LANE_OVERRIDE_REPORTED", "CARGO_LANE_SETTINGS", "CARGO_LANE_REFUSED", "CARGO_LANE_SOURCE",
                          "CARGO_LANE_RUN_ID", "CARGO_LANE_RUN_PID", "CARGO_LANE_RUN_T0", "CARGO_LANE_RUN_CMD",
-                         "CARGO_HOME", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+                         "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         }
         env.update(
             PATH=f"{self.shim_bin}:{self.fake}:/usr/bin:/bin",
@@ -737,8 +746,12 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
         self.assertIn("Compiling sample", r.stderr)
 
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo metadata")
     def test_boat_build_returns_outputs_to_the_configured_target_directory(self) -> None:
         self.contended()
+        (self.repo / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n')
+        metadata = {"FAKE_METADATA_PATH": os.environ["PATH"],
+                    "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup"))}
         member = self.repo / "member"
         member.mkdir()
         cargo_dir = self.repo / ".cargo"
@@ -747,7 +760,7 @@ class CargoLaneTest(LaneHarness):
 
         def build(expected: Path, *args: str, **env: str) -> None:
             r = subprocess.run(["cargo", "build", *args], cwd=member, capture_output=True, text=True, timeout=60,
-                               env=self.env(T3CODE_THREAD_ID="thread", DRAWBAR_AGENT_POLICY="boat", **env), check=False)
+                               env=self.env(T3CODE_THREAD_ID="thread", DRAWBAR_AGENT_POLICY="boat", **metadata, **env), check=False)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertTrue((expected / "debug/sample").is_file(), r.stderr)
             shutil.rmtree(expected)
@@ -755,6 +768,8 @@ class CargoLaneTest(LaneHarness):
 
         (cargo_dir / "config.toml").write_text('[build]\ntarget-dir = "out"\n')
         build(self.repo / "out")
+        (cargo_dir / "config.toml").write_text('["build"]\ntarget-dir = "with\\u0020space"\n')
+        build(self.repo / "with space")
         build(member / "from-env", CARGO_BUILD_TARGET_DIR="from-env")
         build(member / "first", CARGO_TARGET_DIR="first", CARGO_BUILD_TARGET_DIR="second")
         build(member / "flag", "--target-dir", "flag", CARGO_TARGET_DIR="first")
@@ -764,12 +779,15 @@ class CargoLaneTest(LaneHarness):
         shared.write_text('build.target-dir = "included"\n')
         build(self.repo / "included")
 
+        build(member / "from-option", "--config", "build.target-dir='from-option'", CARGO_BUILD_TARGET_DIR="env")
+        build(self.repo / "included", "--config=../.cargo/shared.toml")
         ran = len(self.calls("boat"))
-        for args in (("--config", "build.target-dir='x'"), (f"--config={shared}",)):
-            r = self.boat_only("build", *args)
+        for env in ({"CARGO_TARGET_DIR": ""}, {}):
+            if not env:
+                (cargo_dir / "config.toml").write_text("[build\n")
+            r = self.boat_only("build", **metadata, **env)
             self.assertEqual(r.returncode, 77, r.stderr)
             self.assertIn("--target-dir", r.stderr)
-        self.assertEqual(self.boat_only("build", CARGO_TARGET_DIR="").returncode, 77)
         self.assertEqual(len(self.calls("boat")), ran)
         self.assertEqual(self.calls("cargo"), [])
 
