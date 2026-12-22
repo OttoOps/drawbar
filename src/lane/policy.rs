@@ -8,12 +8,7 @@ use std::process::ExitCode;
 
 use crate::config::lane::AGENT_ENV;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Policy {
-    Standard,
-    Boat,
-    Permit,
-}
+use super::Policy;
 
 fn paths() -> io::Result<(PathBuf, PathBuf)> {
     let exe = env::current_exe()?;
@@ -72,14 +67,6 @@ fn change_local(rule: &Path, permit: &Path, owner: u32, on: bool) -> io::Result<
 impl Policy {
     pub(super) fn current() -> Self {
         paths().map(|(rule, permit)| read(&rule, &permit, rustix::process::getuid().as_raw())).unwrap_or(Self::Boat)
-    }
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Boat => "boat",
-            Self::Permit => "permit",
-        }
     }
 
     pub(super) fn local(self, args: impl Iterator<Item = OsString>, agent: bool) -> ExitCode {

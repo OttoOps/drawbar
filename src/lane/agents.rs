@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 
 use serde_json::json;
 
-use super::policy::{self, Policy};
+use super::{Policy, policy};
 use crate::config::{self, Config, lane::Offload, pool::valid_slug};
 use crate::{install, pool};
 
