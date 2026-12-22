@@ -125,7 +125,9 @@ An environment variable alone cannot open the switch.
 ## Scope
 
 Drawbar recognizes common agent environments, the T3 agent slice and Linux
-process ancestry. An unreadable or ambiguous ancestry takes the agent path.
+process ancestry. With routing enabled, jobs without a controlling terminal
+also use Boat, including user services launched without agent environment
+variables. An unreadable or ambiguous ancestry takes the agent path.
 This protects against accidental local execution through the installed shims
 and npm integration. A program calling an absolute compiler path, a custom
 Node script starting a browser directly, or a process able to replace

@@ -222,7 +222,8 @@ fn cgroup_is_agent(text: &str) -> Option<bool> {
     seen.then_some(agent)
 }
 
-fn session(proc: &Path, mut pid: u32, env: impl Fn(&str) -> Option<OsString>) -> Option<bool> {
+fn session(proc: &Path, caller: u32, policy: Policy, env: impl Fn(&str) -> Option<OsString>) -> Option<bool> {
+    let mut pid = caller;
     if AGENT_ENV
         .iter()
         .copied()
@@ -237,6 +238,9 @@ fn session(proc: &Path, mut pid: u32, env: impl Fn(&str) -> Option<OsString>) ->
     }
     for _ in 0..64 {
         let process = Process::read(proc, pid)?;
+        if pid == caller && policy != Policy::Standard && process.tty == 0 {
+            return Some(true);
+        }
         if harness(&process.command) || command_is_agent(&proc.join(pid.to_string()).join("cmdline"))? {
             return Some(true);
         }
@@ -251,8 +255,8 @@ fn session(proc: &Path, mut pid: u32, env: impl Fn(&str) -> Option<OsString>) ->
     None
 }
 
-pub(super) fn agent() -> bool {
-    session(Path::new("/proc"), std::process::id(), |name| env::var_os(name)).unwrap_or(true)
+pub(super) fn agent(policy: Policy) -> bool {
+    session(Path::new("/proc"), std::process::id(), policy, |name| env::var_os(name)).unwrap_or(true)
 }
 
 pub(super) fn operator() -> bool {
@@ -260,7 +264,7 @@ pub(super) fn operator() -> bool {
         rustix::process::getuid().as_raw(),
         rustix::process::geteuid().as_raw(),
         [io::stdin().is_terminal(), io::stdout().is_terminal(), io::stderr().is_terminal()],
-        agent(),
+        agent(Policy::Boat),
         Process::read(Path::new("/proc"), std::process::id()).as_ref(),
     )
 }
