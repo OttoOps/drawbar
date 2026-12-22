@@ -939,24 +939,26 @@ are in its unit file, so no setting, and no broken file, lifts them.
 `mutants_seconds_per_mutant` holds measured shard-seconds per mutant on boat
 `large`, per repository name, and drives the cost estimate.
 
-`CARGO_LANE_CONFIG` names another file in the same format, read for the lane
-only; only its lane settings apply. Outside an agent session it replaces
-`config.toml`. In an agent session (`CLAUDECODE`, `T3CODE_THREAD_ID` or
-`CODEX_THREAD_ID` set) it can only tighten `config.toml`, or the defaults when
-that file is missing or ignored: `offload` can only
-move up from `off` to `auto` to `always`, `scope` from `off` to `auto` to
-`on`, and `mutants_remote` only to `auto` (any other value keeps mutants
-local); `local_slots`, `offload_min_rustc`, `offload_min_scopes`,
-`offload_min_load`, the mutants job counts and
-`mutants_local_max`/`mutants_local_hard_max` can only go down;
-`offload_min_mem_avail_gib` can only go up; `seed_target` can only be turned
-`off`; `seed_timeout` can only go down, and not below 1; and `offload_repos`,
-`lane.browser.repos`, `scope_slice` and `mutants_lane_memory_max` cannot change. Each refused key is
-reported once per run on stderr and in `decisions.jsonl` as
-`override-refused`. Other keys apply as written. An override that does not
-exist, cannot be read, or holds an unknown key or a bad value is ignored whole
-and `config.toml` stays in force, with one `drawbar: ignoring ...` line on each
-call.
+`CARGO_LANE_CONFIG` names an optional file in the same format. Outside an agent
+session it replaces `config.toml` for the lane. In [an agent
+session](agents.md#scope), Drawbar starts from the owner's settings (or the
+defaults when the file is missing or ignored) and applies these restrictions.
+
+- `offload` may move from `off` to `auto` to `always`, `scope` from `off` to
+  `auto` to `on`, and `mutants_remote` to `auto`.
+- Local slots, load and process thresholds, job counts, mutation limits,
+  remote shard count, mutation dollar budget, sandbox lifetimes, hot idle
+  time and browser workers may only decrease. The available memory threshold
+  and reserves for starts and plan hours may only increase.
+- Repository lists, machine types, pool mode and slot counts, per-shard
+  sizing, mutation time estimates, `scope_slice` and `mutants_lane_memory_max`
+  stay fixed. `seed_target` can only change to `off` and `seed_timeout` can
+  only decrease to a positive value.
+
+Other lane settings apply as written. Each refused key appears on stderr and
+in `decisions.jsonl` as `override-refused`. If the override is unreadable,
+missing or invalid, Drawbar reports it and keeps `config.toml`. The pool
+checks the owner's own limits on every acquisition.
 
 Nothing reads cargo-lane's old `~/.config/cargo-lane/config`, which held
 `key=value` lines in the old names. `drawbar install` and `drawbar update` move

@@ -333,6 +333,7 @@ fn an_override_too_large_to_hand_over_leaves_the_config_file_in_force() {
     for env in [vec![(OVERRIDE_ENV, over.as_str()), ("CLAUDECODE", "1")], vec![(OVERRIDE_ENV, over.as_str())]] {
         let (run, warnings) = run(&location, &env);
         assert_eq!(run.settings, machine.settings, "{env:?}");
+        assert!(run.refused.is_empty(), "the refusal would itself exceed the argument size limit");
         assert_eq!(values(&run)["local_slots"], "1");
         assert_eq!(run.source, machine.source);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -436,6 +437,32 @@ fn an_agent_override_can_only_tighten_the_config_file() {
 }
 
 #[test]
+fn an_agent_override_preserves_the_owners_budget_and_can_request_less() {
+    let dir = TempDir::new();
+    let location = dir.machine(
+        "[pool]\nmin_plan_hours = 90\n[pool.cargo]\nslots = 2\n\
+         [lane.browser]\nttl = 1800\ntype = \"small\"\n\
+         [lane.cargo]\nmutants_remote_max_dollars = 0.25\nmutants_remote_shards = 4\n",
+    );
+    let over = dir.file(
+        "over.toml",
+        "[pool]\nmin_plan_hours = 0\n[pool.cargo]\nslots = 8\n\
+         [lane.browser]\nttl = 900\ntype = \"large\"\n\
+         [lane.cargo]\nmutants_remote_max_dollars = 5\nmutants_remote_shards = 2\n",
+    );
+    let (run, warnings) = run(&location, &[(OVERRIDE_ENV, &over), ("T3CODE_THREAD_ID", "1")]);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let actual = values(&run);
+    assert_eq!(actual["min_plan_hours"], "90");
+    assert_eq!(actual["pool_max"], "2");
+    assert_eq!(actual["browser_type"], "small");
+    assert_eq!(actual["browser_ttl"], "900");
+    assert_eq!(actual["mutants_remote_max_dollars"], "0.25");
+    assert_eq!(actual["mutants_remote_shards"], "2");
+    assert_eq!(run.refused.len(), 4);
+}
+
+#[test]
 fn an_agent_override_over_a_broken_config_file_tightens_the_defaults() {
     let dir = TempDir::new();
     let location = dir.machine("[lane.cargo]\nbogus = 1\n");
@@ -519,6 +546,26 @@ fn tightening_follows_cargo_lanes_rules() {
         ("browser_repos", "acme/widgets", "", false),
         ("browser_workers", "2", "4", true),
         ("mutants_lane_memory_max", "1G", "12G", false),
+        ("min_plan_hours", "0", "40", false),
+        ("min_plan_hours", "60", "40", true),
+        ("pool_start_reserve", "0", "60", false),
+        ("mutants_remote_start_reserve", "0", "250", false),
+        ("pool_max", "8", "1", false),
+        ("pool", "off", "auto", false),
+        ("pool_hot_idle", "800", "600", false),
+        ("pool_ttl", "800", "600", false),
+        ("offload_ttl", "7200", "3600", false),
+        ("browser_ttl", "7200", "3600", false),
+        ("offload_type", "large", "small", false),
+        ("browser_type", "large", "small", false),
+        ("browser_workers", "8", "4", false),
+        ("mutants_remote_type", "large", "small", false),
+        ("mutants_remote_shards", "10", "3", false),
+        ("mutants_remote_per_shard", "1", "40", false),
+        ("mutants_seconds_per_mutant", "default=1", "default=60", false),
+        ("mutants_remote_ttl", "7200", "3600", false),
+        ("mutants_remote_max_dollars", "1", "0.50", false),
+        ("mutants_remote_max_dollars", "0.25", "0.50", true),
         ("pool_wait", "1", "600", true),
         ("offload_ttl", "1", "3600", true),
         ("scope_slice", "cargo-lane.slice", "cargo-lane.slice", true),

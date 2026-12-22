@@ -255,7 +255,8 @@ fn status(home: &Path, cfg: &Config, as_json: bool) {
     let missing: Vec<&str> =
         ["cargo", "browser-lane", "boat"].into_iter().filter(|name| !on_path(name, &binary)).collect();
     let base = &cfg.pool.agent;
-    let percent = pool::open_store().and_then(|s| s.read()).map_or(100, |d| d.grown(pool::time::now()));
+    let percent =
+        pool::open_store().and_then(|s| s.read()).map_or(100, |d| d.grown(pool::time::now(), base.max_growth));
     let active = base.grown(percent);
     let browsers = |a: &config::pool::AgentClass| a.groups.get("browser").and_then(|g| g.max_held);
     let reserve = cfg.pool.min_plan_hours;

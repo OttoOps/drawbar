@@ -121,7 +121,7 @@ impl Pool<'_> {
                 let percent = budget::growth(lim, self.cfg, d.in_flight_since(read_ms), t);
                 d.growth = Some(Growth { percent, at: t });
             }
-            let agent_idle = self.cfg.hot_idle_secs.saturating_mul(d.grown(t)) / 100;
+            let agent_idle = self.cfg.hot_idle_secs.saturating_mul(d.grown(t, self.cfg.agent.max_growth)) / 100;
             for m in observe(d, &list, listed_at) {
                 let id = m.id.clone().unwrap_or_default();
                 decisions.push(Decision {

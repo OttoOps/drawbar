@@ -111,7 +111,8 @@ hour's starts, `max_running`, `max_running_size`, `max_members`, `max_held` and,
 for agent sandboxes, `pool.hot_idle_secs` grow by that ratio, up to `max_growth`
 times. With 73% of the hours left for 44% of the month, each is 1.65 times its
 setting. The reaper reads `boat limits` every minute for this, and a reading
-older than 5 minutes no longer counts
+older than 5 minutes no longer counts. Lowering `max_growth` limits a cached
+reading immediately. Existing leases can finish
 ([ADR 0051](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0051-limit-agent-sandboxes-by-size-and-group-and-follow-usage.md)).
 
 ## Handing out and taking back
