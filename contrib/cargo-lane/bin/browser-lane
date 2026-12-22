@@ -218,7 +218,7 @@ run_shards() {
 lease="" id="" work="" running="" child=""
 finish() {
   if [ -n "$running" ]; then cl_release "$lease" --retire; else cl_release "$lease"; fi
-  [ -z "$work" ] || rm -rf "$work"
+  [ -z "$work" ] || { chmod -R u+rwX "$work" 2>/dev/null; rm -rf "$work"; }
 }
 interrupted() {
   trap '' INT TERM HUP
