@@ -1,8 +1,14 @@
 #!/bin/sh
-case ${2-} in
-  *playwright*|*vitest*|*vite*|*tsc*)
-    lane=${0%/.config/drawbar/npm-shell}/.local/bin/browser-lane
-    if [ "${1-}" = -c ] && [ -n "${npm_lifecycle_event-}" ] && [ -x "$lane" ]; then
+case ${npm_lifecycle_event-}:${2-} in
+  *playwright*|*puppeteer*|*cypress*|*vite*|*tsc*|*e2e*|*screenshot*|*browser*)
+    home=${0%/.config/drawbar/npm-shell}
+    lane=$home/.local/bin/browser-lane
+    rule=$home/.local/opt/drawbar/boat-only
+    if [ "${1-}" = -c ] && [ -n "${npm_lifecycle_event-}" ] && { [ -e "$rule" ] || [ -L "$rule" ]; }; then
+      if [ ! -x "$lane" ] || [ ! "$lane" -ef "$home/.local/opt/drawbar/drawbar" ]; then
+        echo "drawbar: browser-lane is missing or points to a different program. Run drawbar doctor." >&2
+        exit 77
+      fi
       exec "$lane" "$@"
     fi ;;
 esac

@@ -11,7 +11,9 @@ while [[ :$PATH: == *":$here:"* ]]; do
   PATH=${PATH%:}
 done
 case "$command ${1:-}" in
-  "playwright test"|"vitest "*|"vite build"|"tsc "*) ;;
+  "playwright test"|"playwright screenshot"|"playwright pdf"|"playwright codegen"|\
+  "playwright open"|"playwright cr"|"playwright ff"|"playwright wk"|"playwright show-trace"|\
+  "vitest "*|"vite build"|"tsc "*) ;;
   *) exec "$command" "$@" ;;
 esac
 for arg in "$@"; do

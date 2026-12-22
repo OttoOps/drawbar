@@ -30,7 +30,8 @@ output such as dist/ is built there.
 
 A `playwright test` without --workers gets the lane's own count (lane.browser.workers). Failed tests'
 test-results/ and playwright-report/ come back to the same place here when git ignores them.
-BROWSER_LANE=local runs COMMAND on this machine, one of a few at a time, inside cargo-lane.slice.
+BROWSER_LANE=local requests a slot inside cargo-lane.slice. With agent routing enabled the owner
+must open local exceptions first. Check drawbar agents status.
 Exit 75 means boat cannot serve the run now. Retry later. Exit 77 needs the owner.
 USAGE
 }
@@ -355,8 +356,10 @@ if [ "${1:-}" = --npm-command ] && [ -n "${DRAWBAR_NPM_PATH:-}" ]; then
   slug=$(cl_repo_slug .) || slug=""
   if ! cl_agent_session || ! cl_valid_slug "$slug" || [[ " $browser_repos " != *" $slug "* ]]; then
     cl_boat_only && cl_refuse_local browser "This repository is not approved for browser uploads"
-    unset CARGO_LANE_SETTINGS CARGO_LANE_SOURCE CARGO_LANE_SHIM CARGO_LANE_DEPTH CARGO_LANE_RELEASE
-    PATH=$npm_path exec "$tool" "$@"
+    if [ "${DRAWBAR_AGENT_POLICY:-standard}" = standard ]; then
+      unset CARGO_LANE_SETTINGS CARGO_LANE_SOURCE CARGO_LANE_SHIM CARGO_LANE_DEPTH CARGO_LANE_RELEASE
+      PATH=$npm_path exec "$tool" "$@"
+    fi
   fi
   case ${BROWSER_LANE:-} in
     local|off) set -- -- env "PATH=$npm_path" "$tool" "$@" ;;
@@ -382,7 +385,9 @@ if [ "${1:-}" = --npm-command ] && [ -n "${DRAWBAR_NPM_PATH:-}" ]; then
         vitest)
           [ "${npm_lifecycle_event:-}" != test:watch ] || cl_refuse_local browser "Use vitest run for a one-shot test"
           set -- -- npx vitest "$@" ;;
-        playwright) set -- -- npx playwright "$@" ;;
+        playwright)
+          [ "${1:-}" = test ] || cl_refuse_local browser "Wrap this command in browser-lane and use --out DIR with @out for screenshots and PDFs"
+          set -- -- npx playwright "$@" ;;
         *) exit 2 ;;
       esac ;;
   esac

@@ -184,6 +184,18 @@ pub fn root_from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBu
     Some(home.join(crate::install::INSTALL_DIR).join(DIR))
 }
 
+fn needs_browser_lane(event: &str, cmd: &str) -> bool {
+    let explicit = ["browser-lane", "playwright test", "vitest run"];
+    let script = matches!(event, "e2e" | "test:e2e" | "test:browser" | "browser" | "screenshots" | "screenshot");
+    let custom = ["puppeteer", "cypress", "require('playwright", "require(\"playwright", "playwright."]
+        .iter()
+        .any(|tool| cmd.contains(tool));
+    let path = ["/playwright ", "/playwright/cli.js", "/vitest ", "/vite build", "/tsc "]
+        .iter()
+        .any(|pattern| cmd.contains(pattern));
+    path || ((script || custom) && !explicit.iter().any(|name| cmd.contains(name)))
+}
+
 /// Runs the lane script `name` with the arguments after argv\[0\], handing it drawbar's settings
 /// ([`config::lane::for_run`]). Returns only when it cannot run.
 pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
@@ -227,13 +239,10 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
         let mut shell = Command::new("/bin/sh");
         shell.args(args);
         let cmd = shell.get_args().nth(1).unwrap_or_default().to_string_lossy();
-        if !local_browser
-            && ["/playwright test", "/playwright/cli.js", "/vitest run", "/vite build", "/tsc "]
-                .iter()
-                .any(|pattern| cmd.contains(pattern))
-        {
+        let event = std::env::var("npm_lifecycle_event").unwrap_or_default();
+        if policy != Policy::Standard && needs_browser_lane(&event, &cmd) {
             eprintln!(
-                "browser-lane: npm script uses a tool path. Use browser-lane -- npm run <script> to run the whole script on Boat."
+                "browser-lane: use browser-lane -- npm run <script> for a custom browser command or explicit tool path."
             );
             return ExitCode::from(77);
         }
