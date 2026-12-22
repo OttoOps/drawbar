@@ -92,6 +92,11 @@ class TestMacosScope(unittest.TestCase):
         self.commit()
         self.assertTrue(self.scope())
 
+    def test_download_retry_needs_macos(self) -> None:
+        self.write(".github/scripts/retry.sh", "#!/usr/bin/env bash\n")
+        self.commit()
+        self.assertTrue(self.scope())
+
     def test_bad_base_fails_toward_macos(self) -> None:
         ok, _ = macos_scope.needs_macos("0" * 40, "HEAD", self.repo)
         self.assertTrue(ok)

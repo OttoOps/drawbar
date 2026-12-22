@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -46,7 +50,7 @@ jobs:
           code=false
           while IFS= read -r path; do
             case "$path" in
-              .github/workflows/ci.yml|.github/scripts/*.py) code=true ;;
+              .github/workflows/ci.yml|.github/scripts/*.py|.github/scripts/retry.sh) code=true ;;
               docs/*|.github/*|LICENSE|.coderabbit.yaml|.gitignore) ;;
               */*) code=true ;;
               *.md) ;;
@@ -78,9 +82,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust
+        run: |
+          .github/scripts/retry.sh rustup toolchain install stable --profile minimal --no-self-update --component rustfmt --component clippy
+          rustup default stable
+          echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
       - name: Install mold
         if: runner.os == 'Linux'
         uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
@@ -115,7 +121,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust
+        run: |
+          .github/scripts/retry.sh rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
       - name: Install mold
         uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
         with:
