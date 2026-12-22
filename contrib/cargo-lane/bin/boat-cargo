@@ -60,24 +60,18 @@ return_outputs() {
 # Prints the output boat exec reports on stdin, each stream on its own descriptor, and keeps all of it
 # in $work/exec.jsonl. Leaves the first MARKER out of stderr, however boat split it.
 exec_streams() {
-  local errors
-  mkfifo "$work/exec.errors" || return 1
-  jq -n --unbuffered -j --arg m "${1:-}" '
+  tee "$work/exec.jsonl" | jq -n --unbuffered -j --arg m "${1:-}" --arg hide "${DRAWBAR_HIDE_JSON:-}" '
     def held($s): [range(1; ([($s | length), ($m | length)] | min) + 1)
       | select(. as $k | $m | startswith($s[($s | length) - $k:]))] | max // 0;
-    foreach ((inputs | select(.type == "stderr")), {type: "end"}) as $e
+    foreach ((inputs | select(.type == "stderr" or (.type == "stdout" and $hide == ""))), {type: "end"}) as $e
       ({pend: "", done: ($m == ""), out: ""};
        if $e.type == "end" then .out = .pend
-       elif .done then .out = $e.data
+       elif $e.type == "stdout" or .done then .out = $e.data
        else (.pend + $e.data) as $s
          | if ($s | contains($m)) then {pend: "", done: true, out: ($s | split($m) | join(""))}
            else held($s) as $k | {pend: $s[($s | length) - $k:], done: false, out: $s[0:($s | length) - $k]} end
        end;
-       .out)' < "$work/exec.errors" >&2 &
-  errors=$!
-  tee "$work/exec.jsonl" "$work/exec.errors" \
-    | jq --unbuffered -j --arg hide "${DRAWBAR_HIDE_JSON:-}" 'select(.type == "stdout" and $hide == "") | .data'
-  wait "$errors"
+       if $e.type == "stdout" then .out else (.out | stderr | empty) end)'
 }
 
 stop_child() {
