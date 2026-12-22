@@ -15,10 +15,40 @@
 
 #[cfg(target_os = "linux")]
 pub mod agents;
+#[cfg(target_os = "linux")]
 mod policy;
+#[cfg(target_os = "linux")]
+use policy::agent;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    Standard,
+    Boat,
+    Permit,
+}
+
+impl Policy {
+    #[cfg(not(target_os = "linux"))]
+    fn current() -> Self {
+        Self::Standard
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Boat => "boat",
+            Self::Permit => "permit",
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn agent() -> bool {
+    config::lane::AGENT_ENV.iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+}
 
 pub(crate) fn managed_home() -> Option<PathBuf> {
-    if policy::Policy::current() == policy::Policy::Standard {
+    if Policy::current() == Policy::Standard {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
@@ -162,13 +192,12 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
         ExitCode::from(RUN_FAILED)
     };
     let mut args = args.into_iter().peekable();
-    let policy = policy::Policy::current();
-    let agent = policy::agent();
+    let policy = Policy::current();
+    let agent = agent();
     let set = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
     let npm = name == "browser-lane" && args.peek().is_some_and(|arg| arg == "-c") && set("npm_lifecycle_event");
-    let local_browser = policy == policy::Policy::Standard
-        || (policy == policy::Policy::Permit
-            && std::env::var_os("BROWSER_LANE").as_deref() == Some(OsStr::new("local")));
+    let local_browser = policy == Policy::Standard
+        || (policy == Policy::Permit && std::env::var_os("BROWSER_LANE").as_deref() == Some(OsStr::new("local")));
     if npm && (!agent || (set("BROWSER_LANE_RUN") && local_browser)) {
         return fail(format!("cannot run npm's shell: {}", Command::new("/bin/sh").args(args).exec()));
     }
@@ -208,9 +237,7 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
             );
             return ExitCode::from(77);
         }
-        if cmd.contains("playwright")
-            || (policy != policy::Policy::Standard && (cmd.contains("vite") || cmd.contains("tsc")))
-        {
+        if cmd.contains("playwright") || (policy != Policy::Standard && (cmd.contains("vite") || cmd.contains("tsc"))) {
             let path = std::env::var_os("PATH").unwrap_or_default();
             let paths = std::iter::once(dir.join("cargo-lane/npm")).chain(std::env::split_paths(&path));
             let Ok(path) = std::env::join_paths(paths) else {
@@ -228,10 +255,8 @@ pub fn run(name: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut command = Command::new(&path);
     let local = if name == "browser-lane" { "BROWSER_LANE" } else { "CARGO_LANE" };
     let active = match policy {
-        _ if !agent => policy::Policy::Standard,
-        policy::Policy::Permit if std::env::var_os(local).as_deref() != Some(OsStr::new("local")) => {
-            policy::Policy::Boat
-        }
+        _ if !agent => Policy::Standard,
+        Policy::Permit if std::env::var_os(local).as_deref() != Some(OsStr::new("local")) => Policy::Boat,
         other => other,
     };
     command.env("DRAWBAR_AGENT_POLICY", active.name());
