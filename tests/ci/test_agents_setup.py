@@ -130,7 +130,7 @@ class AgentsSetupTest(unittest.TestCase):
 
     def call(self, *args: str, code: int = 0, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(args, cwd=self.work, env=env or self.env(),
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, code, f"{args!r}\n{result.stdout}\n{result.stderr}")
         return result
 
@@ -138,7 +138,9 @@ class AgentsSetupTest(unittest.TestCase):
         return self.call("drawbar", "agents", *args, code=code, env=env)
 
     def status(self, env: dict[str, str] | None = None) -> dict[str, Any]:
-        return json.loads(self.agents("status", "--json", env=env).stdout)
+        status = json.loads(self.agents("status", "--json", env=env).stdout)
+        assert isinstance(status, dict)
+        return status
 
     def npm_calls(self) -> list[dict[str, Any]]:
         path = self.fake / "npm.calls"
@@ -245,7 +247,7 @@ class AgentsSetupTest(unittest.TestCase):
     def test_doctor_checks_project_routing_only_after_enable(self) -> None:
         def checks() -> dict[str, dict[str, str]]:
             result = subprocess.run(["drawbar", "doctor", "--json"], cwd=self.work, env=self.env(),
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=30)
             return {c["id"]: c for c in json.loads(result.stdout)["checks"]}
 
         self.assertNotIn("lane.agents", checks())
@@ -326,7 +328,7 @@ class AgentsSetupTest(unittest.TestCase):
         def acquire(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
             return subprocess.run(["drawbar", "pool", "acquire", "agent", "--wait", "0"],
                                   cwd=self.work, env=env, stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True, timeout=30)
+                                  capture_output=True, text=True, check=False, timeout=30)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
             results = list(workers.map(acquire, environments))
