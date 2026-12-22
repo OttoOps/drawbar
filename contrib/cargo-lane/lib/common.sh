@@ -58,6 +58,7 @@ cl_boat_only() { [ "${DRAWBAR_AGENT_POLICY:-}" = boat ]; }
 cl_require_cargo_repo() {
   local item
   [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] || return 0
+  cl_valid_slug "$1" || cl_refuse_local "$2" "${3:-This repository} has no GitHub origin. Check drawbar agents status"
   for item in $offload_repos; do
     [ "${item%%:*}" != "$1" ] || return 0
   done

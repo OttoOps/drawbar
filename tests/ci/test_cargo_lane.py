@@ -341,7 +341,7 @@ case $1 in
     else
       jq -Rsc 'select(length > 0) | {type:"stderr",data:.}' < "$FAKE_LOG/exec.err.$$"
     fi
-    jq -Rsc '{type:"stdout",data:.}' < "$FAKE_LOG/exec.out.$$"
+    jq -Rsc --arg data "${FAKE_REMOTE_STDOUT:-}" '{type:"stdout",data:(if $data=="" then . else $data end)}' < "$FAKE_LOG/exec.out.$$"
     rm -f "$FAKE_LOG/exec.out.$$" "$FAKE_LOG/exec.err.$$"
     if [ -n "${FAKE_EXEC_LOSES:-}" ]; then
       [ -z "${FAKE_BOAT_STDERR:-}" ] || printf '%b' "$FAKE_BOAT_STDERR" >&2
@@ -884,6 +884,19 @@ class CargoLaneTest(LaneHarness):
                                        env=self.env(T3CODE_THREAD_ID="agent", DRAWBAR_AGENT_POLICY=policy))
                     self.assertEqual(r.returncode, 77, r.stderr)
                     self.assertIn("not in a Git worktree", r.stderr)
+        self.assertEqual(self.calls("boat"), [])
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_managed_helpers_refuse_missing_git_origins_before_leasing(self) -> None:
+        self.set_config(offload="always", offload_repos="OttoOps/drawbar local/repo")
+        self.git("remote", "remove", "origin")
+        (self.repo / "Cargo.toml").write_text('[package]\nrepository="https://github.com/OttoOps/drawbar"\n')
+        for command in (["cargo", "test"], ["boat-cargo", "--", "test"], ["mutants-remote", "--", "--file", "src/lib.rs"]):
+            with self.subTest(command=command):
+                r = subprocess.run(command, cwd=self.repo, capture_output=True, text=True, timeout=30, check=False,
+                                   env=self.env(T3CODE_THREAD_ID="agent", DRAWBAR_AGENT_POLICY="boat"))
+                self.assertEqual(r.returncode, 77, r.stderr)
+                self.assertIn("origin", r.stderr)
         self.assertEqual(self.calls("boat"), [])
         self.assertEqual(self.calls("cargo"), [])
 
@@ -3549,6 +3562,15 @@ class CargoLanePoolTest(LaneHarness):
         self.assertIn("ran on boat", r.stdout)
         self.assertIn("warning: slow network\n", r.stderr)
         self.assertNotIn("warning", r.stdout)
+        self.assertNotIn("cargo-lane-started", r.stdout + r.stderr)
+
+    def test_pooled_json_keeps_progress_on_stderr(self) -> None:
+        messages = '{"reason":"compiler-message"}\n{"reason":"build-finished"}\n'
+        r = self.cargo("check", "--message-format=json", DRAWBAR_AGENT_POLICY="boat",
+                       T3CODE_THREAD_ID="t", FAKE_REMOTE_STDOUT=messages, FAKE_REMOTE_STDERR="Checking sample\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, messages)
+        self.assertIn("Checking sample\n", r.stderr)
         self.assertNotIn("cargo-lane-started", r.stdout + r.stderr)
 
     def test_a_member_whose_environment_cannot_be_read_stops_the_cleanup(self) -> None:

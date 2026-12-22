@@ -391,11 +391,14 @@ route_offload() {
     esac
   done
   [ -z "$manifest_arg" ] || { cl_say "--manifest-path needs a path"; exit 2; }
-  if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] && ! cl_in_git .; then
-    cl_refuse_local "$sub" "Approval covers a GitHub origin, and this directory is not in a Git worktree"
+  if cl_in_git .; then
+    slug=$(cl_repo_slug .) || slug=""
+  else
+    [ "${DRAWBAR_AGENT_POLICY:-standard}" = standard ] || cl_refuse_local "$sub" "Approval covers a GitHub origin, and this directory is not in a Git worktree"
+    slug=$(cl_manifest_repo .) || slug=""
   fi
-  if cl_in_git .; then slug=$(cl_repo_slug .); else slug=$(cl_manifest_repo .); fi \
-    || queued_run "no GitHub repository for this directory" "$@"
+  cl_require_cargo_repo "$slug" "$sub"
+  [ -n "$slug" ] || queued_run "no GitHub repository for this directory" "$@"
   unset DRAWBAR_BUILD_TO DRAWBAR_HIDE_JSON
   if cl_boat_only; then
     case $sub in
