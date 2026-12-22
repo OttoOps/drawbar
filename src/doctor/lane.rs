@@ -49,6 +49,9 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
     let legacy = legacy_install(&layout);
     let (first, installed) = install(ctx, &layout, legacy.as_deref());
     let mut out = vec![first];
+    if !fs::symlink_metadata(layout.opt.join("boat-only")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        out.push(agent_routing(ctx, &layout, installed));
+    }
     if !installed {
         return out;
     }
@@ -84,6 +87,25 @@ pub fn checks(ctx: &Context<'_>) -> Vec<Check> {
     out.push(state_check(state.as_deref()));
     out.push(runs(state.as_deref()));
     out
+}
+
+fn agent_routing(ctx: &Context<'_>, layout: &Layout, installed: bool) -> Check {
+    const ID: &str = "lane.agents";
+    if !installed || !ctx.settings().lane.enabled || !ctx.settings().pool.enabled {
+        return Check::fail(
+            ID,
+            "Boat-only routing requires the lane and pool",
+            "enable both and run `drawbar install`",
+        );
+    }
+    if !embedded::agents::npm_active(&layout.home, ctx.cwd.unwrap_or(&layout.home)) {
+        return Check::fail(
+            ID,
+            "npm is not using Drawbar's script shell in this directory",
+            "check `npm config get script-shell` and project .npmrc, then run `drawbar agents enable`",
+        );
+    }
+    Check::ok(ID, "Boat routing enabled and npm uses Drawbar in this directory")
 }
 
 fn config_file(layout: &Layout) -> String {
