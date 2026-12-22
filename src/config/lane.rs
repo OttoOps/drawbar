@@ -236,7 +236,7 @@ pub struct BrowserLane {
 
 impl Default for BrowserLane {
     fn default() -> Self {
-        Self { repos: Vec::new(), machine_type: "large".to_owned(), ttl: 3600, workers: 4 }
+        Self { repos: Vec::new(), machine_type: "default".to_owned(), ttl: 3600, workers: 4 }
     }
 }
 

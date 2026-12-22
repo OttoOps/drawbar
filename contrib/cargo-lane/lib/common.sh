@@ -44,7 +44,7 @@ cl_defaults() {
   seed_target=auto
   seed_timeout=120
   browser_repos=""
-  browser_type=large
+  browser_type=default
   browser_ttl=3600
   browser_workers=4
 }
