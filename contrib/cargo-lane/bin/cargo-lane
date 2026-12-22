@@ -154,6 +154,7 @@ run_mutants_lane() {
     cl_run_marker
     runner+=("${CL_RUN_MARK[@]}")
   else
+    [ "${DRAWBAR_AGENT_POLICY:-standard}" = standard ] || cl_refuse_local mutants "The local resource limits are unavailable. Check drawbar doctor"
     cl_say "systemd-run --user --scope is unavailable; running without a memory cap"
     cl_log_unscoped mutants
   fi
@@ -177,7 +178,8 @@ route_mutants() {
   if mutants_info_only "${m[@]}"; then cl_run_exec "$real" "$@"; fi
   if cl_boat_only; then
     local project
-    project=$(cl_repo_slug .) && repo_thresholds "$project" >/dev/null || cl_refuse_local mutants "This repository is not approved for cargo uploads"
+    project=$(cl_repo_slug .) || cl_refuse_local mutants "No GitHub origin. Check drawbar agents status"
+    cl_require_cargo_repo "$project" mutants
     [ "$mutants_remote" = auto ] && [ "${#pre[@]}" = 0 ] || cl_refuse_local mutants "This mutation run needs the local lane"
   fi
   local top root count key="" code source
@@ -300,6 +302,7 @@ busy_on_boat() {
 route_offload() {
   local real=$1 sub=$2; shift 2
   local a slug drop="" rest="" target_dir=${CARGO_TARGET_DIR:-} format="" value=""
+  local manifest="" manifest_arg="" project=. top
   local -a args=()
   local_run() {
     cl_boat_only && cl_refuse_local "$sub" "$1"
@@ -329,7 +332,7 @@ route_offload() {
     for a in "$@"; do
       case $a in
         --) break ;;
-        --manifest-path*|--fix|--archive-file*|--open) cl_refuse_local "$sub" "$a needs a local path or changes local files" ;;
+        -C|-C?*|--fix|--archive-file*|--open) cl_refuse_local "$sub" "$a needs a local path or changes local files" ;;
       esac
     done
   else
@@ -344,6 +347,19 @@ route_offload() {
     if [ -n "$rest" ]; then args+=("$a"); continue; fi
     if [ -n "$drop" ]; then drop=""; target_dir=$a; continue; fi
     if [ -n "$value" ]; then format=$a; value=""; args+=("$a"); continue; fi
+    if cl_boat_only; then
+      if [ -n "$manifest_arg" ] || [[ $a == --manifest-path=* ]]; then
+        if [ -n "$manifest_arg" ]; then manifest=$a; else manifest=${a#*=}; fi
+        manifest_arg=""
+        top=$(git rev-parse --show-toplevel 2>/dev/null || cl_cargo_root .) || cl_refuse_local "$sub" "No workspace root"
+        manifest=$(realpath -e -- "$manifest") && [[ $manifest == "$top"/* ]] && [ -f "$manifest" ] \
+          || cl_refuse_local "$sub" "The manifest must be a file inside this working copy"
+        project=$(dirname "$manifest")
+        args+=("--manifest-path=$(realpath --relative-to=. -- "$manifest")")
+        continue
+      fi
+      if [ "$a" = --manifest-path ]; then manifest_arg=1; continue; fi
+    fi
     case $a in
       --) rest=1; args+=("$a") ;;
       --target-dir) drop=1 ;;
@@ -353,6 +369,7 @@ route_offload() {
       *) args+=("$a") ;;
     esac
   done
+  [ -z "$manifest_arg" ] || { cl_say "--manifest-path needs a path"; exit 2; }
   if cl_in_git .; then slug=$(cl_repo_slug .); else slug=$(cl_manifest_repo .); fi \
     || queued_run "no GitHub repository for this directory" "$@"
   unset DRAWBAR_BUILD_TO DRAWBAR_HIDE_JSON
@@ -362,7 +379,7 @@ route_offload() {
         [ -z "$drop$value" ] || { cl_say "missing cargo option value"; exit 2; }
         command -v python3 >/dev/null || cl_refuse_local "$sub" "Returning build outputs needs python3"
         if [ -z "$target_dir" ]; then
-          target_dir=$(cl_cargo_root . || git rev-parse --show-toplevel) || cl_refuse_local "$sub" "No workspace root"
+          target_dir=$(cl_cargo_root "$project" || git rev-parse --show-toplevel) || cl_refuse_local "$sub" "No workspace root"
           target_dir=$target_dir/target
         fi
         case $format in
@@ -472,6 +489,7 @@ golden() {
   local slug=$1 branch=${2:-main} repo
   repo=${slug##*/}
   cl_valid_slug "$slug" || { cl_say "golden takes repositories as OWNER/REPO, not $slug"; return 2; }
+  cl_require_cargo_repo "$slug" golden
   cl_boat_ready || return 75
   id="" lease=""
   trap 'cl_release "$lease" --retire' EXIT

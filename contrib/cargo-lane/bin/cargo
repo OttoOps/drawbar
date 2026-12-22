@@ -15,8 +15,13 @@ for a in "$@"; do
   case $a in
     +*|-v|-vv|-q|--verbose|--quiet|--frozen|--locked|--offline) ;;
     --color|--config|-Z|-C) skip=1 ;;
-    --color=*|--config=*|-Z*) ;;
-    -*) break ;;
+    --color=*|--config=*|-Z*|-C?*|-vv*|--timings|--timings=*) ;;
+    -h|--help|-V|--version|--list|--explain) break ;;
+    -*)
+      if cl_boat_only; then
+        cl_refuse_local cargo "Unrecognized cargo option before the command. Put the command first"
+      fi
+      break ;;
     *) sub=$a; break ;;
   esac
 done
@@ -27,6 +32,12 @@ case $sub in
       exec "$(dirname "$self")/cargo-lane" route "$real" "$sub" "$@"
     fi ;;
 esac
+
+if cl_boat_only && { [ "$sub" = run ] || [ "$sub" = r ]; }; then
+  cl_run_begin "$sub"
+  cl_load_config
+  cl_scope_exec "$sub" "$real" "$@"
+fi
 
 if [ "${CARGO_LANE:-}" = bypass ] || [ -n "${CARGO_LANE_ACTIVE:-}" ]; then
   reason=""

@@ -55,6 +55,15 @@ cl_agent_session() {
 
 cl_boat_only() { [ "${DRAWBAR_AGENT_POLICY:-}" = boat ]; }
 
+cl_require_cargo_repo() {
+  local item
+  [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] || return 0
+  for item in $offload_repos; do
+    [ "${item%%:*}" != "$1" ] || return 0
+  done
+  cl_refuse_local "$2" "This repository is not approved for Cargo uploads. Check drawbar agents status"
+}
+
 cl_refuse_local() {
   cl_log "\"cmd\":$(cl_json "$1"),\"decision\":\"local-refused\",\"reason\":$(cl_json "$2")"
   cl_run_note outcome '"refused"'
@@ -130,6 +139,9 @@ cl_scope_exec() {
     cl_run_marker
     cl_scope_runner
     cl_run_exec "${CL_SCOPE[@]}" --slice="$scope_slice" --unit="cargo-lane-$name-$$" -- "${CL_RUN_MARK[@]}" "$@"
+  fi
+  if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ]; then
+    cl_refuse_local "$name" "The local resource limits are unavailable. Check drawbar doctor"
   fi
   cl_log_unscoped "$name"
   cl_run_exec "$@"

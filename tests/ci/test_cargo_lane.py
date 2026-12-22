@@ -165,10 +165,11 @@ case $1 in
       [ -z "${FAKE_NOT_STARTED:-}" ] || exit 1
     elif [[ "$*" == *"tar cf - --no-recursion"* ]]; then
       [ -z "${FAKE_COPY_FAILS:-}" ] || exit 42
-      mkdir -p "$FAKE_LOG/products/debug"
-      echo "ran on boat" > "$FAKE_LOG/products/debug/sample"
-      chmod +x "$FAKE_LOG/products/debug/sample"
-      [ -z "${FAKE_LINK:-}" ] || ln -sf unrelated "$FAKE_LOG/products/debug/sample"
+      profile=$(cat "$FAKE_LOG/profile")
+      mkdir -p "$FAKE_LOG/products/$profile"
+      echo "ran on boat" > "$FAKE_LOG/products/$profile/sample"
+      chmod +x "$FAKE_LOG/products/$profile/sample"
+      [ -z "${FAKE_LINK:-}" ] || ln -sf unrelated "$FAKE_LOG/products/$profile/sample"
       tar cf - -C "$FAKE_LOG/products" --no-recursion --null -T -
     elif [[ "$*" == *"tar czf -"* ]]; then
       t=$(mktemp -d); mkdir -p "$t/mutants.out"
@@ -187,7 +188,13 @@ case $1 in
       *)
         [ -z "${FAKE_EXEC_HOLD:-}" ] || { echo started >> "$FAKE_LOG/exec.held"; sleep "$FAKE_EXEC_HOLD" >/dev/null 2>&1; }
         if [[ "$*" == *"CARGO_TARGET_DIR="* ]]; then
-          jq -nc --argjson data '{"reason":"compiler-artifact","manifest_path":"/home/user/drawbar/Cargo.toml","filenames":["/home/user/drawbar/target/debug/sample","/home/user/drawbar/target/debug/deps/libdep.rlib"],"executable":"/home/user/drawbar/target/debug/sample"}' '{type:"stdout",data:(($data|tostring)+"\n")}'
+          profile=debug
+          [[ " $* " != *" --release "* ]] || profile=release
+          echo "$profile" > "$FAKE_LOG/profile"
+          jq -nc --arg dir "/home/user/drawbar/target/$profile" '
+            {reason:"compiler-artifact",manifest_path:"/home/user/drawbar/Cargo.toml",
+             filenames:[($dir+"/sample"),($dir+"/deps/libdep.rlib")],executable:($dir+"/sample")}
+             | {type:"stdout",data:((.|tostring)+"\n")}'
           jq -nc '{type:"stdout",data:"{\"reason\":\"build-finished\",\"success\":true}\n"}'
         else
           echo '{"type":"stdout","data":"ran on boat\n"}'
@@ -707,6 +714,10 @@ class CargoLaneTest(LaneHarness):
         self.assertIn("compiler-artifact", r.stdout)
         self.assertTrue((path / "debug/sample").is_file())
         self.assertNotIn(str(path), (self.log / "boat.exec").read_text().splitlines()[0])
+        r = self.boat_only("build", "--release")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.repo / "target/release/sample").is_file())
+        self.assertFalse((self.repo / "target/debug/sample").exists())
         other = self.tmp / "other"
         r = self.boat_only("build", CARGO_TARGET_DIR=str(other))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -758,6 +769,48 @@ class CargoLaneTest(LaneHarness):
         self.assertEqual(self.calls("cargo"), [])
         self.assertEqual(self.calls("boat"), [])
 
+    def test_boat_only_resolves_manifest_paths_inside_this_worktree(self) -> None:
+        self.contended()
+        project = self.repo / "sub"
+        project.mkdir()
+        manifest = project / "Cargo.toml"
+        manifest.write_text("[package]\n")
+        for arg in [("--manifest-path", str(manifest)), ("--manifest-path=./sub/Cargo.toml",)]:
+            r = self.boat_only("--color", "never", "test", *arg, "--", "--list")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            ran = (self.log / "boat.exec").read_text().splitlines()[-1]
+            self.assertIn("--manifest-path=sub/Cargo.toml", ran)
+            self.assertNotIn(str(self.repo), ran)
+        r = self.boat_only("-vvv", "build", "--manifest-path", str(manifest))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((project / "target/debug/sample").is_file())
+        outside = self.tmp / "Cargo.toml"
+        outside.write_text("[package]\n")
+        (self.repo / "Cargo.toml").symlink_to(outside)
+        for args in [("test", "--manifest-path=Cargo.toml"), ("-Csub", "test"), ("-C", "sub", "test")]:
+            self.assertEqual(self.boat_only(*args).returncode, 77, args)
+        self.assertEqual(len(self.calls("cargo")), 0)
+        self.assertEqual(len((self.log / "boat.exec").read_text().splitlines()), 3)
+
+    def test_boat_only_checks_direct_helpers_before_upload_or_start(self) -> None:
+        self.set_config(offload_repos="acme/other")
+        env = self.env(T3CODE_THREAD_ID="agent", DRAWBAR_AGENT_POLICY="boat")
+        for args in [("boat-cargo", "--", "test"), ("cargo-lane", "golden", "OttoOps/drawbar"),
+                     ("mutants-remote", "--", "--file", "src/lib.rs")]:
+            r = subprocess.run(args, cwd=self.repo, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 77, (args, r.stderr))
+            self.assertIn("not approved", r.stderr)
+        self.assertEqual(self.calls("boat"), [])
+        self.assertEqual(self.calls("cargo"), [])
+
+    def test_boat_only_refuses_unscoped_dev_and_local_exceptions(self) -> None:
+        r = self.boat_only("run", CARGO_LANE_SYSTEMD="off")
+        self.assertEqual(r.returncode, 77, r.stderr)
+        r = self.cargo("test", CARGO_LANE="local", CARGO_LANE_SYSTEMD="off",
+                       T3CODE_THREAD_ID="agent", DRAWBAR_AGENT_POLICY="permit")
+        self.assertEqual(r.returncode, 77, r.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+
     def test_boat_only_does_not_treat_test_arguments_as_an_ide(self) -> None:
         self.set_config(offload_repos="OttoOps/drawbar")
         for args in [("test", "--no-run"), ("test", "--", "--list"), ("clippy", "--message-format=json")]:
@@ -770,6 +823,7 @@ class CargoLaneTest(LaneHarness):
         for sub in ("fmt", "metadata", "run"):
             self.assertEqual(self.boat_only(sub).returncode, 0)
         self.assertEqual(self.calls("cargo"), ["fmt", "metadata", "run"])
+        self.assertIn("--slice=cargo-lane.slice", self.calls("systemd-run")[-1])
         self.assertEqual(self.calls("boat"), [])
 
     def test_boat_only_never_grades_mutants_locally_on_failure(self) -> None:

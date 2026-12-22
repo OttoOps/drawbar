@@ -227,6 +227,7 @@ else
   top=$(cl_cargo_root .) || infra "not in a git worktree or a Cargo project"
   slug=$(cl_manifest_repo "$top") || infra "no GitHub repository in $top/Cargo.toml"
 fi
+cl_require_cargo_repo "$slug" boat-cargo
 repo=${slug##*/}
 rel=$(realpath --relative-to="$top" "$PWD")
 printf -v qrel '%q' "$rel"
