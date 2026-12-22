@@ -96,6 +96,12 @@ mutants_lane_build_jobs = 4  # CARGO_BUILD_JOBS in the local mutants lane
 mutants_lane_max_jobs = 2  # most cargo-mutants --jobs there
 mutants_lane_wait = 0      # seconds a mutants run waits for the lane
 mutants_cache_hours = 6    # hours a mutants result answers the same run again
+
+[lane.browser]
+repos = []                 # "OWNER/REPO" whose browser runs may go to boat
+type = "large"             # boat machine type of a sandbox
+ttl = 3600                 # seconds a sandbox may run
+workers = 4                # --workers for a `playwright test` that names none, 1 to 99
 ```
 
 Paths in `include`, `exclude` and `roots` are absolute or start with `~/`.
@@ -179,6 +185,10 @@ one-shot sandbox's type and every run's TTL, which the lane passes to the pool,
 so a slot resumed, created or extended for a run gets `offload_ttl`. The pool
 creates slots as `pool.cargo.type`, and uses `pool.cargo.ttl_secs` only for a
 caller that passes no TTL.
+
+`[lane.browser]` holds the settings of `browser-lane`, which runs browser
+commands on boat for the repositories in `repos`; see
+[browser-lane](browser-lane.md).
 
 The defaults run every build, test and lint the lane routes in
 `cargo-lane.slice` and send nothing to boat: `offload_repos` and

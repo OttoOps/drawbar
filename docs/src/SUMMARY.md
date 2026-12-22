@@ -21,6 +21,7 @@
 - [Troubleshooting](troubleshooting.md)
 - [Security model](security.md)
 - [cargo-lane: routing cargo runs](cargo-lane.md)
+- [browser-lane: browser runs on boat](browser-lane.md)
 - [The boat pool](boat-pool.md)
 
 # Reference
