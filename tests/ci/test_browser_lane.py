@@ -55,7 +55,7 @@ printf '%s\n' "$*" >> "$FAKE_LOG/npx.calls"
 if [ "$1 $2" = "vite build" ]; then
   [ ! -e fail.build ] || exit 1
   [ ! -e empty.build ] || exit 0
-  mkdir -p "${!#}" && printf 'remote assets' > "${!#}/index.html"
+  mkdir -p "${!#}/assets" && printf 'remote assets' > "${!#}/index.html" && touch "${!#}/assets/$(cat asset.name 2>/dev/null || echo index.js)"
   exit $?
 fi
 [ "$1 $2" = "playwright test" ] || exit 0
@@ -217,6 +217,23 @@ class BrowserLaneTest(LaneHarness):
             run("build", status)
             self.assertEqual((self.web / "dist/index.html").read_text(), "remote assets")
             (self.web / marker).unlink()
+
+        def built() -> list[str]:
+            self.assertEqual(list(self.web.glob(".browser-lane.*")), [])
+            return sorted(p.relative_to(self.web / "dist").as_posix() for p in (self.web / "dist").rglob("*") if p.is_file())
+
+        (self.web / "dist/removed.txt").write_text("old")
+        (self.web / "asset.name").write_text("index-new.js")
+        run("build", 0)
+        self.assertEqual(built(), ["assets/index-new.js", "index.html"])
+        write_exe(self.fake / "mv", '#!/bin/sh\ncase "$*" in */new*) exit 1 ;; esac\nexec /usr/bin/mv "$@"\n')
+        (self.web / "asset.name").write_text("index-newer.js")
+        run("build", 75)
+        self.assertEqual(built(), ["assets/index-new.js", "index.html"])
+        (self.fake / "mv").unlink()
+        (self.web / "vite.config.ts").write_text("export default { build: { emptyOutDir: false } }\n")
+        run("build", 0)
+        self.assertEqual(built(), ["assets/index-new.js", "assets/index-newer.js", "index.html"])
 
         shell.unlink()
         run("e2e", 77)
