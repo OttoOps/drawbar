@@ -61,7 +61,7 @@ cl_require_cargo_repo() {
   for item in $offload_repos; do
     [ "${item%%:*}" != "$1" ] || return 0
   done
-  cl_refuse_local "$2" "This repository is not approved for Cargo uploads. Check drawbar agents status"
+  cl_refuse_local "$2" "${3:-This repository} is not approved for Cargo uploads. Check drawbar agents status"
 }
 
 cl_refuse_local() {
@@ -444,12 +444,16 @@ cl_cargo_config_file() {
 }
 
 cl_cargo_config_key() {
-  local f=$1 key=$2 seen=${3:-} real inc i
+  local f=$1 key=$2 seen=${3:-} real inc i value
   local -a incs=()
   real=$(readlink -f -- "$f") || return 1
   case $seen in *$'\n'"$real"$'\n'*) return 1 ;; esac
   seen=${seen:-$'\n'}$real$'\n'
-  cl_toml_build_key "$f" "$key" && return 0
+  if value=$(cl_toml_build_key "$f" "$key"); then
+    case $key:$value in target-dir:|target-dir:/*) ;; target-dir:*) value=$(dirname "$(dirname "$f")")/$value ;; esac
+    printf '%s\n' "$value"
+    return 0
+  fi
   while IFS= read -r inc; do
     case $inc in /*) ;; *) inc=$(dirname "$f")/$inc ;; esac
     incs+=("$inc")
@@ -996,8 +1000,23 @@ cl_snapshot_for() {
   if jq -e --arg n "$name" '.snapshots | index($n)' >/dev/null 2>&1 <<<"$CL_OUT"; then CL_FROM=$name; fi
 }
 
+# Prints the submodules checked out in the worktree at TOP, and those inside them, each NUL-terminated.
+cl_submodules() {
+  local top=$1 pre=${2:-} rec sub inside
+  while IFS= read -r -d '' rec; do
+    [[ $rec == 160000\ * ]] || continue
+    sub=$pre${rec#*$'\t'}
+    [ ! -L "$top/$sub" ] && [ -e "$top/$sub/.git" ] || continue
+    inside=$(git -C "$top/$sub" rev-parse --show-prefix 2>/dev/null) && [ -z "$inside" ] || continue
+    printf '%s\0' "$sub"
+    cl_submodules "$top" "$sub/"
+  done < <(git -C "$top/$pre" ls-files -s -z)
+}
+
+# Exits 77 under an agent policy when a checked-out submodule's own repository is not approved.
 cl_tar_worktree() {
-  local top=$1 out=$2 gd="" rc
+  local top=$1 out=$2 gd="" rc sub f
+  local -a subs=()
   local -a list=(git -C "$top" ls-files -z --cached --others --exclude-standard) locks=()
   if ! cl_in_git "$top"; then
     [ -f "$top/.gitignore" ] || { cl_say "$top has neither .git nor .gitignore, so ignored files cannot be left out"; return 1; }
@@ -1006,11 +1025,23 @@ cl_tar_worktree() {
     list=(git --git-dir="$gd" --work-tree="$top" -c core.bare=false ls-files -z --others --exclude-standard)
     locks=(git --git-dir="$gd" --work-tree="$top" -c core.bare=false ls-files -z --others --ignored --exclude-standard
            -- ':(glob)**/Cargo.lock' ':(glob,exclude)**/target/**')
+  else
+    mapfile -d '' -t subs < <(cl_submodules "$top")
+    for sub in ${subs[@]+"${subs[@]}"}; do
+      cl_require_cargo_repo "$(cl_repo_slug "$top/$sub")" "${CARGO_LANE_SUB:-cargo}" "The repository of submodule $sub"
+    done
   fi
-  ( cd "$top" && { "${list[@]}"; [ ${#locks[@]} = 0 ] || "${locks[@]}"; } \
+  ( cd "$top" && {
+        "${list[@]}"
+        [ ${#locks[@]} = 0 ] || "${locks[@]}"
+        for sub in ${subs[@]+"${subs[@]}"}; do
+          git -C "$sub" ls-files -z --cached --others --exclude-standard \
+            | while IFS= read -r -d '' f; do printf '%s\0' "$sub/$f"; done
+        done
+      } \
       | grep -z -v -E '(^|/)(\.env[^/]*|[^/]*\.pem|credentials[^/]*)$|/$|(^|/)mutants\.out(\.old)?/' \
       | while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done \
-      | sort -z -u | tar --null -T - -czf "$out" )
+      | sort -z -u | tar --null --no-recursion -T - -czf "$out" )
   rc=$?
   [ -z "$gd" ] || rm -rf "$gd"
   return $rc

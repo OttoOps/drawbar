@@ -57,6 +57,29 @@ return_outputs() {
   python3 -I "$here/../lib/artifacts.py" "$1" "$repo" "$DRAWBAR_BUILD_TO" "$work/exec.stdout" || return 75
 }
 
+# Prints the output boat exec reports on stdin, each stream on its own descriptor, and keeps all of it
+# in $work/exec.jsonl. Leaves the first MARKER out of stderr, however boat split it.
+exec_streams() {
+  local errors
+  mkfifo "$work/exec.errors" || return 1
+  jq -n --unbuffered -j --arg m "${1:-}" '
+    def held($s): [range(1; ([($s | length), ($m | length)] | min) + 1)
+      | select(. as $k | $m | startswith($s[($s | length) - $k:]))] | max // 0;
+    foreach ((inputs | select(.type == "stderr")), {type: "end"}) as $e
+      ({pend: "", done: ($m == ""), out: ""};
+       if $e.type == "end" then .out = .pend
+       elif .done then .out = $e.data
+       else (.pend + $e.data) as $s
+         | if ($s | contains($m)) then {pend: "", done: true, out: ($s | split($m) | join(""))}
+           else held($s) as $k | {pend: $s[($s | length) - $k:], done: false, out: $s[0:($s | length) - $k]} end
+       end;
+       .out)' < "$work/exec.errors" >&2 &
+  errors=$!
+  tee "$work/exec.jsonl" "$work/exec.errors" \
+    | jq --unbuffered -j --arg hide "${DRAWBAR_HIDE_JSON:-}" 'select(.type == "stdout" and $hide == "") | .data'
+  wait "$errors"
+}
+
 stop_child() {
   local n=0
   [ -n "${child:-}" ] || return 0
@@ -150,19 +173,7 @@ pool_run() {
   started=1
   (
     boat exec "$PL_ID" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; ${build_env}cd ~/$qrepo/$qrel && exec env CARGO_LANE_RUN=$token setsid -w sh -c $(printf '%q' "$inner") sh cargo $quoted" 2>"$work/boat.stderr" \
-      | tee "$work/exec.jsonl" \
-      | jq -n --unbuffered -j --arg hide "${DRAWBAR_HIDE_JSON:-}" --arg m "cargo-lane-started $token"$'\n' '
-          def held($s): [range(1; ([($s | length), ($m | length)] | min) + 1)
-            | select(. as $k | $m | startswith($s[($s | length) - $k:]))] | max // 0;
-          foreach ((inputs | select((.type == "stdout" and $hide == "") or .type == "stderr")), {type: "end"}) as $e
-            ({pend: "", done: false, out: ""};
-             if $e.type == "end" then .out = .pend
-             elif $e.type == "stdout" or .done then .out = $e.data
-             else (.pend + $e.data) as $s
-               | if ($s | contains($m)) then {pend: "", done: true, out: ($s | split($m) | join(""))}
-                 else held($s) as $k | {pend: $s[($s | length) - $k:], done: false, out: $s[0:($s | length) - $k]} end
-             end;
-             .out)'
+      | exec_streams "cargo-lane-started $token"$'\n'
     exit "${PIPESTATUS[0]}"
   ) 0<&0 &
   child=$!
@@ -223,6 +234,7 @@ gitless=""
 if top=$(git rev-parse --show-toplevel 2>/dev/null); then
   slug=$(cl_repo_slug "$top") || infra "no GitHub origin for $top"
 else
+  [ "${DRAWBAR_AGENT_POLICY:-standard}" = standard ] || cl_refuse_local boat-cargo "Approval covers a GitHub origin, and this directory is not in a Git worktree"
   gitless=1
   top=$(cl_cargo_root .) || infra "not in a git worktree or a Cargo project"
   slug=$(cl_manifest_repo "$top") || infra "no GitHub repository in $top/Cargo.toml"
@@ -298,8 +310,7 @@ cl_run_note cargo_start "$(cl_ms)"
 quoted=$(printf '%q ' "$@")
 (
   boat exec "$id" --timeout 0 -- "export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}; ${build_env}cd ~/$qrepo/$qrel && command -v cargo >/dev/null && : > ~/.cargo-lane-started && cargo $quoted" 2>"$work/boat.stderr" \
-    | tee "$work/exec.jsonl" \
-    | jq --unbuffered -j --arg hide "${DRAWBAR_HIDE_JSON:-}" 'select((.type=="stdout" and $hide=="") or .type=="stderr") | .data'
+    | exec_streams
   exit "${PIPESTATUS[0]}"
 ) 0<&0 &
 child=$!
