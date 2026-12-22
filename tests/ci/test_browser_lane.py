@@ -22,10 +22,12 @@ in_sandbox() {
 case $1 in
   snapshots)
     printf '%s\n' "$*" >> "$FAKE_LOG/boat.calls"
-    if [ -n "${FAKE_NO_GOLDEN:-}" ]; then echo '{"named":[],"saved":[]}'; else echo '{"named":[{"name":"golden-web-drawbar"}],"saved":[]}'; fi ;;
+    if [ -n "${FAKE_NO_GOLDEN:-}" ]; then echo '{"named":[],"saved":[]}'; else echo '{"named":[{"name":"golden-web-ottoops--drawbar"}],"saved":[]}'; fi ;;
   ssh)
     printf 'ssh %s\n' "$2" >> "$FAKE_LOG/boat.calls"
     id=$2; shift 3
+    [[ -z ${FAKE_LIST_LOST:-} || "$*" != *"; echo end; }" ]] || { in_sandbox "$id" "${*%% && *}"; exit 255; }
+    [[ -z ${FAKE_COPY_LOST:-} || "$*" != *"tar cf - -C $FAKE_COPY_LOST ."* ]] || { head -c 700 /dev/zero; exit 255; }
     in_sandbox "$id" "$*" ;;
   exec)
     printf 'exec %s\n' "$2" >> "$FAKE_LOG/boat.calls"
@@ -53,6 +55,7 @@ printf '%s\n' "$*" >> "$FAKE_LOG/npx.calls"
 [ "$1 $2" = "playwright test" ] || exit 0
 echo "playwright ran $*"
 mkdir -p test-results && echo trace > test-results/trace.zip
+[ -z "${REPORT:-}" ] || echo "${*: -1}" | tee "$REPORT" > test-results/trace.zip
 [[ " $* " != *" --shard=1/"* ]] || sleep 1.5
 if [[ " $* " == *" --shard=2/"* ]]; then
   printf '  1) [desktop] › a.spec.ts:2:1 › breaks\n\n    Error: no\n\n  1 failed\n    [desktop] › a.spec.ts:2:1 › breaks ───\n  3 passed (2.0s)\n'
@@ -101,7 +104,7 @@ class BrowserLaneTest(LaneHarness):
 
     def lane_env(self, **extra: str) -> dict[str, str]:
         env = self.env(FAKE_SANDBOX=str(self.sandbox), FAKE_POOL_BOAT=str(self.pool_boat), **extra)
-        for name in ("BROWSER_LANE", "BROWSER_LANE_RUN"):
+        for name in ("BROWSER_LANE", "BROWSER_LANE_RUN", "BROWSER_LANE_SHARD"):
             if name not in extra:
                 env.pop(name, None)
         return env
@@ -138,7 +141,7 @@ class BrowserLaneTest(LaneHarness):
         self.assertEqual(sorted(r.stdout.splitlines()), ["a.spec.ts new.spec.ts node_modules package-lock.json edited", "err"])
         self.assertEqual((self.git("status", "--porcelain"), self.git("count-objects")), before)
         (new,) = [c for c in self.calls("boat") if c.startswith("new ")]
-        self.assertIn("--from golden-web-drawbar", new)
+        self.assertIn("--from golden-web-ottoops--drawbar", new)
         self.assertIn("--type default", new)
         self.assertEqual(self.member()["status"], "free")
         (entry,) = self.decisions()
@@ -212,6 +215,37 @@ class BrowserLaneTest(LaneHarness):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual((self.web / "test-results" / "trace.zip").read_text(), "trace\n")
 
+    def test_a_run_whose_files_do_not_come_back_does_not_pass(self) -> None:
+        r = self.browser("--out", str(self.tmp / "shots"), "--", "true", FAKE_COPY_LOST="~/.browser-lane/out")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("could not copy the output", r.stderr)
+        self.assertNotIn("copied", r.stderr)
+        self.assertEqual(self.verbs().count("delete"), 1)
+        (self.web / "fail.spec.ts").write_text("fails\n")
+        r = self.browser("--", "npx", "playwright", "test", FAKE_COPY_LOST="test-results")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("could not copy test-results/ back", r.stderr)
+        self.assertEqual(self.verbs().count("delete"), 2)
+        r = self.browser("--", "npx", "playwright", "test", FAKE_LIST_LOST="1")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("could not look for test-results/", r.stderr)
+        self.assertEqual(self.verbs().count("delete"), 3)
+        for n, change in enumerate(("rm -rf ../web", "mkdir test-results; chmod 0 ."), 4):
+            r = self.browser("--", "bash", "-c", f"{change}; exit 6")
+            self.assertEqual(r.returncode, 6, r.stderr)
+            self.assertIn("could not look for test-results/", r.stderr)
+            self.assertEqual(self.verbs().count("delete"), n)
+
+    def test_linked_test_results_stay_in_the_sandbox(self) -> None:
+        (self.web / "test-results").mkdir()
+        (self.web / "test-results" / "trace.zip").write_text("mine\n")
+        make = "mkdir ../real && echo trace > ../real/trace.zip && ln -s ../real test-results; exit 6"
+        r = self.browser("--", "bash", "-c", make)
+        self.assertEqual(r.returncode, 6, r.stderr)
+        self.assertIn("could not copy test-results/ back", r.stderr)
+        self.assertNotIn("copied", r.stderr)
+        self.assertEqual((self.web / "test-results" / "trace.zip").read_text(), "mine\n")
+
     def test_tracked_test_results_are_never_overwritten(self) -> None:
         (self.repo / ".gitignore").write_text("node_modules/\n")
         (self.web / "test-results").mkdir()
@@ -252,6 +286,10 @@ class BrowserLaneTest(LaneHarness):
         r = self.browser("--with", str(kit), "--out", str(out), "--", "env", "O=@out/b", "bash", "-c", 'cp "$1" "$O"', "_", "@with/a",
                          BROWSER_LANE="local")
         self.assertEqual((r.returncode, (out / "b").read_text()), (0, "kit\n"), r.stderr)
+        write_exe(self.fake / "npx", '#!/usr/bin/env bash\necho "$*"\n')
+        r = self.browser("--shards", "3", "--", "npx", "playwright", "test", BROWSER_LANE="local")
+        self.assertEqual((r.returncode, r.stdout), (0, "playwright test --workers=4\n"), r.stderr)
+        self.assertIn("running all of it once", r.stderr)
         self.assertEqual(self.calls("boat"), [])
 
     def test_a_run_inside_a_run_runs_the_command_itself(self) -> None:
@@ -321,6 +359,16 @@ class BrowserLaneTest(LaneHarness):
         self.assertTrue(r.stdout.endswith("== failed tests of all 3 shards\n    [desktop] › a.spec.ts:2:1 › breaks\n"), r.stdout)
         self.assertEqual(self.verbs().count("new"), 3)
 
+    def test_each_shards_files_come_back_to_their_own_directory(self) -> None:
+        (self.web / "fail.spec.ts").write_text("fails\n")
+        out = self.tmp / "shots"
+        r = self.browser("--shards", "2", "--out", str(out), "--", "env", "REPORT=@out/report", "npx", "playwright", "test")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        for i in (1, 2):
+            self.assertEqual((out / f"shard-{i}" / "report").read_text(), f"--shard={i}/2\n")
+            self.assertEqual((self.web / "test-results" / f"shard-{i}" / "trace.zip").read_text(), f"--shard={i}/2\n")
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["shard-1", "shard-2"])
+
     def test_bad_arguments_exit_2(self) -> None:
         for args in ([], ["--"], ["--shards", "0", "--", "true"], ["--shards", "2", "--", "true"], ["--out"], ["--with", "/nonexistent", "--", "true"],
                      ["--nope", "true"]):
@@ -340,7 +388,7 @@ class BrowserLaneTest(LaneHarness):
         self.set_config(browser_repos="OttoOps/drawbar", golden_repos="", snapshot_base="rust-base")
         r = subprocess.run(["cargo-lane", "golden"], cwd=self.repo, env=self.lane_env(), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.log / "snapshots.saved").read_text(), "golden-web-drawbar\n")
+        self.assertEqual((self.log / "snapshots.saved").read_text(), "golden-web-ottoops--drawbar\n")
         self.assertEqual(self.calls("npm"), ["web ci --no-audit --no-fund --silent"])
         (new,) = [c for c in self.calls("boat") if c.startswith("new ")]
         self.assertIn("--no-env", new)

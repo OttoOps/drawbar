@@ -39,13 +39,13 @@ Chosen: option 1.
   the worktree, runs the command, streams its output and exits with its code.
   Exit 75 and 77 mean what they mean in ADR 0041.
 - **The sandbox.** It comes from
-  `drawbar pool acquire agent -- --from golden-web-REPO --type TYPE`. The agent
-  class pools by shape, so runs of one repository reuse one warm sandbox. A run
-  that ends hands it back. One that was interrupted, lost, or failed before the
+  `drawbar pool acquire agent -- --from golden-web-OWNER--REPO --type TYPE`. The
+  agent class pools by shape, so runs of one repository reuse one warm sandbox.
+  A run that ends hands it back. One that was interrupted, lost, or failed before the
   command started retires it.
-- **The snapshot.** `browser-lane golden` builds `golden-web-REPO` in a one-shot
-  sandbox (ADR 0045) with the packages, the browser and the desktop's fonts.
-  One-shot sandboxes are made with `--no-env`, and boat keeps that for every
+- **The snapshot.** `browser-lane golden` builds `golden-web-OWNER--REPO` in a
+  one-shot sandbox (ADR 0045) with the packages, the browser and the desktop's
+  fonts. One-shot sandboxes are made with `--no-env`, and boat keeps that for every
   sandbox started from their snapshot. So the lane does not pass `--no-env`
   itself, which would make the pool delete the sandbox after each run (ADR
   0044). Each run checks for logins before it sends a file.
