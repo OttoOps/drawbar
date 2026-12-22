@@ -155,31 +155,29 @@ jobs:
           if-no-files-found: error
 
   sign-macos:
-    name: sign (${{ matrix.target }})
+    name: sign (macOS)
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version, build]
     environment: release
     permissions: {}
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-15
     env:
-      TARGET: ${{ matrix.target }}
+      TARGETS: aarch64-apple-darwin x86_64-apple-darwin
       VERSION: ${{ needs.version.outputs.version }}
-      ARCHIVE: drawbar-${{ needs.version.outputs.version }}-${{ matrix.target }}
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: unsigned-${{ env.ARCHIVE }}
+          pattern: unsigned-*
           path: dist
-      - name: Unpack the archive
+          merge-multiple: true
+      - name: Unpack the archives
         working-directory: dist
         run: |
-          tar -xzf "$ARCHIVE.tar.gz"
-          rm "$ARCHIVE.tar.gz"
-          echo "BIN=$PWD/$ARCHIVE/drawbar" >> "$GITHUB_ENV"
+          for target in $TARGETS; do
+            archive="drawbar-$VERSION-$target.tar.gz"
+            tar -xzf "$archive"
+            rm "$archive"
+          done
           echo "KEYCHAIN=$RUNNER_TEMP/signing.keychain-db" >> "$GITHUB_ENV"
       - name: Check for the macOS signing secrets
         env:
@@ -235,15 +233,18 @@ jobs:
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          codesign --force --timestamp --options runtime \
-            --identifier com.ottoops.drawbar \
-            --keychain "$KEYCHAIN" --sign "$IDENTITY" "$BIN"
-          codesign --verify --strict --verbose=2 "$BIN"
-          details=$(codesign --display --verbose=2 "$BIN" 2>&1)
-          echo "$details"
-          grep -q '^Authority=Developer ID Application: ' <<< "$details"
-          grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$details"
-          grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(runtime\)' <<< "$details"
+          for target in $TARGETS; do
+            bin="dist/drawbar-$VERSION-$target/drawbar"
+            codesign --force --timestamp --options runtime \
+              --identifier com.ottoops.drawbar \
+              --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
+            codesign --verify --strict --verbose=2 "$bin"
+            details=$(codesign --display --verbose=2 "$bin" 2>&1)
+            echo "$details"
+            grep -q '^Authority=Developer ID Application: ' <<< "$details"
+            grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$details"
+            grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(runtime\)' <<< "$details"
+          done
       - name: Notarize
         env:
           APPSTORE_KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
@@ -251,9 +252,13 @@ jobs:
           APPSTORE_PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
         run: |
           key="$RUNNER_TEMP/AuthKey_$APPSTORE_KEY_ID.p8"
-          zip="$RUNNER_TEMP/$ARCHIVE-notarize.zip"
+          zip="$RUNNER_TEMP/drawbar-$VERSION-notarize.zip"
           (umask 077 && printf '%s\n' "$APPSTORE_PRIVATE_KEY" > "$key")
-          ditto -c -k --keepParent "$BIN" "$zip"
+          for target in $TARGETS; do
+            mkdir -p "$RUNNER_TEMP/notarize/$target"
+            cp "dist/drawbar-$VERSION-$target/drawbar" "$RUNNER_TEMP/notarize/$target/drawbar"
+          done
+          ditto -c -k "$RUNNER_TEMP/notarize" "$zip"
           set +e
           xcrun notarytool submit "$zip" --key "$key" --key-id "$APPSTORE_KEY_ID" \
             --issuer "$APPSTORE_ISSUER_ID" --wait --timeout 30m --output-format json \
@@ -269,30 +274,34 @@ jobs:
           fi
           rm -f "$key" "$zip"
           if [ "$rc" -ne 0 ] || [ "$status" != Accepted ]; then
-            echo "::error::notarization of $BIN ended with status '${status:-unknown}' (notarytool exit $rc)"
+            echo "::error::notarization ended with status '${status:-unknown}' (notarytool exit $rc)"
             exit 1
           fi
           echo "Notarization $id: Accepted"
-      - name: Gatekeeper accepts the notarized binary
+      - name: Gatekeeper accepts the notarized binaries
         run: |
-          for attempt in $(seq 10); do
-            if spctl --assess --type open --context context:primary-signature --ignore-cache --no-cache \
-                --verbose=2 "$BIN" 2> "$RUNNER_TEMP/spctl.txt" \
-              && grep -q 'source=Notarized Developer ID' "$RUNNER_TEMP/spctl.txt"; then
+          accepted() {
+            for attempt in $(seq 10); do
+              if spctl --assess --type open --context context:primary-signature --ignore-cache --no-cache \
+                  --verbose=2 "$1" 2> "$RUNNER_TEMP/spctl.txt" \
+                && grep -q 'source=Notarized Developer ID' "$RUNNER_TEMP/spctl.txt"; then
+                cat "$RUNNER_TEMP/spctl.txt"
+                return 0
+              fi
               cat "$RUNNER_TEMP/spctl.txt"
-              exit 0
-            fi
-            cat "$RUNNER_TEMP/spctl.txt"
-            echo "attempt $attempt: the notarization ticket is not visible to Gatekeeper yet"
-            sleep 15
+              echo "attempt $attempt: the notarization ticket is not visible to Gatekeeper yet"
+              sleep 15
+            done
+            return 1
+          }
+          for target in $TARGETS; do
+            accepted "dist/drawbar-$VERSION-$target/drawbar"
           done
-          exit 1
       - name: A quarantined copy runs
-        if: matrix.target == 'aarch64-apple-darwin'
         run: |
           copy="$RUNNER_TEMP/quarantined/drawbar"
           mkdir -p "$(dirname "$copy")"
-          cp "$BIN" "$copy"
+          cp "dist/drawbar-$VERSION-aarch64-apple-darwin/drawbar" "$copy"
           xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$copy"
           got=$(perl -e 'alarm 60; exec @ARGV' "$copy" --version)
           test "$got" = "drawbar $VERSION"
@@ -303,15 +312,23 @@ jobs:
           if [ -e "$KEYCHAIN" ]; then
             security delete-keychain "$KEYCHAIN"
           fi
-      - name: Repackage the signed binary
+      - name: Repackage the signed binaries
         working-directory: dist
         env:
           COPYFILE_DISABLE: "1"
-        run: tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
+        run: |
+          for target in $TARGETS; do
+            tar -czf "drawbar-$VERSION-$target.tar.gz" "drawbar-$VERSION-$target"
+          done
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.ARCHIVE }}
-          path: dist/${{ env.ARCHIVE }}.tar.gz
+          name: drawbar-${{ env.VERSION }}-aarch64-apple-darwin
+          path: dist/drawbar-${{ env.VERSION }}-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drawbar-${{ env.VERSION }}-x86_64-apple-darwin
+          path: dist/drawbar-${{ env.VERSION }}-x86_64-apple-darwin.tar.gz
           if-no-files-found: error
 
   checksums:
