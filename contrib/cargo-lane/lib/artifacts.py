@@ -12,8 +12,8 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 
-def outputs(log: Path, repo: str) -> set[str]:
-    paths: set[str] = set()
+def outputs(log: Path, repo: str) -> dict[str, str]:
+    paths: dict[str, str] = {}
     finished = False
     with log.open() as messages:
         for raw in messages:
@@ -34,10 +34,24 @@ def outputs(log: Path, repo: str) -> set[str]:
                 if len(parts) not in (2, 3) or any(p in ("deps", "build", "incremental") for p in parts[:-1]):
                     continue
                 if name == message.get("executable") or name.endswith((".rlib", ".so", ".a", ".dylib", ".dll", ".lib", ".wasm")):
-                    paths.add(relative)
+                    paths[name] = relative
     if not finished:
         raise ValueError("missing successful Cargo build-finished message")
     return paths
+
+
+def emit_messages(log: Path, paths: dict[str, str], target: Path) -> None:
+    local = {name: str(target / relative) for name, relative in paths.items()}
+    with log.open() as messages:
+        for raw in messages:
+            message = json.loads(raw)
+            if message.get("reason") == "compiler-artifact":
+                message["filenames"] = [local.get(name, name) for name in message["filenames"]]
+                if message.get("executable") in local:
+                    message["executable"] = local[message["executable"]]
+                print(json.dumps(message, separators=(",", ":")))
+            else:
+                sys.stdout.write(raw)
 
 
 def destination(target: Path, relative: str) -> Path:
@@ -94,7 +108,11 @@ def fetch(sandbox: str, repo: str, target: Path, names: set[str]) -> None:
 if __name__ == "__main__":
     try:
         box, repository, directory, log_path = sys.argv[1:]
-        fetch(box, repository, Path(directory).absolute(), outputs(Path(log_path), repository))
+        log, target = Path(log_path), Path(directory).absolute()
+        paths = outputs(log, repository)
+        fetch(box, repository, target, set(paths.values()))
+        if not os.environ.get("DRAWBAR_HIDE_JSON"):
+            emit_messages(log, paths, target)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError, subprocess.CalledProcessError) as error:
         print(f"cargo-lane: build succeeded on Boat, could not return outputs ({error})", file=sys.stderr)
         sys.exit(75)

@@ -199,6 +199,10 @@ case $1 in
         [ -z "${FAKE_EXEC_HOLD:-}" ] || { echo started >> "$FAKE_LOG/exec.held"; sleep "$FAKE_EXEC_HOLD" >/dev/null 2>&1; }
         echo '{"type":"stderr","data":"   Compiling sample v0.1.0\n"}'
         if [[ "$*" == *"CARGO_TARGET_DIR="* ]]; then
+          if [ "${FAKE_REMOTE_EXIT:-0}" != 0 ]; then
+            jq -nc '{type:"stdout",data:"{\"reason\":\"compiler-message\"}\n{\"reason\":\"build-finished\",\"success\":false}\n"}'
+            exit "$FAKE_REMOTE_EXIT"
+          fi
           profile=debug
           [[ " $* " != *" --release "* ]] || profile=release
           echo "$profile" > "$FAKE_LOG/profile"
@@ -722,7 +726,11 @@ class CargoLaneTest(LaneHarness):
         path = self.tmp / "requested target"
         r = self.boat_only("build", "--target-dir", str(path), "--message-format=json")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("compiler-artifact", r.stdout)
+        artifact, finished = map(json.loads, r.stdout.splitlines())
+        self.assertEqual(artifact["reason"], "compiler-artifact")
+        self.assertEqual(artifact["executable"], str(path / "debug/sample"))
+        self.assertEqual(artifact["filenames"], [str(path / "debug/sample"), "/home/user/drawbar/target/debug/deps/libdep.rlib"])
+        self.assertEqual(finished, {"reason": "build-finished", "success": True})
         self.assertTrue((path / "debug/sample").is_file())
         self.assertNotIn(str(path), (self.log / "boat.exec").read_text().splitlines()[0])
         r = self.boat_only("build", "--release")
@@ -745,6 +753,17 @@ class CargoLaneTest(LaneHarness):
         r = self.boat_only("build")
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
         self.assertIn("Compiling sample", r.stderr)
+
+    def test_json_does_not_report_artifacts_before_a_successful_transfer(self) -> None:
+        self.contended()
+        r = self.boat_only("build", "--message-format=json", FAKE_COPY_FAILS="1")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertFalse((self.repo / "target/debug/sample").exists())
+        r = self.boat_only("build", "--message-format=json", FAKE_REMOTE_EXIT="101")
+        self.assertEqual(r.returncode, 101, r.stderr)
+        self.assertEqual([json.loads(line) for line in r.stdout.splitlines()],
+                         [{"reason": "compiler-message"}, {"reason": "build-finished", "success": False}])
 
     @unittest.skipUnless(shutil.which("cargo"), "needs cargo metadata")
     def test_boat_build_returns_outputs_to_the_configured_target_directory(self) -> None:

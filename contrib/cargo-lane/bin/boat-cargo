@@ -54,13 +54,17 @@ infra() {
 
 return_outputs() {
   [ -n "${DRAWBAR_BUILD_TO:-}" ] || return 0
+  if [ "$2" != 0 ]; then
+    [ -n "${DRAWBAR_HIDE_JSON:-}" ] || cat "$work/exec.stdout"
+    return 0
+  fi
   python3 -I "$here/../lib/artifacts.py" "$1" "$repo" "$DRAWBAR_BUILD_TO" "$work/exec.stdout" || return 75
 }
 
 # Prints the output boat exec reports on stdin, each stream on its own descriptor, and keeps all of it
 # in $work/exec.jsonl. Leaves the first MARKER out of stderr, however boat split it.
 exec_streams() {
-  tee "$work/exec.jsonl" | jq -n --unbuffered -j --arg m "${1:-}" --arg hide "${DRAWBAR_HIDE_JSON:-}" '
+  tee "$work/exec.jsonl" | jq -n --unbuffered -j --arg m "${1:-}" --arg hide "${DRAWBAR_BUILD_TO:-}" '
     def held($s): [range(1; ([($s | length), ($m | length)] | min) + 1)
       | select(. as $k | $m | startswith($s[($s | length) - $k:]))] | max // 0;
     foreach ((inputs | select(.type == "stderr" or (.type == "stdout" and $hide == ""))), {type: "end"}) as $e
@@ -218,7 +222,7 @@ pool_run() {
     fi
   fi
   started=0
-  if [ "$code" = 0 ]; then return_outputs "$PL_ID" || return $?; fi
+  return_outputs "$PL_ID" "$code" || return $?
   cl_run_note cargo_end "$(cl_ms)"
   cl_say "cargo finished on boat with exit $code after $(( $(date +%s)-t0 )) s"
   return "$code"
@@ -349,8 +353,8 @@ if [ "$code" != 0 ]; then
     fi
   fi
 else
-  return_outputs "$id" || exit $?
   cl_run_note cargo_end "$(cl_ms)"
 fi
+return_outputs "$id" "$code" || exit $?
 cl_say "cargo finished on boat with exit $code after $(( $(date +%s)-t0 )) s"
 exit "$code"

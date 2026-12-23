@@ -77,10 +77,11 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
   target directory. Without `--target-dir`, Drawbar asks local `cargo metadata`
   for the path, including Cargo's environment and config settings. This runs
   offline without resolving dependencies. If it fails, specify `--target-dir`.
-  Returning artifacts needs Python 3 locally. Dependencies and incremental
-  build caches stay in the sandbox. Out-of-tree manifests, local installs and
-  automatic source fixes need a local exception. Mutant grading still has to
-  pass its cost check. Enable `mutants_remote = "auto"` to use it.
+  Drawbar uses Python 3 to copy artifacts back, then prints Cargo JSON with
+  local paths for the returned files in `executable` and `filenames`.
+  Dependencies and incremental build caches stay in the sandbox. Out-of-tree
+  manifests, local installs and automatic source fixes need a local exception.
+  Set `mutants_remote = "auto"` for mutant grading within the cost limit.
 - Prefer `browser-lane -- COMMAND...` for whole npm scripts, Node helpers and
   screenshots. Only the sandbox's environment travels with the run. Pass
   required values explicitly with `env`. Use `--with` for a helper directory and
@@ -88,11 +89,13 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
 - With the npm shell active, ordinary `npx playwright test`, `npm exec` and npm
   scripts that call `playwright test`, `vitest run`, `tsc --noEmit` or
   `vite build` also use Boat. Vite builds replace a Git-ignored `dist/` once the
-  transfer succeeds and the new files pass validation. A build that sets
-  `emptyOutDir` to `false` on its command line or literally in its Vite config
-  adds to `dist/`. A failed transfer leaves the last build in place. Automatic
-  output refuses links, special files and nested repositories.
-  Use the explicit lane for custom output paths or an entire multi-step script.
+  transfer succeeds and the new files pass validation. If Vite keeps existing
+  files on Boat (`emptyOutDir: false`), Drawbar also keeps them here.
+  A failed transfer leaves the last build in place. Automatic output requires
+  the current project root and refuses links, special files and nested
+  repositories. For a different root or output directory, name both paths
+  explicitly with `browser-lane --out app/dist -- npx vite build app --outDir @out`.
+  Use the explicit lane for an entire multi-step script.
   Custom browser commands such as an `e2e` script that starts a Node helper
   can stop with exit 77. Use `browser-lane -- npm run e2e` for the entire
   script. For screenshots, use `--out` and `@out`. Check `drawbar doctor` in
