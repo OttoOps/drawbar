@@ -80,7 +80,7 @@ case $step in
   with)
     tar xf - --no-same-owner -C "$meta/with" || fail "could not read the --with directory"
     ;;
-  run)
+  run|vite)
     repo=$1 rel=$2 token=$3; shift 3
     cd "$HOME/$repo/$rel" || exit 75
     export BROWSER_LANE_RUN=$meta/$token
@@ -92,8 +92,15 @@ case $step in
       esac
       args+=("$a")
     done
+    if [ "$step" = vite ]; then
+      # Vite removes this file exactly when its effective build empties dist.
+      mkdir dist && touch "dist/.drawbar-$token" || fail "could not prepare a clean dist directory"
+    fi
     "${args[@]}"
     code=$?
+    if [ "$step" = vite ] && [ "$code" = 0 ]; then
+      [ ! -L dist ] && mv -T -- dist "$meta/out" || fail "could not collect dist"
+    fi
     echo "$code" > "$meta/result.$token"
     exit "$code"
     ;;
@@ -110,13 +117,13 @@ case $step in
     rm -rf "${HOME:?}/$repo"
     git clone -q --depth 1 "https://github.com/$slug" "$HOME/$repo" || fail "could not clone $slug"
     cd "$HOME/$repo" || exit 1
-    while IFS= read -r lock; do
-      grep -q '"node_modules/playwright-core"' "$lock" || continue
+    while IFS= read -r -d '' lock; do
+      found=1
+      grep -Eq '"node_modules/(playwright-core|vite|vitest)"' "$lock" || continue
       echo "installing $(dirname "$lock")"
       ( cd "$(dirname "$lock")" && install_packages ) || exit 1
-      found=1
-    done < <(git ls-files 'package-lock.json' '**/package-lock.json')
-    [ -n "${found:-}" ] || fail "no package-lock.json in $slug holds Playwright"
+    done < <(git ls-files -z 'package-lock.json' '**/package-lock.json')
+    [ -n "${found:-}" ] || fail "no package-lock.json in $slug"
     git log -1 --format='%h %s'
     ;;
   *) fail "unknown step $step" ;;

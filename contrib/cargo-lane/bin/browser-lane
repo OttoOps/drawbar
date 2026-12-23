@@ -291,23 +291,21 @@ copy_output() {
   } 9<.
 }
 
-# Whether this Vite build adds to dist/ rather than emptying it first.
-keeps_dist() {
-  local a prev="" empty=""
-  local -a configs=(vite.config.*)
-  for a in "$@"; do
-    case $prev in
-      -c|--config) configs=("$a") ;;
-      --emptyOutDir) [ "$a" != false ] || return 0 ;;
+vite_default_root() {
+  [ "${1:-}" = build ] || return 1
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -c|--config|-m|--mode|-l|--logLevel|--base|--target|--assetsDir|--assetsInlineLimit|--configLoader)
+        [ "$#" -gt 1 ] || return 1
+        shift ;;
+      --emptyOutDir) case ${2:-} in true|false) shift ;; esac ;;
+      --) return 1 ;;
+      -*|.) ;;
+      *) return 1 ;;
     esac
-    case $a in
-      --no-emptyOutDir|--emptyOutDir=false) return 0 ;;
-      --emptyOutDir|--emptyOutDir=true) empty=1 ;;
-      --config=*) configs=("${a#*=}") ;;
-    esac
-    prev=$a
+    shift
   done
-  [ -z "$empty" ] && grep -Eqs "emptyOutDir[\"']?[[:space:]]*:[[:space:]]*false" -- "${configs[@]}"
 }
 
 # Unpacks the archive on stdin into DIR without its links, which could lead a later copy out of DIR.
@@ -317,7 +315,11 @@ unpack() {
     && links=$(find "$t" -type l | wc -l) || return 1
   [ "$links" = 0 ] || cl_say "left $links links out of $1"
   if [ -n "$vite_build" ] && [ "$1" = "$out" ]; then
-    [ -n "$(find "$t" -type f -print -quit)" ] || { cl_say "Vite produced no files"; return 1; }
+    if [ -f "$t/.drawbar-$token" ]; then
+      vite_build=add
+      rm -- "$t/.drawbar-$token" || return 1
+    fi
+    [ -n "$(find "$t" -type f -print -quit)" ] || { cl_say "Vite produced no files in dist/. Use browser-lane --out DIR for custom outputs"; return 1; }
     replace_out "$t"
     return
   fi
@@ -373,7 +375,7 @@ run_on_boat() {
   running=1
   printf -v cmd '%q ' "$@"
   (
-    boat exec "$id" --timeout 0 -- "$(remote_script) run $(printf '%q ' "$repo" "$rel" "$token") $cmd" 2>"$work/boat.stderr" \
+    boat exec "$id" --timeout 0 -- "$(remote_script) ${vite_build:-run} $(printf '%q ' "$repo" "$rel" "$token") $cmd" 2>"$work/boat.stderr" \
       | jq -j --unbuffered 'select(.type == "stdout" or .type == "stderr") | .data'
     exit "${PIPESTATUS[0]}"
   ) &
@@ -454,11 +456,12 @@ if [ "${1:-}" = --npm-command ] && [ -n "${DRAWBAR_NPM_PATH:-}" ]; then
       done
       case $tool in
         vite)
+          vite_default_root "$@" || cl_refuse_local browser "For a different Vite root use browser-lane --out DIR -- npx vite build ROOT --outDir @out"
           if ! vite_destination; then
             cl_refuse_local browser "Automatic Vite output needs a Git-ignored dist directory"
           fi
-          if keeps_dist "$@"; then vite_build=add; else vite_build=replace; fi
-          set -- -- npx vite "$@" --outDir @out ;;
+          vite_build=vite
+          set -- -- npx vite "$@" ;;
         tsc)
           [ -z "$emit" ] || cl_refuse_local browser "Use tsc --noEmit to check types or browser-lane --out DIR with @out for generated files"
           set -- -- npx tsc "$@" ;;

@@ -33,11 +33,12 @@ browser-lane --shards 6 -- npx playwright test
    ```
 
    It clones the repository's default branch from GitHub in a one-shot sandbox
-   from the pool, so the repository must be public. For each
-   `package-lock.json` that holds Playwright, it runs `npm ci` and installs
-   Playwright's headless Chromium. It also copies the fonts this machine uses for
-   `system-ui`, `sans-serif`, `serif` and `monospace`, so text in screenshots
-   looks as it does here. It saves the sandbox as
+   from the pool, so the repository must be public. The snapshot runs `npm ci`
+   for packages whose lockfile includes Playwright, Vite or Vitest. Other npm
+   projects install dependencies on their first run. Only projects with
+   Playwright install headless Chromium. The snapshot also copies this
+   machine's `system-ui`, `sans-serif`, `serif` and `monospace` fonts so text
+   in screenshots looks as it does here. It saves the sandbox as
    `web-golden-<owner>--<repo>`, in lowercase.
 
    `cargo-lane golden` with no repository does the same after the cargo

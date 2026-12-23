@@ -50,7 +50,8 @@ esac
 SANDBOX_NPM = r"""#!/usr/bin/env bash
 printf '%s %s\n' "${PWD##*/}" "$*" >> "$FAKE_LOG/npm.calls"
 [ ! -e "$FAKE_LOG/npm.fails" ] || exit 1
-mkdir -p node_modules/playwright-core
+mkdir -p node_modules
+if grep -q '"node_modules/playwright-core"' package-lock.json; then mkdir -p node_modules/playwright-core; fi
 """
 
 SANDBOX_NPX = r"""#!/usr/bin/env bash
@@ -58,9 +59,14 @@ printf '%s\n' "$*" >> "$FAKE_LOG/npx.calls"
 if [ "$1 $2" = "vite build" ]; then
   [ ! -e fail.build ] || exit 1
   [ ! -e empty.build ] || exit 0
-  mkdir -p "${!#}/assets" && printf 'remote assets' > "${!#}/index.html" || exit 1
-  touch "${!#}/assets/$(cat asset.name 2>/dev/null || echo index.js)" || exit 1
-  [ ! -e linked.build ] || ln -s /tmp "${!#}/linked"
+  dest=dist
+  [[ " $* " != *" --outDir "* ]] || dest=${!#}
+  if [[ " $* " == *" --emptyOutDir "* ]] || ! grep -qs 'emptyOutDir: false' vite.config.ts; then
+    rm -f -- "$dest"/.drawbar-*
+  fi
+  mkdir -p "$dest/assets" && printf 'remote assets' > "$dest/index.html" || exit 1
+  touch "$dest/assets/$(cat asset.name 2>/dev/null || echo index.js)" || exit 1
+  [ ! -e linked.build ] || ln -s /tmp "$dest/linked"
   exit $?
 fi
 [ "$1 $2" = "playwright test" ] || exit 0
@@ -124,9 +130,39 @@ class BrowserLaneTest(LaneHarness):
         return subprocess.run(["browser-lane", *args], cwd=cwd or self.web, env=self.lane_env(**extra),
                               capture_output=True, text=True, check=False, timeout=60)
 
-    def vite(self, **extra: str) -> subprocess.CompletedProcess[str]:
-        return self.browser("--npm-command", "vite", "build", cwd=self.web, T3CODE_THREAD_ID="agent",
+    def vite(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return self.browser("--npm-command", "vite", "build", *args, cwd=self.web, T3CODE_THREAD_ID="agent",
                             DRAWBAR_AGENT_POLICY="boat", DRAWBAR_NPM_PATH=os.environ["PATH"], **extra)
+
+    def test_vite_does_not_replace_the_parent_build_for_a_different_root(self) -> None:
+        (self.web / "app").mkdir()
+        (self.web / "app/index.html").touch()
+        (self.web / "dist").mkdir()
+        previous = self.web / "dist/index.html"
+        previous.write_text("parent")
+        for args in [("app",), ("--mode", "production", "app")]:
+            result = self.vite(*args)
+            self.assertEqual(result.returncode, 77, result.stderr)
+            self.assertIn("--out", result.stderr)
+            self.assertEqual(previous.read_text(), "parent")
+        self.assertEqual(self.calls("boat"), [])
+
+    def test_vite_follows_the_active_builds_output_policy(self) -> None:
+        (self.web / "dist").mkdir()
+        stale = self.web / "dist/old.js"
+        stale.touch()
+        active = self.web / "vite.config.ts"
+        active.write_text("export default { build: { emptyOutDir: true } }")
+        (self.web / "vite.config.legacy.ts").write_text("export default { build: { emptyOutDir: false } }")
+        self.assertEqual(self.vite("--mode", "production").returncode, 0)
+        self.assertFalse(stale.exists())
+        stale.touch()
+        active.write_text("export default { build: { emptyOutDir: false } }")
+        self.assertEqual(self.vite().returncode, 0)
+        self.assertTrue(stale.exists())
+        self.assertEqual(self.vite("--emptyOutDir").returncode, 0)
+        self.assertFalse(stale.exists())
+        self.assertFalse(list((self.web / "dist").glob(".drawbar-*")))
 
     def test_automatic_vite_replaces_only_a_complete_ignored_tree(self) -> None:
         dist = self.web / "dist"
@@ -696,6 +732,17 @@ exec /usr/bin/mv "$@"
         self.assertEqual((home / ".local/share/fonts/lane/Acme-Regular.ttf").read_text(), "font")
         self.assertIn("<string>Acme &amp; Sons</string>", (home / ".config/fontconfig/fonts.conf").read_text())
         self.assertEqual(self.verbs().count("delete"), 1)
+
+    def test_vite_only_project_can_prepare_a_snapshot_without_installing_chromium(self) -> None:
+        (self.web / "package-lock.json").write_text('{"packages":{"node_modules/vite":{}}}')
+        self.git("commit", "-qam", "vite only")
+        r = self.browser("golden", "OttoOps/drawbar")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.log / "snapshots.saved").read_text(), "web-golden-ottoops--drawbar\n")
+        r = self.vite()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("web ci --no-audit --no-fund --silent", self.calls("npm"))
+        self.assertFalse(any(call.startswith("playwright install") for call in self.calls("npx")))
 
     def test_a_failed_golden_build_saves_nothing(self) -> None:
         (self.log / "npm.fails").touch()
