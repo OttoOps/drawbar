@@ -17,7 +17,7 @@ pub mod install;
 pub mod lane;
 pub mod lease;
 pub mod maintenance;
-mod operation;
+pub mod operation;
 pub mod output;
 #[cfg(target_os = "linux")]
 pub mod pool;

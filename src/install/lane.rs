@@ -40,10 +40,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use sha2::Sha256;
+
 use super::{Layout, Loaded, Options, Slot, UNIT_HEADER, classify, fragments, loads_ours, systemctl, unit_is_ours};
 use crate::config::convert::{Conversion, Report, What, moved_path};
 use crate::config::{self, ConfigError};
 use crate::lane::{self as embedded, Removal};
+use crate::operation::Refusal;
 
 /// The cargo lane's systemd user units, by file name, from `contrib/cargo-lane/systemd`. The
 /// services' `@PREFIX@` and `@PATH@` are filled in when install writes them.
@@ -1139,9 +1142,24 @@ fn switched_off(layout: &Layout) -> String {
 }
 
 impl Plan {
-    pub(super) fn describe(&self, layout: &Layout, refresh: bool, changes: &mut Vec<String>) -> Result<(), String> {
-        if self.moving.is_some() || !self.missing.is_empty() {
-            return Err("a lane migration or new links need a standalone install".into());
+    /// Adds what this plan changes to `changes` and the unit files it writes to `hash`, for
+    /// `install --plan`. Returns whether systemd reloads.
+    pub(super) fn describe(
+        &self,
+        layout: &Layout,
+        refresh: bool,
+        hash: &mut Sha256,
+        changes: &mut Vec<String>,
+    ) -> Result<bool, Refusal> {
+        let unsupported = |what: &str| Refusal::new("unsupported-change", what);
+        if self.moving.is_some() {
+            return Err(unsupported("moving cargo-lane's old config needs `drawbar install` or `drawbar update`"));
+        }
+        if !self.missing.is_empty() {
+            return Err(unsupported(&format!(
+                "a managed update adds no link, and ~/.local/bin lacks {}; run `drawbar update`",
+                self.missing.join(", ")
+            )));
         }
         if self.linked {
             changes.push("Prepare the bundled build lane and preserve its policy".into());
@@ -1152,7 +1170,7 @@ impl Plan {
                     changes.push("Leave Cargo and browser routing unchanged".into());
                 }
             }
-            Step::Remove => return Err("a lane removal needs a standalone install".into()),
+            Step::Remove => return Err(unsupported("removing the cargo lane needs `drawbar install`")),
             Step::Install(lane) => {
                 if lane.legacy.is_some()
                     || !lane.retired.is_empty()
@@ -1160,18 +1178,20 @@ impl Plan {
                     || lane.links.iter().any(|(_, slot)| *slot != Slot::Missing)
                     || (refresh && !lane.carry)
                 {
-                    return Err("lane takeover or retirement needs a standalone install".into());
+                    return Err(unsupported(
+                        "taking over another cargo lane, or retiring its old units, needs `drawbar install`",
+                    ));
                 }
                 for (name, _) in &lane.links {
                     changes.push(format!("Link ~/.local/bin/{name} to Drawbar"));
                 }
                 for file in &lane.files {
-                    let name = file.path.strip_prefix(&layout.units).map_err(|_| "unexpected lane unit")?;
+                    let name = file.path.strip_prefix(&layout.units).unwrap_or(&file.path);
                     changes.push(format!("Write user unit {}", name.display()));
+                    super::plan::field(hash, file.contents.as_bytes());
                 }
-                changes.push("Reload user services for the build lane".into());
             }
         }
-        Ok(())
+        Ok(matches!(self.step, Step::Install(_)))
     }
 }

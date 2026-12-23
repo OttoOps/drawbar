@@ -32,7 +32,9 @@ pub const AVAILABLE: u8 = 10;
 
 /// The subcommand's help text.
 pub const USAGE: &str = "\
-Usage: drawbar update [--check] [--version <vX.Y.Z>]
+Usage: drawbar update [--check] [--version <vX.Y.Z>] [--require-attestation]
+       drawbar update --version <vX.Y.Z> --require-attestation --json
+                      [--from-sha256 <hex>]
 
 Finds the latest drawbar release, or the one --version names, and installs it
 when it differs: downloads the archive, checks it against SHA256SUMS and, when
@@ -48,15 +50,20 @@ A failed update leaves the old install as it was; one stopped after the swap
 is finished by running `drawbar update` again.
 
 Options:
-  --require-attestation  Require a signed release workflow and tag
-  --json               Emit one update result on stdout, with --version and
-                       --require-attestation. Refuse downgrades or adoption.
-  --from-sha256 <hex>   Match the installed executable before a JSON update
   --check              Report whether the release differs from this drawbar,
                        and change nothing
   --version <vX.Y.Z>   Use that release instead of the latest, including an
                        older one, back to v0.7.0, or v0.31.0 while the cargo
                        lane is installed
+  --require-attestation
+                       Stop unless gh verifies that the release workflow built
+                       the archive from the release's own tag
+  --json               Print the result as one JSON object on stdout and the
+                       rest on stderr; needs --version and
+                       --require-attestation, and refuses a downgrade, a
+                       takeover and any new link
+  --from-sha256 <hex>  With --json, stop unless the installed copy has this
+                       SHA-256
   -h, --help           Print this help message
 
 DRAWBAR_RELEASES_URL replaces https://github.com/OttoOps/drawbar/releases as the
@@ -110,8 +117,11 @@ impl fmt::Display for Version {
 pub struct Options {
     /// `--check`.
     pub check: bool,
+    /// `--require-attestation`.
     pub require_attestation: bool,
+    /// `--json`.
     pub json: bool,
+    /// `--from-sha256`, in lowercase.
     pub from_sha256: Option<String>,
     /// `--version`.
     pub version: Option<Version>,
@@ -487,6 +497,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     let mut outcome = apply::Outcome::default();
     let result = update(&options, &mut outcome);
+    if matches!(result, Err(Stop::Signal(_))) {
+        outcome.stopped_by = "interrupted".into();
+    }
     if let Some(output) = &mut report {
         if output.send(&outcome.json(options.version)).is_err() {
             return ExitCode::from(FAILED);
@@ -580,21 +593,27 @@ fn update(options: &Options, outcome: &mut apply::Outcome) -> Result<ExitCode, S
         let exe = std::env::current_exe().map_err(|err| format!("cannot find the running drawbar: {err}"))?;
         apply::preflight(&layout, &exe, options.version, running)?;
         let seen = apply::file_id(&layout.binary);
+        outcome.stopped_by = "busy".into();
         let lock = apply::lock(&layout)?;
+        outcome.stopped_by = "preflight".into();
         let runner = Runner::guarded().map_err(|err| format!("cannot handle signals: {err}"))?;
         apply::preflight(&layout, &exe, options.version, running)?;
         apply::still_installed(&layout, &runner, seen, running)?;
+        outcome.installed = Some(running);
         if options.json {
             if options.version.is_some_and(|version| version < running) {
-                return Err("managed updates cannot downgrade drawbar".to_owned().into());
+                outcome.stopped_by = "downgrade".into();
+                return Err("a managed update cannot downgrade drawbar; nothing was changed".into());
             }
             if let Some(expected) = &options.from_sha256 {
                 if *expected != crate::operation::digest(&layout.binary)? {
-                    return Err("the installed copy changed since approval".to_owned().into());
+                    outcome.stopped_by = "digest-mismatch".into();
+                    return Err(
+                        "the installed copy does not have the SHA-256 --from-sha256 names; nothing was changed".into(),
+                    );
                 }
             }
         }
-        outcome.installed = Some(running);
         let mut update = apply::Update { layout, exe, runner, lock, env: &env, options, outcome };
         return update.run(options.version, running);
     }

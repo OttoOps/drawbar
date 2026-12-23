@@ -126,6 +126,8 @@ pub const ALL_UNITS: [(&str, &str); 9] = [
 pub const INSTALL_USAGE: &str = "\
 Usage: drawbar install [--force] [--adopt-legacy] [--timers] [--drawbard]
                        [--prune-worktrees] [--refresh-units]
+       drawbar install --plan --json
+       drawbar install --apply-plan <ID> --json
 
 Copies this drawbar binary to ~/.local/opt/drawbar/drawbar, links
 ~/.local/bin/drawbar and ~/.local/bin/git to it, and sets
@@ -149,9 +151,12 @@ enabled = false under [pool] in that file to leave them off, or to remove them.
 With both installed, drawbar agents enable requires Boat for heavy agent jobs.
 
 Options:
-  --plan --json   Preview a fresh install without writing files
-  --apply-plan ID --json
-                  Apply the same plan after checking all inputs again
+  --plan --json   Print what a first install would change as one JSON object,
+                  and change nothing; takes no other option
+  --apply-plan <ID> --json
+                  Install as the plan with that ID says, and refuse when
+                  anything the plan covers has changed since; run it with the
+                  same binary, and with no other option
   --force         Replace a ~/.local/bin/git, drawbar, boat or cargo lane link
                   that drawbar did not make; uninstall puts it back
   --adopt-legacy  Replace a ~/.local/bin/git symlink to the agent-git wrapper
@@ -200,8 +205,11 @@ purpose; 1 when a step failed; 2 for a bad argument.";
 /// Parsed `install` arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
+    /// `--plan`.
     pub plan: bool,
+    /// The plan ID `--apply-plan` names.
     pub apply_plan: Option<String>,
+    /// `--json`.
     pub json: bool,
     /// `--force`.
     pub force: bool,
@@ -556,7 +564,11 @@ fn prepare_install(layout: &Layout, options: &Options) -> Result<Prepared, Strin
     }
     #[cfg(target_os = "linux")]
     crate::lane::agents::check_install(layout, false)?;
-    let config = plan_config(layout)?;
+    let mut resolver = Resolver::from_env();
+    if options.plan {
+        resolver.cache_file = None;
+    }
+    let config = plan_config(layout, &resolver)?;
     #[cfg(target_os = "linux")]
     let pool = boat::plan(layout, options)?;
     let units = planned_units(layout, options)?;
@@ -917,10 +929,10 @@ fn check_slot(layout: &Layout, name: &str, slot: Slot, options: &Options) -> Res
     Ok(())
 }
 
-fn plan_config(layout: &Layout) -> Result<ConfigStep, String> {
+fn plan_config(layout: &Layout, resolver: &Resolver) -> Result<ConfigStep, String> {
     let config = &layout.global_config;
     if layout.marker.symlink_metadata().is_ok() {
-        if !uncommitted_marker(layout)? {
+        if !uncommitted_marker(layout, resolver)? {
             return Ok(ConfigStep::Leave(format!(
                 "init.defaultRefFormat is already drawbar's in {}",
                 config.display()
@@ -936,7 +948,7 @@ fn plan_config(layout: &Layout) -> Result<ConfigStep, String> {
             ));
         }
     }
-    let git = real_git()?;
+    let git = real_git(resolver)?;
     Ok(match ref_format(&git, config)? {
         None => ConfigStep::Append,
         Some(value) if value == "files" => {
@@ -953,7 +965,7 @@ fn plan_config(layout: &Layout) -> Result<ConfigStep, String> {
 /// marker before it commits the block, so a crash between the two leaves a marker for a config that
 /// neither holds the block nor sets `init.defaultRefFormat`. A config the user edited after install
 /// still sets the value, so its marker stays drawbar's.
-fn uncommitted_marker(layout: &Layout) -> Result<bool, String> {
+fn uncommitted_marker(layout: &Layout, resolver: &Resolver) -> Result<bool, String> {
     let raw = fs::read(&layout.marker).map_err(|err| format!("cannot read {}: {err}", layout.marker.display()))?;
     let Some(marker) = Marker::parse(&raw) else { return Ok(false) };
     let contents = match fs::read(&marker.config) {
@@ -964,7 +976,7 @@ fn uncommitted_marker(layout: &Layout) -> Result<bool, String> {
     if contents.windows(REF_FORMAT_BLOCK.len()).any(|window| window == REF_FORMAT_BLOCK) {
         return Ok(false);
     }
-    Ok(marker.config == layout.global_config && ref_format(&real_git()?, &marker.config)?.is_none())
+    Ok(marker.config == layout.global_config && ref_format(&real_git(resolver)?, &marker.config)?.is_none())
 }
 
 /// The file git writes for `config`, which is the file a symlinked config resolves to, and the
@@ -979,8 +991,8 @@ fn lock_paths(config: &Path) -> io::Result<(PathBuf, PathBuf)> {
     Ok((target, PathBuf::from(lock)))
 }
 
-fn real_git() -> Result<PathBuf, String> {
-    Resolver::from_env().resolve().map(|git| git.path).map_err(|err| format!("cannot read git config: {err}"))
+fn real_git(resolver: &Resolver) -> Result<PathBuf, String> {
+    resolver.resolve().map(|git| git.path).map_err(|err| format!("cannot read git config: {err}"))
 }
 
 fn ref_format(git: &Path, config: &Path) -> Result<Option<String>, String> {
@@ -1035,11 +1047,11 @@ fn append_block(layout: &Layout) -> Result<String, String> {
     let config = &layout.global_config;
     let fail = |err: io::Error| format!("cannot add init.defaultRefFormat to {}: {err}", config.display());
     let lock = ConfigLock::acquire(config).map_err(fail)?;
-    if layout.marker.symlink_metadata().is_ok() && uncommitted_marker(layout)? {
+    if layout.marker.symlink_metadata().is_ok() && uncommitted_marker(layout, &Resolver::from_env())? {
         fs::remove_file(&layout.marker).map_err(|err| format!("cannot remove {}: {err}", layout.marker.display()))?;
         println!("drawbar: removed {}, whose block never reached the config", layout.marker.display());
     }
-    if let ConfigStep::Leave(why) = plan_config(layout)? {
+    if let ConfigStep::Leave(why) = plan_config(layout, &Resolver::from_env())? {
         return Ok(why);
     }
     let existing = lock.read().map_err(fail)?;
@@ -1367,7 +1379,7 @@ fn remove_ref_format(layout: &Layout) -> Result<(), String> {
 }
 
 fn unset_edited(config: &Path) -> Result<(), String> {
-    let git = real_git()?;
+    let git = real_git(&Resolver::from_env())?;
     let status = git_config(&git, config).args(["--unset", "init.defaultRefFormat", "^files$"]).status();
     match status.map(|status| status.code()) {
         Ok(Some(0)) => println!("drawbar: unset init.defaultRefFormat in {} with git config", config.display()),
