@@ -1,6 +1,16 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+#[test]
+fn browser_lane_covers_only_its_own_shell_command() {
+    let remote = r#"CI=1 browser-lane -- sh -c "echo \"a&b\"; npx cypress run""#;
+    assert!(!needs_browser_lane("e2e", remote));
+    for op in ["&&", "||", ";", "|", "\n"] {
+        assert!(needs_browser_lane("e2e", &format!("{remote} {op} cypress run")));
+    }
+    assert!(needs_browser_lane("e2e", "sh -c 'echo browser-lane && cypress run'"));
+}
+
 pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {

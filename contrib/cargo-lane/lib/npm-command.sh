@@ -10,16 +10,23 @@ while [[ :$PATH: == *":$here:"* ]]; do
   PATH=${PATH#:}
   PATH=${PATH%:}
 done
+vite_build() {
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      build) return 0 ;;
+      --|preview|serve|dev) return 1 ;;
+      -c|--config|-m|--mode|-l|--logLevel|--base|--configLoader) shift ;;
+    esac
+    shift
+  done
+  return 1
+}
+
 case "$command ${1:-}" in
   "playwright test"|"playwright screenshot"|"playwright pdf"|"playwright codegen"|\
   "playwright open"|"playwright cr"|"playwright ff"|"playwright wk"|"playwright show-trace"|\
   "vitest "*|"tsc "*) ;;
-  "vite "*)
-    build=""
-    for arg in "$@"; do
-      case $arg in build) build=1; break ;; --) break ;; esac
-    done
-    [ -n "$build" ] || exec "$command" "$@" ;;
+  "vite "*) vite_build "$@" || exec "$command" "$@" ;;
   *) exec "$command" "$@" ;;
 esac
 for arg in "$@"; do

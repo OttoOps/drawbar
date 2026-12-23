@@ -184,14 +184,32 @@ pub fn root_from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBu
     Some(home.join(crate::install::INSTALL_DIR).join(DIR))
 }
 
+fn shell_commands(cmd: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    cmd.split(move |ch| {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if quote != Some('\'') => escaped = true,
+            _ if quote == Some(ch) => quote = None,
+            _ if quote.is_some() => {}
+            '\'' | '"' => quote = Some(ch),
+            ';' | '&' | '|' | '\n' => return true,
+            _ => {}
+        }
+        false
+    })
+}
+
 fn needs_browser_lane(event: &str, cmd: &str) -> bool {
     let explicit = ["browser-lane", "playwright test", "vitest run"];
     let script = matches!(event, "e2e" | "test:e2e" | "test:browser" | "browser" | "screenshots" | "screenshot");
     if script && !explicit.iter().any(|name| cmd.contains(name)) {
         return true;
     }
-    cmd.split([';', '&', '|', '\n']).any(|part| {
-        if part.split_whitespace().any(|word| word == "browser-lane") {
+    shell_commands(cmd).any(|part| {
+        let program = part.split_whitespace().find(|w| !w.contains('=') && !matches!(*w, "env" | "exec" | "command"));
+        if program == Some("browser-lane") {
             return false;
         }
         [
