@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0](https://github.com/OttoOps/drawbar/compare/v0.36.3...v0.37.0) - 2026-12-23
+
+### Added
+
+- check npm routing in doctor (ADR 0053)
+- route npm tests and builds (ADR 0053)
+- show and enable agent routing (ADR 0053)
+- return Boat build outputs (ADR 0053)
+
+### Fixed
+
+- split Cargo streams without a second reader
+- refuse managed uploads without an origin
+- resolve artifact paths with Cargo metadata
+- scope local exceptions to one installation
+- finish Vite transfers before publishing
+- guard Cargo uploads and outputs (ADR 0053)
+- replace dist after Vite builds (ADR 0053)
+- close local access on uninstall (ADR 0053)
+- refuse direct pool extensions (ADR 0053)
+- verify local limits before Cargo probes
+- report failed pool setup before uploads
+- route detached user jobs to Boat (ADR 0053)
+- stop unrouted browser jobs (ADR 0053)
+- route agent cargo run through Boat (ADR 0053)
+- honor agent budget ceilings (ADR 0053)
+- preserve agent routing on update (ADR 0053)
+- keep agent session checks Linux-only
+- check helper uploads and manifest paths
+- reserve Boat runtime per lease (ADR 0053)
+- gate local agent workloads (ADR 0053)
+
+### Other
+
+- specify fixture sources and exit handling
+- keep Git fixtures stable during forks
+- reuse a read-only Boat fixture in pool tests
+- check routing fixture types and exit codes
+- explain Boat-only agent routing (ADR 0053)
+- wait for complete daemon log records
+- exercise agent setup and shared caps
+
 ## [0.36.3](https://github.com/OttoOps/drawbar/compare/v0.36.2...v0.36.3) - 2026-12-22
 
 ### Fixed
