@@ -152,9 +152,20 @@ impl Sandbox {
         flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
     }
 
-    fn events(&self) -> Vec<serde_json::Value> {
-        let log = fs::read_to_string(self.at("home/.local/state/drawbar/events.jsonl")).unwrap_or_default();
-        log.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    /// The event log's `event` records, once it holds `count`. drawbard appends each after its answer.
+    fn events(&self, event: &str, count: usize) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = fs::read_to_string(self.at("home/.local/state/drawbar/events.jsonl")).unwrap_or_default();
+            let whole = log.split_inclusive('\n').filter(|line| line.ends_with('\n'));
+            let records = whole.map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+            let records: Vec<_> = records.filter(|record| record["event"] == event).collect();
+            if records.len() >= count {
+                return records;
+            }
+            assert!(Instant::now() < deadline, "the event log has no {count} {event} records: {log}");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -202,7 +213,7 @@ fn a_hung_fetch_is_ended(sb: &Sandbox, real: &Path) {
 fn a_hung_fetch_is_ended_and_the_next_one_runs() {
     let sb = Sandbox::new(1).with_clone();
     a_hung_fetch_is_ended(&sb, Path::new(REAL_GIT));
-    let stalls: Vec<_> = sb.events().into_iter().filter(|record| record["event"] == "stalled").collect();
+    let stalls = sb.events("stalled", 1);
     assert_eq!(stalls.len(), 1, "{stalls:?}");
     let common = sb.at("clone/.git").display().to_string();
     assert_eq!((&stalls[0]["src"], &stalls[0]["repo"]), (&"shim".into(), &common.into()));
@@ -213,10 +224,11 @@ fn a_hung_fetch_is_ended_and_the_next_one_runs() {
 fn drawbard_ends_a_hung_fetch_and_the_next_one_runs() {
     let sb = Sandbox::new(1).with_clone().with_daemon();
     a_hung_fetch_is_ended(&sb, Path::new(REAL_GIT));
-    let fetches: Vec<_> = sb.events().into_iter().filter(|record| record["event"] == "fetch").collect();
+    let mut fetches = sb.events("fetch", 2);
+    fetches.sort_by_key(|record| record["exit"].as_i64());
     assert_eq!(fetches.len(), 2, "{fetches:?}");
-    assert_eq!((fetches[0]["exit"].as_i64(), fetches[0]["error"].as_str()), (Some(75), Some("timeout")));
-    assert_eq!(fetches[1]["exit"].as_i64(), Some(0));
+    assert_eq!(fetches[0]["exit"].as_i64(), Some(0));
+    assert_eq!((fetches[1]["exit"].as_i64(), fetches[1]["error"].as_str()), (Some(75), Some("timeout")));
 }
 
 #[test]
