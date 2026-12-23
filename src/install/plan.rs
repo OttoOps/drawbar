@@ -6,7 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rustix::fs::Mode;
@@ -66,14 +66,25 @@ fn snapshot_followed(hash: &mut Sha256, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks that every directory from the home directory to the ones install writes to is this user's,
-/// and that no other user can change it. As in ADR 0036, a directory only the user's private group
+/// Checks that every directory from the home directory to the ones install writes to, the one holding
+/// git's global config on a first install included, is this user's, and that no other user can change it. As in ADR 0036, a directory only the user's private group
 /// can write to passes, since a `002` umask creates those.
 fn check_directories(layout: &Layout, refresh: bool) -> Result<(), Refusal> {
     let unsafe_dir = |path: &Path, why: &str| Refusal::new("unsafe-directory", format!("{} {why}", path.display()));
+    if !refresh && (!layout.global_config.starts_with(&layout.home) || layout.global_config.is_symlink()) {
+        return Err(Refusal::new(
+            UNSUPPORTED,
+            format!("{} is a link or outside HOME; run `drawbar install` instead", layout.global_config.display()),
+        ));
+    }
     let me = rustix::process::geteuid().as_raw();
     let mut private = None;
-    for dir in [&layout.opt, &layout.bin, &layout.units, &layout.lane, &layout.displaced] {
+    let config = layout.global_config.parent().filter(|_| !refresh);
+    for dir in [&layout.opt, &layout.bin, &layout.units, &layout.lane, &layout.displaced]
+        .into_iter()
+        .map(PathBuf::as_path)
+        .chain(config)
+    {
         if !dir.starts_with(&layout.home) {
             return Err(unsafe_dir(dir, "is outside HOME, which a managed install does not write to"));
         }
@@ -95,12 +106,6 @@ fn check_directories(layout: &Layout, refresh: bool) -> Result<(), Refusal> {
     }
     if layout.opt.join(super::UPDATE_LOCK).is_symlink() {
         return Err(unsafe_dir(&layout.opt, "holds an update lock that is a link"));
-    }
-    if !refresh && (!layout.global_config.starts_with(&layout.home) || layout.global_config.is_symlink()) {
-        return Err(Refusal::new(
-            UNSUPPORTED,
-            format!("{} is a link or outside HOME; run `drawbar install` instead", layout.global_config.display()),
-        ));
     }
     Ok(())
 }

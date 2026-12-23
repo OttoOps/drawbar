@@ -469,6 +469,38 @@ pub enum Removal {
     InUse(PathBuf),
 }
 
+/// The directories below `root` that drawbar names ([`is_ours`]), except `keep`.
+fn candidates(root: &Path, keep: Option<&str>) -> Result<Vec<PathBuf>, String> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a directory drawbar made; move it away", root.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("cannot read {}: {err}", root.display())),
+    }
+    let entries = fs::read_dir(root).map_err(|err| format!("cannot read {}: {err}", root.display()))?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot read {}: {err}", root.display()))?;
+        let name = entry.file_name();
+        if keep.is_none_or(|keep| name != keep) && is_ours(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// The directories [`remove_unused`] removes unless a run holds them, sorted.
+///
+/// # Errors
+///
+/// As [`remove_unused`], from reading `root`.
+pub fn removable(root: &Path, keep: Option<&str>) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = candidates(root, keep)?;
+    dirs.retain(|dir| is_lane_dir(dir));
+    dirs.sort();
+    Ok(dirs)
+}
+
 /// Removes every directory below `root` that drawbar names ([`is_ours`]) and wrote
 /// ([`is_lane_dir`]), except `keep`, each only when it can take the directory's lock exclusively without
 /// waiting. A directory is renamed aside
@@ -481,21 +513,8 @@ pub enum Removal {
 /// as a symbolic link.
 pub fn remove_unused(root: &Path, keep: Option<&str>) -> Result<Vec<Removal>, String> {
     let failed = |path: &Path, err: io::Error| format!("cannot remove {}: {err}", path.display());
-    match fs::symlink_metadata(root) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(format!("{} is not a directory drawbar made; move it away", root.display())),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("cannot read {}: {err}", root.display())),
-    }
-    let entries = fs::read_dir(root).map_err(|err| format!("cannot read {}: {err}", root.display()))?;
     let mut out = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("cannot read {}: {err}", root.display()))?;
-        let path = entry.path();
-        let name = entry.file_name();
-        if keep.is_some_and(|keep| name == keep) || !is_ours(&name) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
+    for path in candidates(root, keep)? {
         let _lock = match lock_dir(&path, FlockOperation::NonBlockingLockExclusive) {
             Ok(lock) => lock,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
