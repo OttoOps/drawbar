@@ -310,11 +310,11 @@ archive in this run.
 |---|---|---|
 | `planned` | The preview is ready and nothing changed. | Show `changes`, then apply. |
 | `installed` | The install finished. For an update, `drawbar doctor` passed too. | Nothing. |
-| `unchanged` | The requested version was already installed. | Nothing. |
+| `unchanged` | The requested version was already installed and `drawbar doctor` passed. | Nothing. |
 | `blocked` | It stopped before it replaced the installed copy. | Read `reason`. |
-| `incomplete` | An install failed partway, or an update finished but doctor did not. | For an install, fix what stderr names and run `./drawbar install` from the same archive. For an update, run `~/.local/opt/drawbar/drawbar doctor`. |
+| `incomplete` | An install failed partway, or the requested version is installed but doctor did not finish. | For an install, fix what stderr names and run `./drawbar install` from the same archive. For an update, run `~/.local/opt/drawbar/drawbar doctor`. |
 | `pending` | An update stopped after the swap, or an earlier one never finished. | Run `~/.local/opt/drawbar/drawbar update`, which finishes it. |
-| `unhealthy` | The new version is installed and doctor found a failure. | Run `~/.local/opt/drawbar/drawbar doctor` and follow its fixes. |
+| `unhealthy` | The requested version is installed and doctor found a failure. | Run `~/.local/opt/drawbar/drawbar doctor` and follow its fixes. |
 
 Every status except `planned`, `installed` and `unchanged` has a `reason`:
 

@@ -1221,6 +1221,40 @@ fn directories_a_002_umask_made_pass_only_in_a_private_group() {
 }
 
 #[test]
+fn a_managed_install_refuses_a_git_config_behind_a_linked_directory() {
+    let s = Sandbox::new();
+    let elsewhere = s.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, s.home("custom")).unwrap();
+    let plan = |config: PathBuf| {
+        let mut cmd = s.command(DRAWBAR);
+        result_json(&cmd.env("GIT_CONFIG_GLOBAL", config).args(["install", "--plan", "--json"]).output().unwrap(), 1)
+    };
+    let before = s.snapshot();
+    assert_eq!(outcome(&plan(s.home("custom/gitconfig"))), ("blocked", "unsafe-directory"));
+    assert_eq!(outcome(&plan(elsewhere.join("gitconfig"))), ("blocked", "unsupported-change"));
+    assert_eq!(s.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plan_lists_the_older_lane_copies_it_removes() {
+    let s = Sandbox::new();
+    let old = s.home(".local/opt/drawbar/lane/0.1.0-0123456789abcdef");
+    let removal = "Remove unused older build lane copies";
+    let plan = s.preview();
+    assert!(!plan.to_string().contains(removal));
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join(drawbar::lane::MARKER), drawbar::lane::MARKER_TEXT).unwrap();
+    assert_eq!(outcome(&result_json(&s.approved(&plan), 1)), ("blocked", "stale-plan"));
+    assert!(old.exists());
+    let plan = s.preview();
+    assert!(plan.to_string().contains(removal));
+    assert_eq!(result_json(&s.approved(&plan), 0)["status"], "installed");
+    assert!(!old.exists());
+}
+
+#[test]
 fn managed_install_refuses_a_link_created_after_preview_and_all_takeover_flags() {
     let s = Sandbox::new();
     let plan = s.preview();
@@ -1570,6 +1604,7 @@ fn a_doctor_failure_after_the_swap_is_unhealthy_and_leaves_recovery_usable() {
     assert_eq!(s.installed_version(), format!("drawbar {NEWER}\n"));
     assert!(!s.pending().exists());
     assert!(text(&out.stderr).contains("doctor reports"));
+    assert_eq!(outcome(&result_json(&run(&[&["update"], MANAGED].concat()), 1)), ("unhealthy", "doctor-failed"));
 
     let doctor = run(&["doctor", "--json"]);
     let doctor: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();

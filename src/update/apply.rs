@@ -392,9 +392,10 @@ impl Update<'_> {
             println!("drawbar: removed the marker of an update to {} that never swapped", pending.version);
         }
         if self.options.json && version == Some(running) {
-            self.outcome.status = "unchanged";
             println!("drawbar: up to date ({running})");
-            return Ok(ExitCode::SUCCESS);
+            self.outcome.status = "incomplete";
+            self.outcome.stopped_by = "doctor-unfinished".into();
+            return self.health(running, "unchanged");
         }
         self.outcome.stopped_by = "release-unavailable".into();
         self.checkpoint()?;
@@ -491,7 +492,7 @@ impl Update<'_> {
         self.outcome.stopped_by = "doctor-unfinished".into();
         println!("drawbar: updated {running} -> {}", release.version);
         self.checkpoint()?;
-        self.health(release.version)
+        self.health(release.version, "installed")
     }
 
     /// Asks the verified `binary` how it would refresh this install, and returns that plan's ID. The
@@ -565,7 +566,7 @@ impl Update<'_> {
         remove_pending(&self.layout)?;
         println!("drawbar: finished the update to {}", pending.version);
         self.checkpoint()?;
-        self.health(pending.version)
+        self.health(pending.version, "installed")
     }
 
     /// Runs `binary install --refresh-units` in its own process group, holding the update lock for
@@ -753,8 +754,9 @@ impl Update<'_> {
     }
 
     /// Runs the installed binary's `drawbar doctor` and prints its report. A failed check makes the
-    /// update exit [`FAILED`] with a line naming doctor's fix; a warning does not.
-    fn health(&mut self, version: Version) -> Result<ExitCode, Stop> {
+    /// update exit [`FAILED`] with a line naming doctor's fix; a warning does not, and leaves the
+    /// status at `healthy`.
+    fn health(&mut self, version: Version, healthy: &'static str) -> Result<ExitCode, Stop> {
         let out = self.output(Command::new(&self.layout.binary).arg("doctor"), "drawbar doctor")?;
         let report = String::from_utf8_lossy(&out.stdout);
         print!("{report}");
@@ -769,7 +771,7 @@ impl Update<'_> {
         }
         let failures = doctor_failures(&report);
         if failures.is_empty() {
-            self.outcome.status = "installed";
+            self.outcome.status = healthy;
             return Ok(ExitCode::SUCCESS);
         }
         self.outcome.status = "unhealthy";

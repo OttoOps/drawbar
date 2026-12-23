@@ -1163,6 +1163,13 @@ impl Plan {
         }
         if self.linked {
             changes.push("Prepare the bundled build lane and preserve its policy".into());
+            let old = embedded::removable(&layout.lane, Some(&embedded::dir_name()))?;
+            if !old.is_empty() {
+                changes.push("Remove unused older build lane copies from ~/.local/opt/drawbar/lane".into());
+            }
+            for dir in old {
+                super::plan::field(hash, dir.as_os_str().as_bytes());
+            }
         }
         match &self.step {
             Step::Leave(_) => {
