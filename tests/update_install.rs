@@ -1241,17 +1241,23 @@ fn a_managed_install_refuses_a_git_config_behind_a_linked_directory() {
 fn a_plan_lists_the_older_lane_copies_it_removes() {
     let s = Sandbox::new();
     let old = s.home(".local/opt/drawbar/lane/0.1.0-0123456789abcdef");
-    let removal = "Remove unused older build lane copies";
+    let used = old.with_file_name("0.2.0-0123456789abcdef");
+    let removal = "Remove older build lane copies from ~/.local/opt/drawbar/lane, except any a build still uses";
     let plan = s.preview();
     assert!(!plan.to_string().contains(removal));
-    fs::create_dir_all(&old).unwrap();
-    fs::write(old.join(drawbar::lane::MARKER), drawbar::lane::MARKER_TEXT).unwrap();
+    for dir in [&old, &used] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(drawbar::lane::MARKER), drawbar::lane::MARKER_TEXT).unwrap();
+    }
+    let build = fs::File::open(&used).unwrap();
+    rustix::fs::flock(&build, rustix::fs::FlockOperation::LockShared).unwrap();
     assert_eq!(outcome(&result_json(&s.approved(&plan), 1)), ("blocked", "stale-plan"));
     assert!(old.exists());
     let plan = s.preview();
     assert!(plan.to_string().contains(removal));
     assert_eq!(result_json(&s.approved(&plan), 0)["status"], "installed");
     assert!(!old.exists());
+    assert!(used.exists());
 }
 
 #[test]
