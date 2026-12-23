@@ -44,8 +44,8 @@ run again.
 A fetch makes progress while git or any process it started reads or writes a
 byte, touches new memory, uses more than a fiftieth of a CPU core, waits on a
 disk, is stopped, starts or exits. `drawbar` reads this from `/proc` twelve
-times per limit, at most every 5 seconds, and one sign of progress starts the
-limit again. So a slow transfer runs on for as long as it takes, whatever its
+times per limit, and at least every 5 seconds, and one sign of progress starts
+the limit again. So a slow transfer runs on for as long as it takes, whatever its
 transport, and so does a remote that sends git's keepalives while it prepares a
 pack. When `/proc` cannot show what a process does, that counts as progress. A
 moment when a process is running but shows none of these signs is not counted
@@ -53,8 +53,9 @@ either way, so a hung fetch usually ends within 15 seconds after the limit.
 
 To end a fetch, `drawbar` sends `SIGTERM` to git, which then removes its lock
 files, and to every process it started, and `SIGKILL` 5 seconds later to those
-that are left. It releases the lease once they have exited, or 5 seconds after
-`SIGKILL` if the kernel still has not ended one.
+that are left. It releases the lease once git and all of them have exited. For a
+process other than git that the kernel does not end, it waits 5 seconds after
+`SIGKILL`.
 
 - Only `fetch` is ended this way, not `pull` or `remote update`.
 - A fetch the shim runs itself is left alone when it has a controlling terminal,

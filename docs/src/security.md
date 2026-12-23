@@ -154,8 +154,8 @@ Commands that rewrite refs and packs take an exclusive `flock` on
 - **Stalled fetches.** On Linux, `drawbar` ends a leased fetch that made no
   progress for `lease.fetch_stall_secs`. It signals only git and the processes
   below it in `/proc`, each matched by process ID and start time right before
-  the signal, and releases the lease once they have exited or 5 seconds after
-  `SIGKILL`
+  the signal, and releases the lease once git has exited, and the others have too
+  or 5 seconds have passed since `SIGKILL`
   ([ADR 0055](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0055-end-a-fetch-that-stalls-while-it-holds-the-lease.md)).
 - **The lease is advisory.** It orders processes that take it. A process that
   can open the file can also hold it, and everyone else waits, up to

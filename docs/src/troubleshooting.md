@@ -54,10 +54,12 @@ file and the `fuser -v` command that shows who holds it.
   `drawbar-lease.lock`, so every leased git there exits `75`. It warns when a
   process has held the lease for at least the lease wait.
 
-Or `drawbar` ended a `git fetch` that made no progress for 60 seconds, so that
-it would not hold the lease any longer. Run the fetch again. If the remote can
-be silent for longer than that, or a fetch waits for you to answer a sign-in
-window, raise `lease.fetch_stall_secs` in the config; `0` turns this off.
+Or `drawbar` ended a `git fetch` that made no progress for
+`lease.fetch_stall_secs`, 60 seconds by default, so that it would not hold the
+lease any longer. Run the fetch again. If the remote can be silent for longer
+than that, or a fetch waits for you to answer a sign-in window, raise that
+setting in the config; `0` turns this off. Restart drawbard, if you run it, after
+you change it.
 
 See [Per-repo lease](per-repo-lease.md).
 

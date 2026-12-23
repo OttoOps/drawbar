@@ -219,6 +219,27 @@ fn drawbard_ends_a_hung_fetch_and_the_next_one_runs() {
     assert_eq!(fetches[1]["exit"].as_i64(), Some(0));
 }
 
+/// The ssh is a wrapper that survives `SIGTERM` and starts another one when the first is ended.
+fn a_retry_is_ended_too(sb: &Sandbox) {
+    sb.script("ssh", "trap : TERM\nwhile :; do sh -c 'echo $$ >> ssh.pids; exec sleep 300'; done");
+    let mut hung = sb.git(Path::new(REAL_GIT), "clone", &["fetch", "hung"]);
+    let status = hung.stderr(Stdio::null()).status().unwrap();
+    assert_eq!(status.code(), Some(TEMPFAIL), "{status:?}");
+    let pids = sb.ssh_pids();
+    assert!(pids.len() > 1, "the wrapper never retried");
+    assert!(pids.iter().all(|pid| !alive(pid)), "a process the fetch started outlived it");
+}
+
+#[test]
+fn a_retry_started_while_a_fetch_is_ended_is_ended_too() {
+    a_retry_is_ended_too(&Sandbox::new(1).with_clone());
+}
+
+#[test]
+fn a_retry_started_while_drawbard_ends_a_fetch_is_ended_too() {
+    a_retry_is_ended_too(&Sandbox::new(1).with_clone().with_daemon());
+}
+
 #[test]
 fn a_fetch_that_makes_any_progress_is_left_alone() {
     let trickle = "i=0; while [ $i -lt 14 ]; do printf . >&2; sleep 0.25; i=$((i + 1)); done";
