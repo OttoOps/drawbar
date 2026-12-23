@@ -37,17 +37,21 @@ pub struct Watch {
 
 impl Watch {
     /// Watches `git` and everything it starts, to end it after `limit` without progress. `None` when
-    /// `limit` is zero, or where there is no Linux `/proc`.
+    /// `limit` is zero, or where there is no Linux `/proc` that [`numbers_pids_as_we_do`].
     #[must_use]
     pub fn start(git: u32, limit: Duration) -> Option<Self> {
-        (!limit.is_zero() && cfg!(target_os = "linux")).then(|| Self {
+        (!limit.is_zero() && numbers_pids_as_we_do()).then(|| Self::new(git, limit))
+    }
+
+    fn new(git: u32, limit: Duration) -> Self {
+        Self {
             git,
             limit,
             period: (limit / SAMPLES_PER_LIMIT).clamp(MIN_PERIOD, MAX_PERIOD),
             sampled: Instant::now(),
             idle: Duration::ZERO,
             last: None,
-        })
+        }
     }
 
     /// Whether the fetch has made no progress for the limit. Reads `/proc` only when a sample is due,
@@ -121,6 +125,16 @@ fn signal(tree: &Tree, signal: Signal) {
             let _ = kill_process(pid, signal);
         }
     }
+}
+
+/// Whether a process ID names the same process in `/proc` and in a signal. In a PID namespace that
+/// kept its parent's `/proc` it does not, and `NSpid` there lists an ID for each namespace.
+fn numbers_pids_as_we_do() -> bool {
+    let me = std::process::id().to_string();
+    fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+        let ids = status.lines().find_map(|line| line.strip_prefix("NSpid:"));
+        ids.is_some_and(|ids| ids.split_whitespace().eq([me.as_str()]))
+    })
 }
 
 type Tree = BTreeMap<u32, Process>;
@@ -265,8 +279,34 @@ mod tests {
         assert!(!moved(&before, &now, Duration::from_millis(660)));
     }
 
+    /// Runs itself again in a PID namespace that keeps its parent's `/proc`. Skips where `unshare`
+    /// cannot make one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn nothing_is_watched_through_the_proc_of_another_pid_namespace() {
+        const INSIDE: &str = "DRAWBAR_TEST_INSIDE_PID_NAMESPACE";
+        if std::env::var_os(INSIDE).is_some() {
+            assert!(Watch::start(std::process::id(), Duration::from_secs(60)).is_none());
+            return;
+        }
+        assert!(Watch::start(std::process::id(), Duration::from_secs(60)).is_some());
+        let unshare = |args: &[&str]| {
+            let mut command = std::process::Command::new("unshare");
+            command.args(["--user", "--map-root-user", "--pid", "--fork"]).args(args);
+            command
+        };
+        if !unshare(&["true"]).status().is_ok_and(|status| status.success()) {
+            eprintln!("skipped: unprivileged namespaces are not available here");
+            return;
+        }
+        let test = std::env::current_exe().unwrap();
+        let name = "stall::tests::nothing_is_watched_through_the_proc_of_another_pid_namespace";
+        let args = [test.to_str().unwrap(), "--exact", name, "--test-threads=1"];
+        assert!(unshare(&args).env(INSIDE, "1").status().unwrap().success());
+    }
+
     fn samples_until_stalled(change: fn(u32, &mut Tree)) -> Option<u32> {
-        let mut watch = Watch::start(1, Duration::from_secs(60)).unwrap();
+        let mut watch = Watch::new(1, Duration::from_secs(60));
         let mut tree = trees(|_| {}).0;
         (0..100).find(|&at| {
             change(at, &mut tree);

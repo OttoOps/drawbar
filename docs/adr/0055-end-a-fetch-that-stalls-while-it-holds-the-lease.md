@@ -58,6 +58,8 @@ phase without ending slow fetches or giving up the lease.
 - `drawbar` sends `SIGTERM`, so that git removes its lock files, then `SIGKILL`
   after 5 seconds, and releases the lease once every process has exited. The
   caller gets 75, `EX_TEMPFAIL`, since running it again is the right answer.
+- Nothing is watched where `/proc` belongs to another PID namespace, as in some
+  sandboxes, because its process IDs would name other processes to signal.
 - `lease.fetch_stall_secs` is 60 by default. That leaves a command that waits
   120 seconds half of its wait. `0` turns the rule off.
 - It applies to `fetch`, in drawbard and in the shim. In the shim it leaves a
