@@ -311,6 +311,8 @@ pub struct Member {
     pub budget_until: Option<u64>,
     /// The sandbox size at admission, in half-units.
     pub budget_halves: Option<u64>,
+    /// A replacement holds its budget before the old slot is deleted, while no create can be in flight.
+    pub awaiting_delete: bool,
     /// When the lease was last used.
     pub last_active: Option<u64>,
     /// The token of the lease it is under, which `drawbar pool release` names to end that lease
@@ -358,6 +360,7 @@ impl Member {
             lease_until: None,
             budget_until: None,
             budget_halves: None,
+            awaiting_delete: false,
             last_active: None,
             lease: None,
             owner: None,
@@ -400,6 +403,9 @@ impl Member {
     }
 
     fn keep_unconfirmed(&mut self, t: u64) -> bool {
+        if self.awaiting_delete {
+            return false;
+        }
         let Some(until) = self.budget_until else { return false };
         if !self.retire {
             // Boat may have created it at any point during the call, including after the caller died.
@@ -477,6 +483,9 @@ impl Member {
         if let Some(halves) = self.budget_halves {
             map.insert("budgetHalves".into(), json!(halves));
         }
+        if self.awaiting_delete {
+            map.insert("awaitingDelete".into(), Value::Bool(true));
+        }
         if let Some(active) = self.last_active {
             map.insert("lastActive".into(), json!(active));
         }
@@ -549,6 +558,10 @@ impl Member {
             lease_until: opt_number("leaseUntil")?,
             budget_until: opt_number("budgetUntil")?,
             budget_halves: opt_number("budgetHalves")?,
+            awaiting_delete: match o.get("awaitingDelete") {
+                Some(v) => v.as_bool()?,
+                None => false,
+            },
             last_active: opt_number("lastActive")?,
             lease: text("lease"),
             owner: text("owner"),

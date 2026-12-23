@@ -520,7 +520,9 @@ impl Pool<'_> {
                 let others = d.in_flight_since(read_ms).saturating_sub(1);
                 budget::verdict(&lim, self.cfg, policy, None, 1, others, false)?;
             }
-            runtime.reserve(d, self.cfg, &lim, now())
+            let member = runtime.reserve(d, self.cfg, &lim, now())?;
+            member.awaiting_delete = false;
+            Ok(())
         })?
     }
 
@@ -1157,13 +1159,14 @@ impl Pool<'_> {
                 })?,
             };
             let class = Class::Cargo { slug: req.slug.clone(), slot };
-            let member = Member::pending(names::cargo(&req.slug, slot), class, self.me, Some(req.from.clone()));
+            let mut member = Member::pending(names::cargo(&req.slug, slot), class, self.me, Some(req.from.clone()));
             let key = member.key();
             if d.members.contains_key(&key) {
                 return None;
             }
             if let Some(id) = &old {
                 d.members.get_mut(id)?.take(Status::Stopping, self.me);
+                member.awaiting_delete = true;
             }
             d.members.insert(key.clone(), member);
             Some((key, old))
@@ -1186,17 +1189,22 @@ impl Pool<'_> {
         };
         let name = claim.key().trim_start_matches("pending-").to_owned();
         if let Some(old) = old {
+            if let Err(refusal) = still_held(holder) {
+                return Slot::Failed(refusal);
+            }
             let id = old.key();
             (self.say)(&format!("replacing stopped pool sandbox {name} ({id}) with a create from {}", req.from));
             if !self.boat.call(&["delete", id, "--yes", "--json"], limit::CHANGE).ok {
                 (self.say)(&format!("could not delete {name} ({id}); resuming it instead"));
-                let _ = claim.forget();
                 return Slot::NoNumber;
             }
             if let Err(why) = old.forget().and_then(|()| self.reserve_runtime(runtime, Some(Policy::Cargo))) {
-                let _ = claim.forget();
                 return Slot::Nothing(why);
             }
+        }
+        if let Err(refusal) = still_held(holder) {
+            let _ = claim.forget();
+            return Slot::Failed(refusal);
         }
         let ttl = ttl_secs.to_string();
         let args = [

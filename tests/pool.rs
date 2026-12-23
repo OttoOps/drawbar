@@ -653,6 +653,79 @@ fn a_failed_cargo_replacement_keeps_the_old_rate_and_drops_the_pending_charge() 
     assert!((0.49..=0.5).contains(&status["plan"]["hoursCommitted"].as_f64().unwrap()), "{status}");
 }
 
+fn hold_replacement_at_delete(env: &Env, holder: Option<&str>) -> Child {
+    fs::write(env.at("boat/hold_delete"), "").unwrap();
+    let mut args = cargo("acme/widgets");
+    args.push("--prefer-create");
+    if let Some(pid) = holder {
+        args.extend(["--holder-pid", pid]);
+    }
+    let mut child = env.command(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !env.at("boat/deleting").exists() {
+        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none(), "never reached delete");
+        thread::sleep(Duration::from_millis(20));
+    }
+    child
+}
+
+#[test]
+fn a_cargo_replacement_stops_if_the_holder_exits_during_deletion() {
+    let (env, _) = resized_cargo_pool("small", "large");
+    let holder = Sleeper::new();
+    let pid = holder.pid();
+    let child = hold_replacement_at_delete(&env, Some(&pid));
+    holder.end();
+    fs::remove_file(env.at("boat/hold_delete")).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(75), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("process {pid} exited")));
+    assert_eq!(env.calls("new").len(), 1);
+    let status = env.status();
+    assert_eq!(status["plan"]["hoursCommitted"], 0.0, "{status}");
+    assert_eq!(status["inFlight"], 0);
+}
+
+#[test]
+fn cancelling_a_cargo_delete_releases_the_undispatched_replacement() {
+    for keep in [true, false] {
+        let (env, id) = resized_cargo_pool("small", "large");
+        fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":42}"#).unwrap();
+        if keep {
+            fs::write(env.at("boat/delete_fails"), "").unwrap();
+        }
+        let mut child = hold_replacement_at_delete(&env, None);
+        let during = env.status();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_file(env.at("boat/hold_delete")).unwrap();
+        assert_eq!(during["plan"]["hoursCommitted"], 2.0);
+        let after = env.status();
+        assert_eq!(after["plan"]["hoursCommitted"], 0.0, "{after}");
+        assert_eq!(after["inFlight"], 0);
+        assert_eq!(env.calls("new").len(), 1);
+        if !keep {
+            env.ok(&["reap", "--json"]);
+            thread::sleep(Duration::from_millis(1100));
+        }
+        let next = env.ok(&cargo("acme/widgets"));
+        assert_eq!(next["via"], if keep { "resumed" } else { "created" });
+        assert_eq!(next["id"] == id, keep);
+    }
+}
+
+#[test]
+fn a_lost_reply_after_a_cargo_replacement_keeps_the_new_charge() {
+    let (env, _) = resized_cargo_pool("small", "large");
+    fs::write(env.at("boat/new_lost"), "").unwrap();
+    let mut args = cargo("acme/widgets");
+    args.push("--prefer-create");
+    assert_eq!(env.json(&args).0, 75);
+    assert_eq!(env.calls("new").len(), 2);
+    let status = env.status();
+    assert!(status["plan"]["hoursCommitted"].as_f64().unwrap() >= 2.0, "{status}");
+}
+
 #[test]
 fn a_stopped_slot_is_resumed_unless_a_create_is_preferred() {
     let env = Env::new(QUICK);
