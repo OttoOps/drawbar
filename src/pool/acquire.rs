@@ -1065,11 +1065,7 @@ impl Pool<'_> {
             in_state.chain(in_boat).chain(avoided_slot).collect()
         };
         if req.prefer_create && !stopped.is_empty() {
-            match self.cargo_create(req, holder, max, &taken, None) {
-                Slot::NoNumber => {}
-                other => return self.slot_result(other, held),
-            }
-            match self.cargo_replace(req, holder, &stopped, &taken) {
+            match self.cargo_create(req, holder, max, &taken, &stopped) {
                 Slot::NoNumber => {}
                 other => return self.slot_result(other, held),
             }
@@ -1113,7 +1109,7 @@ impl Pool<'_> {
                 refused: false,
             });
         }
-        match self.cargo_create(req, holder, max, &taken, None) {
+        match self.cargo_create(req, holder, max, &taken, &[]) {
             Slot::NoNumber => Ok(Err((format!("no pool sandbox for {} is usable now", req.slug), held))),
             other => self.slot_result(other, held),
         }
@@ -1142,94 +1138,66 @@ impl Pool<'_> {
         taken.then(|| Claim::new(self.store, key.to_owned(), self.me))
     }
 
-    fn cargo_replace(
-        &self,
-        req: &Cargo,
-        holder: Option<Holder>,
-        stopped: &[String],
-        taken: &dyn Fn(&Data) -> BTreeSet<u32>,
-    ) -> Slot {
-        let max = u32::try_from(self.cfg.cargo.slots_for(&req.slug)).unwrap_or(u32::MAX);
-        for key in stopped.iter().rev() {
-            let Some(claim) = self.claim_if_free(key) else { continue };
-            if let Err(refusal) = still_held(holder) {
-                return Slot::Failed(refusal);
-            }
-            let runtime = self.cargo_runtime(key, req.ttl.unwrap_or(self.cfg.cargo.ttl_secs), None);
-            let ticket = match self.begin_start(Policy::Cargo, None, 1, Some(self.me), Some(runtime)) {
-                Ok(ticket) => ticket,
-                Err(why) => return Slot::Nothing(why),
-            };
-            let (name, slot) = match self.store.read().ok().and_then(|d| d.members.get(key).cloned()) {
-                Some(Member { name, class: Class::Cargo { slot, .. }, .. }) => (name, slot),
-                _ => continue,
-            };
-            (self.say)(&format!("replacing stopped pool sandbox {name} ({key}) with a create from {}", req.from));
-            if !self.boat.call(&["delete", key, "--yes", "--json"], limit::CHANGE).ok {
-                (self.say)(&format!("could not delete {name} ({key}); resuming it instead"));
-                return Slot::NoNumber;
-            }
-            let _ = claim.forget();
-            return self.cargo_create(req, holder, max, taken, Some((slot, ticket)));
-        }
-        Slot::NoNumber
-    }
-
     fn cargo_create(
         &self,
         req: &Cargo,
         holder: Option<Holder>,
         max: u32,
         taken: &dyn Fn(&Data) -> BTreeSet<u32>,
-        replacing: Option<(u32, Ticket<'_>)>,
+        replaceable: &[String],
     ) -> Slot {
-        let (want, ticket) = replacing.map_or((None, None), |(slot, ticket)| (Some(slot), Some(ticket)));
         let reserved = self.store.with(|d| {
-            let slot = match want {
-                Some(w) => {
-                    let in_state = d
-                        .members
-                        .values()
-                        .any(|m| matches!(&m.class, Class::Cargo { slug, slot } if *slug == req.slug && *slot == w));
-                    (!in_state).then_some(w)?
-                }
-                None => {
-                    let used = taken(d);
-                    (1..=max).find(|n| !used.contains(n))?
-                }
+            let used = taken(d);
+            let (slot, old) = match (1..=max).find(|n| !used.contains(n)) {
+                Some(slot) => (slot, None),
+                None => replaceable.iter().rev().find_map(|key| {
+                    let m = d.members.get(key)?;
+                    let Class::Cargo { slug, slot } = &m.class else { return None };
+                    (m.available() && !m.running && *slug == req.slug).then(|| (*slot, Some(key.clone())))
+                })?,
             };
             let class = Class::Cargo { slug: req.slug.clone(), slot };
             let member = Member::pending(names::cargo(&req.slug, slot), class, self.me, Some(req.from.clone()));
             let key = member.key();
+            if d.members.contains_key(&key) {
+                return None;
+            }
+            if let Some(id) = &old {
+                d.members.get_mut(id)?.take(Status::Stopping, self.me);
+            }
             d.members.insert(key.clone(), member);
-            Some(key)
+            Some((key, old))
         });
-        let key = match reserved {
-            Ok(Some(key)) => key,
+        let (key, old) = match reserved {
+            Ok(Some(pair)) => pair,
             Ok(None) => return Slot::NoNumber,
             Err(why) => return Slot::Failed(Refusal::now(why)),
         };
         let mut claim = Claim::new(self.store, key, self.me);
+        let old = old.map(|id| Claim::new(self.store, id, self.me));
+        if let Err(refusal) = still_held(holder) {
+            return Slot::Failed(refusal);
+        }
         let ttl_secs = req.ttl.unwrap_or(self.cfg.cargo.ttl_secs);
         let runtime = self.cargo_runtime(claim.key(), ttl_secs, None);
-        let ticket = match ticket {
-            Some(ticket) => {
-                if let Err(why) = self.reserve_runtime(runtime, Some(Policy::Cargo)) {
-                    return Slot::Nothing(why);
-                }
-                ticket
-            }
-            None => {
-                if let Err(refusal) = still_held(holder) {
-                    return Slot::Failed(refusal);
-                }
-                match self.begin_start(Policy::Cargo, None, 1, Some(self.me), Some(runtime)) {
-                    Ok(ticket) => ticket,
-                    Err(why) => return Slot::Nothing(why),
-                }
-            }
+        let ticket = match self.begin_start(Policy::Cargo, None, 1, Some(self.me), Some(runtime)) {
+            Ok(ticket) => ticket,
+            Err(why) => return Slot::Nothing(why),
         };
         let name = claim.key().trim_start_matches("pending-").to_owned();
+        if let Some(old) = old {
+            let id = old.key();
+            (self.say)(&format!("replacing stopped pool sandbox {name} ({id}) with a create from {}", req.from));
+            if !self.boat.call(&["delete", id, "--yes", "--json"], limit::CHANGE).ok {
+                (self.say)(&format!("could not delete {name} ({id}); resuming it instead"));
+                let _ = claim.forget();
+                return Slot::NoNumber;
+            }
+            if let Err(why) = old.forget().and_then(|()| self.reserve_runtime(runtime, Some(Policy::Cargo))) {
+                let _ = claim.forget();
+                return Slot::Nothing(why);
+            }
+        }
         let ttl = ttl_secs.to_string();
         let args = [
             "new",
