@@ -180,12 +180,12 @@ fn stderr(out: &Output) -> String {
 }
 
 /// A fetch hangs on its ssh and holds the lease; one that starts after it must still succeed.
-fn a_hung_fetch_is_ended(sb: &Sandbox) {
-    let hung = sb.git(Path::new(REAL_GIT), "clone", &["fetch", "hung"]).spawn().unwrap();
+fn a_hung_fetch_is_ended(sb: &Sandbox, real: &Path) {
+    let hung = sb.git(real, "clone", &["fetch", "hung"]).spawn().unwrap();
     sb.wait_for_ssh();
     assert!(!sb.lease_is_free("clone/.git"), "the hung fetch does not hold the lease");
     let started = Instant::now();
-    let next = sb.git(Path::new(REAL_GIT), "clone", &["fetch", "origin"]).output().unwrap();
+    let next = sb.git(real, "clone", &["fetch", "origin"]).output().unwrap();
     assert!(next.status.success(), "{:?}: {}", next.status, stderr(&next));
     assert!(started.elapsed() < Duration::from_secs(12), "waited {:?}", started.elapsed());
     assert!(sb.ssh_pids().iter().all(|pid| !alive(pid)), "the hung fetch's ssh outlived its lease");
@@ -201,7 +201,7 @@ fn a_hung_fetch_is_ended(sb: &Sandbox) {
 #[test]
 fn a_hung_fetch_is_ended_and_the_next_one_runs() {
     let sb = Sandbox::new(1).with_clone();
-    a_hung_fetch_is_ended(&sb);
+    a_hung_fetch_is_ended(&sb, Path::new(REAL_GIT));
     let stalls: Vec<_> = sb.events().into_iter().filter(|record| record["event"] == "stalled").collect();
     assert_eq!(stalls.len(), 1, "{stalls:?}");
     let common = sb.at("clone/.git").display().to_string();
@@ -212,11 +212,19 @@ fn a_hung_fetch_is_ended_and_the_next_one_runs() {
 #[test]
 fn drawbard_ends_a_hung_fetch_and_the_next_one_runs() {
     let sb = Sandbox::new(1).with_clone().with_daemon();
-    a_hung_fetch_is_ended(&sb);
+    a_hung_fetch_is_ended(&sb, Path::new(REAL_GIT));
     let fetches: Vec<_> = sb.events().into_iter().filter(|record| record["event"] == "fetch").collect();
     assert_eq!(fetches.len(), 2, "{fetches:?}");
     assert_eq!((fetches[0]["exit"].as_i64(), fetches[0]["error"].as_str()), (Some(75), Some("timeout")));
     assert_eq!(fetches[1]["exit"].as_i64(), Some(0));
+}
+
+#[test]
+fn drawbard_ends_a_hung_fetch_whose_git_closed_its_output() {
+    let sb = Sandbox::new(1).with_clone().with_daemon();
+    let body = "cd \"$OLDPWD\"\ncase \"$*\" in *hung*) exec >/dev/null 2>&1;; esac\nexec";
+    let wrapper = sb.script("wrapper", &format!("{body} {REAL_GIT} \"$@\""));
+    a_hung_fetch_is_ended(&sb, &wrapper);
 }
 
 /// The ssh is a wrapper that survives `SIGTERM` and starts another one when the first is ended.

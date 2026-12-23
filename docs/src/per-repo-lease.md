@@ -63,6 +63,8 @@ process other than git that the kernel does not end, it waits 5 seconds after
 - A fetch without a terminal that waits for someone, as at an askpass window or
   a browser sign-in, looks like a stalled one. Raise the limit if you answer
   those slowly.
+- In a container or sandbox with its own PID namespace that still shows the
+  host's `/proc`, process IDs there name other processes, so no fetch is ended.
 - Over HTTP, a list of refs that arrives slower than about 4 KiB per limit looks
   like a stall, because `/proc` does not count what git's HTTP client receives.
   A transfer of objects does not have this limit.

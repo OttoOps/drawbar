@@ -1568,9 +1568,8 @@ fn capture(cmd: &mut Command, umask: u32, stderr: bool, stall: Duration) -> io::
             status = child.try_wait()?;
             if status.is_some() {
                 deadline = Some(Instant::now() + DRAIN);
-            } else if let Some(watch) = watch.take_if(|watch| watch.stalled()) {
-                watch.end();
-                ended = true;
+            } else {
+                ended |= end_if_stalled(&mut watch);
             }
         }
         let wait = match deadline {
@@ -1591,6 +1590,15 @@ fn capture(cmd: &mut Command, umask: u32, stderr: bool, stall: Duration) -> io::
             stream.read()?;
         }
     }
+    let mut pause = Duration::from_millis(1);
+    while status.is_none() && watch.is_some() {
+        status = child.try_wait()?;
+        if status.is_none() {
+            ended |= end_if_stalled(&mut watch);
+            thread::sleep(pause);
+            pause = (pause * 2).min(EXIT_POLL);
+        }
+    }
     let status = match status {
         Some(status) => status,
         None => child.wait()?,
@@ -1599,7 +1607,12 @@ fn capture(cmd: &mut Command, umask: u32, stderr: bool, stall: Duration) -> io::
     Ok(Captured { status, stdout: out.kept, stderr: err.kept, stalled: ended && !status.success() })
 }
 
-/// How often a capture whose pipes stay open checks whether git has exited.
+/// Ends the fetch `watch` watches if it has stalled, and returns whether it did.
+fn end_if_stalled(watch: &mut Option<Watch>) -> bool {
+    watch.take_if(|watch| watch.stalled()).inspect(Watch::end).is_some()
+}
+
+/// How often a capture whose git still runs checks whether it has exited.
 const EXIT_POLL: Duration = Duration::from_millis(50);
 
 /// One of git's output pipes, read without blocking, and what it has kept of it.
