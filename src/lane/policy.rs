@@ -208,17 +208,44 @@ fn command_is_agent(path: &Path) -> Option<bool> {
     if harness(&program) {
         return Some(true);
     }
-    if !matches!(Path::new(&program).file_name()?.to_str()?, "node" | "nodejs" | "bun" | "python" | "python3") {
+    let interpreter = Path::new(&program).file_name()?.to_str()?;
+    let node = matches!(interpreter, "node" | "nodejs");
+    if !node && !matches!(interpreter, "bun" | "python" | "python3") {
         return Some(false);
     }
     for _ in 0..16 {
         let arg = next()?;
         match arg.as_str() {
             "-e" | "--eval" | "-p" | "--print" | "-c" | "-" => return Some(false),
-            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" => {
+            "--" => return Some(harness(&next()?)),
+            "-r"
+            | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "-C"
+            | "--conditions"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--title"
+            | "--input-type"
+            | "--inspect-port"
+            | "--icu-data-dir"
+            | "--openssl-config"
+            | "--redirect-warnings"
+            | "--diagnostic-dir" => {
                 next()?;
             }
             "-m" => return Some(next()? == "aider"),
+            "--no-warnings"
+            | "--enable-source-maps"
+            | "--experimental-modules"
+            | "--trace-warnings"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--no-deprecation"
+            | "--preserve-symlinks" => {}
+            _ if arg.starts_with('-') && node && !arg.contains('=') => return None,
             _ if arg.starts_with('-') => {}
             _ => return Some(harness(&arg)),
         }

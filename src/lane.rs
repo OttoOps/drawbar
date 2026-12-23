@@ -187,13 +187,28 @@ pub fn root_from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBu
 fn needs_browser_lane(event: &str, cmd: &str) -> bool {
     let explicit = ["browser-lane", "playwright test", "vitest run"];
     let script = matches!(event, "e2e" | "test:e2e" | "test:browser" | "browser" | "screenshots" | "screenshot");
-    let custom = ["puppeteer", "cypress", "require('playwright", "require(\"playwright", "playwright."]
+    if script && !explicit.iter().any(|name| cmd.contains(name)) {
+        return true;
+    }
+    cmd.split([';', '&', '|', '\n']).any(|part| {
+        if part.split_whitespace().any(|word| word == "browser-lane") {
+            return false;
+        }
+        [
+            "puppeteer",
+            "cypress",
+            "require('playwright",
+            "require(\"playwright",
+            "/playwright ",
+            "/playwright/cli.js",
+            "/vitest ",
+            "/tsc ",
+        ]
         .iter()
-        .any(|tool| cmd.contains(tool));
-    let path = ["/playwright ", "/playwright/cli.js", "/vitest ", "/vite build", "/tsc "]
-        .iter()
-        .any(|pattern| cmd.contains(pattern));
-    path || ((script || custom) && !explicit.iter().any(|name| cmd.contains(name)))
+        .any(|tool| part.contains(tool))
+            || (part.contains("playwright.") && !part.contains("playwright test"))
+            || (part.contains("/vite") && part.split_whitespace().any(|word| word == "build"))
+    })
 }
 
 /// Runs the lane script `name` with the arguments after argv\[0\], handing it drawbar's settings

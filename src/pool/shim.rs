@@ -150,7 +150,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         return passthrough(&boat, &args);
     };
     let rest = &args[call.at + 1..];
-    let positionals = positionals(rest);
+    let mut positionals = positionals(rest);
+    if POOL_ONLY.contains(&command.as_str()) && positionals.is_empty() {
+        if let Some(i) = rest.iter().position(|a| a == "--") {
+            if let Some(target) = rest.get(i + 1) {
+                positionals.push((i + 1, target.to_string_lossy().into_owned()));
+            }
+        }
+    }
     let first = positionals.first().map(|(_, a)| a.as_str());
     if REFUSED_COMMANDS.contains(&command.as_str()) {
         let read = match first {

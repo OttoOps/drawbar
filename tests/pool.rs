@@ -235,6 +235,51 @@ fn the_plan_reserve_counts_outstanding_runtime_across_classes() {
 }
 
 #[test]
+fn existing_cargo_slots_without_a_known_size_cost_the_largest_rate() {
+    for state in ["running", "stopped"] {
+        let env = Env::new(&format!("{QUICK}type = \"small\"\nttl_secs = 3600\n"));
+        let lease = env.ok(&cargo("acme/widgets"));
+        let id = lease["id"].as_str().unwrap();
+        env.ok(&["release", id]);
+        env.set(id, "state", state);
+        let path = env.at("state/drawbar/pool/pool.json");
+        let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let member = data["members"][id].as_object_mut().unwrap();
+        assert_eq!(member.remove("budgetHalves").unwrap(), 1);
+        member.remove("budgetUntil");
+        fs::write(&path, data.to_string()).unwrap();
+        fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":41}"#).unwrap();
+        if state == "running" {
+            assert!(env.status()["plan"]["hoursCommitted"].as_f64().unwrap() > 5.9);
+        }
+        let (code, why) = env.json(&cargo("acme/widgets"));
+        assert_eq!(code, 75, "{state}: {why}");
+        assert!(why["error"].as_str().unwrap().contains("min_plan_hours"), "{why}");
+        assert!(env.calls("extend").is_empty() && env.calls("resume").is_empty());
+        fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":48}"#).unwrap();
+        assert_eq!(env.ok(&cargo("acme/widgets"))["id"], id);
+        let data: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(data["members"][id]["budgetHalves"], 12);
+    }
+}
+
+#[test]
+fn a_lost_create_response_keeps_the_runtime_reserved() {
+    let env = Env::new(QUICK);
+    fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":46}"#).unwrap();
+    fs::write(env.at("boat/new_lost"), "").unwrap();
+    assert_eq!(env.json(&cargo("acme/widgets")).0, 75);
+    assert_eq!(env.boxes().len(), 1);
+    fs::remove_file(env.at("boat/new_lost")).unwrap();
+    let status = env.status();
+    assert!(status["plan"]["hoursCommitted"].as_f64().unwrap() > 3.9, "{status}");
+    let (code, why) = env.json(&cargo("acme/another"));
+    assert_eq!(code, 75, "{why}");
+    assert!(why["error"].as_str().unwrap().contains("min_plan_hours"), "{why}");
+    assert_eq!(env.used(), 1);
+}
+
+#[test]
 fn simultaneous_acquires_cannot_spend_the_same_included_hours() {
     let env = Env::new(QUICK);
     fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":46}"#).unwrap();

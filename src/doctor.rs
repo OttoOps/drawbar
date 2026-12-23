@@ -265,7 +265,7 @@ impl Report {
     /// working directory.
     pub fn gather(var: &dyn Fn(&str) -> Option<OsString>, cwd: Option<&Path>) -> Self {
         let ctx = Context { var, cwd, status: Status::gather(var, cwd) };
-        let groups: [fn(&Context<'_>) -> Vec<Check>; 9] = [
+        let groups: [fn(&Context<'_>) -> Vec<Check>; 7] = [
             install_checks,
             path_checks,
             gitconfig::checks,
@@ -273,10 +273,21 @@ impl Report {
             systemd_checks,
             daemon_checks,
             drawbard_checks,
-            lane_checks,
-            pool_checks,
         ];
-        Self { version: crate::version(), checks: groups.iter().flat_map(|group| group(&ctx)).collect() }
+        let mut checks: Vec<_> = groups.iter().flat_map(|group| group(&ctx)).collect();
+        let home = crate::lane::managed_home();
+        let routing = |name: &str| match (&home, name) {
+            (Some(path), "HOME") => Some(path.as_os_str().to_owned()),
+            (Some(_), "XDG_CONFIG_HOME" | "XDG_STATE_HOME") => None,
+            _ => var(name),
+        };
+        let mut ctx = Context { var: &routing, cwd, status: ctx.status };
+        if home.is_some() {
+            ctx.status.config.settings = crate::config::load_at(&crate::lane::location(), |_| {});
+        }
+        checks.extend(lane_checks(&ctx));
+        checks.extend(pool_checks(&ctx));
+        Self { version: crate::version(), checks }
     }
 
     /// Whether no check warned or failed.

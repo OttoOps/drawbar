@@ -235,13 +235,8 @@ interrupted() {
 }
 broken() { running=1; infra "$*"; }
 
-# Puts back the output that replace_out moved away when no new one took its place, and clears up.
 settle_swap() {
   [ -n "$swap" ] || return 0
-  if [ -e "$swap/old" ] && [ ! -e "$out" ] && ! mv -T -- "$swap/old" "$out"; then
-    cl_say "could not put the previous output back; it is in $swap/old"
-    return 1
-  fi
   find "$swap" -type d -exec chmod u+rwx {} + 2>/dev/null
   rm -rf "$swap"
   swap=""
@@ -270,7 +265,18 @@ replace_out() {
       mv -T --exchange -- "$swap/new" "$out"
       return
     fi
-    mv -T -- "$out" "$swap/old" || return 1
+    python3 -I - "$swap/new" "$out" <<'PY'
+import ctypes
+import os
+import sys
+
+rename = ctypes.CDLL(None, use_errno=True).renameat2
+RENAME_EXCHANGE = 2
+cwd = os.open(".", os.O_DIRECTORY)
+if rename(cwd, os.fsencode(sys.argv[1]), cwd, os.fsencode(sys.argv[2]), RENAME_EXCHANGE):
+    sys.exit("browser-lane: cannot exchange dist: " + os.strerror(ctypes.get_errno()))
+PY
+    return
   fi
   mv -T -- "$swap/new" "$out"
 }
@@ -292,20 +298,24 @@ copy_output() {
 }
 
 vite_default_root() {
-  [ "${1:-}" = build ] || return 1
-  shift
+  local build=""
   while [ "$#" -gt 0 ]; do
     case $1 in
+      build) [ -z "$build" ] || return 1; build=1 ;;
       -c|--config|-m|--mode|-l|--logLevel|--base|--target|--assetsDir|--assetsInlineLimit|--configLoader)
         [ "$#" -gt 1 ] || return 1
         shift ;;
-      --emptyOutDir) case ${2:-} in true|false) shift ;; esac ;;
+      --emptyOutDir|--clearScreen|--cssCodeSplit|--manifest|--ssrManifest)
+        case ${2:-} in true|false) shift ;; esac ;;
+      --sourcemap) case ${2:-} in hidden|inline|true|false) shift ;; esac ;;
+      --minify) case ${2:-} in terser|esbuild|oxc|true|false) shift ;; esac ;;
       --) return 1 ;;
       -*|.) ;;
       *) return 1 ;;
     esac
     shift
   done
+  [ -n "$build" ]
 }
 
 # Unpacks the archive on stdin into DIR without its links, which could lead a later copy out of DIR.
@@ -446,13 +456,16 @@ if [ "${1:-}" = --npm-command ] && [ -n "${DRAWBAR_NPM_PATH:-}" ]; then
   case ${BROWSER_LANE:-} in
     local|off) set -- -- env "PATH=$npm_path" "$tool" "$@" ;;
     *)
-      emit=1
+      emit=1 prev=""
       for a in "$@"; do
         case $a in
           --noEmit|--noEmit=true) emit="" ;;
+          --noEmit=false) emit=1 ;;
+          false) [ "$prev" != --noEmit ] || emit=1 ;;
           --ui|--ui=*|--debug|--headed|--update-snapshots*|-u|--update|--watch|-w|--outDir*|--out-dir*|--output*|--coverage*)
             cl_refuse_local browser "$a needs interactive access or explicit output handling. Use browser-lane --out DIR with @out for generated files" ;;
         esac
+        prev=$a
       done
       case $tool in
         vite)

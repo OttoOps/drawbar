@@ -173,11 +173,11 @@ fn private_dir(dir: &Path) -> io::Result<()> {
 
 /// Makes sure no other user can replace `dir` or any directory above it, creating each missing
 /// one as `0700` below the nearest one that is already there and passes [`trusted_dir`].
-fn make_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn make_dir(dir: &Path) -> io::Result<()> {
     if fs::symlink_metadata(dir).is_ok() {
         return trusted_dir(dir).map_err(io::Error::other);
     }
-    make_dir(dir.parent().ok_or_else(|| io::Error::other("no directory to make the log in"))?)?;
+    make_dir(dir.parent().ok_or_else(|| io::Error::other("no parent directory"))?)?;
     match DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => fs::set_permissions(dir, Permissions::from_mode(0o700)),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => trusted_dir(dir).map_err(io::Error::other),

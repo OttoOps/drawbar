@@ -155,6 +155,27 @@ class AgentsSetupTest(unittest.TestCase):
         return {path: (path.read_bytes(), path.stat().st_mode, path.stat().st_ino, path.stat().st_mtime_ns)
                 for path in paths}
 
+    def test_enable_rejects_an_untrusted_launcher_directory_before_registration(self) -> None:
+        for directory in (self.config.parent, self.home / ".config"):
+            directory.chmod(0o770)
+            result = self.agents("enable", code=1)
+            self.assertIn(str(directory), result.stderr)
+            directory.chmod(0o700)
+            self.assertFalse(self.rule.exists())
+            self.assertFalse(self.launcher.exists())
+            self.assertNotIn("script-shell", self.npmrc.read_text())
+
+    def test_enable_refuses_a_redirected_user_config(self) -> None:
+        alternate = self.root / "another.npmrc"
+        for key in ("npm_config_userconfig", "NPM_CONFIG_USERCONFIG"):
+            result = self.agents("enable", code=1, env=self.env(**{key: str(alternate)}))
+            self.assertIn("userconfig", result.stderr)
+            self.assertFalse(self.rule.exists())
+            self.assertFalse(self.launcher.exists())
+            self.assertFalse(alternate.exists())
+        self.agents("enable", env=self.env(npm_config_userconfig=str(self.npmrc)))
+        self.assertTrue(self.status()["npm"])
+
     def test_enable_is_idempotent_and_preserves_settings(self) -> None:
         before = self.config.read_bytes()
         self.agents("enable")
@@ -254,14 +275,21 @@ class AgentsSetupTest(unittest.TestCase):
         self.assertFalse(self.rule.exists() or self.launcher.exists())
 
     def test_doctor_checks_project_routing_only_after_enable(self) -> None:
-        def checks() -> dict[str, dict[str, str]]:
-            result = subprocess.run(["drawbar", "doctor", "--json"], cwd=self.work, env=self.env(),
+        def checks(**extra: str) -> dict[str, dict[str, str]]:
+            result = subprocess.run(["drawbar", "doctor", "--json"], cwd=self.work, env=self.env(**extra),
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=30)
             return {c["id"]: c for c in json.loads(result.stdout)["checks"]}
 
         self.assertNotIn("lane.agents", checks())
         self.agents("enable")
         self.assertEqual(checks()["lane.agents"]["level"], "ok")
+        other = self.root / "project" / "drawbar"
+        other.mkdir(parents=True)
+        (other / "config.toml").write_text("[lane]\nenabled=false\n[pool]\nenabled=false\n")
+        managed = checks(XDG_CONFIG_HOME=str(other.parent))
+        self.assertEqual(managed["lane.agents"]["level"], "ok")
+        self.assertEqual(managed["pool.shim"]["level"], "ok")
+        self.assertNotIn("enabled = false", managed["lane.install"]["message"])
         (self.work / ".npmrc").write_text("script-shell=/bin/bash\n")
         conflict = checks()["lane.agents"]
         self.assertEqual(conflict["level"], "fail")
