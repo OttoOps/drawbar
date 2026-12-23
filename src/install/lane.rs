@@ -1165,7 +1165,10 @@ impl Plan {
             changes.push("Prepare the bundled build lane and preserve its policy".into());
             let old = embedded::removable(&layout.lane, Some(&embedded::dir_name()))?;
             if !old.is_empty() {
-                changes.push("Remove unused older build lane copies from ~/.local/opt/drawbar/lane".into());
+                changes.push(
+                    "Remove older build lane copies from ~/.local/opt/drawbar/lane, except any a build still uses"
+                        .into(),
+                );
             }
             for dir in old {
                 super::plan::field(hash, dir.as_os_str().as_bytes());

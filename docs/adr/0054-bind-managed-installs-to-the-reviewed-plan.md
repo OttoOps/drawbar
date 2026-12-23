@@ -50,8 +50,9 @@ so they cannot disagree about what an install does.
 - `install --plan --json` lists the changes and an ID, and writes nothing. The
   ID is a SHA-256 over the digests of both binaries, the paths, the links and
   what they replaced, the unit files on disk and the ones to write, the older
-  lane copies to remove, Git's global config, Drawbar's config, the Boat-only
-  marker, the npm script shell, the real Boat CLI and the listed changes.
+  lane copies it may remove, Git's global config, Drawbar's config, the
+  Boat-only marker, the npm script shell, the real Boat CLI and the listed
+  changes.
 - `install --apply-plan ID --json` prepares again under the update lock and
   goes on only when the ID is the same. It replaces no file Drawbar did not
   make, adopts no older wrapper or lane, and takes no flag that would.
