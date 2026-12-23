@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0](https://github.com/OttoOps/drawbar/compare/v0.38.0...v0.39.0) - 2026-12-23
+
+### Added
+
+- end stalled fetches (ADR 0055)
+
 ## [0.38.0](https://github.com/OttoOps/drawbar/compare/v0.37.1...v0.38.0) - 2026-12-23
 
 ### Added
