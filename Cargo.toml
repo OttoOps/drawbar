@@ -1,6 +1,6 @@
 [package]
 name = "drawbar"
-version = "0.39.0"
+version = "0.39.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Contention layer for concurrent coding agents: a Git shim, a capped cargo build lane and maintenance tools"
