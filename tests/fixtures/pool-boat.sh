@@ -63,8 +63,13 @@ case $1 in
     [ -d "$D/boxes/$2" ] || exit 1
     echo stopped > "$D/boxes/$2/state"; stamp "$now" > "$D/boxes/$2/stopped" ;;
   delete)
-    [ -d "$D/boxes/$2" ] && [ ! -e "$D/delete_fails" ] || exit 1
-    rm -r "$D/boxes/$2" ;;
+    rc=0
+    [ -d "$D/boxes/$2" ] && [ ! -e "$D/delete_fails" ] && rm -r "$D/boxes/$2" || rc=1
+    if [ -e "$D/hold_delete" ]; then
+      : > "$D/deleting"
+      while [ -e "$D/hold_delete" ] && [ -d "/proc/$PPID" ]; do sleep 0.05; done
+    fi
+    exit "$rc" ;;
   snapshot)
     [ "$(cat "$D/boxes/$2/state" 2>/dev/null)" = stopped ] && [ ! -e "$D/snapshot_fails" ] || exit 1
     echo "$3" >> "$D/snapshots" ;;

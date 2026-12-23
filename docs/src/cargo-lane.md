@@ -529,10 +529,16 @@ records of each `path`, `resumed` and `golden`, and a median `ready_ms` for
 `golden-<repo>` instead of resuming (`--prefer-create`):
 
 - in a free slot number, while the repository has fewer slots than its count;
-- otherwise in the number of the least recently used stopped slot. The pool
-  deletes that slot first, after the start check below has passed, so a run
-  that may not start a sandbox never deletes one. When that delete fails, it
-  resumes a slot instead.
+- otherwise in the number of the least recently used stopped slot. Before
+  deleting it, the pool reserves the new machine's full runtime at its
+  configured size. If that does not fit, the stopped slot stays intact.
+  If deletion fails, the pool tries to resume a slot at its original rate.
+  After a successful deletion the pool checks Boat's limits again. A change
+  in the available balance can still prevent the new machine from starting.
+
+If the caller exits during deletion, the next pool operation releases the
+unused reservation. Once the create request may have reached Boat, the pool
+keeps the reservation through auto-stop even if the reply is lost.
 
 With fewer records, resumes as fast as golden creates or faster, no
 `golden-<repo>` snapshot, or `pool_resume_window_hours=0`, the order above

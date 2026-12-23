@@ -184,7 +184,13 @@ pub(super) fn check_hours(lim: &Limits, cfg: &Pool, reserved: u64) -> Result<(),
 }
 
 impl Runtime<'_> {
-    pub(super) fn reserve(self, d: &mut Data, cfg: &Pool, lim: &Limits, t: u64) -> Result<(), String> {
+    pub(super) fn reserve<'a>(
+        self,
+        d: &'a mut Data,
+        cfg: &Pool,
+        lim: &Limits,
+        t: u64,
+    ) -> Result<&'a mut Member, String> {
         let held = committed(d, cfg, t, Some(self.key));
         let m = d
             .members
@@ -202,7 +208,7 @@ impl Runtime<'_> {
         m.budget_until = Some(until);
         m.budget_halves = Some(halves);
         m.since = t;
-        Ok(())
+        Ok(m)
     }
 }
 
