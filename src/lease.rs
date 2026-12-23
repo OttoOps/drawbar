@@ -31,7 +31,8 @@ pub const WAIT_ENV: &str = "DRAWBAR_LEASE_WAIT";
 /// The shell wrapper's name for [`WAIT_ENV`], read when [`WAIT_ENV`] is unset.
 pub const LEGACY_WAIT_ENV: &str = "AGENT_GIT_LEASE_WAIT";
 /// Exit status when the lease was not taken, because it stayed held past the wait or the lock file
-/// could not be opened or locked: `EX_TEMPFAIL` from `sysexits.h`.
+/// could not be opened or locked, and when drawbar ended a stalled fetch to free it: `EX_TEMPFAIL`
+/// from `sysexits.h`.
 pub const TIMED_OUT: u8 = 75;
 /// The shortest lease wait the shim records in the event log. A wait that ends without the lease is
 /// recorded whatever its length.
@@ -237,6 +238,27 @@ pub fn timeout_diagnostic(path: &Path, wait: Duration) -> String {
          or set {WAIT_ENV} to wait longer",
         wait.as_secs()
     ))
+}
+
+/// The stderr line for a fetch drawbar ended because it made no progress for `limit`.
+#[must_use]
+pub fn stall_diagnostic(limit: Duration) -> String {
+    format!(
+        "drawbar: ended `git fetch` after {}s with no progress, to free the lease for this repository; try again, or \
+         raise lease.fetch_stall_secs in the config if the remote can be silent for that long",
+        limit.as_secs()
+    )
+}
+
+/// The event-log record for a fetch the shim ended under the lease `lock` after `limit` with no progress.
+#[must_use]
+pub fn stall_record(lock: &Path, limit: Duration) -> Value {
+    let repo = lock.parent().unwrap_or(lock).to_string_lossy();
+    events::record(
+        "shim",
+        "stalled",
+        json!({ "repo": repo, "cmd": "fetch", "limit_secs": limit.as_secs(), "exit": TIMED_OUT }),
+    )
 }
 
 /// The stderr line for a lock file that could not be opened or locked.

@@ -42,15 +42,22 @@ cannot stop the daemons your `include` list keeps.
 
 ## Exit status 75
 
+The line `drawbar` prints says which of two things happened.
+
 A leased command did not get the lease. Either another git command held it for
-the whole wait, or the lock file could not be opened. The line `drawbar` prints
-names the lock file and the `fuser -v` command that shows who holds it.
+the whole wait, or the lock file could not be opened. The line names the lock
+file and the `fuser -v` command that shows who holds it.
 
 - To wait longer, set `DRAWBAR_LEASE_WAIT` (seconds), or
   `lease.timeout_secs` in the config. The default is 120.
 - `repos.lease-lock` fails when this user cannot open a repository's
   `drawbar-lease.lock`, so every leased git there exits `75`. It warns when a
   process has held the lease for at least the lease wait.
+
+Or `drawbar` ended a `git fetch` that made no progress for 60 seconds, so that
+it would not hold the lease any longer. Run the fetch again. If the remote can
+be silent for longer than that, or a fetch waits for you to answer a sign-in
+window, raise `lease.fetch_stall_secs` in the config; `0` turns this off.
 
 See [Per-repo lease](per-repo-lease.md).
 

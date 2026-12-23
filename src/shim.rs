@@ -13,7 +13,9 @@
 //!
 //! Leased commands ([`args::Lease::Leased`]) take the lease, then spawn git and wait on it. The shim
 //! forwards `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` to git, releases the lease once git exits,
-//! and then exits with git's status, or dies of the signal that killed git.
+//! and then exits with git's status, or dies of the signal that killed git. A fetch with no
+//! controlling terminal that makes no progress for `lease.fetch_stall_secs` is ended ([`Watch`]), and
+//! the shim exits [`lease::TIMED_OUT`].
 //!
 //! Before a leased command waits for the lease, the shim records its repository in the
 //! [`registry`], which `drawbar worktree` reads when `worktree.roots` is unset.
@@ -34,10 +36,10 @@ use std::fs::File;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, ExitCode};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::process::{Command, ExitCode, ExitStatus};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
 use rustix::process::{
@@ -49,6 +51,7 @@ use crate::args::{self, Invocation};
 use crate::lease::{self, AcquireError};
 use crate::protocol::Status;
 use crate::resolve::{self, DEPTH_ENV, REAL_GIT_ENV, ResolveError};
+use crate::stall::Watch;
 use crate::{config, events, fsmonitor, registry};
 
 /// Environment variable that turns the auto-GC guard off with `0` and on with any other value.
@@ -107,7 +110,17 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let record = (acquired.is_err() || waited >= lease::SLOW_WAIT)
         .then(|| lease::wait_record("shim", &lock, name.as_deref(), waited, wait, acquired.as_ref().err()));
     match acquired {
-        Ok(held) => supervise(&mut cmd, held, || log_event(record)),
+        Ok(held) => {
+            let limit = Duration::from_secs(settings.lease.fetch_stall_secs);
+            let stall = (fetch && !has_terminal()).then_some(limit);
+            supervise(&mut cmd, held, stall, |stalled| {
+                log_event(record);
+                if stalled {
+                    log_event(Some(lease::stall_record(&lock, limit)));
+                    eprintln!("{}", lease::stall_diagnostic(limit));
+                }
+            })
+        }
         Err(AcquireError::TimedOut) => {
             log_event(record);
             eprintln!("{}", lease::timeout_diagnostic(&lock, wait));
@@ -119,6 +132,12 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             ExitCode::from(lease::TIMED_OUT)
         }
     }
+}
+
+/// Whether git could ask someone for a password: it has a controlling terminal, whoever is typing on
+/// it may be slow, and they can interrupt a hung fetch themselves.
+fn has_terminal() -> bool {
+    File::open("/dev/tty").is_ok()
 }
 
 fn log_event(record: Option<serde_json::Value>) {
@@ -183,13 +202,15 @@ fn start_failed(cmd: &Command, err: &io::Error) -> ExitCode {
 
 /// Runs `cmd` as a child while `lease` stays held, forwarding [`FORWARDED`] signals to it. Releases
 /// the lease once the child exits and runs `released`, then returns its exit code or dies of the
-/// signal that killed it.
-pub fn supervise(cmd: &mut Command, lease: File, released: impl FnOnce()) -> ExitCode {
+/// signal that killed it. A child that makes no progress for `stall` is ended with everything it
+/// started before the lease is released; `released` is then told so, and the exit is
+/// [`lease::TIMED_OUT`].
+pub fn supervise(cmd: &mut Command, lease: File, stall: Option<Duration>, released: impl FnOnce(bool)) -> ExitCode {
     let mut signals = match Signals::new(FORWARDED.map(Signal::as_raw)) {
         Ok(signals) => signals,
         Err(err) => {
             drop(lease);
-            released();
+            released(false);
             eprintln!("drawbar: cannot forward signals to git: {err}");
             return ExitCode::from(EXEC_FAILED);
         }
@@ -198,7 +219,7 @@ pub fn supervise(cmd: &mut Command, lease: File, released: impl FnOnce()) -> Exi
         Ok(child) => child,
         Err(err) => {
             drop(lease);
-            released();
+            released(false);
             return start_failed(cmd, &err);
         }
     };
@@ -220,13 +241,21 @@ pub fn supervise(cmd: &mut Command, lease: File, released: impl FnOnce()) -> Exi
         }
     };
     thread::spawn(forwarder);
+    let (running, finished) = mpsc::channel();
+    let watcher = stall
+        .and_then(|limit| Watch::start(child.id(), limit))
+        .map(|watch| thread::spawn(move || watch.run(&finished)));
     while let Err(Errno::INTR) = waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT) {}
     *exited.lock().unwrap_or_else(PoisonError::into_inner) = true;
     handle.close();
+    drop(running);
+    let ended = watcher.is_some_and(|watcher| watcher.join().unwrap_or(false));
     let status = child.wait();
+    let stalled = ended && !status.as_ref().is_ok_and(ExitStatus::success);
     drop(lease);
-    released();
+    released(stalled);
     match status {
+        _ if stalled => ExitCode::from(lease::TIMED_OUT),
         Ok(status) => {
             exit_with(status.code().map_or_else(|| Status::Signaled(status.signal().unwrap_or(0)), Status::Exited))
         }

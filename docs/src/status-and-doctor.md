@@ -28,6 +28,7 @@ config
   fsmonitor.exclude = []
   fsmonitor.idle_hours = 12
   lease.timeout_secs = 120
+  lease.fetch_stall_secs = 60
   lease.suppress_auto_gc = true
   drawbard.coalesce_ttl_secs = 0
   drawbard.share_worktrees = false

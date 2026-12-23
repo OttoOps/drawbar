@@ -54,6 +54,7 @@ use crate::config::{self, Config};
 use crate::lease::{self, AcquireError};
 use crate::protocol::{self, MAX_REQUEST, Request, Response, Status};
 use crate::resolve::{self, DEPTH_ENV};
+use crate::stall::Watch;
 use crate::worktree::trust;
 use crate::{args, events, shim};
 
@@ -61,7 +62,7 @@ pub mod error;
 mod key_id;
 pub mod share;
 
-use error::Failure;
+use error::{ErrorClass, Failure};
 use key_id::KeyIds;
 use share::{Eligible, Narrow, RepoKey};
 
@@ -699,6 +700,7 @@ pub fn git_env(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
 pub struct Daemon {
     table: Table<Seated>,
     lease_secs: u64,
+    stall: Duration,
     share_worktrees: bool,
     key_ignore_env: Vec<String>,
     events: Option<PathBuf>,
@@ -712,6 +714,7 @@ impl Daemon {
         Self {
             table: Table::new(Duration::from_secs(settings.drawbard.coalesce_ttl_secs)),
             lease_secs: settings.lease.timeout_secs,
+            stall: Duration::from_secs(settings.lease.fetch_stall_secs),
             share_worktrees: settings.drawbard.share_worktrees,
             key_ignore_env: settings.drawbard.key_ignore_env.clone(),
             events: None,
@@ -1018,7 +1021,8 @@ impl Daemon {
         cmd.args(fetch_args(&request.args));
         same_dir(caller, request.cwd_id)?;
         let started = Instant::now();
-        let output = capture(&mut cmd, request.umask, true).map_err(|err| format!("cannot run git: {err}"))?;
+        let output =
+            capture(&mut cmd, request.umask, true, self.stall).map_err(|err| format!("cannot run git: {err}"))?;
         let ran_for = started.elapsed();
         let after = (shared.is_some() || !self.table.ttl.is_zero()).then(|| snapshot(request).ok()).flatten();
         let unchanged = after.as_ref().filter(|(view, _)| *view == start).map(|(view, read)| (view.clone(), read));
@@ -1046,8 +1050,12 @@ impl Daemon {
             }),
         };
         let took = Some(Took { repo: common_dir, lease_wait, limit: wait, ran: Ok(ran_for) });
-        let status = status_of(output.status);
-        let failure = (!status.success()).then(|| Failure::from_stderr(&output.stderr));
+        let status =
+            if output.stalled { Status::Exited(i32::from(lease::TIMED_OUT)) } else { status_of(output.status) };
+        let failure = (!status.success()).then(|| {
+            let read = Failure::from_stderr(&output.stderr);
+            if output.stalled { Failure { class: ErrorClass::Timeout, ..read } } else { read }
+        });
         *ran = Some(Outcome {
             status,
             stdout: Vec::new(),
@@ -1062,6 +1070,10 @@ impl Daemon {
             return Err(format!("the fetch wrote more than {MAX_OUTPUT} bytes of output"));
         }
         stderr.extend_from_slice(&output.stderr);
+        if output.stalled {
+            stderr.extend_from_slice(lease::stall_diagnostic(self.stall).as_bytes());
+            stderr.push(b'\n');
+        }
         let took = ran.as_ref().and_then(|ran| ran.took.clone());
         if let Some(flight) = flight.filter(|_| adopt.is_some()) {
             flight.adoptions.get_or_init(|| Adoptions::new(held));
@@ -1479,7 +1491,7 @@ fn query_os(request: &Request, words: &[&OsStr]) -> Result<Captured, String> {
     let invocation = args::parse(&request.args);
     let mut cmd = command(request);
     cmd.args(&invocation.context).args(words);
-    capture(&mut cmd, request.umask, false).map_err(|err| format!("cannot run git: {err}"))
+    capture(&mut cmd, request.umask, false, Duration::ZERO).map_err(|err| format!("cannot run git: {err}"))
 }
 
 /// The one path a git query prints, resolved against the directory git ran in. Only the final
@@ -1534,17 +1546,21 @@ struct Captured {
     status: ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    stalled: bool,
 }
 
 /// Starts `cmd` with the caller's umask, capturing stdout and, when `stderr` says so, stderr, each
 /// up to just past [`MAX_OUTPUT`]. Once git exits, its output gets [`DRAIN`] to arrive; then the
 /// pipes close, so a process git left running with them open holds neither the lease nor anything
-/// of the daemon's.
-fn capture(cmd: &mut Command, umask: u32, stderr: bool) -> io::Result<Captured> {
+/// of the daemon's. A git that makes no progress for `stall`, unless that is zero, is ended with
+/// everything it started.
+fn capture(cmd: &mut Command, umask: u32, stderr: bool, stall: Duration) -> io::Result<Captured> {
     cmd.stdout(Stdio::piped()).stderr(if stderr { Stdio::piped() } else { Stdio::null() });
     let mut child = lease::with_umask(umask, || cmd.spawn())?;
     let mut streams =
         [Stream::of(child.stdout.take().map(OwnedFd::from))?, Stream::of(child.stderr.take().map(OwnedFd::from))?];
+    let mut watch = Watch::start(child.id(), stall);
+    let mut ended = false;
     let mut status = None;
     let mut deadline = None;
     while streams.iter().any(|stream| stream.fd.is_some()) {
@@ -1552,6 +1568,9 @@ fn capture(cmd: &mut Command, umask: u32, stderr: bool) -> io::Result<Captured> 
             status = child.try_wait()?;
             if status.is_some() {
                 deadline = Some(Instant::now() + DRAIN);
+            } else if let Some(watch) = watch.take_if(|watch| watch.stalled()) {
+                watch.end();
+                ended = true;
             }
         }
         let wait = match deadline {
@@ -1577,7 +1596,7 @@ fn capture(cmd: &mut Command, umask: u32, stderr: bool) -> io::Result<Captured> 
         None => child.wait()?,
     };
     let [out, err] = streams;
-    Ok(Captured { status, stdout: out.kept, stderr: err.kept })
+    Ok(Captured { status, stdout: out.kept, stderr: err.kept, stalled: ended && !status.success() })
 }
 
 /// How often a capture whose pipes stay open checks whether git has exited.

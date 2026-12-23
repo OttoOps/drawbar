@@ -259,7 +259,7 @@ fn output_left_open_by_a_background_process_stops_being_awaited() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "echo done; sleep 5 &"]);
     let started = Instant::now();
-    let out = capture(&mut cmd, 0o022, true).unwrap();
+    let out = capture(&mut cmd, 0o022, true, Duration::ZERO).unwrap();
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     assert!(out.status.success());
     assert_eq!(out.stdout, b"done\n");

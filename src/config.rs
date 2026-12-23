@@ -31,6 +31,8 @@ pub const DEFAULT_MIN_TRACKED_FILES: u64 = 3000;
 pub const DEFAULT_IDLE_HOURS: u64 = 12;
 /// Default `lease.timeout_secs`.
 pub const DEFAULT_LEASE_TIMEOUT_SECS: u64 = 120;
+/// Default `lease.fetch_stall_secs`: half the lease wait, so whoever waits on a hung fetch gets its turn.
+pub const DEFAULT_FETCH_STALL_SECS: u64 = 60;
 
 const MODES: &str = r#""auto", "always" or "never""#;
 
@@ -98,11 +100,18 @@ pub struct Lease {
     pub timeout_secs: u64,
     /// `lease.suppress_auto_gc`: whether agent calls run with `-c gc.auto=0`.
     pub suppress_auto_gc: bool,
+    /// `lease.fetch_stall_secs`: how long a fetch that holds the lease may go without progress before
+    /// drawbar ends it. `0` never does.
+    pub fetch_stall_secs: u64,
 }
 
 impl Default for Lease {
     fn default() -> Self {
-        Self { timeout_secs: DEFAULT_LEASE_TIMEOUT_SECS, suppress_auto_gc: true }
+        Self {
+            timeout_secs: DEFAULT_LEASE_TIMEOUT_SECS,
+            suppress_auto_gc: true,
+            fetch_stall_secs: DEFAULT_FETCH_STALL_SECS,
+        }
     }
 }
 
@@ -357,6 +366,7 @@ fn parse_lease(table: &Table, out: &mut Lease) -> Result<(), ConfigError> {
         let key = format!("lease.{name}");
         match name.as_str() {
             "timeout_secs" => out.timeout_secs = count(&key, value)?,
+            "fetch_stall_secs" => out.fetch_stall_secs = count(&key, value)?,
             "suppress_auto_gc" => {
                 out.suppress_auto_gc = value.as_bool().ok_or_else(|| invalid(&key, "true or false", value))?;
             }

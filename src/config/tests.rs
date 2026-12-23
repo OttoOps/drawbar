@@ -71,6 +71,7 @@ fn defaults_match_the_documented_values() {
     assert!(config.fsmonitor.include.is_empty());
     assert!(config.fsmonitor.exclude.is_empty());
     assert_eq!(config.lease.timeout_secs, 120);
+    assert_eq!(config.lease.fetch_stall_secs, 60);
     assert!(config.lease.suppress_auto_gc);
     assert_eq!(config.drawbard.coalesce_ttl_secs, 0);
     assert!(!config.drawbard.share_worktrees);
@@ -127,6 +128,7 @@ fn parses_every_key() {
         [lease]
         timeout_secs = 30
         suppress_auto_gc = false
+        fetch_stall_secs = 90
 
         [drawbard]
         coalesce_ttl_secs = 2
@@ -156,7 +158,7 @@ fn parses_every_key() {
                 exclude: vec![PathBuf::from("/srv/acme/scratch")],
                 idle_hours: 3,
             },
-            lease: Lease { timeout_secs: 30, suppress_auto_gc: false },
+            lease: Lease { timeout_secs: 30, suppress_auto_gc: false, fetch_stall_secs: 90 },
             drawbard: Drawbard {
                 coalesce_ttl_secs: 2,
                 share_worktrees: true,
@@ -322,7 +324,7 @@ fn parses_each_mode() {
 #[test]
 fn unset_keys_keep_their_defaults() {
     let config = parse("lease = { timeout_secs = 0 }\nfsmonitor.min_tracked_files = 0", None).unwrap();
-    assert_eq!(config.lease, Lease { timeout_secs: 0, suppress_auto_gc: true });
+    assert_eq!(config.lease, Lease { timeout_secs: 0, ..Lease::default() });
     assert_eq!(config.fsmonitor, Fsmonitor { min_tracked_files: 0, ..Fsmonitor::default() });
 }
 
