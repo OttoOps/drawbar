@@ -31,6 +31,43 @@ While a leased git runs, the shim waits on it and forwards `SIGTERM`,
 git's status, or dies of the same signal git died of. See
 [ADR 0005](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0005-spawn-and-wait-lease-with-signal-forwarding.md).
 
+## A fetch that stalls
+
+A fetch whose remote goes silent would hold the lease until the network gives
+up, which for `ssh` without `ServerAliveInterval` can be never, while every
+other leased command in the repository waits and then exits `75`. On Linux,
+`drawbar` ends a leased `git fetch` that makes no progress for
+`lease.fetch_stall_secs` in the config, 60 seconds by default. `0` turns this
+off. The caller gets exit `75` and one line that says so, and the fetch can be
+run again.
+
+A fetch makes progress while git or any process it started reads or writes a
+byte, touches new memory, uses more than a fiftieth of a CPU core, waits on a
+disk, is stopped, starts or exits. `drawbar` reads this from `/proc` twelve
+times per limit, at most every 5 seconds, and one sign of progress starts the
+limit again. So a slow transfer runs on for as long as it takes, whatever its
+transport, and so does a remote that sends git's keepalives while it prepares a
+pack. When `/proc` cannot show what a process does, that counts as progress. A
+moment when a process is running but shows none of these signs is not counted
+either way, so a hung fetch usually ends within 15 seconds after the limit.
+
+To end a fetch, `drawbar` sends `SIGTERM` to git, which then removes its lock
+files, and to every process it started, and `SIGKILL` 5 seconds later to those
+that are left. It releases the lease once they have exited, or 5 seconds after
+`SIGKILL` if the kernel still has not ended one.
+
+- Only `fetch` is ended this way, not `pull` or `remote update`.
+- A fetch the shim runs itself is left alone when it has a controlling terminal,
+  since someone there may be typing a passphrase and can interrupt it.
+- A fetch without a terminal that waits for someone, as at an askpass window or
+  a browser sign-in, looks like a stalled one. Raise the limit if you answer
+  those slowly.
+- Over HTTP, a list of refs that arrives slower than about 4 KiB per limit looks
+  like a stall, because `/proc` does not count what git's HTTP client receives.
+  A transfer of objects does not have this limit.
+
+See [ADR 0055](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0055-end-a-fetch-that-stalls-while-it-holds-the-lease.md).
+
 ## The event log
 
 A lease wait of 100 milliseconds or more, and every wait that ends without the
@@ -53,7 +90,13 @@ The record has the common fields `t`, `v`, `src` (`shim`), `pid` and `event`
 | `outcome` | `acquired`, `timed-out` (the wait ran out), or `error` (the lock file could not be opened or locked). |
 | `exit` | `75` when the lease was not taken; absent when it was. |
 
-The record names no other argument, so a remote URL with a token in it never
+A fetch the shim ended because it stalled adds a record with the `event`
+`stalled` and the fields `repo`, `cmd` (`fetch`), `limit_secs` (the
+`lease.fetch_stall_secs` it reached) and `exit` (`75`). One that drawbard ended
+is a [`fetch` record](drawbard.md#the-event-log) with `exit` `75` and the
+`error` `timeout`.
+
+Neither record names another argument, so a remote URL with a token in it never
 reaches the log. The log is private to you and bounded at about 8 MiB, and a
 write that fails is skipped without changing git's output or exit status, as
 [Running drawbard](drawbard.md#the-event-log) describes. `drawbar status`

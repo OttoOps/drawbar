@@ -15,6 +15,7 @@ idle_hours = 12            # hours without git activity before gc-daemons stops 
 
 [lease]
 timeout_secs = 120         # how long fetch, gc and the like wait for the lease
+fetch_stall_secs = 60      # seconds without progress after which a leased fetch is ended; 0 never ends one
 suppress_auto_gc = true    # run agent calls with -c gc.auto=0
 
 [drawbard]

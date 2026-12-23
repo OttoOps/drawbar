@@ -25,6 +25,7 @@ pub mod protocol;
 pub mod registry;
 pub mod resolve;
 pub mod shim;
+pub mod stall;
 pub mod status;
 pub mod update;
 pub mod worktree;

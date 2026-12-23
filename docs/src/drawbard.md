@@ -405,7 +405,9 @@ drawbard writes one of these events per request:
 - `ms` is how long git ran, `lease_wait_ms` and `wait_ms` how long drawbard
   waited for the lease, and `limit_secs` the wait it was allowed, all in whole
   units.
-- `exit` is git's exit status and `signal` the signal that killed it.
+- `exit` is git's exit status and `signal` the signal that killed it. A fetch
+  drawbard ended because it [stalled](per-repo-lease.md#a-fetch-that-stalls) has
+  `exit` `75` and the `error` `timeout`.
 - `error` is present only when a fetch git ran ended with a nonzero exit or a
   signal (`fetch`, `fallback`, `joined`, and `reused`; never on exit `0` or
   `lease` timeouts where git did not run). It classifies git's stderr into one

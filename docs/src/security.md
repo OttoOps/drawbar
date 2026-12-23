@@ -113,7 +113,7 @@ call reads the old entry or the new one, never half of one.
 
 The shim and drawbard append records to `$XDG_STATE_HOME/drawbar/events.jsonl`,
 or `~/.local/state/drawbar/events.jsonl`: the shim after a lease wait of 100
-milliseconds or more, drawbard once per request it answers. A record holds times, process IDs, a repository's common directory, a git
+milliseconds or more and when it ended a stalled fetch, drawbard once per request it answers. A record holds times, process IDs, a repository's common directory, a git
 command name, durations, exit statuses, short reason names, the names of a
 drawbard request's environment variables, and keyed ids of a drawbard request's
 key, its parts and each variable's value, never arguments, environment values
@@ -151,6 +151,12 @@ Commands that rewrite refs and packs take an exclusive `flock` on
   with exit `75` and one line naming the file, because running git unleased
   there would bring back the races the lease prevents. A lease still held when
   the wait ends also exits `75`. In both cases git never ran.
+- **Stalled fetches.** On Linux, `drawbar` ends a leased fetch that made no
+  progress for `lease.fetch_stall_secs`. It signals only git and the processes
+  below it in `/proc`, each matched by process ID and start time right before
+  the signal, and releases the lease once they have exited or 5 seconds after
+  `SIGKILL`
+  ([ADR 0055](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0055-end-a-fetch-that-stalls-while-it-holds-the-lease.md)).
 - **The lease is advisory.** It orders processes that take it. A process that
   can open the file can also hold it, and everyone else waits, up to
   `lease.timeout_secs` (120 seconds by default), then exits `75`.

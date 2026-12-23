@@ -169,6 +169,7 @@ fn reports_all_five_items_for_an_empty_home_and_writes_nothing() {
     assert_eq!(report["config"]["settings"]["fsmonitor"]["min_tracked_files"], 3000);
     assert_eq!(report["config"]["settings"]["lease"]["timeout_secs"], 120);
     assert_eq!(report["config"]["settings"]["lease"]["suppress_auto_gc"], true);
+    assert_eq!(report["config"]["settings"]["lease"]["fetch_stall_secs"], 60);
 
     assert_eq!(report["env"]["DRAWBAR_REAL_GIT"], s(&sb.real_git));
 
