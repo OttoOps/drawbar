@@ -300,15 +300,18 @@ exec /usr/bin/mv "$@"
         shutil.copy2(self.lane / "npm-shell", launcher)
         env = self.lane_env(T3CODE_THREAD_ID="agent", npm_config_script_shell=str(launcher),
                             npm_config_offline="true", npm_config_update_notifier="false")
-        env["PATH"] += ":" + os.environ["PATH"]
+        env["PATH"] = f"{shell.parent}:{env['PATH']}:{os.environ['PATH']}"
+        wrapped = "browser-lane -- sh -c 'npx playwright test && npx cypress run'"
         scripts = {"test": "vitest run", "build": "vite build", "dev": "vite", "preview": "vite preview",
+                   "wrapped": wrapped, "outside": wrapped + " && cypress run",
+                   "dev-mode": "vite --mode build", "preview-mode": "vite preview -m build",
                    "path": "./node_modules/.bin/playwright test", "test:watch": "vitest",
                    "typecheck": "tsc --noEmit -p tsconfig.json", "update": "playwright test -u",
                    "dev:vite": "vite", "shots": "playwright screenshot https://example.test shot.png",
                    "test:browser": "node scripts/test.js", "screenshots": "node scripts/capture.js",
                    "write": "tsc --build", "interactive": "playwright test --ui", "e2e": "playwright test",
                    "emit": "tsc --noEmit false", "mixed": "playwright test && cypress run",
-                   "leading": "vite --logLevel silent build", "positional": "vite build -- --help",
+                   "leading": "vite --mode build --logLevel silent build", "positional": "vite build -- --help",
                    "direct": "./node_modules/.bin/vite --logLevel silent build"}
         (self.web / "package.json").write_text(json.dumps({"name": "app", "scripts": scripts}))
         tools = self.web / "node_modules/.bin"
@@ -321,23 +324,26 @@ exec /usr/bin/mv "$@"
                                     capture_output=True, text=True, check=False, timeout=45)
             self.assertEqual(result.returncode, expected, (script, result.stderr, result.stdout))
 
-        for script in ("dev", "dev:vite", "preview"):
-            run(script, 42)
+        for script in ("dev", "dev:vite", "preview", "dev-mode", "preview-mode"):
+            with self.subTest(script=script):
+                run(script, 42)
         for script in ("update", "write", "interactive", "path", "test:watch", "shots", "test:browser", "screenshots"):
             run(script, 77)
-        for script in ("emit", "mixed", "positional", "direct"):
+        for script in ("emit", "mixed", "positional", "direct", "outside"):
             run(script, 77)
         self.assertFalse(self.calls("boat"))
-        for script in ("test", "build", "typecheck", "e2e"):
+        for script in ("test", "build", "typecheck", "e2e", "wrapped"):
             run(script, 0)
         self.assertEqual((self.web / "dist/index.html").read_text(), "remote assets")
-        self.assertEqual(self.calls("stub"), ["local", "local", "local preview"])
+        local_calls = ["local", "local", "local preview", "local --mode build", "local preview -m build"]
+        self.assertEqual(self.calls("stub"), local_calls)
         self.assertIn("vitest run", self.calls("npx"))
         self.assertIn("tsc --noEmit -p tsconfig.json", self.calls("npx"))
         self.assertIn("playwright test --workers=4", self.calls("npx"))
-        self.assertEqual([d["decision"] for d in self.decisions()].count("offload"), 4)
+        self.assertEqual(self.calls("npx")[-2:], ["playwright test", "cypress run"])
+        self.assertEqual([d["decision"] for d in self.decisions()].count("offload"), 5)
         run("leading", 0)
-        self.assertIn("vite --logLevel silent build", self.calls("npx"))
+        self.assertIn("vite --mode build --logLevel silent build", self.calls("npx"))
         for marker, status in [("fail.build", 1), ("empty.build", 75)]:
             (self.web / marker).touch()
             run("build", status)
@@ -365,7 +371,7 @@ exec /usr/bin/mv "$@"
         run("e2e", 77)
         shell.symlink_to(tools / "playwright")
         run("e2e", 77)
-        self.assertEqual(self.calls("stub"), ["local", "local", "local preview"])
+        self.assertEqual(self.calls("stub"), local_calls)
 
     @unittest.skipUnless(shutil.which("npm"), "needs npm")
     def test_npm_preserves_unrelated_commands_and_local_playwright(self) -> None:
