@@ -22,6 +22,7 @@ fn main() -> ExitCode {
         Some("agents") => drawbar::lane::agents::run(args),
         Some("bench") => drawbar::bench::run(args),
         Some("build-git") => drawbar::build_git::run(args),
+        Some("components") => drawbar::operation::components(args),
         Some("daemon") => drawbar::daemon::run(args),
         Some("doctor") => drawbar::doctor::run(args),
         Some("gc-daemons") => gc_daemons(args),
@@ -32,17 +33,6 @@ fn main() -> ExitCode {
         Some("status") => drawbar::status::run(args),
         Some("update" | "upgrade") => drawbar::update::run(args),
         Some("worktree") => drawbar::worktree::run(args),
-        Some("components") if args.next().as_deref() == Some(OsStr::new("--json")) && args.next().is_none() => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema": 1,
-                    "version": drawbar::version(),
-                    "capabilities": ["install-plan", "strict-update", "bound-source", "doctor"],
-                })
-            );
-            ExitCode::SUCCESS
-        }
         Some("--version" | "-V" | "version") => {
             println!("drawbar {}", drawbar::version());
             ExitCode::SUCCESS
@@ -55,6 +45,7 @@ fn main() -> ExitCode {
                    agents      Show or enable Boat routing for agent builds and browser tests on Linux\n  \
                    bench       Time git run through the shim against the real git, and report the overhead\n  \
                    build-git   Build Git from the official source tarball into ~/.local/opt\n  \
+                   components  Print what a program that manages drawbar can ask of it, with --json\n  \
                    daemon      Run drawbard, which shares one git fetch among equivalent concurrent fetches\n  \
                    doctor      Check the install, PATH, git config and repositories, with a fix for each problem\n  \
                    gc-daemons  Stop orphaned, unneeded or idle git fsmonitor--daemon processes\n  \

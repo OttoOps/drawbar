@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use serde_json::json;
@@ -54,6 +54,11 @@ fn npm(dir: &Path, args: &[&str]) -> Result<String, String> {
         return Err(format!("npm config {} failed ({})", args[0], out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The files [`enable`] writes for `layout`: the policy marker and npm's script shell.
+pub(crate) fn files(layout: &install::Layout) -> [PathBuf; 2] {
+    [layout.opt.join("boat-only"), layout.home.join(LAUNCHER)]
 }
 
 fn shell(home: &Path) -> Result<String, String> {
