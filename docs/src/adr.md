@@ -53,3 +53,4 @@ them all and has the template.
 - [ADR 0051: Limit agent sandboxes by size and group, and follow the usage that is left](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0051-limit-agent-sandboxes-by-size-and-group-and-follow-usage.md)
 - [ADR 0052: Speed up release builds by dropping ThinLTO, apt-get, and serial release hops](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0052-speed-up-release-builds.md)
 - [ADR 0053 - Require Boat for agent builds and tests on an opted-in workstation](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0053-require-boat-for-agent-work.md)
+- [ADR 0054: Bind managed installs to the reviewed plan](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0054-bind-managed-installs-to-the-reviewed-plan.md)
