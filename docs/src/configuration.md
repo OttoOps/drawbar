@@ -148,6 +148,11 @@ decided. A broken file leaves every class on its default reserve.
 `drawbar doctor` counts the same idle daemons in `daemons.fsmonitor`; see
 [Idle daemons](fsmonitor-daemons.md#idle-daemons).
 
+`fetch_stall_secs` is read by the shim on every call for the fetches it runs, and
+by `drawbar daemon` when it starts for the ones drawbard runs, so restart
+drawbard after you change it. See
+[A fetch that stalls](per-repo-lease.md#a-fetch-that-stalls).
+
 `coalesce_ttl_secs` is read by `drawbar daemon` when it starts, so restart
 drawbard after you change it (`systemctl --user restart drawbard.service`; see
 [Running drawbard](drawbard.md)). At `0`, only fetches still running are

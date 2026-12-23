@@ -90,23 +90,35 @@ impl Watch {
     }
 
     /// Ends the fetch: `SIGTERM` to git, which then removes its lock files, and to everything it
-    /// started, then `SIGKILL` to what is left after [`GRACE`]. Returns once all of it has exited,
-    /// or [`GRACE`] after `SIGKILL`. The caller must not have reaped git yet.
+    /// started, then `SIGKILL` to what is left after [`GRACE`], with anything started meanwhile.
+    /// Returns once all of it has exited, or [`GRACE`] after the first `SIGKILL`. The caller must not
+    /// have reaped git yet.
     pub fn end(&self) {
-        let Some(tree) = tree(self.git) else { return };
-        for signal in [Signal::TERM, Signal::KILL] {
-            for (&pid, _) in tree.iter().filter(|(pid, process)| process.alive(**pid)) {
-                if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
-                    let _ = kill_process(pid, signal);
-                }
+        let mut tree = self.living(&self.last.clone().unwrap_or_default());
+        signal(&tree, Signal::TERM);
+        let started = Instant::now();
+        while !tree.is_empty() && started.elapsed() < GRACE * 2 {
+            thread::sleep(MIN_PERIOD);
+            tree = self.living(&tree);
+            if started.elapsed() >= GRACE {
+                signal(&tree, Signal::KILL);
             }
-            let deadline = Instant::now() + GRACE;
-            while tree.iter().any(|(pid, process)| process.alive(*pid)) {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(MIN_PERIOD);
-            }
+        }
+    }
+
+    /// Git, those of `known` that still run, and every process below them.
+    fn living(&self, known: &Tree) -> Tree {
+        let all = processes();
+        let same = |pid: &u32, was: &Process| all.get(pid).is_some_and(|now| now.start == was.start);
+        let known = known.iter().filter(|(pid, was)| same(pid, was)).map(|(pid, _)| *pid);
+        below(&all, known.chain([self.git]).collect())
+    }
+}
+
+fn signal(tree: &Tree, signal: Signal) {
+    for (&pid, _) in tree.iter().filter(|(pid, process)| process.alive(**pid)) {
+        if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+            let _ = kill_process(pid, signal);
         }
     }
 }
@@ -160,32 +172,38 @@ fn io(pid: u32) -> Option<[u64; 4]> {
     Some([field("rchar")?, field("wchar")?, field("read_bytes")?, field("write_bytes")?])
 }
 
+/// Every live process, without its [`io`].
+fn processes() -> Tree {
+    let pids =
+        fs::read_dir("/proc").into_iter().flatten().filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
+    pids.filter_map(|pid| Some((pid, Process::read(pid)?))).collect()
+}
+
+/// Those of `pids` that are in `all`, and every process below them.
+fn below(all: &Tree, mut pids: Vec<u32>) -> Tree {
+    let mut out = Tree::new();
+    while let Some(pid) = pids.pop() {
+        if let Some(process) = all.get(&pid).filter(|_| !out.contains_key(&pid)) {
+            out.insert(pid, process.clone());
+            pids.extend(all.iter().filter(|(_, process)| process.parent == pid).map(|(pid, _)| *pid));
+        }
+    }
+    out
+}
+
 /// `git` and every process below it, or `None` when git is gone or `/proc` does not show the I/O of
 /// one of them.
 fn tree(git: u32) -> Option<Tree> {
-    let all: Tree = fs::read_dir("/proc")
-        .ok()?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter_map(|pid| Some((pid, Process::read(pid)?)))
-        .collect();
-    let mut pids = vec![*all.get_key_value(&git)?.0];
-    let mut at = 0;
-    while let Some(&parent) = pids.get(at) {
-        pids.extend(all.iter().filter(|(_, process)| process.parent == parent).map(|(pid, _)| *pid));
-        at += 1;
-    }
-    let mut out = Tree::new();
-    for pid in pids {
-        let mut process = all.get(&pid)?.clone();
+    let mut tree = below(&processes(), vec![git]);
+    tree.get(&git)?;
+    for (&pid, process) in &mut tree {
         process.io = io(pid);
-        match process.io {
-            None if process.alive(pid) => return None,
-            None => continue,
-            Some(_) => {}
+        if process.io.is_none() && process.alive(pid) {
+            return None;
         }
-        out.insert(pid, process);
     }
-    Some(out)
+    tree.retain(|_, process| process.io.is_some());
+    Some(tree)
 }
 
 /// Whether the tree did anything between two samples taken `elapsed` apart. One clock tick is left out

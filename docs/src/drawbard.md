@@ -29,9 +29,10 @@ on `PATH`, and `LimitNOFILE=1048576`, starts with the user manager
 `Type=notify`, and drawbard sends systemd `READY=1` once its socket listens, so
 `systemctl --user start`, `restart` and `try-restart` return only then, and the
 `drawbar doctor` report at the end of `drawbar update` finds it listening.
-drawbard reads `drawbard.coalesce_ttl_secs`, `drawbard.share_worktrees` and
-`drawbard.key_ignore_env` from the [config file](configuration.md) when it
-starts, so restart it after you change one of them:
+drawbard reads `drawbard.coalesce_ttl_secs`, `drawbard.share_worktrees`,
+`drawbard.key_ignore_env` and `lease.fetch_stall_secs` from the
+[config file](configuration.md) when it starts, so restart it after you change
+one of them:
 
 ```console
 $ systemctl --user restart drawbard.service
