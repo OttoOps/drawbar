@@ -184,7 +184,7 @@ pub fn root_from_lookup(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBu
     Some(home.join(crate::install::INSTALL_DIR).join(DIR))
 }
 
-fn shell_commands(cmd: &str) -> impl Iterator<Item = &str> {
+fn shell_split(cmd: &str, separator: fn(char) -> bool) -> impl Iterator<Item = &str> {
     let mut quote = None;
     let mut escaped = false;
     cmd.split(move |ch| {
@@ -194,11 +194,35 @@ fn shell_commands(cmd: &str) -> impl Iterator<Item = &str> {
             _ if quote == Some(ch) => quote = None,
             _ if quote.is_some() => {}
             '\'' | '"' => quote = Some(ch),
-            ';' | '&' | '|' | '\n' => return true,
-            _ => {}
+            _ => return separator(ch),
         }
         false
     })
+    .filter(|part| !part.is_empty())
+}
+
+fn invokes_browser_lane(cmd: &str) -> bool {
+    let mut words =
+        shell_split(cmd, |ch| matches!(ch, ' ' | '\t')).map(|word| word.trim_matches(['\'', '"'])).peekable();
+    while let Some(word) = words.next() {
+        match word {
+            "browser-lane" => return true,
+            "env" | "/usr/bin/env" | "exec" | "command" => {
+                while let Some(option) = words.next_if(|s| s.starts_with('-')) {
+                    match option {
+                        "--" => break,
+                        "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0" => {
+                            words.next();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assignment if assignment.contains('=') => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn needs_browser_lane(event: &str, cmd: &str) -> bool {
@@ -207,9 +231,8 @@ fn needs_browser_lane(event: &str, cmd: &str) -> bool {
     if script && !explicit.iter().any(|name| cmd.contains(name)) {
         return true;
     }
-    shell_commands(cmd).any(|part| {
-        let program = part.split_whitespace().find(|w| !w.contains('=') && !matches!(*w, "env" | "exec" | "command"));
-        if program == Some("browser-lane") {
+    shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n')).any(|part| {
+        if invokes_browser_lane(part) {
             return false;
         }
         [
