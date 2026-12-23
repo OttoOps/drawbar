@@ -227,40 +227,127 @@ unreadable, a week old or more, or in a directory another user could change.
 See
 [ADR 0018](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0018-update-in-place-from-a-verified-release.md).
 
-## Using Drawbar from a settings panel
+## Managing drawbar from another program
 
-Run `drawbar components --json` for the protocol version and capabilities.
-An unknown command means the caller should offer version information only.
-This probe performs no installation or network access.
+A settings panel or a setup script can install and update drawbar through three
+commands that each print one JSON object on stdout, with everything else on
+stderr. Each exits `0` for `planned`, `installed` and `unchanged`, `1` for any
+other `status`, and `2` for a bad argument, with no JSON.
 
-After verifying the downloaded Drawbar archive, run its binary with
-`install --plan --json`. Show the returned `changes` to the host owner.
-On approval run **the same binary** with `install --apply-plan ID --json`.
-An ID identifies a plan. The caller obtains host approval separately.
-A stale ID, takeover flag, changed config, unsupported migration or foreign
-Git link stops the install. Inspect `status` for `planned`, `installed`,
-`blocked` or `incomplete`. For an incomplete install, run the installed
-copy's `doctor` and review the reported steps before retrying.
+### Check for the protocol
 
-To update an existing installation, call the installed executable directly.
+```console
+$ ~/.local/opt/drawbar/drawbar components --json
+{"capabilities":["install-plan","strict-update","bound-source","doctor"],"schema":1,"version":"X.Y.Z"}
+```
+
+`drawbar components` reads no file and no network. Releases from before the
+protocol, such as 0.36.3 and 0.37.0, answer `unknown command` and exit `2`.
+Upgrade such an install once by hand:
 
 ```sh
-~/.local/opt/drawbar/drawbar update --version "$tag" --require-attestation \
+~/.local/opt/drawbar/drawbar update
+~/.local/opt/drawbar/drawbar components --json
+```
+
+This standalone update keeps your links, units, routing, upload permissions and
+pool limits. When `components` is still unknown afterwards, the latest release
+does not have the protocol yet, so keep updating with `drawbar update`.
+
+### Install
+
+Check the downloaded archive's checksum and run `gh attestation verify` on it
+first. Then unpack it and run its binary:
+
+```sh
+./drawbar install --plan --json
+./drawbar install --apply-plan "$id" --json
+```
+
+`--plan` writes nothing. It returns the `changes` to show to the owner of the
+machine, an `id`, the `version` and the `targetSha256` of the binary. Once the
+owner approves, run **the same binary** with `--apply-plan` and that `id`. It
+prepares the install again and goes ahead only when nothing the plan covers has
+changed. A plan covers the binary, the links, the unit files, git's global
+config, drawbar's own config, the Boat-only setting, npm's script shell and the
+real `boat`. The `id` identifies a plan and authorizes nothing, so the calling
+program has to check who approved it.
+
+A managed install never replaces a file drawbar did not make, takes over an
+older wrapper or lane, or combines with another install flag. Run
+`drawbar install` yourself for those. It also refuses to write through a
+directory that other users can change. A directory that only your private group
+can write to, as a `002` umask makes, is fine.
+
+### Update
+
+Run the installed copy by its absolute path:
+
+```sh
+~/.local/opt/drawbar/drawbar update --version vX.Y.Z --require-attestation \
   --from-sha256 "$approved_digest" --json
 ```
 
-Use a version such as `vX.Y.Z` and the digest of the installation that was
-approved. This mode refuses downgrades. It verifies the checksum, signed
-release workflow and tag before executing the proposed binary. It can
-refresh existing user units and lane scripts. It cannot take over an old
-lane or add a missing shim. Use `drawbar install` directly to review those
-changes. Standalone `update` also accepts `--require-attestation`.
+`--from-sha256` is the SHA-256 of the installed copy the owner approved the
+update for. The update refuses a downgrade. It checks the archive against
+`SHA256SUMS`, and requires `gh` to verify that drawbar's release workflow built
+it from that release's tag, before it runs anything from the archive. The new
+binary then plans and applies the refresh under the same update lock. It
+rewrites the units and lane scripts you have, adds no link, and leaves the
+config, with its upload permissions and pool limits, and the Git, Cargo, browser
+and Boat routing as they were.
 
-Stdout carries one JSON object for a completed operation. Human diagnostics
-go to stderr. Check the exit code, `schema`, `target`, `installedVersion`,
-`attestationVerified` and `status`. Only `installed` reports a new version
-that passed doctor. `unchanged` did no work. `blocked` stopped the operation.
-For `pending`, run `~/.local/opt/drawbar/drawbar update` to finish interrupted
-work. For `unhealthy`, the new copy is installed and needs attention from
-`~/.local/opt/drawbar/drawbar doctor`. A missing report means an unknown
-outcome. Read the installed version and recovery state before retrying.
+`--require-attestation` also works on a standalone `drawbar update`, which then
+stops when `gh` is missing or signed out.
+
+The result has `operation`, `target`, `installedVersion`, `attestationVerified`
+and `status`. `attestationVerified` is `true` only when `gh` verified the
+archive in this run.
+
+### Read the result
+
+| `status` | What it means | What to do |
+|---|---|---|
+| `planned` | The preview is ready and nothing changed. | Show `changes`, then apply. |
+| `installed` | The install finished. For an update, `drawbar doctor` passed too. | Nothing. |
+| `unchanged` | The requested version was already installed. | Nothing. |
+| `blocked` | It stopped before it replaced the installed copy. | Read `reason`. |
+| `incomplete` | An install failed partway, or an update finished but doctor did not. | For an install, fix what stderr names and run `./drawbar install` from the same archive. For an update, run `~/.local/opt/drawbar/drawbar doctor`. |
+| `pending` | An update stopped after the swap, or an earlier one never finished. | Run `~/.local/opt/drawbar/drawbar update`, which finishes it. |
+| `unhealthy` | The new version is installed and doctor found a failure. | Run `~/.local/opt/drawbar/drawbar doctor` and follow its fixes. |
+
+Every status except `planned`, `installed` and `unchanged` has a `reason`:
+
+| `reason` | Cause |
+|---|---|
+| `stale-plan` | Something the plan covers changed. Review a fresh plan. |
+| `foreign-link` | A link drawbar needs holds something it did not make. |
+| `unsafe-directory` | Another user can change a directory on the way to the install. |
+| `unsupported-change` | The install needs a takeover or a change only a person can make with `drawbar install`. |
+| `already-installed`, `not-installed` | An install found a copy, or a refresh found none. |
+| `busy` | Another install or update holds the lock. |
+| `preflight` | Another check failed before anything changed. |
+| `install-step-failed` | An install stopped partway. |
+| `downgrade` | The requested version is older than the installed one. |
+| `digest-mismatch` | The installed copy is not the one `--from-sha256` names, or it changed during the update. |
+| `release-unavailable` | The release could not be found or downloaded. |
+| `checksum-mismatch` | The archive does not match `SHA256SUMS`. |
+| `attestation-unavailable` | `gh` is missing, too old or signed out, so it could not check. |
+| `attestation-rejected` | `gh` did not verify the archive for that workflow and tag. |
+| `release-unusable` | The new binary does not run here or cannot keep what is installed. |
+| `refresh-refused` | The new binary would not plan the refresh and gave no reason of its own. |
+| `refresh-incomplete` | The new binary replaced the copy, but its install did not finish. |
+| `unfinished-update` | An earlier update still has to be finished. |
+| `doctor-unfinished`, `doctor-failed` | Doctor did not finish, or found a failure. |
+| `interrupted` | A signal such as Ctrl-C stopped the update. `status` says how far it got. |
+
+An update that a signal stops prints its result and then ends by that signal. An
+install that a signal stops, or an update stopped by `kill -9` or a power cut,
+prints no JSON, so its outcome is unknown. Finish an install with
+`./drawbar install` from the same archive, and an update with
+`~/.local/opt/drawbar/drawbar update`. Then run `drawbar doctor`.
+
+Standalone `drawbar update` and `drawbar uninstall` keep working once the
+installed copy exists, and refuse while another install or update holds the lock.
+See
+[ADR 0054](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0054-bind-managed-installs-to-the-reviewed-plan.md).

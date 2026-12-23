@@ -407,6 +407,11 @@ changes, with no flag to turn them off
   `OttoOps/drawbar` must pass. A `gh` too old for `gh attestation`, or one with
   a configured account whose token it cannot read, stops the update rather than
   skip the check, so verification never drops silently for a signed-in user.
+  `--require-attestation`, which `--json` needs, stops the update in every case
+  where that check cannot run, and also ties the archive to `release.yml` and
+  the release's own tag, so an archive built from a branch or for another
+  release fails
+  ([ADR 0054](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0054-bind-managed-installs-to-the-reviewed-plan.md)).
 - **Transport.** The release host follows the install script's rule. `curl`
   runs without `~/.curlrc` or `SSLKEYLOGFILE`, follows redirects only to
   `https`, and every error names only the host's scheme and authority, since a

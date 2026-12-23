@@ -98,6 +98,7 @@ exceptions from an interactive terminal outside an agent.
 | `git` (the shim) | Runs the real git under the [per-repo lease](https://ottoops.com/drawbar/per-repo-lease.html), the [fsmonitor scoping rules](https://ottoops.com/drawbar/fsmonitor-scoping.html) and the [auto-GC guard](https://ottoops.com/drawbar/exit-codes-and-auto-gc.html). |
 | `drawbar install`, `uninstall` | [Put the shim on `PATH` and take it off again](https://ottoops.com/drawbar/installing.html), keeping every file it replaced. |
 | `drawbar update` | [Install the latest verified release in place](https://ottoops.com/drawbar/installing.html#updating), refreshing the units you have; `--check` only reports. |
+| `drawbar components` | [Tell another program](https://ottoops.com/drawbar/installing.html#managing-drawbar-from-another-program) whether it can install and update this drawbar. |
 | `drawbar build-git` | [Build a git of 2.55 or newer](https://ottoops.com/drawbar/building-git.html) from a verified tarball. |
 | `drawbar gc-daemons` | [Stop orphaned, unneeded or idle `fsmonitor` daemons](https://ottoops.com/drawbar/fsmonitor-daemons.html). Linux only. |
 | `drawbar worktree audit` | [List linked worktrees](https://ottoops.com/drawbar/worktree-audit.html) across your repositories, with merge state, uncommitted and unpushed work, disk size and build artifacts. |
