@@ -47,6 +47,7 @@ pub use lane::{
     DISPLACED_UNITS, DROP_IN as LANE_DROP_IN, LEGACY_DIR, LEGACY_MARKER, RETIRED as LANE_RETIRED, UNITS as LANE_UNITS,
     lane_installed, legacy_install, took_over,
 };
+pub(crate) use plan::check_directories;
 
 /// Exit status when install or uninstall was refused or failed.
 pub const FAILED: u8 = 1;
@@ -1415,6 +1416,7 @@ fn hold_update_lock(layout: &Layout, what: &str, holder: Option<OsString>) -> Re
         .truncate(false)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
         .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {

@@ -51,8 +51,8 @@ so they cannot disagree about what an install does.
   ID is a SHA-256 over the digests of both binaries, the paths, the links and
   what they replaced, the unit files on disk and the ones to write, the older
   lane copies it may remove, Git's global config, Drawbar's config, the
-  Boat-only marker, the npm script shell, the real Boat CLI and the listed
-  changes.
+  Boat-only marker, npm's script shell and the setting that selects it, the real
+  Boat CLI and the listed changes.
 - `install --apply-plan ID --json` prepares again under the update lock and
   goes on only when the ID is the same. It replaces no file Drawbar did not
   make, adopts no older wrapper or lane, and takes no flag that would.
@@ -67,11 +67,13 @@ so they cannot disagree about what an install does.
   `planned`, `installed`, `unchanged`, `blocked`, `incomplete`, `pending` or
   `unhealthy`. `reason` names the cause, so a stale plan, a foreign link, a
   wrong digest and a rejected attestation differ although all are `blocked`.
-- A managed run refuses to write through a directory that another user can
-  change. As in ADR 0036, a directory that only the user's private group can
-  write to passes, because a `002` umask makes such directories.
+- A managed run refuses to write through a link or a directory that another user
+  can change, and checks before it opens the update lock. As in ADR 0036, a
+  directory that only the user's private group can write to passes, because a
+  `002` umask makes such directories.
 - An interrupted swap keeps the recovery marker of ADR 0018. A managed update
-  reports it as `pending` and leaves it to a standalone `drawbar update`.
+  reports it as `pending`, whatever `--from-sha256` says, and leaves it to a
+  standalone `drawbar update`.
 
 ### Consequences
 

@@ -275,9 +275,9 @@ program has to check who approved it.
 
 A managed install never replaces a file drawbar did not make, takes over an
 older wrapper or lane, or combines with another install flag. Run
-`drawbar install` yourself for those. It also refuses to write through a
-directory that other users can change. A directory that only your private group
-can write to, as a `002` umask makes, is fine.
+`drawbar install` yourself for those. It also refuses to write through a linked
+directory or one that other users can change. A directory that only your private
+group can write to, as a `002` umask makes, is fine.
 
 ### Update
 
@@ -322,7 +322,7 @@ Every status except `planned`, `installed` and `unchanged` has a `reason`:
 |---|---|
 | `stale-plan` | Something the plan covers changed. Review a fresh plan. |
 | `foreign-link` | A link drawbar needs holds something it did not make. |
-| `unsafe-directory` | Another user can change a directory on the way to the install. |
+| `unsafe-directory` | A directory drawbar writes to is a link or another user can change it, or `update.lock` is a link. |
 | `unsupported-change` | The install needs a takeover or a change only a person can make with `drawbar install`. |
 | `already-installed`, `not-installed` | An install found a copy, or a refresh found none. |
 | `busy` | Another install or update holds the lock. |

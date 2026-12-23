@@ -61,6 +61,19 @@ pub(crate) fn files(layout: &install::Layout) -> [PathBuf; 2] {
     [layout.opt.join("boat-only"), layout.home.join(LAUNCHER)]
 }
 
+/// The lines of `~/.npmrc`, npm's user config, that select its script shell. Reading them runs no
+/// npm, which could write to its cache.
+pub(crate) fn npm_selection(layout: &install::Layout) -> Result<Vec<String>, String> {
+    let path = layout.home.join(".npmrc");
+    let text = match fs::read(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {} ({e})", path.display())),
+    };
+    let selects = |line: &&str| line.trim_start_matches([' ', '\t', '"', '\'']).starts_with("script-shell");
+    Ok(String::from_utf8_lossy(&text).lines().filter(selects).map(str::to_owned).collect())
+}
+
 fn shell(home: &Path) -> Result<String, String> {
     if env::vars_os().any(|(key, value)| {
         key.eq_ignore_ascii_case("npm_config_userconfig")

@@ -66,10 +66,11 @@ fn snapshot_followed(hash: &mut Sha256, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks that every directory from the home directory to the ones install writes to, the one holding
-/// git's global config on a first install included, is this user's, and that no other user can change it. As in ADR 0036, a directory only the user's private group
-/// can write to passes, since a `002` umask creates those.
-fn check_directories(layout: &Layout, refresh: bool) -> Result<(), Refusal> {
+/// Checks that every directory from the home directory to the ones install writes to is this user's,
+/// and that no other user can change it. On a first install that includes the one holding git's global
+/// config. As in ADR 0036, a directory only the user's private group can write to passes, since a
+/// `002` umask creates those. A managed update runs this before it takes the update lock.
+pub(crate) fn check_directories(layout: &Layout, refresh: bool) -> Result<(), Refusal> {
     let unsafe_dir = |path: &Path, why: &str| Refusal::new("unsafe-directory", format!("{} {why}", path.display()));
     if !refresh && (!layout.global_config.starts_with(&layout.home) || layout.global_config.is_symlink()) {
         return Err(Refusal::new(
@@ -80,9 +81,11 @@ fn check_directories(layout: &Layout, refresh: bool) -> Result<(), Refusal> {
     let me = rustix::process::geteuid().as_raw();
     let mut private = None;
     let config = layout.global_config.parent().filter(|_| !refresh);
+    let drop_in = layout.units.join(LANE_DROP_IN);
     for dir in [&layout.opt, &layout.bin, &layout.units, &layout.lane, &layout.displaced]
         .into_iter()
         .map(PathBuf::as_path)
+        .chain(drop_in.parent())
         .chain(config)
     {
         if !dir.starts_with(&layout.home) {
@@ -181,6 +184,14 @@ fn describe(layout: &Layout, prepared: &Prepared, refresh: bool) -> Result<Value
     #[cfg(target_os = "linux")]
     match &prepared.pool {
         super::boat::Plan::Add { slot: Slot::Missing, real } if !refresh => {
+            let record = layout.opt.join("real-boat");
+            if record.symlink_metadata().is_ok() && fs::read_link(&record).ok().as_deref() != Some(real) {
+                return Err(unsupported(&format!(
+                    "{} is there and does not lead to {}; move it away first",
+                    record.display(),
+                    real.display()
+                )));
+            }
             snapshot_followed(&mut hash, real)?;
             changes.push("Link ~/.local/bin/boat and record the real Boat CLI".into());
             for (name, _) in super::POOL_UNITS {
@@ -200,6 +211,9 @@ fn describe(layout: &Layout, prepared: &Prepared, refresh: bool) -> Result<Value
         let [policy, npm] = crate::lane::agents::files(layout);
         if policy.symlink_metadata().is_ok() {
             changes.push("Keep Boat-only agent routing and npm's script shell".into());
+            for line in crate::lane::agents::npm_selection(layout)? {
+                field(&mut hash, line.as_bytes());
+            }
         }
         snapshot(&mut hash, &policy)?;
         snapshot(&mut hash, &npm)?;

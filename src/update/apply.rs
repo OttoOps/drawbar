@@ -215,6 +215,7 @@ pub fn lock(layout: &Layout) -> Result<File, String> {
         .truncate(false)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
         .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
@@ -384,6 +385,9 @@ impl Update<'_> {
                 self.layout.binary.display()
             )));
         }
+        if self.options.json {
+            self.check_source(version, running)?;
+        }
         if let Some(pending) = read_pending(&self.layout)? {
             if pending.version == running {
                 return self.resume(pending);
@@ -433,6 +437,23 @@ impl Update<'_> {
         }
         println!("drawbar: up to date ({running})");
         Ok(ExitCode::SUCCESS)
+    }
+
+    /// Refuses a downgrade, and an installed copy other than the one `--from-sha256` names.
+    fn check_source(&mut self, version: Option<Version>, running: Version) -> Result<(), Stop> {
+        if version.is_some_and(|version| version < running) {
+            self.outcome.stopped_by = "downgrade".into();
+            return Err("a managed update cannot downgrade drawbar; nothing was changed".into());
+        }
+        if let Some(expected) = &self.options.from_sha256 {
+            if *expected != crate::operation::digest(&self.layout.binary)? {
+                self.outcome.stopped_by = "digest-mismatch".into();
+                return Err(
+                    "the installed copy does not have the SHA-256 --from-sha256 names; nothing was changed".into()
+                );
+            }
+        }
+        Ok(())
     }
 
     fn install(&mut self, base: &str, release: &Release, running: Version) -> Result<ExitCode, Stop> {

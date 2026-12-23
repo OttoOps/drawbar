@@ -1182,7 +1182,63 @@ fn a_plan_names_boat_only_routing_and_goes_stale_when_it_changes() {
     fs::create_dir_all(s.home(".config/drawbar")).unwrap();
     fs::write(s.home(".config/drawbar/npm-shell"), "#!/bin/sh\n").unwrap();
     assert_eq!(outcome(&result_json(&s.approved(&routed), 1)), ("blocked", "stale-plan"));
+
+    let npmrc = |text: &str| fs::write(s.home(".npmrc"), text).unwrap();
+    npmrc("color=false\nscript-shell=/home/acme/npm-shell\n");
+    let selected = s.preview();
+    npmrc("color=true\nscript-shell=/home/acme/npm-shell\n");
+    assert_eq!(s.preview()["id"], selected["id"]);
+    npmrc("color=true\n");
+    assert_eq!(outcome(&result_json(&s.approved(&selected), 1)), ("blocked", "stale-plan"));
     assert!(!s.installed().exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_managed_install_keeps_a_file_where_the_real_boat_is_recorded() {
+    let s = Sandbox::new();
+    let tools = s.root.join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    script(&tools.join("boat"), "exit 0\n");
+    fs::create_dir_all(s.home(".local/opt/drawbar")).unwrap();
+    let record = s.home(".local/opt/drawbar/real-boat");
+    let path = format!("{}:/usr/bin:/bin", tools.display());
+    let plan = || s.command(DRAWBAR).env("PATH", &path).args(["install", "--plan", "--json"]).output().unwrap();
+    fs::write(&record, "mine\n").unwrap();
+    assert_eq!(outcome(&result_json(&plan(), 1)), ("blocked", "unsupported-change"));
+    assert_eq!(fs::read_to_string(&record).unwrap(), "mine\n");
+    fs::remove_file(&record).unwrap();
+    std::os::unix::fs::symlink(tools.join("boat"), &record).unwrap();
+    assert!(result_json(&plan(), 0).to_string().contains("record the real Boat CLI"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_managed_install_refuses_a_linked_drop_in_directory() {
+    let s = Sandbox::new();
+    let elsewhere = s.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(s.home(UNIT_DIR)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, s.home(UNIT_DIR).join("cargo-lane.slice.d")).unwrap();
+    assert_eq!(outcome(&result_json(&s.plan(), 1)), ("blocked", "unsafe-directory"));
+}
+
+#[test]
+fn an_update_never_writes_through_a_linked_lock() {
+    let s = Sandbox::new();
+    s.install(&[]);
+    s.publish(NEWER);
+    let victim = s.root.join("victim");
+    fs::write(&victim, "keep me\n").unwrap();
+    let lock = s.home(".local/opt/drawbar/update.lock");
+    let _ = fs::remove_file(&lock);
+    std::os::unix::fs::symlink(&victim, &lock).unwrap();
+    assert_eq!(outcome(&result_json(&s.update(MANAGED), 1)), ("blocked", "unsafe-directory"));
+    let running = ["--version", VERSION, "--require-attestation", "--json"];
+    assert_eq!(outcome(&result_json(&s.update(&running), 1)), ("blocked", "unsafe-directory"));
+    expect(&s.update(&[]), 1);
+    expect(&s.command(DRAWBAR).arg("install").output().unwrap(), 1);
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me\n");
 }
 
 #[test]
@@ -1529,14 +1585,17 @@ fn a_managed_update_reports_an_unfinished_refresh_until_a_standalone_update_ends
     s.install(&["--timers"]);
     s.signed_release();
     s.flag("fail-daemon-reload");
-    let report = result_json(&s.with_gh(MANAGED), 1);
+    let sha = drawbar::build_git::sha256_file(&s.installed()).unwrap();
+    let bound = [MANAGED, &["--from-sha256", &sha]].concat();
+    let report = result_json(&s.with_gh(&bound), 1);
     assert_eq!(outcome(&report), ("pending", "refresh-incomplete"));
     assert_eq!(report["installedVersion"], NEWER);
     assert!(s.pending().exists());
     s.unflag("fail-daemon-reload");
     let before = s.snapshot();
-    let report = result_json(&s.with_gh(MANAGED), 1);
-    assert_eq!(outcome(&report), ("pending", "unfinished-update"));
+    for args in [MANAGED, &bound, &["--version", VERSION, "--require-attestation", "--json"]] {
+        assert_eq!(outcome(&result_json(&s.with_gh(args), 1)), ("pending", "unfinished-update"));
+    }
     assert_eq!(s.snapshot(), before);
     expect(&s.update(&[]), 0);
     assert!(!s.pending().exists());

@@ -593,6 +593,12 @@ fn update(options: &Options, outcome: &mut apply::Outcome) -> Result<ExitCode, S
         let exe = std::env::current_exe().map_err(|err| format!("cannot find the running drawbar: {err}"))?;
         apply::preflight(&layout, &exe, options.version, running)?;
         let seen = apply::file_id(&layout.binary);
+        if options.json {
+            crate::install::check_directories(&layout, true).map_err(|refusal| {
+                outcome.stopped_by = refusal.reason.into();
+                refusal.message
+            })?;
+        }
         outcome.stopped_by = "busy".into();
         let lock = apply::lock(&layout)?;
         outcome.stopped_by = "preflight".into();
@@ -600,20 +606,6 @@ fn update(options: &Options, outcome: &mut apply::Outcome) -> Result<ExitCode, S
         apply::preflight(&layout, &exe, options.version, running)?;
         apply::still_installed(&layout, &runner, seen, running)?;
         outcome.installed = Some(running);
-        if options.json {
-            if options.version.is_some_and(|version| version < running) {
-                outcome.stopped_by = "downgrade".into();
-                return Err("a managed update cannot downgrade drawbar; nothing was changed".into());
-            }
-            if let Some(expected) = &options.from_sha256 {
-                if *expected != crate::operation::digest(&layout.binary)? {
-                    outcome.stopped_by = "digest-mismatch".into();
-                    return Err(
-                        "the installed copy does not have the SHA-256 --from-sha256 names; nothing was changed".into(),
-                    );
-                }
-            }
-        }
         let mut update = apply::Update { layout, exe, runner, lock, env: &env, options, outcome };
         return update.run(options.version, running);
     }
