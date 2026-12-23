@@ -2,6 +2,17 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
+fn browser_lane_follows_shell_assignments_and_command_options() {
+    for prefix in ["env --", "env -u CI", "command --", "LABEL='browser checks'", r"env LABEL=browser\ checks"] {
+        let cmd = format!("{prefix} browser-lane -- npx cypress run");
+        assert!(!needs_browser_lane("e2e", &cmd), "{cmd}");
+        assert!(needs_browser_lane("e2e", &format!("{cmd} && cypress run")));
+    }
+    assert!(needs_browser_lane("e2e", "env -u browser-lane cypress run"));
+    assert!(needs_browser_lane("e2e", "cypress run --tag browser-lane"));
+}
+
+#[test]
 fn browser_lane_covers_only_its_own_shell_command() {
     let remote = r#"CI=1 browser-lane -- sh -c "echo \"a&b\"; npx cypress run""#;
     assert!(!needs_browser_lane("e2e", remote));
