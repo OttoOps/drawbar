@@ -600,6 +600,59 @@ fn a_failed_create_boat_could_not_delete_is_left_for_the_reaper() {
     assert!(env.boxes().is_empty());
 }
 
+fn resized_cargo_pool(old: &str, new: &str) -> (Env, String) {
+    let env = Env::new(&format!("{QUICK}slots = 1\nttl_secs = 3600\ntype = \"{old}\"\n"));
+    let first = env.ok(&cargo("acme/widgets"));
+    let id = first["id"].as_str().unwrap();
+    env.ok(&["release", id]);
+    env.set(id, "state", "stopped");
+    let config = env.at("config/drawbar/config.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(config, original.replace(&format!("\"{old}\""), &format!("\"{new}\""))).unwrap();
+    (env, id.to_owned())
+}
+
+#[test]
+fn a_cargo_replacement_must_fit_at_the_new_rate_before_deletion() {
+    for (old, new, fits) in [("small", "large", false), ("large", "small", true)] {
+        let (env, id) = resized_cargo_pool(old, new);
+        fs::write(env.at("boat/plan"), r#"{"vmHoursRemaining":41}"#).unwrap();
+        let mut args = cargo("acme/widgets");
+        args.push("--prefer-create");
+        let (code, result) = env.json(&args);
+        if fits {
+            assert_eq!(code, 0, "{result}");
+            assert_eq!(result["via"], "created");
+            assert_ne!(result["id"], id);
+            assert_eq!(env.calls("delete").len(), 1);
+            assert!(env.calls("new").last().unwrap().contains("--type small"));
+        } else {
+            assert_eq!(code, 75, "{result}");
+            assert!(result["error"].as_str().unwrap().contains("min_plan_hours"), "{result}");
+            assert!(env.calls("delete").is_empty());
+            assert_eq!(env.used(), 1);
+            args.pop();
+            assert_eq!(env.ok(&args)["id"], id);
+        }
+    }
+}
+
+#[test]
+fn a_failed_cargo_replacement_keeps_the_old_rate_and_drops_the_pending_charge() {
+    let (env, id) = resized_cargo_pool("small", "large");
+    fs::write(env.at("boat/delete_fails"), "").unwrap();
+    let mut args = cargo("acme/widgets");
+    args.push("--prefer-create");
+    let resumed = env.ok(&args);
+    assert_eq!(resumed["via"], "resumed");
+    assert_eq!(resumed["id"], id);
+    assert_eq!(env.calls("delete").len(), 1);
+    assert_eq!(env.calls("new").len(), 1);
+    let status = env.status();
+    assert_eq!(status["members"].as_array().unwrap().len(), 1);
+    assert!((0.49..=0.5).contains(&status["plan"]["hoursCommitted"].as_f64().unwrap()), "{status}");
+}
+
 #[test]
 fn a_stopped_slot_is_resumed_unless_a_create_is_preferred() {
     let env = Env::new(QUICK);
