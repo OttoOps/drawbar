@@ -51,17 +51,18 @@ SANDBOX_NPM = r"""#!/usr/bin/env bash
 printf '%s %s\n' "${PWD##*/}" "$*" >> "$FAKE_LOG/npm.calls"
 [ ! -e "$FAKE_LOG/npm.fails" ] || exit 1
 mkdir -p node_modules
+if [ -f prepare.build ]; then mkdir -p dist; fi
 if grep -q '"node_modules/playwright-core"' package-lock.json; then mkdir -p node_modules/playwright-core; fi
 """
 
 SANDBOX_NPX = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG/npx.calls"
-if [ "$1 $2" = "vite build" ]; then
+if [[ $1 = vite && " $* " == *" build "* ]]; then
   [ ! -e fail.build ] || exit 1
   [ ! -e empty.build ] || exit 0
   dest=dist
   [[ " $* " != *" --outDir "* ]] || dest=${!#}
-  if [[ " $* " == *" --emptyOutDir "* ]] || ! grep -qs 'emptyOutDir: false' vite.config.ts; then
+  if [[ " $* " == *" --emptyOutDir "* ]] || ! grep -qzsE 'emptyOutDir:[[:space:]]*false' vite.config.ts; then
     rm -f -- "$dest"/.drawbar-*
   fi
   mkdir -p "$dest/assets" && printf 'remote assets' > "$dest/index.html" || exit 1
@@ -157,12 +158,37 @@ class BrowserLaneTest(LaneHarness):
         self.assertEqual(self.vite("--mode", "production").returncode, 0)
         self.assertFalse(stale.exists())
         stale.touch()
-        active.write_text("export default { build: { emptyOutDir: false } }")
+        active.write_text("export default { build: { emptyOutDir:\n  false } }")
         self.assertEqual(self.vite().returncode, 0)
         self.assertTrue(stale.exists())
         self.assertEqual(self.vite("--emptyOutDir").returncode, 0)
         self.assertFalse(stale.exists())
         self.assertFalse(list((self.web / "dist").glob(".drawbar-*")))
+
+    def test_vite_accepts_dist_from_prepare_and_separated_option_values(self) -> None:
+        (self.web / "prepare.build").touch()
+        r = self.vite()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for args in [("--minify", "terser"), ("--sourcemap", "hidden"), ("--logLevel", "silent")]:
+            r = self.vite(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("vite build " + " ".join(args), self.calls("npx"))
+        self.assertEqual(self.vite("--sourcemap", "app").returncode, 77)
+
+    def test_vite_publishes_atomically_without_mv_exchange(self) -> None:
+        dist = self.web / "dist"
+        dist.mkdir()
+        (dist / "old").touch()
+        write_exe(self.fake / "mv", """#!/bin/sh
+if [ "$1" = --help ]; then echo 'mv OLD NEW'; exit 0; fi
+echo "$*" >> "$FAKE_LOG/moves.calls"
+exec /usr/bin/mv "$@"
+""")
+        r = self.vite()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((dist / "index.html").exists())
+        self.assertFalse((dist / "old").exists())
+        self.assertEqual(self.calls("moves"), [])
 
     def test_automatic_vite_replaces_only_a_complete_ignored_tree(self) -> None:
         dist = self.web / "dist"
@@ -177,7 +203,7 @@ class BrowserLaneTest(LaneHarness):
                 self.assertEqual((dist / "index.html").read_text(), "previous")
                 self.assertEqual(stale.read_text(), "old")
         write_exe(self.fake / "mv", """#!/bin/sh
-if [ "$1" = --help ]; then echo 'mv OLD NEW'; exit 0; fi
+if [ "$1" = --help ]; then echo 'mv --exchange'; exit 0; fi
 case "$*" in */new*) exit 1 ;; esac
 exec /usr/bin/mv "$@"
 """)
@@ -280,11 +306,14 @@ exec /usr/bin/mv "$@"
                    "typecheck": "tsc --noEmit -p tsconfig.json", "update": "playwright test -u",
                    "dev:vite": "vite", "shots": "playwright screenshot https://example.test shot.png",
                    "test:browser": "node scripts/test.js", "screenshots": "node scripts/capture.js",
-                   "write": "tsc --build", "interactive": "playwright test --ui", "e2e": "playwright test"}
+                   "write": "tsc --build", "interactive": "playwright test --ui", "e2e": "playwright test",
+                   "emit": "tsc --noEmit false", "mixed": "playwright test && cypress run",
+                   "leading": "vite --logLevel silent build", "positional": "vite build -- --help",
+                   "direct": "./node_modules/.bin/vite --logLevel silent build"}
         (self.web / "package.json").write_text(json.dumps({"name": "app", "scripts": scripts}))
         tools = self.web / "node_modules/.bin"
         tools.mkdir(parents=True, exist_ok=True)
-        for name in ["vite", "vitest", "tsc", "playwright"]:
+        for name in ["vite", "vitest", "tsc", "playwright", "cypress"]:
             write_exe(tools / name, '#!/bin/sh\necho local "$@" >> "$FAKE_LOG/stub.calls"\nexit 42\n')
 
         def run(script: str, expected: int) -> None:
@@ -296,6 +325,8 @@ exec /usr/bin/mv "$@"
             run(script, 42)
         for script in ("update", "write", "interactive", "path", "test:watch", "shots", "test:browser", "screenshots"):
             run(script, 77)
+        for script in ("emit", "mixed", "positional", "direct"):
+            run(script, 77)
         self.assertFalse(self.calls("boat"))
         for script in ("test", "build", "typecheck", "e2e"):
             run(script, 0)
@@ -305,6 +336,8 @@ exec /usr/bin/mv "$@"
         self.assertIn("tsc --noEmit -p tsconfig.json", self.calls("npx"))
         self.assertIn("playwright test --workers=4", self.calls("npx"))
         self.assertEqual([d["decision"] for d in self.decisions()].count("offload"), 4)
+        run("leading", 0)
+        self.assertIn("vite --logLevel silent build", self.calls("npx"))
         for marker, status in [("fail.build", 1), ("empty.build", 75)]:
             (self.web / marker).touch()
             run("build", status)
@@ -319,7 +352,7 @@ exec /usr/bin/mv "$@"
         (self.web / "asset.name").write_text("index-new.js")
         run("build", 0)
         self.assertEqual(built(), ["assets/index-new.js", "index.html"])
-        write_exe(self.fake / "mv", '#!/bin/sh\ncase "$*" in */new*) exit 1 ;; esac\nexec /usr/bin/mv "$@"\n')
+        write_exe(self.fake / "mv", '#!/bin/sh\nif [ "$1" = --help ]; then echo --exchange; exit 0; fi\nexit 1\n')
         (self.web / "asset.name").write_text("index-newer.js")
         run("build", 75)
         self.assertEqual(built(), ["assets/index-new.js", "index.html"])

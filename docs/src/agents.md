@@ -22,6 +22,10 @@ drawbar agents enable
 installed binary. Running it again checks the same setup. It preserves
 repository permissions and spending settings. If you use a different npm script
 shell, the command reports the conflict and leaves it intact.
+Run setup with npm's default user config (`~/.npmrc`). Drawbar refuses a
+redirected `npm_config_userconfig` and checks the directory containing
+`npm-shell` and its parents before registration. If it reports a writable
+directory, review the permissions on the path it names before trying again.
 
 While this mode is enabled, `drawbar update` and the current installer refuse
 a release that cannot keep it. Run an uninstall or disable the shims only
@@ -91,7 +95,10 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
   `vite build` also use Boat. Vite builds replace a Git-ignored `dist/` once the
   transfer succeeds and the new files pass validation. If Vite keeps existing
   files on Boat (`emptyOutDir: false`), Drawbar also keeps them here.
-  A failed transfer leaves the last build in place. Automatic output requires
+  A failed transfer leaves the last build in place. Replacing an existing
+  directory requires atomic exchange on the destination filesystem. Drawbar
+  uses `mv --exchange` or calls Linux `renameat2` through Python 3.
+  Automatic output requires
   the current project root and refuses links, special files and nested
   repositories. For a different root or output directory, name both paths
   explicitly with `browser-lane --out app/dist -- npx vite build app --outDir @out`.
@@ -116,7 +123,10 @@ browser-lane --out shots -- env SHOTS=@out node capture.js
 `drawbar pool status` reports remaining included hours and estimated hours
 already committed through sandbox auto-stop. The pool counts starts in flight,
 machine sizes and browser leases. A positive `pool.min_plan_hours` keeps a
-reserve after projected use and refuses paid starts. Leave paid overages off at
+reserve after projected use and refuses paid starts. If Boat does not confirm
+whether it created a sandbox, Drawbar holds the slot and its projected hours
+for the start timeout plus the sandbox lifetime. Older Cargo slots without
+a recorded size count at the largest rate. Leave paid overages off at
 the provider as well. Drawbar cannot account in advance for work submitted
 through other machines or accounts.
 

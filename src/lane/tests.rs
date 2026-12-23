@@ -156,7 +156,16 @@ fn open_holds_a_shared_lock_that_blocks_removal_and_closes_on_exec() {
     drop(held);
     assert_eq!(remove_unused(&root, None).unwrap(), [Removal::InUse(dir.clone())]);
     drop(second);
-    assert_eq!(remove_unused(&root, None).unwrap(), [Removal::Removed(dir.clone())]);
+    // A sibling test's fork retains the same open file description until exec closes it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let removed = remove_unused(&root, None).unwrap();
+        if removed != [Removal::InUse(dir.clone())] || std::time::Instant::now() >= deadline {
+            assert_eq!(removed, [Removal::Removed(dir.clone())]);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let left: Vec<_> = fs::read_dir(&root).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
 }

@@ -94,7 +94,7 @@ case $step in
     done
     if [ "$step" = vite ]; then
       # Vite removes this file exactly when its effective build empties dist.
-      mkdir dist && touch "dist/.drawbar-$token" || fail "could not prepare a clean dist directory"
+      [ ! -L dist ] && mkdir -p dist && touch "dist/.drawbar-$token" || fail "could not prepare dist"
     fi
     "${args[@]}"
     code=$?

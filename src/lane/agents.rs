@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -57,11 +57,19 @@ fn npm(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn shell(home: &Path) -> Result<String, String> {
+    if env::vars_os().any(|(key, value)| {
+        key.eq_ignore_ascii_case("npm_config_userconfig")
+            && !value.is_empty()
+            && Path::new(&value) != home.join(".npmrc")
+    }) {
+        return Err("unset npm_config_userconfig to use the installed home's .npmrc".into());
+    }
     npm(home, &["get", "script-shell", "--location=user"])
 }
 
 fn script_matches(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o100 != 0)
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o122 == 0o100)
         && fs::read_to_string(path).is_ok_and(|s| s == NPM_SHELL)
 }
 
@@ -101,12 +109,12 @@ fn enable(home: &Path, cfg: &Config) -> Result<(), String> {
     }
     pool::open_store().and_then(|store| store.read()).map_err(|e| format!("cannot use the shared queue ({e})"))?;
     let launcher = home.join(LAUNCHER);
+    crate::events::make_dir(&home.join(".config/drawbar")).map_err(|e| format!("cannot register npm-shell ({e})"))?;
     let configured = shell(home)?;
     if configured != "null" && Path::new(&configured) != launcher {
         return Err("npm already uses a custom script-shell. Kept it unchanged".into());
     }
     if !script_matches(&launcher) {
-        fs::create_dir_all(home.join(".config/drawbar")).map_err(|e| e.to_string())?;
         write_new(&launcher, NPM_SHELL, 0o755)?;
     }
     if configured == "null" {
@@ -209,6 +217,9 @@ fn append_repo(text: &mut String, section: &str, key: &str, repo: &str, empty: b
 }
 
 fn approve(path: &Path, home: &Path, repo: &str, kind: &str) -> Result<(), String> {
+    let dir = path.parent().ok_or("cannot locate the config directory")?;
+    let _lock = super::lock_dir(dir, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| format!("cannot lock {} ({e})", dir.display()))?;
     let before = config::read_text(path).map_err(|e| e.to_string())?;
     let mut text = before.clone().unwrap_or_default();
     let mut expected = config::parse(&text, Some(home)).map_err(|e| e.to_string())?;
@@ -430,6 +441,29 @@ mod tests {
         assert_eq!(cfg.pool.min_plan_hours, 75);
         approve(&path, &dir.0, "test/app", "both").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn concurrent_approvals_keep_every_repo_and_the_plan_reserve() {
+        let dir = TempDir::new();
+        let file = dir.0.join("config.toml");
+        fs::write(&file, "[pool]\nmin_plan_hours=75\n").unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (start, file, home) = (&start, &file, &dir.0);
+                scope.spawn(move || {
+                    start.wait();
+                    approve(file, home, &format!("test/app-{i}"), "both").unwrap();
+                });
+            }
+        });
+        let cfg = config::load_file(&file, Some(&dir.0)).unwrap();
+        assert_eq!(cfg.pool.min_plan_hours, 75);
+        for i in 0..8 {
+            assert_eq!(approved(&cfg, &format!("test/app-{i}")), (true, true));
+        }
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[test]

@@ -165,6 +165,7 @@ fn ordinary_terminal_and_dev_server_ancestry_are_not_agents() {
     assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), Some(false));
     for args in [
         vec!["node", "/work/app/server.js", "claude"],
+        vec!["node", "--conditions", "development", "server.js"],
         vec!["node", "-e", "console.log('codex')"],
         vec!["python3", "-m", "http.server"],
         vec!["bash", "-c", "gemini"],
@@ -197,6 +198,8 @@ fn common_harness_ancestors_are_recognized_without_environment_markers() {
         vec!["/usr/bin/cursor-agent"],
         vec!["node", "/opt/node_modules/@anthropic-ai/claude-code/cli.js"],
         vec!["node", "--no-warnings", "/opt/node_modules/@openai/codex/bin/codex.js"],
+        vec!["node", "--conditions", "development", "/opt/node_modules/@anthropic-ai/claude-code/cli.js"],
+        vec!["node", "-C", "production", "--", "/opt/node_modules/@openai/codex/bin/codex.js"],
         vec!["node", "--require", "/opt/helper.js", "/opt/node_modules/@google/gemini-cli/dist/index.js"],
         vec!["bun", "/opt/node_modules/opencode-ai/bin/opencode"],
         vec!["python3", "-m", "aider"],
@@ -206,6 +209,8 @@ fn common_harness_ancestors_are_recognized_without_environment_markers() {
     }
     process(&tmp.0, 20, 10, "claude", &["/opt/versions/1.2.3"]);
     assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), Some(true));
+    process(&tmp.0, 20, 10, "node", &["node", "--unknown-flag", "value", "script.js"]);
+    assert_eq!(session(&tmp.0, 30, Policy::Boat, |_| None), None);
 }
 
 #[test]

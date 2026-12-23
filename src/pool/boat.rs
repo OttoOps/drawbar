@@ -556,6 +556,18 @@ pub fn ready_id(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(super) fn rejected_create(text: &str) -> bool {
+    let events = objects(text);
+    let [event] = events.as_slice() else { return false };
+    !event.contains_key("event")
+        && ["code", "error"].iter().any(|key| {
+            matches!(
+                event.get(*key).and_then(Value::as_str),
+                Some("rate_limited" | "limit_reached" | "no_ready_machine" | "disk_failure" | "snapshot_data_expired")
+            )
+        })
+}
+
 /// The first id a `boat new --json` answer names, ready or not, so a failed create can be cleaned up.
 #[must_use]
 pub fn any_id(text: &str) -> Option<String> {

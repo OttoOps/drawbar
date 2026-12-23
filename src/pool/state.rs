@@ -4,9 +4,8 @@
 //! The state caches what `boat list` reports and adds what boat cannot know: who holds a sandbox,
 //! and since when. Every record a process makes for its own work is a guard: a [`Claim`] on a
 //! member, a [`Ticket`] for a start in flight and a [`Waiting`] mark. Each undoes its record when
-//! it goes out of scope, and a record whose process died without undoing it is dropped by the next
-//! process that reads the state, because its [`Holder`] is gone. A claim only changes the member
-//! while its own process still holds it.
+//! it goes out of scope or its [`Holder`] dies. A create with an unknown outcome keeps its slot
+//! and runtime reserved through auto-stop. A claim changes only a member its process still holds.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -394,6 +393,23 @@ impl Member {
         }
     }
 
+    pub(super) fn confirm_running(&mut self, t: u64) {
+        self.budget_until = self.budget_until.map(|end| end.saturating_add(t.saturating_sub(self.since)));
+        self.since = t;
+        self.running = true;
+    }
+
+    fn keep_unconfirmed(&mut self, t: u64) -> bool {
+        let Some(until) = self.budget_until else { return false };
+        if !self.retire {
+            // Boat may have created it at any point during the call, including after the caller died.
+            self.budget_until = Some(until.saturating_add(super::boat::limit::START.as_secs()));
+            self.holder = None;
+            self.retire = true;
+        }
+        self.budget_until.is_some_and(|end| t < end)
+    }
+
     /// Marks it as being started or checked, or stopped, by `holder`.
     pub fn take(&mut self, status: Status, holder: Holder) {
         self.status = status;
@@ -649,8 +665,8 @@ pub struct Data {
 }
 
 impl Data {
-    /// Drops what a dead process left: its starts and waits, its pending creates, and its claims,
-    /// which go back to free. Drops a start after [`STALE_SECS`] too. Ends a lease no process
+    /// Drops a dead process's starts, waits and uncharged creates, and frees its claims. Holds
+    /// unconfirmed creates through auto-stop. Drops a start after [`STALE_SECS`] too. Ends a lease no process
     /// holds once it is over. Marks for deletion a sandbox whose `boat run` died before it handed
     /// the sandbox back, since its command may still run there, and a free single-use one.
     pub fn settle(&mut self, t: u64) {
@@ -662,8 +678,12 @@ impl Data {
         self.end_starts(ms, |s| !(t.saturating_sub(s.at) < STALE_SECS && s.holder.as_ref().is_none_or(Holder::alive)));
         self.left.retain(|l| ms.saturating_sub(l.at_ms) < LEFT_MS);
         self.waiters.retain(|w| w.holder.alive());
-        self.members.retain(|_, m| m.id.is_some() || held(m.holder.as_ref(), m.since));
+        self.members
+            .retain(|_, m| m.id.is_some() || (!m.retire && held(m.holder.as_ref(), m.since)) || m.keep_unconfirmed(t));
         for m in self.members.values_mut() {
+            if m.id.is_none() {
+                continue;
+            }
             m.users.retain(Holder::alive);
             if m.status == Status::Leased && !m.users.is_empty() {
                 m.last_active = Some(t);
@@ -899,7 +919,8 @@ impl<'s> Claim<'s> {
             if !d.members.get(&old).is_some_and(|m| self.ours(m)) {
                 return None;
             }
-            let m = d.members.remove(&old)?;
+            let mut m = d.members.remove(&old)?;
+            m.confirm_running(now());
             d.members.insert(id.to_owned(), Member { id: Some(id.to_owned()), ..m });
             Some(())
         })?;
@@ -947,7 +968,9 @@ impl Drop for Claim<'_> {
         let _ = self.store.with(|d| {
             let Some(m) = d.members.get_mut(&key).filter(|m| self.ours(m)) else { return };
             if m.id.is_none() {
-                d.members.remove(&key);
+                if !m.keep_unconfirmed(now()) {
+                    d.members.remove(&key);
+                }
             } else {
                 m.free();
             }
@@ -1149,6 +1172,49 @@ mod tests {
         assert_eq!(data.members["bx_1"].status, Status::Free);
         assert!(data.starts.is_empty() && data.waiters.is_empty());
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_create_interrupted_after_getting_its_id_still_counts_as_running() {
+        let (store, base) = store();
+        let me = Holder::me().unwrap();
+        let mut m = Member::pending("slot".into(), cargo(1), me, None);
+        m.since -= 30;
+        m.budget_until = Some(m.since + 3600);
+        m.budget_halves = Some(4);
+        store.with(|d| d.members.insert(m.key(), m)).unwrap();
+        let mut claim = Claim::new(&store, "pending-slot".into(), me);
+        let t = now();
+        claim.set_id("bx_1").unwrap();
+        drop(claim);
+        let data = store.read().unwrap();
+        let member = &data.members["bx_1"];
+        assert!(member.running);
+        assert!(member.budget_until.unwrap() >= t + 3600);
+        assert_eq!(member.status, Status::Free);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn an_interrupted_create_holds_one_reservation_until_auto_stop() {
+        let me = Holder::me().unwrap();
+        let dead = Holder { start: me.start + 1, ..me };
+        let mut m = Member::pending("slot".into(), cargo(1), dead, None);
+        let t = m.since;
+        m.budget_until = Some(t + 3600);
+        m.budget_halves = Some(4);
+        let mut d = Data::default();
+        d.members.insert(m.key(), m);
+        d.settle(t + 10);
+        let pending = &d.members["pending-slot"];
+        assert!(pending.retire && pending.holder.is_none());
+        assert_eq!(pending.status, Status::Starting);
+        let end = pending.budget_until.unwrap();
+        assert!(end >= t + 3610);
+        d.settle(end - 1);
+        assert_eq!(d.members["pending-slot"].budget_until, Some(end));
+        d.settle(end);
+        assert!(d.members.is_empty());
     }
 
     #[test]

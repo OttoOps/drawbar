@@ -148,10 +148,9 @@ fn outstanding(m: &Member, cfg: &Pool, t: u64) -> u64 {
     }
     let halves = m.budget_halves.unwrap_or_else(|| match &m.class {
         Class::Agent { options, .. } => shape::half_sizes(options),
-        Class::Cargo { .. } => shape::machine_halves(Some(&cfg.cargo.machine_type)),
-        Class::OneShot => shape::machine_halves(Some("xlarge")),
+        Class::Cargo { .. } | Class::OneShot => shape::machine_halves(Some("xlarge")),
     });
-    let from = if m.status == Status::Starting { m.since.min(t) } else { t };
+    let from = if m.status == Status::Starting && m.holder.is_some() { m.since.min(t) } else { t };
     let until = m
         .budget_until
         .or(m.lease_until)
@@ -192,7 +191,11 @@ impl Runtime<'_> {
             .get_mut(self.key)
             .filter(|m| m.status == Status::Starting)
             .ok_or_else(|| format!("the pool lost track of {}", self.key))?;
-        let halves = self.halves.max(m.budget_halves.unwrap_or(0));
+        let halves = if m.id.is_some() && matches!(m.class, Class::Cargo { .. }) {
+            m.budget_halves.unwrap_or_else(|| shape::machine_halves(Some("xlarge")))
+        } else {
+            self.halves.max(m.budget_halves.unwrap_or(0))
+        };
         let until = t.saturating_add(self.seconds).max(m.budget_until.unwrap_or(0));
         let cost = until.saturating_sub(t).saturating_mul(halves);
         check_hours(lim, cfg, held.saturating_add(cost))?;

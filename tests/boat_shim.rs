@@ -338,7 +338,13 @@ fn other_commands_reach_the_real_boat_in_the_callers_environment_by_the_callers_
     assert!(env.member("bx_1")["lastActive"].is_u64());
     assert_eq!(env.member("bx_1")["users"].as_array().map(Vec::len), Some(1));
 
-    for args in [&["resume", "build"][..], &["extend", "build", "--ttl", "36000"], &["extend", "--ttl=36000", "bx_1"]] {
+    for args in [
+        &["resume", "build"][..],
+        &["extend", "build", "--ttl", "36000"],
+        &["extend", "--ttl=36000", "bx_1"],
+        &["extend", "--", "bx_1"],
+        &["extend", "--ttl", "3600", "--", "bx_1"],
+    ] {
         let out = env.boat("agent-a", args);
         assert_eq!(out.status.code(), Some(77), "{args:?}: {out:?}");
     }

@@ -46,6 +46,7 @@ case $1 in
     : > "$D/boxes/$id/stopped"
     echo "$now" > "$D/boxes/$id/touched"
     arg_after --ttl "$@" > "$D/boxes/$id/ttl"
+    if [ -e "$D/new_lost" ]; then echo 'connection lost' >&2; exit 1; fi
     if [ -e "$D/new_partial" ]; then printf '{"event":"created","id":"%s"}\n{"error":"setup_failed"}\n' "$id"; exit 1; fi
     printf '{"event":"created","id":"%s"}\n{"event":"ready","id":"%s"}\n' "$id" "$id" ;;
   resume)

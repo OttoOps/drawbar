@@ -388,11 +388,9 @@ fn lease(m: &mut Member, holder: Option<Holder>, ttl: u64) {
     m.status = Status::Leased;
     m.holder = holder;
     m.lease_until = Some(t.saturating_add(ttl));
-    m.budget_until = m.budget_until.map(|until| until.saturating_add(t.saturating_sub(m.since)));
+    m.confirm_running(t);
     m.last_active = Some(t);
     m.lease = Some(token("lease"));
-    m.since = t;
-    m.running = true;
 }
 
 /// The sandbox `boat list` shows for `m`, by its id, unless boat names it something else now.
@@ -415,7 +413,7 @@ pub fn observe(d: &mut Data, list: &BTreeMap<String, Sandbox>, listed_at: u64) -
             return true;
         }
         if let Some(sb) = listed(list, m) {
-            m.running = sb.kind() == Kind::Running;
+            m.running = sb.kind() == Kind::Running || (sb.kind() == Kind::Busy && m.budget_until.is_some());
             if m.status != Status::Starting && m.since <= listed_at {
                 if sb.kind() == Kind::Stopped {
                     m.budget_until = None;
@@ -764,8 +762,19 @@ impl Pool<'_> {
     /// Deletes what a failed `boat new` left, when its answer names an id, and returns that id. When
     /// the delete fails too, keeps the sandbox as a member marked for deletion, for the reaper.
     fn discard(&self, mut claim: Claim<'_>, text: &str) -> Option<String> {
-        let id = boat::any_id(text)?;
-        if !self.boat.call(&["delete", &id, "--yes", "--json"], limit::CHANGE).ok && claim.set_id(&id).is_ok() {
+        let Some(id) = boat::any_id(text) else {
+            if boat::rejected_create(text) {
+                let _ = claim.forget();
+            } else {
+                (self.say)(
+                    "boat did not confirm creation. Keeping the slot and its runtime reserved through auto-stop",
+                );
+            }
+            return None;
+        };
+        if self.boat.call(&["delete", &id, "--yes", "--json"], limit::CHANGE).ok {
+            let _ = claim.forget();
+        } else if claim.set_id(&id).is_ok() {
             let _ = claim.finish(|m| {
                 m.retire = true;
                 m.free();
@@ -1392,8 +1401,13 @@ impl Pool<'_> {
         let ticket = match &req.batch {
             Some(batch) => {
                 self.reserve_runtime(runtime, Some(Policy::Mutants)).map_err(Refusal::now)?;
-                let drawn = self.store.with(|d| d.draw(batch, self.me)).map_err(Refusal::now)?;
-                Ticket::new(self.store, drawn.map_err(Refusal::now)?)
+                match self.store.with(|d| d.draw(batch, self.me)).and_then(|result| result) {
+                    Ok(drawn) => Ticket::new(self.store, drawn),
+                    Err(why) => {
+                        let _ = claim.forget();
+                        return Err(Refusal::now(why));
+                    }
+                }
             }
             None => self.begin_start(Policy::Cargo, None, 1, Some(self.me), Some(runtime)).map_err(Refusal::now)?,
         };
