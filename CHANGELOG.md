@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.2](https://github.com/OttoOps/drawbar/compare/v0.39.1...v0.39.2) - 2026-12-25
+
+### Fixed
+
+- hold goldens to the approval of runs
+- look up browser run bases without a fetch
+- build browser goldens from a checkout
+- keep hidden secrets out of browser runs
+
 ## [0.39.1](https://github.com/OttoOps/drawbar/compare/v0.39.0...v0.39.1) - 2026-12-23
 
 ### Other
