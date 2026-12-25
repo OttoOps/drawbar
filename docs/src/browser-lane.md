@@ -43,8 +43,8 @@ browser-lane --shards 6 -- npx playwright test
 
    Outside a checkout, it uses the checkout that a run or a golden of that
    repository last used, as long as its `origin` is still that repository.
-   Without one, or for a repository that is not in `repos`, it clones from
-   GitHub, which works only for a public repository.
+   Without one, or when `repos` does not hold that `origin` with the same
+   capitals, it clones from GitHub, which works only for a public repository.
 
    The snapshot runs `npm ci` for packages whose lockfile includes Playwright,
    Vite or Vitest. Other npm projects install dependencies on their first run.

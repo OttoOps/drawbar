@@ -41,6 +41,9 @@ Chosen: option 1.
   that one as a link in `browser-checkouts/` in its state directory. The link
   leads to the repository's common git directory, so it survives the removal of a
   linked worktree. `golden` reads `origin` again before it uses the link.
+- **The approval.** `golden` sends files only when `lane.browser.repos` holds the
+  checkout's `origin` with the same capitals. A run and `drawbar agents status`
+  compare it that way too.
 - **The files.** They come from the default branch as this checkout last fetched
   it, found as `drawbar worktree audit` finds it. Uncommitted changes and other
   branches stay here, and so do tracked `.env*`, `*.pem` and `credentials*`
@@ -51,7 +54,7 @@ Chosen: option 1.
   sends only what differs from it.
 - **The login check.** It runs in the sandbox before the first file is sent, and
   again before the packages are installed.
-- **The clone.** A repository that is not listed, or has no checkout here, is
+- **The clone.** A repository that is not approved, or has no checkout here, is
   still cloned from GitHub. When the clone fails, the lane names the command that
   fixes it.
 

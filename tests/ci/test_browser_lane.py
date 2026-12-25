@@ -830,13 +830,13 @@ exec /usr/bin/mv "$@"
 
     def test_golden_of_a_private_repository_sends_the_default_branch_of_the_checkout(self) -> None:
         self.private()
-        secrets = ("web/.env.local", "web/key.pem", "credentials.json")
-        for name in secrets:
-            (self.repo / name).write_text(f"secret {name}\n")
+        excluded = ("web/.env.local", "web/key.pem", "credentials.json")
+        for name in excluded:
+            (self.repo / name).write_text(f"stays here {name}\n")
         self.git("add", "-f", ".")
         self.git("commit", "-q", "-m", "trunk")
         commit = self.default_branch()
-        blobs = [self.git("rev-parse", f"HEAD:{name}") for name in secrets]
+        blobs = [self.git("rev-parse", f"HEAD:{name}") for name in excluded]
         self.git("checkout", "-q", "-b", "feature")
         (self.web / "a.spec.ts").write_text("feature\n")
         self.git("commit", "-q", "-am", "feature")
@@ -947,15 +947,19 @@ exec /usr/bin/mv "$@"
         self.assertEqual(self.saved(), ["web-golden-ottoops--drawbar"])
         self.assertEqual(self.verbs().count("new"), self.verbs().count("delete"))
 
-    def test_golden_sends_no_file_of_a_repository_that_is_not_listed(self) -> None:
+    def test_golden_sends_no_file_of_an_origin_that_runs_would_refuse(self) -> None:
         self.private()
         self.default_branch()
-        self.set_config(browser_repos="acme/other")
-        r = self.browser("golden", "OttoOps/drawbar")
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("add it to lane.browser.repos and run browser-lane golden OttoOps/drawbar in a checkout", r.stderr)
-        self.assertFalse((self.sandbox_home() / "drawbar").exists())
-        self.assertFalse((self.state / "browser-checkouts").exists())
+        for repos in ("acme/other", "acme/other ottoops/Drawbar"):
+            for name in ("OttoOps/drawbar", "ottoops/Drawbar"):
+                with self.subTest(repos=repos, name=name):
+                    self.set_config(browser_repos=repos, scope="off")
+                    self.assertEqual(self.browser("--", "true").returncode, 77)
+                    r = self.browser("golden", name)
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("add OttoOps/drawbar to lane.browser.repos, then run browser-lane golden OttoOps/drawbar again", r.stderr)
+                    self.assertEqual(list(self.log.glob("home-*/drawbar")), [])
+                    self.assertFalse((self.state / "browser-checkouts").exists())
 
     def test_golden_sends_no_file_to_a_sandbox_that_holds_a_login(self) -> None:
         self.default_branch()

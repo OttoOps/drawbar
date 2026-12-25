@@ -41,7 +41,7 @@ USAGE
 infra() { cl_say "$*"; exit 75; }
 plain_count() { [[ $1 =~ ^[1-9][0-9]?$ ]]; }
 snapshot_name() { local s=${1,,}; printf 'web-golden-%s' "${s/\//--}"; }
-listed() { [[ " ${browser_repos,,} " == *" ${1,,} "* ]]; }
+listed() { [[ " $browser_repos " == *" $1 "* ]]; }
 checkout_link() { printf '%s/browser-checkouts/%s' "$CL_STATE" "$(snapshot_name "$1")"; }
 
 is_playwright_test() {
@@ -112,6 +112,10 @@ pack_checkout() {
   local slug=$1 at origin common commit
   for at in "$PWD" "$(checkout_link "$slug")"; do
     origin=$(cl_repo_slug "$at") && [ "${origin,,}" = "${slug,,}" ] || continue
+    if ! listed "$origin"; then
+      fix="add $origin to lane.browser.repos, then run browser-lane golden $origin again"
+      continue
+    fi
     common=$(git -C "$at" rev-parse --path-format=absolute --git-common-dir) || continue
     if ! commit=$(default_commit "$common"); then
       cl_say "$common has no default branch of $slug"
@@ -145,11 +149,7 @@ golden() {
   id="" lease=""
   work=$(mktemp -d "${TMPDIR:-/tmp}/browser-lane.XXXXXX") || return 1
   trap 'cl_release "$lease" --retire; rm -rf "$work"' EXIT
-  if listed "$slug"; then
-    pack_checkout "$slug" || cl_say "no files of $slug to send from here; cloning it from GitHub"
-  else
-    fix="add it to lane.browser.repos and $fix"
-  fi
+  pack_checkout "$slug" || cl_say "no files of $slug to send from here; cloning it from GitHub"
   if ! cl_oneshot "cargo-lane-golden-web-$repo-$(date +%s)-$BASHPID" "$snapshot_base" "$browser_type" 3600; then
     cl_say "no sandbox for the browser snapshot of $slug: $CL_WHY"
     return 75
