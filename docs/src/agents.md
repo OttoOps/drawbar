@@ -60,9 +60,10 @@ deinitialize it when the build does not need it. The two lists live in
 `~/.config/drawbar/config.toml` under `lane.cargo.offload_repos` and
 `lane.browser.repos`. For an unlisted project Drawbar stops before an upload.
 
-For browser work, run `browser-lane golden OWNER/REPO` once to prepare a
-[snapshot](browser-lane.md#setting-it-up). This step needs a public clone and
-the project needs an npm lockfile. For Cargo, check the
+For browser work, run `browser-lane golden OWNER/REPO` once in a checkout of the
+approved repository to prepare a [snapshot](browser-lane.md#setting-it-up). It
+sends the default branch's committed files from there, so the repository can be
+private. The project needs an npm lockfile. For Cargo, check the
 [base snapshot and toolchain](cargo-lane.md#installing) before the first run.
 
 ## Work normally

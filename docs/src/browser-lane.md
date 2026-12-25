@@ -26,23 +26,36 @@ browser-lane --shards 6 -- npx playwright test
    repos = ["acme/widgets"]
    ```
 
-2. Build the snapshot that repository's sandboxes start from:
+2. Build the snapshot that repository's sandboxes start from, in a checkout of
+   it:
 
    ```sh
-   browser-lane golden
+   browser-lane golden acme/widgets
    ```
 
-   It clones the repository's default branch from GitHub in a one-shot sandbox
-   from the pool, so the repository must be public. The snapshot runs `npm ci`
-   for packages whose lockfile includes Playwright, Vite or Vitest. Other npm
-   projects install dependencies on their first run. Only projects with
-   Playwright install headless Chromium. The snapshot also copies this
-   machine's `system-ui`, `sans-serif`, `serif` and `monospace` fonts so text
-   in screenshots looks as it does here. It saves the sandbox as
+   It sends the committed files of the default branch, without their history, to
+   a one-shot sandbox from the pool. The sandbox needs no GitHub login, so a
+   private repository works too
+   ([ADR 0056](https://github.com/OttoOps/drawbar/blob/main/docs/adr/0056-build-browser-goldens-from-a-checkout.md)).
+   Tracked `.env*`, `*.pem` and `credentials*` files stay here. The default
+   branch is the one this checkout last fetched, so run `git fetch` first when
+   you want the newest.
+
+   Outside a checkout, it uses the checkout that a run or a golden of that
+   repository last used, as long as its `origin` is still that repository.
+   Without one, or for a repository that is not in `repos`, it clones from
+   GitHub, which works only for a public repository.
+
+   The snapshot runs `npm ci` for packages whose lockfile includes Playwright,
+   Vite or Vitest. Other npm projects install dependencies on their first run.
+   Only projects with Playwright install headless Chromium. The snapshot also
+   copies this machine's `system-ui`, `sans-serif`, `serif` and `monospace`
+   fonts so text in screenshots looks as it does here. It saves the sandbox as
    `web-golden-<owner>--<repo>`, in lowercase.
 
-   `cargo-lane golden` with no repository does the same after the cargo
-   snapshots, so `cargo-lane-golden.timer` refreshes both every day.
+   With no repository named, `browser-lane golden` builds the snapshot of each
+   one in `repos`. `cargo-lane golden` with no repository does that after the
+   cargo snapshots, so `cargo-lane-golden.timer` refreshes both every day.
 
 3. Use `browser-lane` for whole scripts and direct browser launches. With
    [agent routing](agents.md) enabled, the npm script shell also catches
@@ -59,9 +72,11 @@ The project needs a `package-lock.json`: the lane installs with `npm ci`.
 2. It sends the worktree as it is now, with uncommitted and untracked files, as
    a git bundle of what the sandbox lacks. Files git ignores stay here, and so
    do `.env*`, `*.pem` and `credentials*`, and a `node_modules` that is a
-   symlink. Nothing is written to your repository. The sandbox then holds
-   exactly that tree and `node_modules`, so a build output such as `dist/` is
-   built there.
+   symlink. Nothing is written to your repository. When your repository lacks
+   the commit the snapshot was built from, the bundle holds the whole tree until
+   you run `git fetch` or build a new snapshot. The sandbox then holds exactly
+   that tree and `node_modules`, so a build output such as `dist/` is built
+   there.
 3. It runs `npm ci` when `package-lock.json` differs from the last install's.
 4. It runs the command in the same directory of the worktree, prints its output
    as it comes, and exits with its code.
@@ -174,7 +189,12 @@ taken here. With them, at most 0.05% did.
 
 A run's sandbox holds the worktree, and none of your account's logins: the
 snapshot is built with `--no-env`, which boat carries over to every sandbox
-started from it. Before it sends a file, each run looks for the logins boat adds
-to a sandbox, such as a GitHub token or a Codex login, and exits `75` when it
-finds one. A sandbox goes back to the pool with the worktree in it,
-and any agent on this machine that asks for the same snapshot can get it.
+started from it. Before they send a file, `golden` and each run look for the
+logins boat adds to a sandbox, such as a GitHub token or a Codex login. A run
+that finds one exits `75`, and `golden` exits `1`. A sandbox goes back to the
+pool with the worktree in it, and any agent on this machine that asks for the
+same snapshot can get it.
+
+A snapshot built from a checkout holds the committed files of the default
+branch, also those of a private repository, until a new `golden` replaces it or
+you [delete it](owner-commands.md).
