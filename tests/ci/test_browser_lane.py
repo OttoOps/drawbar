@@ -421,6 +421,21 @@ exec /usr/bin/mv "$@"
         self.assertEqual((entry["cmd"], entry["decision"], entry["repo"], entry["exit"]),
                          ("browser", "offload", "OttoOps/drawbar", 3))
 
+    def test_a_tracked_secret_stays_here_whatever_the_checkout_or_environment_hides(self) -> None:
+        for folder in ("docs", "web"):
+            (self.repo / folder).mkdir(exist_ok=True)
+            (self.repo / folder / ".env.local").write_text(f"secret of {folder}\n")
+        (self.repo / "docs" / "guide.md").write_text("guide\n")
+        self.git("add", "-f", ".")
+        self.git("commit", "-q", "-m", "secrets")
+        self.git("sparse-checkout", "set", "web")
+        self.assertFalse((self.repo / "docs").exists())
+        for env in ({}, {"GIT_LITERAL_PATHSPECS": "1"}):
+            r = self.browser("--", "bash", "-c", "cd .. && git ls-files", **env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("docs/guide.md", r.stdout)
+            self.assertNotIn(".env.local", r.stdout)
+
     def test_a_warm_sandbox_keeps_its_packages_and_no_old_files(self) -> None:
         r = self.browser("--", "bash", "-c", "mkdir dist; touch dist/old left.txt node_modules/kept")
         self.assertEqual(r.returncode, 0, r.stderr)
