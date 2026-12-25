@@ -883,6 +883,8 @@ exec /usr/bin/mv "$@"
 
         self.browser("--", "true", FAKE_GOLDEN=str(golden / "drawbar"), FAKE_EXEC_LOST="1")
         shutil.rmtree(self.sandbox_home())
+        mirror = self.tmp / "mirror"
+        self.git("clone", "-q", "--bare", str(self.repo), str(mirror))
         self.git("commit", "-q", "--amend", "-m", "rewritten")
         self.default_branch()
         self.git("reflog", "expire", "--expire=now", "--all")
@@ -892,6 +894,20 @@ exec /usr/bin/mv "$@"
         self.assertEqual(r.stdout.splitlines()[0], "browser-lane")
         self.assertNotIn("golden", r.stdout)
         self.assertIn("a.spec.ts", r.stdout)
+
+        self.git("config", "core.repositoryFormatVersion", "1")
+        self.git("config", "extensions.partialClone", "mirror")
+        self.git("config", "remote.mirror.url", mirror.as_uri())
+        self.git("config", "remote.mirror.promisor", "true")
+        objects = self.git("count-objects", "-v")
+        self.browser("--", "true", FAKE_EXEC_LOST="1")
+        shutil.rmtree(self.sandbox_home())
+        r = self.browser(*show, FAKE_GOLDEN=str(golden / "drawbar"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.git("count-objects", "-v"), objects)
+        self.assertNotIn("golden", r.stdout)
+        self.assertEqual(self.git("cat-file", "-t", commit), "commit")
+        self.assertNotEqual(self.git("count-objects", "-v"), objects)
 
     def test_the_daily_golden_uses_the_checkout_of_the_last_run_while_it_is_still_that_repository(self) -> None:
         self.private()
