@@ -807,6 +807,157 @@ exec /usr/bin/mv "$@"
         self.set_config(browser_repos="")
         self.assertEqual(self.browser("golden").returncode, 2)
 
+    def private(self) -> None:
+        """Makes the clone in the sandbox fail, as GitHub's does for a private repository without a login."""
+        (self.sandbox / "gitconfig").write_text(
+            f'[url "{self.tmp}/no-login/"]\n\tinsteadOf = https://github.com/\n[safe]\n\tdirectory = *\n'
+        )
+
+    def default_branch(self) -> str:
+        """Makes the current commit the default branch that this checkout last fetched."""
+        commit = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/trunk", commit)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+        return commit
+
+    def saved(self) -> list[str]:
+        path = self.log / "snapshots.saved"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def in_sandbox(self, *args: str) -> str:
+        return subprocess.run(["git", "-c", "safe.directory=*", *args], cwd=self.sandbox_home() / "drawbar",
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_golden_of_a_private_repository_sends_the_default_branch_of_the_checkout(self) -> None:
+        self.private()
+        secrets = ("web/.env.local", "web/key.pem", "credentials.json")
+        for name in secrets:
+            (self.repo / name).write_text(f"secret {name}\n")
+        self.git("add", "-f", ".")
+        self.git("commit", "-q", "-m", "trunk")
+        commit = self.default_branch()
+        blobs = [self.git("rev-parse", f"HEAD:{name}") for name in secrets]
+        self.git("checkout", "-q", "-b", "feature")
+        (self.web / "a.spec.ts").write_text("feature\n")
+        self.git("commit", "-q", "-am", "feature")
+        for name in ("untracked.spec.ts", ".env.local"):
+            (self.web / name).write_text("here only\n")
+
+        def state() -> tuple[str, ...]:
+            return self.git("status", "--porcelain"), self.git("count-objects", "-v"), self.git("for-each-ref")
+
+        before = state()
+        r = self.browser("golden", "ottoops/Drawbar", TMPDIR=str(self.log))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.saved(), ["web-golden-ottoops--drawbar"])
+        self.assertEqual(state(), before)
+        self.assertEqual(list(self.log.glob("browser-lane.*")), [])
+        self.assertEqual(self.calls("npm"), ["web ci --no-audit --no-fund --silent"])
+        self.assertEqual(self.in_sandbox("log", "--all", "--format=%s"), f"browser-lane golden {commit}")
+        self.assertEqual(self.in_sandbox("ls-files").splitlines(),
+                         [".gitignore", "src/lib.rs", "web/a.spec.ts", "web/gone.spec.ts", "web/package-lock.json"])
+        self.assertEqual((self.sandbox_home() / "drawbar/web/a.spec.ts").read_text(), "one\n")
+        objects = self.in_sandbox("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
+        self.assertEqual(objects.count(" commit"), 1)
+        for blob in blobs:
+            self.assertNotIn(blob, objects)
+        for login in (".config/gh/hosts.yml", ".git-credentials"):
+            self.assertFalse((self.sandbox_home() / login).exists())
+
+    def test_a_run_sends_only_what_differs_from_a_golden_of_the_checkout(self) -> None:
+        self.private()
+        (self.web / ".env.local").write_text("secret\n")
+        self.git("add", "-f", ".")
+        self.git("commit", "-q", "-m", "trunk")
+        commit = self.default_branch()
+        self.assertEqual(self.browser("golden", "OttoOps/drawbar").returncode, 0)
+        golden = self.tmp / "golden"
+        shutil.move(self.sandbox_home(), golden)
+        (self.web / "a.spec.ts").write_text("edited\n")
+        show = ("--", "bash", "-c", "git log --format=%s; git show --stat --format= | cat; ls -A")
+        r = self.browser(*show, FAKE_GOLDEN=str(golden / "drawbar"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[:2], ["browser-lane", f"browser-lane golden {commit}"])
+        self.assertIn("1 file changed", r.stdout)
+        self.assertNotIn(".env.local", r.stdout)
+
+        self.browser("--", "true", FAKE_GOLDEN=str(golden / "drawbar"), FAKE_EXEC_LOST="1")
+        shutil.rmtree(self.sandbox_home())
+        self.git("commit", "-q", "--amend", "-m", "rewritten")
+        self.default_branch()
+        self.git("reflog", "expire", "--expire=now", "--all")
+        self.git("gc", "-q", "--prune=now")
+        r = self.browser(*show, FAKE_GOLDEN=str(golden / "drawbar"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "browser-lane")
+        self.assertNotIn("golden", r.stdout)
+        self.assertIn("a.spec.ts", r.stdout)
+
+    def test_the_daily_golden_uses_the_checkout_of_the_last_run_while_it_is_still_that_repository(self) -> None:
+        self.private()
+        self.default_branch()
+        self.set_config(browser_repos="acme/other OttoOps/drawbar", golden_repos="", scope="off")
+        linked = self.tmp / "linked"
+        self.git("worktree", "add", "-q", "-b", "feature", str(linked))
+        self.assertEqual(self.browser("--", "true", cwd=linked / "web").returncode, 0)
+        self.git("worktree", "remove", "--force", str(linked))
+
+        def daily() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["cargo-lane", "golden"], cwd=self.tmp, env=self.lane_env(),
+                                  capture_output=True, text=True, check=False, timeout=60)
+
+        r = daily()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("could not clone acme/other", r.stderr)
+        self.assertEqual(self.saved(), ["web-golden-ottoops--drawbar"])
+
+        self.git("remote", "set-url", "origin", "https://github.com/acme/moved.git")
+        r = daily()
+        self.assertIn("could not clone OttoOps/drawbar", r.stderr)
+        self.git("remote", "set-url", "origin", "git@github.com:ottoops/drawbar.git")
+        self.repo.rename(self.tmp / "elsewhere")
+        r = daily()
+        self.assertIn("could not clone OttoOps/drawbar", r.stderr)
+        self.assertEqual(self.saved(), ["web-golden-ottoops--drawbar"])
+
+    def test_golden_without_a_checkout_clones_from_github_or_names_the_fix(self) -> None:
+        r = self.browser("golden", "OttoOps/drawbar", cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.saved(), ["web-golden-ottoops--drawbar"])
+        self.private()
+        r = self.browser("golden", "OttoOps/drawbar", cwd=self.tmp)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("If it is private, run browser-lane golden OttoOps/drawbar in a checkout of it", r.stderr)
+        self.assertEqual(self.saved(), ["web-golden-ottoops--drawbar"])
+        self.assertEqual(self.verbs().count("new"), self.verbs().count("delete"))
+
+    def test_golden_sends_no_file_of_a_repository_that_is_not_listed(self) -> None:
+        self.private()
+        self.default_branch()
+        self.set_config(browser_repos="acme/other")
+        r = self.browser("golden", "OttoOps/drawbar")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("add it to lane.browser.repos and run browser-lane golden OttoOps/drawbar in a checkout", r.stderr)
+        self.assertFalse((self.sandbox_home() / "drawbar").exists())
+        self.assertFalse((self.state / "browser-checkouts").exists())
+
+    def test_golden_sends_no_file_to_a_sandbox_that_holds_a_login(self) -> None:
+        self.default_branch()
+        r = self.browser("golden", "OttoOps/drawbar", FAKE_LOGIN="ghp_fake")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("this sandbox holds GH_TOKEN", r.stderr)
+        self.assertFalse((self.sandbox_home() / "drawbar").exists())
+        self.assertFalse((self.sandbox_home() / ".browser-lane/tree.bundle").exists())
+        self.assertEqual((self.saved(), self.verbs().count("delete")), ([], 1))
+
+    def test_golden_names_the_fix_for_a_checkout_without_a_default_branch(self) -> None:
+        self.private()
+        self.git("branch", "-m", "feature")
+        r = self.browser("golden", "OttoOps/drawbar")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("If it is private, run git fetch origin and git remote set-head origin --auto in ", r.stderr)
+        self.assertEqual(self.saved(), [])
+
     def test_golden_refuses_a_name_that_is_no_repository_before_it_starts_a_sandbox(self) -> None:
         for name in ("--hepl", "drawbar", "OttoOps/", "OttoOps/..", "OttoOps/drawbar/x", "OttoOps/draw bar"):
             r = self.browser("golden", name)

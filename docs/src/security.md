@@ -297,12 +297,15 @@ process that sets out to get around them. See
 repository in `lane.browser.repos`, which is empty by default and which an agent
 session's override cannot change. It leaves out files git ignores, `.env*`,
 `*.pem` and `credentials*`, and a directory given with `--with` goes without the
-last three. The sandbox starts from a snapshot built with
-`--no-env`, so it holds none of the account's logins, and each run checks that
-before it sends a file. A handed-back sandbox still holds the worktree until the
-next run replaces it or the pool deletes it. What comes back is unpacked only
-into the `--out` directory, and, after a failed run, into `test-results/` and
-`playwright-report/` when git ignores them.
+last three. `browser-lane golden` sends the committed files of the default
+branch under the same rules, without their history, and the snapshot it saves
+holds them until a new one replaces it or you delete it. The sandbox starts from
+a snapshot built with `--no-env`, so it holds none of the account's logins, and
+each run and each golden checks that before it sends a file. A handed-back
+sandbox still holds the worktree until the next run replaces it or the pool
+deletes it. What comes back is unpacked only into the `--out` directory, and,
+after a failed run, into `test-results/` and `playwright-report/` when git
+ignores them.
 
 ## Building Git
 

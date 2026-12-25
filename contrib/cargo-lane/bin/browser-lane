@@ -26,7 +26,9 @@ output such as dist/ is built there.
   --shards N   Split one `playwright test` over N sandboxes. Prints each one's output when it
                finishes, then the failed tests of all of them. The files of shard I come back to
                shard-I/ in each directory
-  golden       Build and save the snapshot the runs of a repository start from
+  golden       Build and save the snapshot the runs of a repository start from. A repository in
+               lane.browser.repos goes there from a checkout here, the current one or the last one a
+               run used. Any other is cloned from GitHub without a login
 
 A `playwright test` without --workers gets the lane's own count (lane.browser.workers). Failed tests'
 test-results/ and playwright-report/ come back to the same place here when git ignores them.
@@ -39,6 +41,8 @@ USAGE
 infra() { cl_say "$*"; exit 75; }
 plain_count() { [[ $1 =~ ^[1-9][0-9]?$ ]]; }
 snapshot_name() { local s=${1,,}; printf 'web-golden-%s' "${s/\//--}"; }
+listed() { [[ " ${browser_repos,,} " == *" ${1,,} "* ]]; }
+checkout_link() { printf '%s/browser-checkouts/%s' "$CL_STATE" "$(snapshot_name "$1")"; }
 
 is_playwright_test() {
   local a prev=""
@@ -83,16 +87,69 @@ fonts_tar() {
   rm -rf "$d"
 }
 
+# Records the git directory of the checkout at DIR for a later golden of SLUG. A linked worktree's is
+# the one of its main repository, which outlives the worktree.
+record_checkout() {
+  local link common
+  link=$(checkout_link "$1")
+  common=$(git -C "$2" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  [ "$(readlink -- "$link" 2>/dev/null)" != "$common" ] || return 0
+  mkdir -p "${link%/*}" 2>/dev/null && ln -sfn -- "$common" "$link" 2>/dev/null || true
+}
+
+# Tries the refs that `drawbar worktree audit` tries, in the same order.
+default_commit() {
+  local ref
+  for ref in refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master refs/heads/main refs/heads/master; do
+    git -C "$1" rev-parse --verify -q "$ref^{commit}" && return 0
+  done
+  return 1
+}
+
+# Packs the default branch of a checkout of SLUG into $work/tree.bundle. Sets sha to the commit in
+# it and repo to the name that checkout's runs use. When it cannot, fix says what to do.
+pack_checkout() {
+  local slug=$1 at origin common commit
+  for at in "$PWD" "$(checkout_link "$slug")"; do
+    origin=$(cl_repo_slug "$at") && [ "${origin,,}" = "${slug,,}" ] || continue
+    common=$(git -C "$at" rev-parse --path-format=absolute --git-common-dir) || continue
+    if ! commit=$(default_commit "$common"); then
+      cl_say "$common has no default branch of $slug"
+      fix="run git fetch origin and git remote set-head origin --auto in $common, then browser-lane golden $slug again"
+      continue
+    fi
+    if ! sha=$(bundle_commit "$common" "$commit" "$work/tree.bundle" "$work"); then
+      sha=""
+      cl_say "could not pack $commit of $common"
+      fix="repair $common, then run browser-lane golden $slug again"
+      continue
+    fi
+    repo=${origin##*/}
+    record_checkout "$slug" "$common"
+    cl_say "packed the files of ${commit:0:12}, the default branch in $common"
+    return 0
+  done
+  return 1
+}
+
 golden() {
-  local slug=$1 repo=${1##*/} name st saved
+  local slug=$1 repo=${1##*/} name st saved sha="" fix="run browser-lane golden $1 in a checkout of it"
   cl_valid_slug "$slug" || { cl_say "golden takes repositories as OWNER/REPO, not $slug"; return 2; }
-  if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] && [[ " $browser_repos " != *" $slug "* ]]; then
+  if [ "${DRAWBAR_AGENT_POLICY:-standard}" != standard ] && ! listed "$slug"; then
     cl_refuse_local browser "This repository is not approved for the browser lane. Check drawbar agents status"
   fi
   name=$(snapshot_name "$slug")
   cl_boat_ready || { cl_say "no browser snapshot of $slug: $CL_WHY"; return 75; }
+  # shellcheck disable=SC2046
+  unset $(git rev-parse --local-env-vars)
   id="" lease=""
-  trap 'cl_release "$lease" --retire' EXIT
+  work=$(mktemp -d "${TMPDIR:-/tmp}/browser-lane.XXXXXX") || return 1
+  trap 'cl_release "$lease" --retire; rm -rf "$work"' EXIT
+  if listed "$slug"; then
+    pack_checkout "$slug" || cl_say "no files of $slug to send from here; cloning it from GitHub"
+  else
+    fix="add it to lane.browser.repos and $fix"
+  fi
   if ! cl_oneshot "cargo-lane-golden-web-$repo-$(date +%s)-$BASHPID" "$snapshot_base" "$browser_type" 3600; then
     cl_say "no sandbox for the browser snapshot of $slug: $CL_WHY"
     return 75
@@ -100,8 +157,17 @@ golden() {
   lease=$CL_LEASE id=$CL_ID
   cl_wait_hydrated "$id" >/dev/null || return 75
   cl_say "building $name on $id"
+  timeout -k 10 120 boat ssh "$id" -- "$(remote_script) check" </dev/null >&2 \
+    || { cl_say "could not prepare sandbox $id for the browser snapshot of $slug"; return 1; }
   fonts_tar | boat ssh "$id" -- "$(remote_script) fonts" >&2 \
     || cl_say "could not copy this machine's fonts; screenshots will use the sandbox's own"
+  if [ -n "$sha" ]; then
+    timeout -k 10 600 boat ssh "$id" -- "$(remote_script) golden_tree $(printf '%q %q' "$repo" "$sha")" < "$work/tree.bundle" >&2 \
+      || { cl_say "could not copy the files of $slug into $id"; return 1; }
+  else
+    timeout -k 10 1800 boat ssh "$id" -- "$(remote_script) clone $(printf '%q %q' "$slug" "$repo")" </dev/null >&2 \
+      || { cl_say "could not clone $slug from GitHub, where the sandbox has no login. If it is private, $fix"; return 1; }
+  fi
   boat exec "$id" --timeout 0 -- "$(remote_script) prepare_golden $(printf '%q %q' "$slug" "$repo")" \
     | jq -j --unbuffered 'select(.type == "stdout" or .type == "stderr") | .data' >&2
   st=${PIPESTATUS[0]}
@@ -113,42 +179,85 @@ golden() {
 
 remote_script() { printf 'bash -c "$(echo %s | base64 -d)" browser-lane' "$(base64 -w0 < "$here/../lib/browser-remote.sh")"; }
 
+# For the rest of a subshell, reads the objects in COMMON and writes new ones and the index to DIR,
+# so nothing is written to the repository. Sets g to the git command for that.
+use_scratch() {
+  local common=$1 dir=$2
+  unset GIT_DIR GIT_WORK_TREE GIT_LITERAL_PATHSPECS
+  export GIT_INDEX_FILE=$dir/index
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES=$common/objects${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}
+  export GIT_OBJECT_DIRECTORY=$dir/objects
+  export GIT_AUTHOR_NAME=browser-lane GIT_AUTHOR_EMAIL=browser-lane@localhost GIT_COMMITTER_NAME=browser-lane GIT_COMMITTER_EMAIL=browser-lane@localhost
+  g=(git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c commit.gpgSign=false -c i18n.commitEncoding=UTF-8 -c filter.lfs.clean= -c filter.lfs.process= -c filter.lfs.required=false)
+}
+
+# Commits the index without the files that stay here, and prints the commit. PARENT may be empty.
+commit_index() {
+  local message=$1 parent=$2 c tree
+  local -a links=()
+  shift 2
+  while IFS= read -r -d '' c; do
+    [[ $c != 120000\ * ]] || links+=(":(literal)${c#*$'\t'}")
+  done < <("${g[@]}" ls-files -s -z -- ':(glob)**/node_modules')
+  [ "${#links[@]}" = 0 ] || "${g[@]}" rm -f -q --cached --sparse -- "${links[@]}" >/dev/null || return 1
+  "${g[@]}" rm -r -f -q --cached --sparse --ignore-unmatch -- ':(glob)**/.env*' ':(glob)**/*.pem' ':(glob)**/credentials*' >/dev/null || return 1
+  tree=$("${g[@]}" write-tree "$@") || return 1
+  "${g[@]}" commit-tree "$tree" ${parent:+-p "$parent"} -m "$message"
+}
+
+# Commits the files of COMMIT without its history. The same COMMIT always gives the same commit, so
+# a run can make the one its sandbox's snapshot was built from again. ARGS go to git write-tree.
+commit_golden() {
+  local commit=$1
+  shift
+  (
+    export GIT_INDEX_FILE=$GIT_INDEX_FILE.golden GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000'
+    "${g[@]}" read-tree "$commit^{tree}" && commit_index "browser-lane golden $commit" "" "$@"
+  )
+}
+
+write_bundle() {
+  local out=$1 dir=$2 commit=$3 base=$4
+  unset GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES=$dir/objects:$GIT_ALTERNATE_OBJECT_DIRECTORIES
+  git --git-dir="$dir/repo" update-ref refs/lane/run "$commit" \
+    && git --git-dir="$dir/repo" bundle create -q "$out" refs/lane/run ${base:+"^$base"} \
+    && printf '%s\n' "$commit"
+}
+
+bundle_commit() {
+  local common=$1 commit=$2 out=$3 dir=$4 sha
+  mkdir -p "$dir/objects" && git init -q --bare "$dir/repo" || return 1
+  (
+    cd "$common" || exit 1
+    use_scratch "$common" "$dir"
+    sha=$(commit_golden "$commit") && write_bundle "$out" "$dir" "$sha" ""
+  )
+}
+
 # Writes a git bundle of the worktree at TOP, as it is now, to OUT and prints its commit. It holds
-# only what differs from the first commit in KNOWN that this repository has, and nothing is written
-# to the repository.
+# only what differs from the first commit in KNOWN that this repository has or can make again, and
+# nothing is written to the repository. A line of KNOWN is a commit and its subject.
 bundle_worktree() {
-  local top=$1 out=$2 dir=$3 known base="" c tree commit
+  local top=$1 out=$2 dir=$3 base="" from="" line c by kind source commit common hex='^[0-9a-f]{40,64}$'
   shift 3
-  for c in "$@"; do
-    if [[ $c =~ ^[0-9a-f]{40,64}$ ]] && git -C "$top" cat-file -e "$c^{commit}" 2>/dev/null; then base=$c; break; fi
+  for line in "$@"; do
+    read -r c by kind source <<<"$line"
+    [[ $c =~ $hex ]] || continue
+    if [ "$by $kind" = "browser-lane golden" ] && [[ $source =~ $hex ]]; then from=$source; else from=""; fi
+    if git -C "$top" cat-file -e "${from:-$c}^{commit}" 2>/dev/null; then base=$c; break; fi
   done
-  local common
   common=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir) || return 1
   mkdir -p "$dir/objects" && git init -q --bare "$dir/repo" || return 1
   (
     cd "$top" || exit 1
-    unset GIT_DIR GIT_WORK_TREE GIT_LITERAL_PATHSPECS
+    unset GIT_DIR GIT_WORK_TREE
     index=$(git rev-parse --path-format=absolute --git-path index)
-    export GIT_INDEX_FILE=$dir/index
+    use_scratch "$common" "$dir"
+    if [ -n "$base" ] && [ -n "$from" ] && [ "$(commit_golden "$from" --missing-ok)" != "$base" ]; then base=""; fi
     if ! grep -rqs 'filter=lfs' .gitattributes "$common/info/attributes"; then cp -- "$index" "$dir/index" 2>/dev/null || true; fi
-    export GIT_ALTERNATE_OBJECT_DIRECTORIES=$common/objects${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}
-    export GIT_OBJECT_DIRECTORY=$dir/objects
-    export GIT_AUTHOR_NAME=browser-lane GIT_AUTHOR_EMAIL=browser-lane@localhost GIT_COMMITTER_NAME=browser-lane GIT_COMMITTER_EMAIL=browser-lane@localhost
-    g=(git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c commit.gpgSign=false -c filter.lfs.clean= -c filter.lfs.process= -c filter.lfs.required=false)
     "${g[@]}" add -A -- . >/dev/null 2>&1 || exit 1
-    links=()
-    while IFS= read -r -d '' c; do
-      [[ $c != 120000\ * ]] || links+=(":(literal)${c#*$'\t'}")
-    done < <("${g[@]}" ls-files -s -z -- ':(glob)**/node_modules')
-    [ "${#links[@]}" = 0 ] || "${g[@]}" rm -q --cached --sparse -- "${links[@]}" >/dev/null || exit 1
-    "${g[@]}" rm -r -q --cached --sparse --ignore-unmatch -- ':(glob)**/.env*' ':(glob)**/*.pem' ':(glob)**/credentials*' >/dev/null || exit 1
-    tree=$("${g[@]}" write-tree) || exit 1
-    commit=$("${g[@]}" commit-tree "$tree" ${base:+-p "$base"} -m browser-lane) || exit 1
-    unset GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
-    export GIT_ALTERNATE_OBJECT_DIRECTORIES=$dir/objects:$GIT_ALTERNATE_OBJECT_DIRECTORIES
-    git --git-dir="$dir/repo" update-ref refs/lane/run "$commit" || exit 1
-    git --git-dir="$dir/repo" bundle create -q "$out" refs/lane/run ${base:+"^$base"} || exit 1
-    printf '%s\n' "$commit"
+    commit=$(commit_index browser-lane "$base") && write_bundle "$out" "$dir" "$commit" "$base"
   )
 }
 
@@ -348,6 +457,7 @@ run_on_boat() {
       cl_say "$slug is not in lane.browser.repos. No upload. Check drawbar agents status."
       exit 77 ;;
   esac
+  record_checkout "$slug" "$top"
   repo=${slug##*/}
   rel=$(realpath --relative-to="$top" "$PWD")
   command -v boat >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || infra "boat or jq not found"

@@ -121,3 +121,4 @@ the code.
 | [0053](0053-require-boat-for-agent-work.md) | Require Boat for agent builds and tests on an opted-in workstation | Accepted, supersedes parts of 0012, 0040, 0042 and 0049 in this mode | 2026-12-22 |
 | [0054](0054-bind-managed-installs-to-the-reviewed-plan.md) | Bind managed installs to the reviewed plan | Accepted; adds a managed mode to the install of 0008 and the update of 0018 | 2026-12-22 |
 | [0055](0055-end-a-fetch-that-stalls-while-it-holds-the-lease.md) | End a fetch that stalls while it holds the lease | Accepted; adds a limit to the lease of 0001 and 0005 and the fetches of 0014 | 2026-12-23 |
+| [0056](0056-build-browser-goldens-from-a-checkout.md) | Build browser goldens from a checkout | Accepted; amends how 0049 builds a snapshot, and supersedes its public-only consequence | 2026-12-25 |

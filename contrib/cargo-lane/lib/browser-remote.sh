@@ -50,8 +50,21 @@ install_packages() {
   printf '%s\n' "$want" > node_modules/.browser-lane
 }
 
+take_tree() {
+  cat > "$meta/tree.bundle"
+  cd "$HOME/$1" || fail "no ~/$1"
+  git fetch -q --no-tags "$meta/tree.bundle" refs/lane/run || fail "could not read the worktree"
+  rm -f "$meta/tree.bundle"
+  [ "$(git rev-parse FETCH_HEAD)" = "$2" ] || fail "the sandbox got another commit than $2"
+  find . -name node_modules -prune -o -type d ! -perm -u=rwx -exec chmod u+rwx {} \;
+  git -c advice.detachedHead=false checkout -q -f --detach "$2" || fail "could not check out the worktree"
+  git clean -ffdxq -e node_modules || fail "could not clear old files"
+  [ -z "$(git status --porcelain)" ] || fail "the sandbox's tree is not the worktree"
+}
+
 mkdir -p "$meta"
 case $step in
+  check) no_logins ;;
   begin)
     no_logins
     stop_leftovers
@@ -59,19 +72,11 @@ case $step in
     rm -rf "$meta/out" "$meta/with" "$meta"/result.* || fail "could not clear an earlier run's files"
     mkdir -p "$meta/out" "$meta/with"
     [ -d "$HOME/$1/.git" ] || git init -q "$HOME/$1"
-    git -C "$HOME/$1" for-each-ref --format='%(objectname)' refs/lane refs/heads
+    git -C "$HOME/$1" for-each-ref --format='%(objectname) %(contents:subject)' refs/lane refs/heads
     ;;
   sync)
     repo=$1 rel=$2 sha=$3
-    cat > "$meta/tree.bundle"
-    cd "$HOME/$repo" || fail "no ~/$repo"
-    git fetch -q --no-tags "$meta/tree.bundle" refs/lane/run || fail "could not read the worktree"
-    rm -f "$meta/tree.bundle"
-    [ "$(git rev-parse FETCH_HEAD)" = "$sha" ] || fail "the sandbox got another commit than $sha"
-    find . -name node_modules -prune -o -type d ! -perm -u=rwx -exec chmod u+rwx {} \;
-    git -c advice.detachedHead=false checkout -q -f --detach "$sha" || fail "could not check out the worktree"
-    git clean -ffdxq -e node_modules || fail "could not clear old files"
-    [ -z "$(git status --porcelain)" ] || fail "the sandbox's tree is not the worktree"
+    take_tree "$repo" "$sha"
     cd "$rel" || fail "no $rel in the worktree"
     while [ ! -f package-lock.json ] && [ "$PWD" != "$HOME/$repo" ]; do cd ..; done
     install_packages
@@ -111,11 +116,23 @@ case $step in
     fc-cache -f >/dev/null 2>&1
     fc-match system-ui
     ;;
+  golden_tree)
+    no_logins
+    rm -rf "${HOME:?}/$1"
+    git init -q "$HOME/$1" || fail "could not make ~/$1"
+    # The sandbox has no login to fetch LFS files with, so their pointers stay.
+    export GIT_LFS_SKIP_SMUDGE=1
+    take_tree "$1" "$2"
+    git update-ref refs/lane/golden "$2" || fail "could not keep the commit of the snapshot"
+    ;;
+  clone)
+    no_logins
+    rm -rf "${HOME:?}/$2"
+    GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "https://github.com/$1" "$HOME/$2" || exit 1
+    ;;
   prepare_golden)
     slug=$1 repo=$2
     no_logins
-    rm -rf "${HOME:?}/$repo"
-    git clone -q --depth 1 "https://github.com/$slug" "$HOME/$repo" || fail "could not clone $slug"
     cd "$HOME/$repo" || exit 1
     while IFS= read -r -d '' lock; do
       found=1
