@@ -241,12 +241,6 @@ bundle_commit() {
 bundle_worktree() {
   local top=$1 out=$2 dir=$3 base="" from="" line c by kind source commit common hex='^[0-9a-f]{40,64}$'
   shift 3
-  for line in "$@"; do
-    read -r c by kind source <<<"$line"
-    [[ $c =~ $hex ]] || continue
-    if [ "$by $kind" = "browser-lane golden" ] && [[ $source =~ $hex ]]; then from=$source; else from=""; fi
-    if git -C "$top" cat-file -e "${from:-$c}^{commit}" 2>/dev/null; then base=$c; break; fi
-  done
   common=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir) || return 1
   mkdir -p "$dir/objects" && git init -q --bare "$dir/repo" || return 1
   (
@@ -254,7 +248,13 @@ bundle_worktree() {
     unset GIT_DIR GIT_WORK_TREE
     index=$(git rev-parse --path-format=absolute --git-path index)
     use_scratch "$common" "$dir"
-    if [ -n "$base" ] && [ -n "$from" ] && [ "$(commit_golden "$from" --missing-ok)" != "$base" ]; then base=""; fi
+    for line in "$@"; do
+      read -r c by kind source <<<"$line"
+      [[ $c =~ $hex ]] || continue
+      if [ "$by $kind" = "browser-lane golden" ] && [[ $source =~ $hex ]]; then from=$source; else from=""; fi
+      if GIT_NO_LAZY_FETCH=1 git cat-file -e "${from:-$c}^{commit}" 2>/dev/null; then base=$c; break; fi
+    done
+    if [ -n "$base" ] && [ -n "$from" ] && [ "$(GIT_NO_LAZY_FETCH=1 commit_golden "$from" --missing-ok)" != "$base" ]; then base=""; fi
     if ! grep -rqs 'filter=lfs' .gitattributes "$common/info/attributes"; then cp -- "$index" "$dir/index" 2>/dev/null || true; fi
     "${g[@]}" add -A -- . >/dev/null 2>&1 || exit 1
     commit=$(commit_index browser-lane "$base") && write_bundle "$out" "$dir" "$commit" "$base"
