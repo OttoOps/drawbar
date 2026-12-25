@@ -127,7 +127,7 @@ bundle_worktree() {
   mkdir -p "$dir/objects" && git init -q --bare "$dir/repo" || return 1
   (
     cd "$top" || exit 1
-    unset GIT_DIR GIT_WORK_TREE
+    unset GIT_DIR GIT_WORK_TREE GIT_LITERAL_PATHSPECS
     index=$(git rev-parse --path-format=absolute --git-path index)
     export GIT_INDEX_FILE=$dir/index
     if ! grep -rqs 'filter=lfs' .gitattributes "$common/info/attributes"; then cp -- "$index" "$dir/index" 2>/dev/null || true; fi
@@ -140,8 +140,8 @@ bundle_worktree() {
     while IFS= read -r -d '' c; do
       [[ $c != 120000\ * ]] || links+=(":(literal)${c#*$'\t'}")
     done < <("${g[@]}" ls-files -s -z -- ':(glob)**/node_modules')
-    [ "${#links[@]}" = 0 ] || "${g[@]}" rm -q --cached -- "${links[@]}" >/dev/null || exit 1
-    "${g[@]}" rm -r -q --cached --ignore-unmatch -- ':(glob)**/.env*' ':(glob)**/*.pem' ':(glob)**/credentials*' >/dev/null || exit 1
+    [ "${#links[@]}" = 0 ] || "${g[@]}" rm -q --cached --sparse -- "${links[@]}" >/dev/null || exit 1
+    "${g[@]}" rm -r -q --cached --sparse --ignore-unmatch -- ':(glob)**/.env*' ':(glob)**/*.pem' ':(glob)**/credentials*' >/dev/null || exit 1
     tree=$("${g[@]}" write-tree) || exit 1
     commit=$("${g[@]}" commit-tree "$tree" ${base:+-p "$base"} -m browser-lane) || exit 1
     unset GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
